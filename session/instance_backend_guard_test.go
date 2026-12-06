@@ -22,23 +22,63 @@ import (
 //     writers; all take i.mu.Lock.
 //   - AgentServer / agentServerLocked / reprovisionRemote / toInstanceDataLocked —
 //     read inside an i.mu section they or their callers established.
-//   - PreviewTabSnapshotByID — snapshots the backend while its stable tab target
-//     is selected under i.mu, then performs the potentially blocking capture
-//     after releasing the lock.
+//   - previewTabSnapshotByID (behind PreviewTabSnapshotByID and
+//     PreviewTabRowsSnapshotByID) — snapshots the backend while its stable tab
+//     target is selected under i.mu, then performs the potentially blocking
+//     capture after releasing the lock.
 //   - FromInstanceData — a constructor. It populates a local *Instance that no
 //     other goroutine can observe yet, so there is nothing to synchronize with.
+//   - resetRemoteRuntime — reads i.backend under i.mu to clear its discharged
+//     cleanup identity after a confirmed reap. The whole body runs under the
+//     i.mu.Lock it takes at the top, so the read is synchronized.
+//   - clearDischargedRuntimeCleanup — reads i.backend under i.mu to clear a
+//     confirmed reap's cleanup identity on the ArchiveSandbox known-failure
+//     branch, where the in-memory wiring is retained for the abort-to-Lost
+//     retry. The whole body runs under the i.mu.Lock it takes at the top, so
+//     the read is synchronized.
+//   - ReattachSandbox — reads i.backend twice, each time inside an explicit
+//     i.mu.Lock section: once to snapshot the backend it will probe, and once
+//     to verify the row still holds that backend immediately before binding.
+//   - RemoteRuntimeUnbound — reads i.backend under i.mu.RLock to ask whether a
+//     remote-workspace row's agent-server transport is currently bound
+//     (remoteClient == nil). The daemon's handoff-recovery gate (#5634) calls
+//     it to refuse retrying a mission on a client-less row before a readiness
+//     wait would burn against the deadRemoteAgentServer sentinel.
+//   - DockerStagingDirClaim — reads i.backend under i.mu.RLock so the backend
+//     lookup AND runtimeCleanupData's cleanup-pointer copy share the lock the
+//     cleanup writers (resetRemoteRuntime, clearDischargedRuntimeCleanup)
+//     take; currentBackend's shorter span would leave the copy racing the
+//     clear (Codex on #7616). The #7590 sweep's keep set.
+//
+// owesNoRuntimeTeardownLocked is deliberately NOT in this allowlist: it takes the
+// backend pointer its caller already read under i.mu as an argument and never
+// reads Instance.backend itself, so this scan cannot match it. That is the point
+// of the parameter: the receiver-style predecessor re-acquired i.mu.RLock from
+// inside the locked snapshot path (toInstanceDataLocked), which sync.RWMutex's
+// non-reentrancy turned into a permanent wedge. A helper that cannot reach the
+// field cannot re-enter the mutex, so a snapshot taken under the write lock can
+// no longer self-deadlock; if a future helper reintroduces a bare i.backend read
+// under the lock, this scan flags it.
 var backendReadersUnderLock = map[string]bool{
-	"currentBackend":               true,
-	"capabilitiesLocked":           true,
-	"SetBackend":                   true,
-	"bindProvisionResult":          true,
-	"retainProvisionResultCleanup": true,
-	"AgentServer":                  true,
-	"agentServerLocked":            true,
-	"reprovisionRemote":            true,
-	"toInstanceDataLocked":         true,
-	"PreviewTabSnapshotByID":       true,
-	"FromInstanceData":             true,
+	"currentBackend":                true,
+	"capabilitiesLocked":            true,
+	"SetBackend":                    true,
+	"bindProvisionResult":           true,
+	"retainProvisionResultCleanup":  true,
+	"AgentServer":                   true,
+	"agentServerLocked":             true,
+	"reprovisionRemote":             true,
+	"reprovisionRemoteWith":         true,
+	"reprovisionRemoteOpts":         true,
+	"resetRemoteRuntime":            true,
+	"clearDischargedRuntimeCleanup": true,
+	"toInstanceDataLocked":          true,
+	"previewTabSnapshotByID":        true,
+	"FromInstanceData":              true,
+	"FromInstanceDataWithContext":   true, // the same constructor body; FromInstanceData delegates to it (#6446)
+	"ReattachSandbox":               true,
+	"RemoteRuntimeUnbound":          true,
+	"DockerStagingDirClaim":         true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

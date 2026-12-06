@@ -126,6 +126,16 @@ func (d InstanceData) WithoutIdleEvidence() InstanceData {
 	return d
 }
 
+// LastPromptDelivery returns the durable prompt-send evidence the daemon's
+// staged-draft watch gates on (#7545): the last attempt's instant and its
+// recorded delivery status. A zero time means no send is on record — nothing
+// the watch could ever bind to.
+func (i *Instance) LastPromptDelivery() (time.Time, PromptDeliveryStatus) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.lastPromptAttemptAt, i.lastPromptDeliveryStatus
+}
+
 // RecordPromptAttempt stores the observation made by an actual prompt send.
 // attemptedAt must be captured before delivery begins, so a pane observation
 // racing the send can still be ordered after it. Invalid local values normalize
@@ -183,10 +193,27 @@ func (i *Instance) recordPromptAttemptLocked(status PromptDeliveryStatus, attemp
 	// affirmatively failed delivery never binds it at all: the pane provably
 	// took nothing, so the boundary stays the last send that could have
 	// delivered.
-	if i.taskRunActive && status != PromptNotDelivered &&
+	if i.runGateActiveLocked() && status != PromptNotDelivered &&
 		(i.taskRunPromptAttemptAt.IsZero() ||
 			!i.taskRunTurnObservedAt.After(i.taskRunPromptAttemptAt)) {
 		i.taskRunPromptAttemptAt = attemptedAt
+		i.taskRunPromptBound = true
+	}
+	// A send that affirmatively failed while the run's boundary was still
+	// unbound is the run's INITIAL delivery proven undelivered (#5278): the
+	// prompt demonstrably never reached the pane and no earlier send could
+	// have delivered it. The run ends here, failed — left open, its unarmed
+	// gate lets the first idle edge read as a completion and hand on_complete
+	// a session that never received its prompt.
+	//
+	// The boundary must also have NEVER bound (#5644): a replacement mission's
+	// failed send after a handoff lands on a boundary the swap cleared, though
+	// the original prompt provably landed — that run is not this failure.
+	if status == PromptNotDelivered && i.taskRunActive &&
+		i.taskRunPromptAttemptAt.IsZero() && !i.taskRunPromptBound {
+		i.endTaskRunFailedLocked()
+		i.taskRunFailedStamp = true
+		i.taskRunFailurePending = true
 	}
 	i.touchLocked()
 	i.stateEpoch++
@@ -265,7 +292,7 @@ func (i *Instance) RecordTaskRunTurn(observedAt time.Time) bool {
 //
 // Caller holds i.mu.
 func (i *Instance) recordTaskRunTurnLocked(observedAt time.Time) bool {
-	if !i.taskRunActive || i.taskRunPromptAttemptAt.IsZero() ||
+	if !i.runGateActiveLocked() || i.taskRunPromptAttemptAt.IsZero() ||
 		!observedAt.After(i.taskRunTurnObservedAt) ||
 		i.taskRunTurnObservedAt.After(i.taskRunPromptAttemptAt) {
 		return false
@@ -389,6 +416,7 @@ func (i *Instance) ClearIdleEvidence() bool {
 	i.lastPromptAttemptAt = time.Time{}
 	i.lastPromptDeliveryStatus = ""
 	i.lastPaneChurnAt = time.Time{}
+	i.runtimeReplacedAt = time.Now()
 	// The task-run boundary and turn observation are pane-relative evidence of
 	// the RETIRED runtime: a replacement pane owns neither the send it did not
 	// make nor the chrome it did not show, so the delivery window does not
@@ -403,6 +431,12 @@ func (i *Instance) ClearIdleEvidence() bool {
 	// serialization domain instead of making replacement delivery wait for it;
 	// the generation invalidation fences daemon-owned side effects while the epoch
 	// bump below rejects instance state applied after that snapshot returns.
+	// So is the key of a held-dialog pane this session was flagged for
+	// (#7635): it names the retired pane, and the replacement is another.
+	if i.dialogHoldFlagged != "" {
+		i.dialogHoldFlagged = ""
+		changed = true
+	}
 	i.agentObservationGeneration.Add(1)
 	i.agentObservation = nil
 	i.stateEpoch++
@@ -413,8 +447,9 @@ func (i *Instance) ClearIdleEvidence() bool {
 }
 
 // markLoadRuntimeReplaced records that Start(false) created a replacement
-// process, retired an unverified reattachment's persisted runtime command, or
-// recorded a process tab's observed exit (#4506 review). The daemon loader
+// process, retired an unverified reattachment's persisted runtime command,
+// recorded a process tab's observed exit (#4506 review), or deferred the row to
+// the lost-restore loop with its Lost verdict (#7518). The daemon loader
 // consumes this after FromInstanceData returns so the timestamp, evidence
 // clear or exit stamp is checkpointed before the row is installed. Marking a
 // sibling replacement does not clear agent evidence.
@@ -432,6 +467,227 @@ func (i *Instance) ConsumeLoadRuntimeReplacement() bool {
 	replaced := i.loadRuntimeReplaced
 	i.loadRuntimeReplaced = false
 	return replaced
+}
+
+// markAgentRuntimeReplaced records whether the runtime a recover or load just
+// re-established is a REPLACEMENT process — a respawn or remote re-provision,
+// or a reattach whose pane identity could not be verified — rather than the
+// recorded agent still running (#4222). Both branches of a re-establishment
+// assign it before their ConfirmLive edge (or before Start(false) returns), so
+// the run-end classifier reads this attempt's verdict, never a stale one.
+func (i *Instance) markAgentRuntimeReplaced(replaced bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.markAgentRuntimeReplacedLocked(replaced)
+}
+
+// markAgentRuntimeReplacedLocked is the caller-holds-i.mu half. A positive
+// verdict is also a runtime GENERATION advance: every replacement path —
+// respawn, remote in-place relaunch, unverified reattach — retires the pane
+// the recorded wall claims describe, and remote/adopted runtimes resolve no
+// concrete PID pin at all, so the generation is the only check that still
+// proves a claim's emission can be what a sighting shows (#6972, Codex).
+func (i *Instance) markAgentRuntimeReplacedLocked(replaced bool) {
+	i.agentRuntimeReplaced = replaced
+	i.agentRespawned = false
+	// Remember WHEN, so an interruption's boundary is the launch, not the later
+	// settle edge: an agent already mid-turn at ConfirmLive started after this (#6231).
+	if replaced {
+		i.agentReplacedAt = time.Now()
+		i.agentRuntimeGeneration++
+		i.retireLimitWallShadowOnRuntimeReplaceLocked()
+	} else {
+		i.agentReplacedAt = time.Time{}
+	}
+}
+
+// markAgentRespawned is markAgentRuntimeReplaced(true) for a respawn, the
+// replacement that proves the prompted process gone (agentRespawned). Only the
+// local backend's respawn branches call it: on load and on Recover, each taken
+// after tmux confirmed the agent's session absent, or after af stopped the pane
+// and waited for its exit.
+func (i *Instance) markAgentRespawned() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.markAgentRuntimeReplacedLocked(true)
+	i.agentRespawned = true
+	// A run already ended interrupted, by a replacement that proved nothing (an
+	// unverified reattach, or a record from before the proof existed), never
+	// reaches an interrupt edge again: its run is no longer active. It is owed
+	// the proof now. tmux confirmed this session absent, so every process it
+	// ran is gone, the one the prompt went to included (Codex on #7524).
+	if i.taskRunInterrupted {
+		i.taskRunInterruptedByRespawn = true
+	}
+}
+
+// InterruptTaskRunIfRuntimeReplaced ends a still-in-flight task run as
+// interrupted when this instance's runtime was just established as a
+// replacement (#4222). It is the load path's sibling of transition.go's
+// ConfirmLive carve-out — there is no ConfirmLive edge where Start(false)
+// re-spawns a gone runtime, so the daemon's load settlement calls this before
+// persisting the row. Reports whether a run was ended.
+func (i *Instance) InterruptTaskRunIfRuntimeReplaced() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.taskRunActive || !i.agentRuntimeReplaced {
+		return false
+	}
+	i.endTaskRunInterruptedLocked()
+	return true
+}
+
+// InterruptTaskRunForRestoreBoundary ends a still-in-flight task run as
+// interrupted at a restore's ConfirmLive boundary — BEFORE the daemon's
+// settlement persist — when the runtime being confirmed is a replacement and
+// the fence it confirms is OpRestoring (#4222 review). The op scope keeps a
+// limit-resume's OpRespawning boundary out: that path replays the prompt, so
+// its run is alive by design. Landing the end inside the boundary write is
+// what makes it durable through a daemon exit between that settlement and the
+// post-recovery persist — a restart would otherwise reattach to the
+// replacement's own verified identity and let its first idle edge complete
+// the run for on_complete. Reports whether a run was ended; the one-shot
+// stamp flag is armed either way, so the post-recovery settlement records the
+// outcome exactly once.
+func (i *Instance) InterruptTaskRunForRestoreBoundary() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.taskRunActive || !i.agentRuntimeReplaced || i.inFlightOp != OpRestoring {
+		return false
+	}
+	i.endTaskRunInterruptedLocked()
+	i.taskRunInterruptedStamp = true
+	return true
+}
+
+// TaskRunInterrupted reports whether this session's task run ended interrupted
+// by a runtime replacement (#4222) rather than on an agent-idle completion
+// edge. Sticky for the process's lifetime — used by the daemon's completion
+// predicate to tell the two ways the run marker clears apart.
+func (i *Instance) TaskRunInterrupted() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.taskRunInterrupted
+}
+
+// taskRunResumeWindow bounds how long after an interruption the agent's own
+// in-turn chrome re-arms the run (#6223). A restored agent that resumes its
+// conversation starts its turn within moments; a human prompting the session
+// much later is not the task's run and must not be archived by on_complete.
+const taskRunResumeWindow = 15 * time.Minute
+
+// TaskRunObservable reports whether the daemon must observe this session's
+// run: a task run in flight (the run gate), or a task run interrupted and
+// still resumable (#6230). Every gate that
+// decides whether to watch a run asks this, never TaskRunActive alone.
+func (i *Instance) TaskRunObservable(now time.Time) bool {
+	if i.RunGateActive() {
+		return true
+	}
+	_, ok := i.TaskRunResumableSince(now)
+	return ok
+}
+
+// TaskRunResumableSince reports whether an interrupted run may still be resumed
+// by in-turn evidence, and the boundary that evidence must follow (#6223).
+func (i *Instance) TaskRunResumableSince(now time.Time) (time.Time, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if i.taskRunActive || !i.taskRunInterrupted || i.taskRunInterruptedAt.IsZero() ||
+		now.Sub(i.taskRunInterruptedAt) > taskRunResumeWindow {
+		return time.Time{}, false
+	}
+	return i.taskRunInterruptedAt, true
+}
+
+// ResumeInterruptedTaskRunAtEpoch re-arms a run that a restore ended as
+// interrupted, on proof that the agent itself is in a turn after the
+// interruption (#6223). #4222 ended the run so a REPLACEMENT'S first idle tick
+// could not read as completion; an agent that resumes its conversation and works
+// is the run continuing, and its next idle edge must complete it, or on_complete
+// is orphaned. The held-edge marker makes any later idle observation end it.
+func (i *Instance) ResumeInterruptedTaskRunAtEpoch(observedAt time.Time, observedEpoch uint64) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.stateEpoch != observedEpoch || i.taskRunActive || !i.taskRunInterrupted ||
+		i.taskRunInterruptedAt.IsZero() || !observedAt.After(i.taskRunInterruptedAt) ||
+		observedAt.Sub(i.taskRunInterruptedAt) > taskRunResumeWindow {
+		return false
+	}
+	i.taskRunActive = true
+	i.taskRunInterrupted = false
+	i.taskRunInterruptedByRespawn = false
+	i.taskRunInterruptedAt = time.Time{}
+	i.taskRunIdleEdgeHeld = true
+	i.taskRunPromptAttemptAt = time.Time{}
+	i.taskRunTurnObservedAt = time.Time{}
+	// The session-wide delivery verdict and its paired attempt timestamp
+	// belong to the predecessor runtime the interruption retired: the
+	// replacement pane owns neither the send it did not make nor the verdict
+	// that send produced. Left in place, a stale PromptNotDelivered pairs with
+	// the gate-gated unbound boundary and the #5219 forced checkpoint to
+	// manufacture the exact "initial delivery proven undelivered" shape the
+	// restart twin in FromInstanceData treats as a terminal failure — tearing
+	// down a live, resumed run (#6223 review). The attempt timestamp must
+	// retire with its verdict: taskRunPromptAttemptAtFromData adopts any
+	// non-PromptNotDelivered legacy send as the run's prompt boundary, which
+	// would re-arm taskRunAwaitingTurnLocked against the predecessor's send and
+	// wedge the run's concurrency slot when no further pane evidence arrives.
+	i.lastPromptDeliveryStatus = ""
+	i.lastPromptAttemptAt = time.Time{}
+	i.touchLocked()
+	return true
+}
+
+// ConsumeTaskRunInterrupted reports once that a restore's ConfirmLive ended an
+// in-flight task run as interrupted (#4222). The daemon calls it at its restore
+// sites to stamp the owning task's run status; in-memory and one-shot, so a
+// restart before the consume keeps the prior status — matching every other
+// best-effort status write.
+func (i *Instance) ConsumeTaskRunInterrupted() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	interrupted := i.taskRunInterruptedStamp
+	i.taskRunInterruptedStamp = false
+	return interrupted
+}
+
+// TaskRunFailed reports whether this session's task run ended failed — a
+// proven-undelivered initial delivery (#5278) — rather than on an agent-idle
+// completion edge. Sticky for the process's lifetime; the load path re-derives
+// it from the persisted verdict. Used by the daemon's completion predicate to
+// tell the ways the run marker clears apart.
+func (i *Instance) TaskRunFailed() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.taskRunFailed
+}
+
+// ConsumeTaskRunFailed reports once that a task run just ended failed (#5278).
+// The daemon consumes it at its run-end observation sites to stamp the owning
+// task's run status; one-shot per process, and the load path re-arms it from
+// the same persisted verdict, so the stamp is idempotent across restarts.
+func (i *Instance) ConsumeTaskRunFailed() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	failed := i.taskRunFailedStamp
+	i.taskRunFailedStamp = false
+	return failed
+}
+
+// AckTaskRunFailureStamped clears the durable pending-failure flag once the
+// daemon has settled the owning task's status write (applied, or refused as
+// belonging to another run) so a restart does not re-drive it (#5646).
+func (i *Instance) AckTaskRunFailureStamped() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.taskRunFailurePending {
+		i.taskRunFailurePending = false
+		// Mark the row dirty so the cleared flag reaches disk with the next
+		// checkpoint (#5662). The task's run-keyed status write is idempotent
+		// against a stale re-arm either way, so this is belt and braces.
+		i.touchLocked()
+	}
 }
 
 // ReconcileIdleEvidence mirrors the daemon's evidence onto a client row model.
@@ -480,7 +736,7 @@ func (i *Instance) ReconcileTaskRunState(active, missionHeld, turnGateHeld bool)
 // still being in flight, mirroring ToInstanceData's write-side gate: a finished
 // run's stale timestamp is not evidence for its successor's delivery window.
 func taskRunTurnObservedAtFromData(data InstanceData) time.Time {
-	if !data.TaskRunActive {
+	if !runGateActiveInData(data) {
 		return time.Time{}
 	}
 	return data.TaskRunTurnObservedAt
@@ -497,7 +753,7 @@ func taskRunTurnObservedAtFromData(data InstanceData) time.Time {
 // restart must not resurrect one — the same Ready tick that would end the
 // un-restarted run must end this one too, not wedge it until fallback.
 func taskRunPromptAttemptAtFromData(data InstanceData) time.Time {
-	if !data.TaskRunActive {
+	if !runGateActiveInData(data) {
 		return time.Time{}
 	}
 	if data.TaskRunPromptAttemptAt.IsZero() {

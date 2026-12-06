@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -53,6 +54,10 @@ type ResolvedConfig struct {
 	// in-repo value when its key is present (even empty), otherwise the
 	// legacy ~/.agent-factory/repos/<id>/config.json value.
 	PostWorktreeCommands []string `config:"post_worktree_commands"`
+	// SetupCommands are the effective daemon-side setup hook entries (#6667).
+	// In-repo only: a checked-in command never runs from the legacy per-repo
+	// config or the global file.
+	SetupCommands []string `config:"setup_commands"`
 	// RemoteHooks is the effective remote hook backend config, with the
 	// same in-repo-then-legacy resolution as PostWorktreeCommands. Command
 	// values that were relative filesystem paths have been rewritten to
@@ -89,6 +94,9 @@ type ResolvedConfig struct {
 // the historical global `af config get/list` contract while still returning
 // presence-aware provenance for --explain.
 func ResolveGlobalConfig() (*ResolvedConfig, error) {
+	if policy := activeAgentPolicy(); policy != nil {
+		return &ResolvedConfig{Config: *policy.globalConfig()}, nil
+	}
 	global, err := LoadConfig()
 	if err != nil {
 		return nil, err
@@ -117,6 +125,122 @@ func ResolveConfigForRepo(repo *RepoContext) (*ResolvedConfig, error) {
 	return resolveConfigForRepo(repo, recordInRepoLoadObservation)
 }
 
+// boundedRepoResolve serializes in-flight bounded resolutions per repository.
+// A read wedged on a dead mount cannot be killed mid-syscall, so without
+// serialization every form open after a timeout would stack another abandoned
+// worker on the same files; retries instead wait on the one in-flight resolve
+// and bound only their own wait (#4889 review).
+//
+// It is deliberately NOT singleflight's result sharing: a caller that joins an
+// in-flight flight predating its own call would accept a snapshot that can
+// precede the config change this read exists to observe (#4889 review). A
+// joiner waits for the flight to FINISH — the pileup cap is the point — then
+// loops: every flight it can join on a later pass began after the call, so the
+// result is as live as its own read would have been. A completed flight is
+// removed before its result is published, so a caller can never attach to a
+// resolved flight's stale channel.
+// A flight BROADCASTS its outcome: done is closed (not sent on) after out is
+// set, so every waiter observing the close reads the same result — a channel
+// send would wake exactly one waiter and strand the rest until ctx expiry
+// (#4889 review). The close synchronizes-before every observing read, so out
+// needs no other guard.
+type repoResolveFlight struct {
+	done chan struct{}
+	out  repoResolveOutcome
+	// Callers parked on done — tests read it to prove a join attached before
+	// releasing the flight, so the re-read path runs under a real pileup.
+	waiters atomic.Int32
+}
+
+type repoResolveOutcome struct {
+	val *ResolvedConfig
+	err error
+}
+
+var (
+	repoResolveFlightsMu sync.Mutex
+	repoResolveFlights   = map[string]*repoResolveFlight{}
+)
+
+// resolveRepoForBound is the resolve a bounded flight performs, taken out to a
+// var so tests can watch how many workers a wedge accumulates.
+var resolveRepoForBound = func(repo *RepoContext) (*ResolvedConfig, error) {
+	return resolveConfigForRepo(repo, recordInRepoLoadObservation)
+}
+
+// ResolveConfigForRepoContext is ResolveConfigForRepo bounded by ctx: the git
+// subprocesses inside a RepoContext already carry their own deadlines, but the
+// resolution itself is ordinary file I/O — global/legacy/checked-in/personal
+// TOML — that an unavailable mount can stall indefinitely. A caller that must
+// answer (the TUI's off-loop refresh) bounds the read here (#4889 review).
+// Same pattern as resolveConfigForRepoInspectionWithGlobalAndPersonalContext,
+// plus the per-repo flight above so a wedged read never multiplies workers; the
+// observation record is kept because this is the runtime, not inspection,
+// resolve — a worker that finishes after its callers timed out recorded a
+// load that genuinely happened.
+func ResolveConfigForRepoContext(ctx context.Context, repo *RepoContext) (*ResolvedConfig, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("context is required for bounded repo resolution")
+	}
+	if repo == nil {
+		return nil, fmt.Errorf("repo context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("resolve repository config: %w", err)
+	}
+	key := repo.IdentityPath() + "\x00" + repo.WorkspacePath()
+	firstJoin := true
+	for {
+		// A joiner that wakes to a dead ctx must not spawn a fresh worker for
+		// the required re-read — the worker ignores ctx and would run for a
+		// result nobody waits on (#4889 review).
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("resolve repository config: %w", err)
+		}
+		repoResolveFlightsMu.Lock()
+		flight, joined := repoResolveFlights[key]
+		if !joined {
+			flight = &repoResolveFlight{done: make(chan struct{})}
+			repoResolveFlights[key] = flight
+			resolve := resolveRepoForBound // seam read at spawn: the flight may be abandoned by its waiter
+			go func() {
+				val, err := resolve(repo)
+				repoResolveFlightsMu.Lock()
+				delete(repoResolveFlights, key)
+				repoResolveFlightsMu.Unlock()
+				flight.out = repoResolveOutcome{val, err}
+				close(flight.done)
+			}()
+		}
+		repoResolveFlightsMu.Unlock()
+
+		flight.waiters.Add(1)
+		select {
+		case <-flight.done:
+			if joined && firstJoin {
+				// The flight predates this call — its snapshot can precede a
+				// change this read exists to observe. Wait done; read again.
+				firstJoin = false
+				continue
+			}
+			return flight.out.val, flight.out.err
+		case <-ctx.Done():
+			// A completed read is an answer even if its caller's deadline
+			// became ready at the same instant — unless the flight predates
+			// this call, whose stale snapshot the loop still owes a
+			// replacement for and the expired ctx will not wait through.
+			select {
+			case <-flight.done:
+				if !(joined && firstJoin) {
+					return flight.out.val, flight.out.err
+				}
+			default:
+			}
+			return nil, fmt.Errorf("resolve repository config: %w", ctx.Err())
+		}
+	}
+}
+
 // ResolveConfigForRepoInspection is ResolveConfigForRepo without the durable
 // in-repo load observation.
 func ResolveConfigForRepoInspection(repo *RepoContext) (*ResolvedConfig, error) {
@@ -129,10 +253,24 @@ func ResolveConfigForRepoInspection(repo *RepoContext) (*ResolvedConfig, error) 
 // resolve from re-entering LoadConfig while preserving the same repo/personal
 // precedence. An unreadable personal lookup is unknown, never an empty layer.
 func ResolveConfigForRepoInspectionWithGlobal(repo *RepoContext, global *Config) (*ResolvedConfig, error) {
-	return resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, nil)
+	return resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, nil, true)
 }
 
-func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, global *Config, personal *sourceDocument) (*ResolvedConfig, error) {
+// ResolveConfigForRepoInspectionWithGlobalNonStrict is the read-only,
+// already-loaded-global inspection path that matches the runtime resolve's
+// non-strict project-registry semantics (ResolveConfigForRepo): an unreadable
+// personal/project-registry record degrades to "no personal layer" with a
+// warning instead of failing the resolve, so one bad record does not break
+// resolution for every repo. Callers that diagnose the same command a session
+// will actually launch — `af doctor` — use this so the doctor does not report
+// an actionable config failure for a repo session creation can still launch
+// in. Callers that need the COMPLETE candidate policy (credential selection)
+// must stay on the strict ResolveConfigForRepoInspectionWithGlobal.
+func ResolveConfigForRepoInspectionWithGlobalNonStrict(repo *RepoContext, global *Config) (*ResolvedConfig, error) {
+	return resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, nil, false)
+}
+
+func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, global *Config, personal *sourceDocument, strict bool) (*ResolvedConfig, error) {
 	if repo == nil {
 		return nil, fmt.Errorf("repo context is required")
 	}
@@ -145,7 +283,7 @@ func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, glob
 	}
 	resolved, err := resolveConfigRootsWithOptions(
 		repo.IdentityPath(), repo.WorkspacePath(), suppressInRepoLoadObservation,
-		resolveOptions{global: prepared, requirePersonalPolicy: true, personalDocument: personal},
+		resolveOptions{global: prepared, requirePersonalPolicy: strict, personalDocument: personal},
 	)
 	if err != nil {
 		return nil, err
@@ -179,7 +317,7 @@ func resolveConfigForRepoInspectionWithGlobalAndPersonalContext(ctx context.Cont
 	}
 	done := make(chan result, 1)
 	go func() {
-		resolved, err := resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, personal)
+		resolved, err := resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, personal, true)
 		done <- result{resolved: resolved, err: err}
 	}()
 	select {
@@ -300,6 +438,9 @@ func resolveConfigRootsWithOptions(
 	observation inRepoLoadObservation,
 	opts resolveOptions,
 ) (*ResolvedConfig, error) {
+	if policy := activeAgentPolicy(); policy != nil {
+		return policy.resolvedRepo(identityRoot), nil
+	}
 	if observation != suppressInRepoLoadObservation && observation != recordInRepoLoadObservation {
 		return nil, fmt.Errorf("invalid in-repo load observation mode %d", observation)
 	}
@@ -440,15 +581,26 @@ func projectPersonalDocumentForRoots(identityRoot, workspaceRoot string, strict 
 // projectPersonalDocumentFromLookup turns a project-registry lookup into the
 // SourceProjectPersonal document.
 //
-// Unless strict, a registry that cannot be listed (a corrupt or newer-schema
-// record) degrades to "no personal layer" with a one-time warning rather than
-// failing config resolution for every repo — including repos that have no
-// personal config at all. Before this layer existed, ResolveConfig never
-// touched the registry, and one bad project record must not now break session
-// creation everywhere. The explicit `af config --project` / `af projects` paths
-// still surface the real error, because they call the registry directly.
+// A registry that cannot be LISTED (a corrupt or newer-schema record) degrades
+// to "no personal layer" with a one-time warning rather than failing config
+// resolution for every repo — including repos that have no personal config at
+// all. Before this layer existed, ResolveConfig never touched the registry,
+// and one bad project record must not now break session creation everywhere.
+// The explicit `af config --project` / `af projects` paths still surface the
+// real error, because they call the registry directly, and strict callers —
+// ResolveConfigForIdentityDecisionFromGlobal's credential selection — refuse
+// even that degrade.
+//
+// The degrade ends where "unreadable" ends. A checkout-identity probe that
+// could not answer — most often a deadline the box could not meet — is
+// UNKNOWN, never "no personal layer" (#6746): resolving the lower layers as
+// if the user had configured none silently rewrote per-project
+// default_program/program_overrides/root_agent for the rest of the process.
+// The caller's budget already bounded the asking; whatever outlives it is
+// propagated so the caller fails or narrates the resolve instead of launching
+// a session on fabricated absence.
 func projectPersonalDocumentFromLookup(project Project, found bool, err error, strict bool) (sourceDocument, error) {
-	if err != nil && strict {
+	if err != nil && (strict || !isProjectRegistryReadError(err)) {
 		return sourceDocument{}, err
 	}
 	if err != nil {
@@ -525,6 +677,15 @@ func materializeResolution(global *Config, projectRoot string, entries []Manifes
 		}
 		value.resolved.Value = clonedInterface(value.value)
 		res.Resolution = append(res.Resolution, value.resolved)
+	}
+	// Cross-field ordering binds the EFFECTIVE account_handoff table, not each
+	// source: two individually-valid layers can merge into an invalid chain
+	// (a global move_idle_at_percent below a personal prefer_below_percent),
+	// and this is the first place every source is known. Same loud posture as
+	// the leaf checks — a resolved table that violates the documented
+	// ordering must not pass silently.
+	if err := validateAccountHandoff(res.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("resolved [account_handoff] is invalid across the merged layers: %w", err)
 	}
 	// A stored personal branch_prefix resolves as precedence-disallowed; relabel
 	// it as the accepted-but-unapplied state it actually is (#4539) so explain
@@ -666,8 +827,9 @@ func logInRepoConfigLoaded(repoID, repoRoot string, inRepo *InRepoConfig, raw []
 
 // warnLegacyRepoConfig logs (once per repo per process) when fields from the
 // deprecated legacy location are still in effect — i.e. present there and not
-// shadowed by the in-repo file. The legacy location keeps working for one
-// release so existing setups don't break mid-upgrade (#800).
+// shadowed by the in-repo file. The legacy location still works so existing
+// setups don't break mid-upgrade (#800); the warning below deliberately names
+// no removal release.
 func warnLegacyRepoConfig(repoID, repoRoot string, legacy *RepoConfig, inRepo *InRepoConfig) {
 	var fields []string
 	if len(legacy.PostWorktreeCommands) > 0 && !inRepo.IsSet("post_worktree_commands") {

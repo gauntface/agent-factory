@@ -25,11 +25,11 @@ func ghostFor(t *testing.T, manager *Manager, repoID, title string) {
 	delete(manager.instances, daemonInstanceKey(repoID, title))
 	manager.mu.Unlock()
 	previousRestore := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(data session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(data session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		if data.Title == title {
 			return nil, errors.New("forced ghost: record cannot be materialized")
 		}
-		return previousRestore(data)
+		return previousRestore(data, rc)
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = previousRestore })
 	previousTmux := ghostKillTmuxByName
@@ -839,4 +839,308 @@ func TestKillSession_StalledFenceOverAbsentArchiveClearsAndSettles(t *testing.T)
 		"a stalled fence over a conclusively absent archive must clear and let the kill settle")
 	assert.Nil(t, recordFor(t, repoID, "direct-stalled-absent"),
 		"the settled kill must delete the permanently-stuck row")
+}
+
+// TestKillSession_CleanupReadyOverAbsentArchiveDischargesAndSettles is the
+// daemon-level regression for the repo-gone cleanup_ready strand: a failed
+// repo-gone restore leaves a durable identity-qualified cleanup_ready record
+// as an indefinite resting state so a later explicit kill can delete the
+// archived directory. If that directory is deleted outside af during the
+// window, the row used to be permanently undeletable — kill, restore, ghost
+// cleanup, and prune all refused forever on the same ENOENT wrapped in
+// ErrRelocateStateUnknown, and the in-memory claim_stale downgrade the
+// admission made was never persisted (#5102). The kill admission must now
+// discharge the record on conclusive absence (no alternate), persist the
+// record-free state through its tombstone, and settle the missing path the
+// way it already does for a record-free archive.
+func TestKillSession_CleanupReadyOverAbsentArchiveDischargesAndSettles(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	title := "direct-cleanup-ready-absent"
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, title)
+	inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+	gw, err := inst.GetGitWorktree()
+	require.NoError(t, err)
+	_, _, err = manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
+	require.NoError(t, err)
+	archivedPath := inst.GetWorktreePath()
+	require.Nil(t, recordFor(t, repoID, title).Worktree.RelocationRecovery,
+		"the archive must start record-free")
+
+	// Install the durable cleanup_ready record a failed repo-gone restore leaves
+	// behind, using af's own machinery: stage a claim_stale fence, resolve it
+	// to a claim, and prepare the fsynced xattr cleanup generation.
+	info, err := os.Stat(archivedPath)
+	require.NoError(t, err)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	require.NoError(t, gw.RestoreRelocationRecovery(sessiongit.RelocationRecovery{
+		State:         sessiongit.RelocationRecoveryClaimStale,
+		IdentityKnown: true,
+		Device:        uint64(stat.Dev),
+		Inode:         uint64(stat.Ino),
+		FileType:      uint32(stat.Mode & syscall.S_IFMT),
+	}))
+	claim, err := inst.ClaimWorktreeRelocationForRetry()
+	require.NoError(t, err)
+	require.NoError(t, inst.PrepareWorktreeRelocationClaimForCleanup(claim))
+	require.NoError(t, persistInstanceData(repoID, inst.ToInstanceData()))
+	// Preconditions: the durable record is non-nil on disk, and the live instance
+	// carries an identity-qualified cleanup_ready authorization over the intact
+	// single archive (no alternate) — the exact shape a failed repo-gone restore
+	// leaves behind.
+	require.NotNil(t, recordFor(t, repoID, title).Worktree.RelocationRecovery,
+		"the cleanup_ready record must be durable")
+	recovery, unresolved := inst.WorktreeRelocationRecovery()
+	require.True(t, unresolved, "the live instance must carry the cleanup_ready record")
+	require.Equal(t, sessiongit.RelocationRecoveryCleanupReady, recovery.State)
+	require.Empty(t, recovery.AlternatePath, "the repo-gone restore shape carries no alternate")
+
+	// The origin repo is gone (the precondition for the cleanup authorization),
+	// and the archived directory is deleted outside af during the indefinite
+	// window the cleanup_ready record sits waiting for an explicit kill.
+	require.NoError(t, os.RemoveAll(repoPath))
+	require.NoError(t, os.RemoveAll(archivedPath))
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err = manager.KillSession(KillSessionRequest{Title: title, RepoID: repoID})
+	require.NoError(t, err,
+		"a cleanup_ready record over a conclusively absent archive must discharge and let the kill settle")
+	assert.True(t, inst.UserKilled(), "the discharged admission must reach the kill tombstone")
+	assert.Nil(t, recordFor(t, repoID, title),
+		"the settled kill must delete the permanently-stuck row")
+	assert.False(t, exists(archivedPath), "nothing recreated the archived directory")
+}
+
+// TestKillSession_CleanupReadyOverAbsentArchiveRetainsWithAlternate pins the
+// scope of the fix at the daemon level: a cleanup_ready record carrying an
+// alternate candidate is NOT discharged when the primary is absent. The kill
+// must keep refusing pre-tombstone so ordinary claim resolution can arbitrate
+// the alternate, instead of dropping the alternate durably on a primary ENOENT.
+func TestKillSession_CleanupReadyOverAbsentArchiveRetainsWithAlternate(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	title := "direct-cleanup-ready-alternate"
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, title)
+	inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+	gw, err := inst.GetGitWorktree()
+	require.NoError(t, err)
+	_, _, err = manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
+	require.NoError(t, err)
+	archivedPath := inst.GetWorktreePath()
+	info, err := os.Stat(archivedPath)
+	require.NoError(t, err)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	alternate := archivedPath + "-alternate"
+	require.NoError(t, os.Rename(archivedPath, alternate),
+		"the alternate candidate holds the real archived directory; the primary is now absent")
+	// Install a cleanup_ready record carrying the alternate — the shape a
+	// two-candidate stalled move leaves behind. The generation is a non-empty
+	// literal: the admission's discharge guard checks the alternate before any
+	// generation validation, so the durable xattr need not exist for this refusal.
+	require.NoError(t, gw.RestoreRelocationRecovery(sessiongit.RelocationRecovery{
+		State:             sessiongit.RelocationRecoveryCleanupReady,
+		IdentityKnown:     true,
+		Device:            uint64(stat.Dev),
+		Inode:             uint64(stat.Ino),
+		FileType:          uint32(stat.Mode & syscall.S_IFMT),
+		CleanupGeneration: "0123456789abcdef0123456789abcdef",
+		AlternatePath:     alternate,
+	}))
+	require.NoError(t, persistInstanceData(repoID, inst.ToInstanceData()))
+	require.NotNil(t, recordFor(t, repoID, title).Worktree.RelocationRecovery,
+		"the cleanup_ready+alternate record must be durable")
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err = manager.KillSession(KillSessionRequest{Title: title, RepoID: repoID})
+	require.Error(t, err, "a cleanup_ready record with an alternate must not discharge on a primary ENOENT")
+	assert.False(t, inst.UserKilled(), "the refusal must land before the kill tombstone")
+	assert.True(t, exists(alternate), "the alternate archive must remain for claim arbitration")
+	// The record is retained (not discharged): the in-memory claim_stale downgrade
+	// the admission makes is not a discharge, and the alternate survives for
+	// ordinary claim resolution to arbitrate on a later retry.
+	recovery, unresolved := inst.WorktreeRelocationRecovery()
+	require.True(t, unresolved, "a cleanup_ready record with an alternate must not discharge")
+	require.NotEmpty(t, recovery.AlternatePath, "the alternate candidate must survive the refusal")
+}
+
+// TestKillSession_FailedSettleRestoresIdentityQualifiedFence is the daemon-level
+// regression for the failed-settle restore bug. The reclaim gate passes any
+// stalled record regardless of identity, so an identity-qualified stalled
+// record carrying an alternate candidate can reach ClaimWorktreeRelocationForRetry,
+// resolve the primary, and then fail SettleWorktreeRelocationClaim when the
+// settle revalidation probe times out. RestoreStalledWorktreeFenceAfterFailedSettle
+// must then restore the identity and the alternate — never the bare
+// identity-unknown shape the bug installed. The repo is intentionally left
+// present so the kill routes through settleReclaimedStalledIdentity (the
+// repo-present arm of prepareDirectRepoGoneKillCleanup), and the seam fails only
+// the settle revalidation probe (the 2nd probe of the archived path); the
+// reclaim's resolution probe (the 1st) succeeds, so the record is consumed and
+// the settle runs. A counter-based seam makes the sequencing deterministic
+// without racing a physical directory change.
+func TestKillSession_FailedSettleRestoresIdentityQualifiedFence(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	title := "direct-failed-settle-restore"
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, title)
+	inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+	gw, err := inst.GetGitWorktree()
+	require.NoError(t, err)
+	_, _, err = manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
+	require.NoError(t, err)
+	archivedPath := inst.GetWorktreePath()
+	// The repo stays present: the repo-present arm calls settleReclaimedStalledIdentity,
+	// whose failed-settle branch runs RestoreStalledWorktreeFenceAfterFailedSettle.
+	require.Nil(t, recordFor(t, repoID, title).Worktree.RelocationRecovery,
+		"a direct kill must start from a record-free archive")
+
+	info, err := os.Stat(archivedPath)
+	require.NoError(t, err)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	alternate := archivedPath + "-moved"
+	require.NoError(t, gw.RestoreRelocationRecovery(sessiongit.RelocationRecovery{
+		State:         sessiongit.RelocationRecoveryStalled,
+		IdentityKnown: true,
+		Device:        uint64(stat.Dev),
+		Inode:         uint64(stat.Ino),
+		FileType:      uint32(stat.Mode & syscall.S_IFMT),
+		AlternatePath: alternate,
+	}))
+	require.NoError(t, persistInstanceData(repoID, inst.ToInstanceData()))
+
+	// Fail only the settle revalidation probe (the 2nd probe of archivedPath):
+	// the reclaim's resolution probe (the 1st) succeeds and consumes the record.
+	restoreSeam := sessiongit.SetRelocationIdentityErrorAfterNForTest(
+		archivedPath, context.DeadlineExceeded, 2)
+	t.Cleanup(restoreSeam)
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err = manager.KillSession(KillSessionRequest{Title: title, RepoID: repoID})
+	require.Error(t, err, "the failed settle must refuse the kill before the tombstone")
+	assert.ErrorContains(t, err, "retry the kill",
+		"the failed-settle refusal names the recoverable next step")
+	assert.False(t, inst.UserKilled(), "the refusal must land before the kill tombstone")
+	assert.True(t, exists(archivedPath), "the archived directory must survive the refused kill")
+
+	// The restored in-memory fence must preserve the identity and the alternate
+	// — the core guarantee of the fix. With the bug it bare-wiped both.
+	recovery, unresolved := inst.WorktreeRelocationRecovery()
+	require.True(t, unresolved, "the restored fence must remain so the next kill re-claims")
+	require.NotNil(t, recovery)
+	assert.Equal(t, sessiongit.RelocationRecoveryStalled, recovery.State)
+	assert.True(t, recovery.IdentityKnown,
+		"the restored record must keep the identity the reclaim resolved")
+	assert.Equal(t, uint64(stat.Dev), recovery.Device)
+	assert.Equal(t, uint64(stat.Ino), recovery.Inode)
+	assert.Equal(t, alternate, recovery.AlternatePath,
+		"the restored record must keep the alternate candidate")
+}
+
+// TestKillSession_FailedSettleRestoreKeepsAlternateArbitrable is the daemon-level
+// end-to-end for the bug report: after the failed settle + restore, the
+// interrupted relocation completes (the archived bytes rename to the alternate
+// and the primary is gone). A later kill must arbitrate the alternate through
+// the preserved identity — never discharge the fence over the gone primary and
+// proceed record-free. The first kill drives the failed-settle restore with the
+// repo present; the second kill removes the repo, completes the rename, and
+// re-kills, and the reclaim must select the alternate and consume it.
+func TestKillSession_FailedSettleRestoreKeepsAlternateArbitrable(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	title := "direct-failed-settle-arbitrate"
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, title)
+	inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+	gw, err := inst.GetGitWorktree()
+	require.NoError(t, err)
+	_, _, err = manager.ArchiveSession(ArchiveSessionRequest{Title: title, RepoID: repoID})
+	require.NoError(t, err)
+	archivedPath := inst.GetWorktreePath()
+
+	info, err := os.Stat(archivedPath)
+	require.NoError(t, err)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	movedPath := archivedPath + "-moved"
+	// The record's identity is the primary's; a later rename of the primary to
+	// movedPath carries that identity to the alternate path.
+	require.NoError(t, gw.RestoreRelocationRecovery(sessiongit.RelocationRecovery{
+		State:         sessiongit.RelocationRecoveryStalled,
+		IdentityKnown: true,
+		Device:        uint64(stat.Dev),
+		Inode:         uint64(stat.Ino),
+		FileType:      uint32(stat.Mode & syscall.S_IFMT),
+		AlternatePath: movedPath,
+	}))
+	require.NoError(t, persistInstanceData(repoID, inst.ToInstanceData()))
+
+	// Kill 1: repo present, reclaim resolves the primary (probe 1), the settle
+	// revalidation probe (probe 2) times out, the restore fires, the kill
+	// refuses. The fence retains the identity and the alternate.
+	restoreSeam := sessiongit.SetRelocationIdentityErrorAfterNForTest(
+		archivedPath, context.DeadlineExceeded, 2)
+	t.Cleanup(restoreSeam)
+	inst.SetBackend(&session.LocalBackend{})
+	_, err = manager.KillSession(KillSessionRequest{Title: title, RepoID: repoID})
+	require.Error(t, err, "the failed settle must refuse the first kill")
+	assert.True(t, exists(archivedPath), "the primary archive must survive the refused kill")
+
+	// The interrupted relocation completes: the archived bytes move to the
+	// recorded alternate, and the primary is gone. Restore the seam first so
+	// the next kill's probes observe the real filesystem.
+	restoreSeam()
+	require.NoError(t, os.Rename(archivedPath, movedPath),
+		"the interrupted move completes, carrying the protected identity to the alternate")
+	require.True(t, exists(movedPath))
+
+	// Kill 2: the origin repo is gone, and the reclaim must arbitrate the
+	// alternate through the preserved identity. With the bug the fence was
+	// bare-wiped and the next kill discharged over the gone primary and
+	// proceeded record-free, orphaning the directory at the alternate.
+	require.NoError(t, os.RemoveAll(repoPath))
+	_, err = manager.KillSession(KillSessionRequest{Title: title, RepoID: repoID})
+	require.NoError(t, err,
+		"the reclaim must select the alternate through the preserved identity and authorize repo-gone cleanup")
+	assert.False(t, exists(movedPath),
+		"the kill must consume the archive at the arbitrated alternate")
+	assert.Nil(t, recordFor(t, repoID, title),
+		"the settled kill must delete the session row")
+}
+
+// TestKillSession_DirectRepoGoneDanglingAncestorRefused pins the #8003
+// archived-pointer hole at the kill boundary: the archived worktree's .git
+// names a leaf behind a DANGLING ancestor — the recorded origin spelling left
+// as a dead link after the repository moved aside — so the leaf reads absent
+// while the real registry, still holding the live leaf, sits under its new
+// name. Before the fix the verification read the Lstat ENOENT as gone with no
+// proveAdminLeafGone: the kill authorized, consumed the archive and deleted
+// the row while the live registration still stood. The refusal keeps the
+// archive, the row and the real leaf.
+func TestKillSession_DirectRepoGoneDanglingAncestorRefused(t *testing.T) {
+	manager, repoID, repoPath, inst, archivedPath :=
+		archivedRecordFreeInstance(t, "direct-dangling-ancestor")
+
+	// The archived .git names <repoPath>/.git/worktrees/<leaf>. Move the
+	// repository aside and leave the recorded spelling a dangling link: the
+	// leaf reads absent through the dead ancestor while the real leaf —
+	// still naming the archived directory — lives on under the moved repo.
+	movedRepo := repoPath + "-real"
+	require.NoError(t, os.Rename(repoPath, movedRepo))
+	require.NoError(t, os.Symlink(
+		filepath.Join(filepath.Dir(repoPath), "unmounted"), repoPath))
+	registry := filepath.Join(movedRepo, ".git", "worktrees")
+	entries, err := os.ReadDir(registry)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries, "the moved repository still holds the session's registration leaf")
+
+	inst.SetBackend(&session.LocalBackend{})
+	_, err = manager.KillSession(KillSessionRequest{Title: "direct-dangling-ancestor", RepoID: repoID})
+	require.Error(t, err,
+		"a leaf that reads absent through a dangling ancestor is not proven gone — the kill must refuse")
+	assert.ErrorContains(t, err, "refusing to authorize repo-gone cleanup")
+	assert.False(t, inst.UserKilled(), "the refusal must land before the kill tombstone")
+	assert.True(t, exists(archivedPath), "the refused kill must leave the archive intact")
+	require.NotNil(t, recordFor(t, repoID, "direct-dangling-ancestor"),
+		"the refused kill must keep the row as the archive's handle")
+	for _, entry := range entries {
+		assert.DirExists(t, filepath.Join(registry, entry.Name()),
+			"the live registration must survive the refused kill")
+	}
 }

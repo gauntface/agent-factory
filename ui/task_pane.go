@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,8 +37,8 @@ var taskPlaceholderStyle = lipgloss.NewStyle().
 var taskFormMoreStyle = lipgloss.NewStyle().Foreground(activeTheme.InkMuted)
 
 // Edit-form focus stops, in tab order. The form is grouped: Essentials
-// (name, trigger, prompt) then Delivery (target session, on-complete, path,
-// program).
+// (name, trigger, prompt) then Delivery (target session, on-complete, max
+// runs, path, program).
 // The trigger is a two-step stop: a cron|watch type selector followed by the
 // matching value input — only the selected trigger's field is shown, which
 // makes the exactly-one-trigger contract (#782) structural instead of a
@@ -49,6 +50,8 @@ const (
 	taskFocusPrompt
 	taskFocusTarget
 	taskFocusOnComplete // spawned-session lifecycle: keep | archive | kill (#2595)
+	taskFocusMaxRuns    // watch-task in-flight session cap (#4180)
+	taskFocusHost       // listed host sessions are placed on (#5571 W6.3)
 	taskFocusPath
 	taskFocusProgram
 	taskFocusSave
@@ -77,7 +80,15 @@ type TaskPane struct {
 	schedule   *schedulePicker
 	editWatch  textinput.Model
 	editTarget textinput.Model
-	editPath   textinput.Model
+	// editMaxRuns is the watch-task concurrency-cap input (#4180): a plain text
+	// input like Target, rendered only while the shape can carry a cap
+	// (task.CapApplies) — otherwise its row carries the reason instead.
+	editMaxRuns textinput.Model
+	// editHost is the listed host the task's sessions are placed on, by NAME. Free
+	// text rather than a picker: the store refuses a name outside the global host
+	// list with the same message every surface gives, so a typo cannot be saved.
+	editHost textinput.Model
+	editPath textinput.Model
 	// Program selector state. editProgramOptions is the list of choices shown
 	// inline (index 0 is always the "use config default" entry, followed by
 	// tmux.SupportedPrograms). Per-task Program is restricted to the agent
@@ -107,11 +118,17 @@ type TaskPane struct {
 	formScroll int
 
 	// Create mode
-	creating         bool
-	createPath       string
-	pendingCreate    bool
-	pendingTrigger   bool
-	pendingTriggerID string
+	creating   bool
+	createPath string
+	// createDefaultPath is the daemon-host project root the app layer seeds so a
+	// remote create form is prefilled with a path on the DAEMON'S host rather
+	// than the local cwd (ui/task_path_target.go). Set from m.repoRoot — which
+	// in remote mode comes from the daemon's registry, never from a local git
+	// probe — on startup and project switch, and cleared on a rescope.
+	createDefaultPath string
+	pendingCreate     bool
+	pendingTrigger    bool
+	pendingTriggerID  string
 
 	width, height int
 	dirty         bool
@@ -141,8 +158,14 @@ type TaskPane struct {
 	unconfirmedIDs        map[string]bool
 	settledDrafts         []string
 	unconfirmedQuitWarned bool
-	deleted               []task.Task
-	hasFocus              bool
+	// crossRepoRetargets names edits that a save retargeted out of the active
+	// project — the task landed in another repo, so the active-scope reload
+	// below drops its row from the pane. draining via
+	// TakeCrossRepoRetargetNotice surfaces where it landed instead of the silent
+	// drop that invites a re-edit (#1836). See task_pane_crossrepo.go.
+	crossRepoRetargets []crossRepoRetarget
+	deleted            []task.Task
+	hasFocus           bool
 
 	// now is inherited from the owning AutomationsPane and passed to each
 	// schedule picker for its custom-cron next-run preview.
@@ -204,11 +227,23 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 	watch.CharLimit = 256
 	watch.Blur()
 
+	host := textinput.New()
+	host.Placeholder = "(repo backend · a name from your hosts list)"
+	host.PlaceholderStyle = taskPlaceholderStyle
+	host.CharLimit = 64
+	host.Blur()
+
 	target := textinput.New()
 	target.Placeholder = "(new session per run)"
 	target.PlaceholderStyle = taskPlaceholderStyle
 	target.CharLimit = 64
 	target.Blur()
+
+	maxRuns := textinput.New()
+	maxRuns.Placeholder = "0 · unlimited"
+	maxRuns.PlaceholderStyle = taskPlaceholderStyle
+	maxRuns.CharLimit = 24
+	maxRuns.Blur()
 
 	path := textinput.New()
 	path.PlaceholderStyle = taskPlaceholderStyle
@@ -220,7 +255,14 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 		prompt.SetValue(tsk.Prompt)
 		watch.SetValue(tsk.WatchCmd)
 		target.SetValue(tsk.TargetSession)
+		host.SetValue(tsk.Host)
 		path.SetValue(tsk.ProjectPath)
+		if tsk.MaxConcurrentRuns > 0 {
+			// 0 stores as "unlimited" and seeds an empty field — the same
+			// empty-means-default convention the target field uses — so only a
+			// positive cap is shown as a value.
+			maxRuns.SetValue(strconv.Itoa(tsk.MaxConcurrentRuns))
+		}
 		s.editTriggerIsWatch = tsk.IsWatch()
 		s.setProgramFromValue(tsk.Program)
 		s.setOnCompleteFromValue(tsk.OnComplete)
@@ -243,6 +285,8 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 	s.schedule = picker
 	s.editWatch = watch
 	s.editTarget = target
+	s.editMaxRuns = maxRuns
+	s.editHost = host
 	s.editPath = path
 	s.focusIndex = taskFocusName
 	s.editError = ""
@@ -252,13 +296,26 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 }
 
 // EnterCreateMode initializes empty edit fields for creating a new task. An
-// empty defaultPath (e.g. the in-pane "n" handler before any explicit create
-// entry set s.createPath) falls back to the current working directory so the
-// path field is prefilled with a sensible, usually-valid value rather than an
-// empty string the #924 path validation would immediately reject.
+// empty defaultPath (e.g. the in-pane "n" handler on a fresh pane, or after a
+// project switch dropped the remembered path) is seeded so the prefill never
+// names a checkout on the wrong host.
+//
+// Remotely (--daemon-url / W9.7) every project path names a checkout on the
+// DAEMON'S host, so this machine's cwd is the wrong machine's path and must
+// not be the prefill: the default comes from s.createDefaultPath (the active
+// project's repo root, set by the app from m.repoRoot, itself sourced from
+// the daemon's registry). An empty seed leaves the field empty for the user
+// to type a daemon-side checkout explicitly rather than silently binding the
+// task to a directory that does not exist on the daemon, or — when the same
+// path exists on both hosts — to a different directory there.
+//
+// Locally the #924 rationale stands: the cwd is a usually-valid prefill the
+// save-time path validation would otherwise reject as empty.
 func (s *TaskPane) EnterCreateMode(defaultPath string) {
 	if defaultPath == "" {
-		if cwd, err := os.Getwd(); err == nil {
+		if isRemoteTaskTarget() {
+			defaultPath = s.createDefaultPath
+		} else if cwd, err := os.Getwd(); err == nil {
 			defaultPath = cwd
 		}
 	}
@@ -338,6 +395,32 @@ func (s *TaskPane) onCompleteApplies() bool {
 	return task.CanonicalTargetSession(s.editTarget.Value()) == ""
 }
 
+// capApplies reports whether the form's CURRENT shape can carry a concurrency
+// cap (#4180). It asks task.CapApplies — the one predicate, shared with
+// ValidateTrigger and the web's pinned twin — feeding it the form's own ground
+// truths: the trigger selector for "is a watch task" and the target field for
+// the canonical emptiness test. A form that answered either its own way would
+// offer a cap the daemon then refuses, which is the two-answers defect the
+// predicate exists to remove.
+func (s *TaskPane) capApplies() bool {
+	return task.CapApplies(s.editTriggerIsWatch, s.editTarget.Value())
+}
+
+// capValue returns the cap to save for the current input, in the STORED form:
+// 0 for unlimited, and 0 as well when the form's shape cannot carry one. That
+// is not the input being ignored — the row is rendered inapplicable in that
+// state and refuses input — it is the save agreeing with what the daemon's
+// merge would do anyway (task.clearInapplicableCap), so the patch DiffTask
+// emits cannot carry a cap ValidateTrigger would reject. ParseCapInput's
+// failure is unreachable here: validateForm gates the save on it.
+func (s *TaskPane) capValue() int {
+	if !s.capApplies() {
+		return 0
+	}
+	n, _ := task.ParseCapInput(s.editMaxRuns.Value())
+	return n
+}
+
 // onCompleteValue returns the OnComplete verb to save for the current selector
 // state, in the STORED form: "" for keep, so an untouched task's record is
 // byte-identical to what it was before the field existed (task.canonicalizeOnComplete).
@@ -398,6 +481,12 @@ type TaskDraft struct {
 	// (#2595): "" for keep, and "" as well when the draft names a target
 	// session, which cannot carry one. See TaskPane.onCompleteValue.
 	OnComplete string
+	// MaxConcurrentRuns is the watch-task concurrency cap in its STORED form
+	// (#4180): 0 for unlimited, and 0 as well when the draft's shape cannot
+	// carry one. See TaskPane.capValue.
+	MaxConcurrentRuns int
+	// Host is the listed host name the task's sessions are placed on, or "".
+	Host string
 }
 
 // ConsumePendingCreate returns the submitted create data and clears the pending flag.
@@ -405,14 +494,16 @@ func (s *TaskPane) ConsumePendingCreate() TaskDraft {
 	s.pendingCreate = false
 	cronVal, watchVal := s.triggerValues()
 	return TaskDraft{
-		Name:          s.editName.Value(),
-		Prompt:        s.editPrompt.Value(),
-		Cron:          cronVal,
-		WatchCmd:      watchVal,
-		TargetSession: s.editTarget.Value(),
-		Path:          s.editPath.Value(),
-		Program:       s.programValue(),
-		OnComplete:    s.onCompleteValue(),
+		Name:              s.editName.Value(),
+		Prompt:            s.editPrompt.Value(),
+		Cron:              cronVal,
+		WatchCmd:          watchVal,
+		TargetSession:     s.editTarget.Value(),
+		Path:              s.editPath.Value(),
+		Program:           s.programValue(),
+		OnComplete:        s.onCompleteValue(),
+		MaxConcurrentRuns: s.capValue(),
+		Host:              strings.TrimSpace(s.editHost.Value()),
 	}
 }
 
@@ -565,6 +656,16 @@ func (s *TaskPane) DeleteTask(id string) bool {
 		if s.tasks[i].ID == id {
 			s.selectedIdx = i
 			s.deleteSelectedTask()
+			// A delete confirmed from inside the edit form (the app layer
+			// routes edit-mode D through the same confirmation as list mode)
+			// returns the pane to list mode — mirroring Esc without dropping
+			// overlay focus — so the removed task's stale form is not left
+			// open over a shifted selection.
+			if s.editing {
+				s.editing = false
+				s.editError = ""
+				s.editErrorField = -1
+			}
 			return true
 		}
 	}
@@ -670,6 +771,16 @@ func watchTaskStatus(tsk task.Task) string {
 	return "watching"
 }
 
+// taskEnabledGlyph is a task's enabled state as the list row shows it. The
+// edit form's x toggle hint carries the same glyph (#7135), so the two read
+// alike.
+func taskEnabledGlyph(enabled bool) string {
+	if enabled {
+		return "[✓]"
+	}
+	return "[✗]"
+}
+
 // taskTriggerSummary is the one-line trigger column for a list row: the cron
 // expression, or the watch command with its supervision status.
 func taskTriggerSummary(tsk task.Task) string {
@@ -691,11 +802,20 @@ func taskDeliverySummary(tsk task.Task) string {
 }
 
 func (s *TaskPane) renderListMode() string {
+	out, _ := s.renderListModeRows()
+	return out
+}
+
+// renderListModeRows draws the task list and reports, for each line it draws,
+// the index of the task shown there or -1 — header and detail lines alike, from
+// the one pass and the one window, so a click zone always names the task the
+// frame drew on that line (#7175).
+func (s *TaskPane) renderListModeRows() (string, []int) {
 	if s.unavailable != "" {
-		return s.renderListRecovery("Cannot load tasks", "The last loaded tasks are retained. "+s.unavailable, "Check the task file.", true)
+		return s.renderListRecovery("Cannot load tasks", "The last loaded tasks are retained. "+s.unavailable, "Check the task file.", true), nil
 	}
 	if len(s.tasks) == 0 {
-		return s.renderListRecovery("No tasks", "", "Press n to create one.", false)
+		return s.renderListRecovery("No tasks", "", "Press n to create one.", false), nil
 	}
 	t := CurrentTheme()
 	tStyle := DialogTitleStyle()
@@ -716,14 +836,15 @@ func (s *TaskPane) renderListMode() string {
 	}
 
 	selectedStart, selectedEnd := 2, 2
+	var sourceRows []int
 	for i, tsk := range s.tasks {
+		rowStart := strings.Count(b.String(), "\n")
 		if i == s.selectedIdx {
-			selectedStart = strings.Count(b.String(), "\n")
+			selectedStart = rowStart
 		}
-		status := "[✓]"
+		status := taskEnabledGlyph(tsk.Enabled)
 		style := enabledStyle
 		if !tsk.Enabled {
-			status = "[✗]"
 			style = disabledStyle
 		}
 
@@ -787,6 +908,10 @@ func (s *TaskPane) renderListMode() string {
 			b.WriteString(detailStyle.Render(fitLine(detail, s.width)))
 			b.WriteString("\n")
 		}
+		// The task's own lines — header and details, not the blank separator.
+		for line := rowStart; line < strings.Count(b.String(), "\n"); line++ {
+			sourceRows = tagLine(sourceRows, line, i)
+		}
 		b.WriteString("\n")
 		if isSelected {
 			selectedEnd = strings.Count(b.String(), "\n")
@@ -821,7 +946,9 @@ func (s *TaskPane) renderListMode() string {
 
 	b.WriteString(ActionHint(fitLine(s.listModeHint(), s.width)))
 
-	return fitTaskList(b.String(), s.width, s.height, pinnedFooter, selectedStart, selectedEnd)
+	text := b.String()
+	plan := fitTaskListPlan(text, s.height, pinnedFooter, selectedStart, selectedEnd)
+	return renderFitPlan(strings.Split(text, "\n"), plan, s.width), planRows(plan, sourceRows)
 }
 
 // promptSnippet collapses a prompt to a single line truncated to maxWidth,

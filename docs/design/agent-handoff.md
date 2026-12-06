@@ -282,7 +282,8 @@ version when one is a prefix of the other, and refuses when neither is.
 If the copy cannot be made, the replacement starts fresh, and the brief says
 that af tried to carry the conversation and why it could not. The same fallback
 applies when the recorded id is no longer the newest conversation in the
-worktree (after `/clear` or `/new`), and when a replacement already launched on
+worktree (after a Claude `/clear`, or a Codex `/new` that af's follow loop did
+not record), and when a replacement already launched on
 the carried id had to be launched again. The copy stays in the new account's
 home, where the provider replays it under that account. A cross-agent
 handoff never copies anything, and gemini, which records no conversation id,
@@ -637,7 +638,7 @@ Recommended:
   `api/sessions_sendprompt.go`.
 - **Daemon — one RPC.** `HandoffSession` next to `SendPrompt`
   (`daemon/httproutes.go:103`, `daemon/control_server.go:464`), resolving the
-  target via `Manager.resolveActionSession` (`daemon/manager_sessions.go:380`)
+  target via `Manager.resolveActionSession` (`daemon/manager_sessions_resolve.go`)
   and taking the existing per-session op-lock. The daemon stays sole writer
   (#960).
 - **TUI — a key plus the existing picker.** The agent picker at session-create

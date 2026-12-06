@@ -60,6 +60,22 @@ func TestAgentForCommandAuthenticatesEnvWrapper(t *testing.T) {
 		}
 	}
 }
+func TestAgentForCommandDashTerminatesEnvOptions(t *testing.T) {
+	for _, test := range []struct {
+		command string
+		want    string
+	}{
+		{command: "env - claude", want: "claude"},
+		{command: "env - -i claude"},
+		{command: "env - -C /evilpath claude"},
+		{command: "/usr/bin/env - -i claude"},
+		{command: "env -i -u PATH claude", want: "claude"},
+	} {
+		if got := AgentForCommand(test.command); got != test.want {
+			t.Errorf("AgentForCommand(%q) = %q, want %q", test.command, got, test.want)
+		}
+	}
+}
 
 func TestCredentialAgentForCommandRequiresBareExecutable(t *testing.T) {
 	for _, test := range []struct {
@@ -356,6 +372,31 @@ func TestAgentServerProgramAcceptsOnlyGeneratedGrammar(t *testing.T) {
 	if got, ok := agentServerProgram(withEnv); !ok || got != "claude" {
 		t.Fatalf("generated default handoff with session env = (%q, %v), want (claude, true)", got, ok)
 	}
+	withBranch := append(append([]string(nil), withProgram...), "--branch", "af/my-session")
+	if got, ok := agentServerProgram(withBranch); !ok || got != "opencode --model test" {
+		t.Fatalf("handoff with the daemon-named branch = (%q, %v), want (opencode command, true)", got, ok)
+	}
+	if _, ok := agentServerProgram(append(append([]string(nil), base...), "--branch")); ok {
+		t.Fatal("--branch without a value must be rejected")
+	}
+	withPolicy := append(append([]string(nil), withBranch...), "--policy-file", "/srv/af-session/af-policy.json")
+	if got, ok := agentServerProgram(withPolicy); !ok || got != "opencode --model test" {
+		t.Fatalf("handoff with the operator policy file = (%q, %v), want (opencode command, true)", got, ok)
+	}
+	for _, bad := range []string{"", "relative.json"} {
+		if _, ok := agentServerProgram(append(append([]string(nil), base...), "--policy-file", bad)); ok {
+			t.Fatalf("--policy-file %q must be rejected: only an absolute path is read", bad)
+		}
+	}
+	withAdopt := append(append([]string(nil), withBranch...), "--adopt-worktree", "/srv/af-session/workspace-wt")
+	if got, ok := agentServerProgram(withAdopt); !ok || got != "opencode --model test" {
+		t.Fatalf("handoff reattaching a preserved worktree = (%q, %v), want (opencode command, true)", got, ok)
+	}
+	for _, bad := range []string{"", "relative", "-rf"} {
+		if _, ok := agentServerProgram(append(append([]string(nil), base...), "--adopt-worktree", bad)); ok {
+			t.Fatalf("--adopt-worktree %q must be rejected: only an absolute path is bound", bad)
+		}
+	}
 	malformed := append(append([]string(nil), base...), "--program-resolved")
 	if got, ok := agentServerProgram(malformed); ok || got != "" {
 		t.Fatalf("malformed handoff = (%q, %v), want no program", got, ok)
@@ -603,7 +644,7 @@ func TestDockerRepoSelectedImageDoesNotReceiveBuiltInCredentials(t *testing.T) {
 }
 
 func TestWrapCommandNeverRendersEnvironmentValues(t *testing.T) {
-	wrapped, err := WrapCommand("/opt/af binary", "codex", []string{"CUSTOM_PROVIDER_TOKEN"}, "codex --model 'a b'")
+	wrapped, err := WrapCommand("/opt/af binary", "codex", []string{"CUSTOM_PROVIDER_TOKEN"}, nil, "codex --model 'a b'")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -724,5 +765,81 @@ func TestAgentNamespaceForCommandRejectsNonAgentCommands(t *testing.T) {
 				t.Errorf("AgentNamespaceForCommand(%q) = %q, want \"\"", test.command, got)
 			}
 		})
+	}
+}
+
+// TestImportedCredentialNamesCoversTheExpansionUniverse pins the set a launch
+// strips out of a stored tmux update-environment value: every name af's
+// transient expansion can add that is credential- or agent-specific. The
+// helper derives the set from the name tables, so this test's table walk is
+// what keeps it honest — a regression to a hand-listed set fails here the
+// moment the tables grow (#5390).
+func TestImportedCredentialNamesCoversTheExpansionUniverse(t *testing.T) {
+	set := make(map[string]struct{}, len(agentNames))
+	for _, name := range ImportedCredentialNames() {
+		set[name] = struct{}{}
+	}
+	exempt := importedCredentialExemptNames
+	for agent, names := range agentNames {
+		for name := range names {
+			if _, skip := exempt[name]; skip {
+				continue
+			}
+			if _, ok := set[name]; !ok {
+				t.Errorf("ImportedCredentialNames() omits %s agent name %s", agent, name)
+			}
+		}
+	}
+	for agent, groups := range conditionalAgentNames {
+		for _, group := range groups {
+			for name := range group.names {
+				if _, skip := exempt[name]; skip {
+					continue
+				}
+				if _, ok := set[name]; !ok {
+					t.Errorf("ImportedCredentialNames() omits %s conditional name %s", agent, name)
+				}
+			}
+		}
+	}
+	for agent, names := range accountLateEnvironmentNames {
+		for name := range names {
+			if _, skip := exempt[name]; skip {
+				continue
+			}
+			if _, ok := set[name]; !ok {
+				t.Errorf("ImportedCredentialNames() omits %s late-environment name %s", agent, name)
+			}
+		}
+	}
+	for name := range accountShellStartupNames {
+		if _, ok := set[name]; !ok {
+			t.Errorf("ImportedCredentialNames() omits shell startup hook %s", name)
+		}
+	}
+	for name := range exempt {
+		if _, ok := set[name]; ok {
+			t.Errorf("ImportedCredentialNames() strips plausible operator config %s (R8)", name)
+		}
+	}
+	for _, name := range []string{
+		"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+		"GEMINI_API_KEY", "AMP_API_KEY", "AWS_SECRET_ACCESS_KEY",
+		"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+	} {
+		if _, ok := set[name]; !ok {
+			t.Errorf("ImportedCredentialNames() omits credential name %s", name)
+		}
+	}
+	// Names a plausible hand-set update-environment legitimately carries must
+	// survive the strip: SSH_AUTH_SOCK is even in tmux's compiled default, and
+	// the rest are ordinary routing/locale configuration.
+	for _, name := range []string{
+		"SSH_AUTH_SOCK", "SSH_AGENT_PID", "DISPLAY", "PATH", "HOME",
+		"HTTP_PROXY", "GIT_SSH_COMMAND", "LANG", "LC_ALL",
+	} {
+		if _, ok := set[name]; ok {
+			t.Errorf("ImportedCredentialNames() must not strip plausible operator name %s", name)
+		}
 	}
 }

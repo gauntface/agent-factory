@@ -21,9 +21,10 @@ import { renderMutationOutcome, recoveryScreen, scopeRecovery, type MutationOutc
 
 import type { EventStreamStatus } from "./events.js";
 import { icon } from "./icon.js";
+import { connectionInput, connectionNotice, connectionWords, isDown } from "./connection.js";
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
-import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, actionsDisclosure, placeMenu } from "./components.js";
+import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
 import {
   FILTER_KINDS,
@@ -31,55 +32,117 @@ import {
   filterSessions,
   hiddenCount,
   isDefaultFilter,
-  kindCounts,
   type StatusFilter,
 } from "./filter.js";
+import { type ArchiveState, archiveHasMore, archivedCount, railKindCounts } from "./archive.js";
 import { projectMeta, projectName, type ProjectSummary, projectSummaries, scopeToProject } from "./project.js";
 import type { RegisteredProject } from "./api.js";
-import { replaceProjectMenuChildren } from "./project-menu-focus.js";
+import { replaceProjectMenuChildren, replaceFilterMenuChildren } from "./project-menu-focus.js";
 import { serializeProjectRoute } from "./route.js";
 import { applyProjectColor, applyProjectFavicon, projectColor, projectColorRow } from "./project_color.js";
 import {
+  agentConfigSkippedText,
   archiveWarningText,
   attentionReason,
-  canHandoff,
+  attentionWords,
+  otherAttentionCount,
   hasAttention,
+  callbackUnavailableText,
+  canHandoff,
+  canProposal,
   compareSessionsForRail,
   isArchived,
+  hasInFlightOp,
   isCreating,
+  isRestoringLiveSession,
   idleReasonDetail,
+  unreachableDetail,
   isLimitReached,
+  hasLimitWallLiveness,
   isPendingAgentHandoffDeliveryUnconfirmed,
   isPendingAgentHandoffDeliveryConfirmable,
   isPendingManualHandoffDeliveryUnconfirmed,
-  isPendingManualSwapDeliveryConfirmable,
+  isPendingSwapDeliveryConfirmable,
   OPERATOR_KIND_LABELS,
+  placementDetail,
+  placementShort,
   type OperatorKind,
   operatorKind,
   rowDot,
   rowStatus,
   rowTitle,
+  isOffBoxWorkspace,
+  sessionWarningText,
 } from "./status.js";
 import type { AccountsState } from "./accounts.js";
-import { ConfigPane, type ConfigStatus } from "./config.js";
+import type { HostAddDraft, HostsState } from "./hosts.js";
+import type { QuotaState } from "./quota.js";
+import { type ConfigScope, ConfigPane, type ConfigStatus, type ExplainOutcome } from "./config.js";
 import { docsShortcuts } from "./docs_shortcut.js";
 import { isRenameableTab, tabDisplayLabel, tabIcon, tabLabel } from "./tablabel.js";
 import { insertionIndexAt, reorderTargetIndex } from "./tabreorder.js";
-import { pressDistance, TAB_PRESS_LIMITS, tabPressVerdict } from "./tabtouch.js";
+import { activeRevealKey, scrollDeltaToReveal, shouldRevealActive, tabOverflowFlags } from "./tabscroll.js";
+import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict } from "./tabtouch.js";
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 import { TasksPane } from "./tasks.js";
-import { type ThemeChoice, currentMode, themeColorMetaContents } from "./theme.js";
+import { type ThemeChoice, THEME_CHOICES, currentMode, themeSurfaces } from "./theme.js";
 import type { TerminalStatus } from "./terminal.js";
 import {
   type ConfigEntry,
   type LifecycleAction,
   type SessionData,
+  type SkippedRepo,
+  type TabExitData,
   type TabKindAllowance,
   type TaskData,
   TabKind,
 } from "./types.js";
+
+/** The daemon's stable reason codes for a skipped repo (daemon/snapshot.go). Mirror
+ *  the exact strings the Go side stamps so the web never reclassifies a reason the
+ *  daemon owns — an unknown value renders as corrupted, which is all an older daemon
+ *  ever sent. */
+export const SKIPPED_REPO_REASON = {
+  corrupted: "corrupted-instances-json",
+  unreadable: "unreadable-instances-json",
+  newerSchema: "newer-schema-instances-json",
+  rowsFailed: "rows-failed-to-load",
+} as const;
+
+/** A short, human-readable label for a skipped repo's reason. Mirrors the
+ *  classification in api/skipped_repos.go (splitSkippedRepos) so the web and the CLI
+ *  name the same failure. Unknown/empty → corrupted (the older-daemon default). */
+export function skippedRepoReasonLabel(reason: string | undefined): string {
+  switch (reason) {
+    case SKIPPED_REPO_REASON.unreadable:
+      return "instances.json could not be read";
+    case SKIPPED_REPO_REASON.newerSchema:
+      return "instances.json written by a newer af";
+    case SKIPPED_REPO_REASON.rowsFailed:
+      return "some sessions could not be loaded (worktree or tmux gone)";
+    default:
+      return "instances.json is corrupted";
+  }
+}
+
+/** The one-line repair hint for a skipped repo's reason. Mirrors the constant hints
+ *  in api/skipped_repos.go verbatim so the web sends the operator to the SAME remedy
+ *  the CLI does — the daemon is the contract, and a different remedy here would drift
+ *  the moment the CLI's hint is refined. Unknown/empty → corrupted. */
+export function skippedRepoRepairHint(reason: string | undefined): string {
+  switch (reason) {
+    case SKIPPED_REPO_REASON.unreadable:
+      return "Make the file(s) readable by the user the af daemon runs as (check ownership, permissions and the disk), then restart the daemon so it re-reads them; do not delete them, they hold the hidden sessions.";
+    case SKIPPED_REPO_REASON.newerSchema:
+      return "Upgrade af to a version that understands the newer state file, then restart the daemon; do not edit or delete these files, they hold sessions this binary cannot read.";
+    case SKIPPED_REPO_REASON.rowsFailed:
+      return "Restore or delete the sessions the daemon could not load (their worktree or tmux is gone), then the daemon re-reads the complete list on the next poll; e.g. `af sessions restore <title>` or `af sessions kill <title>`; the instances.json itself is not the problem.";
+    default:
+      return "Stop the af daemon, copy the corrupt file(s) aside, fix the JSON or restore it from a backup, then start the daemon; af keeps no backup of these files.";
+  }
+}
 
 /** The tab kinds the web UI can create with no further input from the user. A
  *  web tab is deliberately absent: its target comes from whatever an agent is
@@ -109,6 +172,50 @@ export function isActionableSession(s: SessionData): s is ActionableSession {
   );
 }
 
+/** Whether a row may be opened (selected into a pane, attached, walked by j/k).
+ *  Every lifecycle-actionable row can. The reserved root agent can too, though the
+ *  daemon withholds archive/restore from it by design (#5406), so lifecycle_action
+ *  alone would leave a healthy root unclickable. Opening is deliberately
+ *  separate from the lifecycle verbs: those stay keyed to isActionableSession, so
+ *  root never grows an Archive or Restore control.
+ *
+ *  Two kinds of rows open despite carrying no verb, and both still fail closed
+ *  on the same durable causes that make any other row inert (#4394):
+ *
+ *   - a live session under its own RESTORE (#8053): OpRestoring withholds
+ *     lifecycle_action because the op fence exists to refuse a competing
+ *     archive/restore — not because the row stopped being a live session. The
+ *     restore respawns only the agent tab while sibling tabs keep their live
+ *     panes (isRestoringLiveSession), and syncSplit + the keyboard gate read
+ *     this predicate, so dropping the row here is what tore a live shell pane
+ *     down mid-keystroke and swallowed the input typed into it. Every OTHER op
+ *     either has no live pane yet or is ending the one it has (#6104), so it
+ *     still fences the row.
+ *
+ *   - the reserved root agent (#5406): "openable unless an op is in flight or
+ *     it is gone" (#6104): the optimistic kill/archive projection sets
+ *     in_flight_op but not user_killed, and it clears the verbs that keep
+ *     ordinary rows inert, so root must read the op itself. */
+export function isOpenableSession(s: SessionData): s is SessionData & { id: string } {
+  if (isActionableSession(s)) {
+    return true;
+  }
+  if (
+    typeof s.id !== "string" ||
+    s.id === "" ||
+    s.user_killed === true ||
+    s.startup_state_unknown === true ||
+    s.pending_account_swap !== undefined ||
+    s.unreachable
+  ) {
+    return false;
+  }
+  if (isRestoringLiveSession(s)) {
+    return true;
+  }
+  return s.is_root === true && !hasInFlightOp(s);
+}
+
 export type RetryActionPresentation = {
   kind: "limit" | "handoff";
   label: string;
@@ -118,6 +225,21 @@ export type RetryActionPresentation = {
 /** The selected row's explicit recovery action. A delivery-unconfirmed handoff
  * keeps a distinct label so Retry never looks like an unrelated quota control. */
 export function retryActionForSession(s: SessionData): RetryActionPresentation | null {
+  if (
+    isPendingAgentHandoffDeliveryUnconfirmed(s) &&
+    s.startup_state_unknown === true &&
+    hasLimitWallLiveness(s)
+  ) {
+    // The daemon's LiveLimitReached arm queues the pending mission into the
+    // stored Prompt — the scheduled limit retry sends it when the agent
+    // resumes. Nothing is resent now and nothing is restarted, so the button
+    // must not promise either (#6928 review MED).
+    return {
+      kind: "handoff",
+      label: "Queue for limit resume",
+      title: "Queue the pending mission — it sends when the agent resumes",
+    };
+  }
   if (
     isPendingManualHandoffDeliveryUnconfirmed(s) ||
     isPendingAgentHandoffDeliveryUnconfirmed(s)
@@ -150,7 +272,7 @@ function patchRetryButton(button: HTMLElement, action: RetryActionPresentation |
 export function markDeliveredActionForSession(s: SessionData): RetryActionPresentation | null {
   if (
     isPendingAgentHandoffDeliveryConfirmable(s) ||
-    isPendingManualSwapDeliveryConfirmable(s)
+    isPendingSwapDeliveryConfirmable(s)
   ) {
     return {
       kind: "handoff",
@@ -195,6 +317,16 @@ export interface AppState {
   projectsError?: string;
   /** the live session projection (Snapshot + /v1/events), the rail's data. */
   sessions: SessionData[];
+  /** What is known of the archived sessions the startup snapshot left out, and how
+   *  far each project's archive has been read (#6178). */
+  archive: ArchiveState;
+  /** Repos the daemon dropped at startup (SnapshotResponse.skipped_repos, #4742),
+   *  so the rail can surface their missing sessions as a persistent incompleteness
+   *  notice instead of presenting the truncated projection as a complete list.
+   *  Empty in the healthy steady state. Replaced wholesale on every snapshot
+   *  commit (applySessions carries it on the snapshot evidence); event deltas do
+   *  not touch it, since the skip set changes only when a snapshot refresh runs. */
+  skippedRepos: SkippedRepo[];
   /** the selected row's STABLE id (session.id), or null when nothing is selected.
    *  Selection keys off the id, not the title: the attach terminal dials
    *  /v1/sessions/{id}/stream and titles can collide across repos (design §4). */
@@ -203,6 +335,10 @@ export interface AppState {
   live: EventStreamStatus;
   /** the attach terminal's connection state, shown in the pane header. */
   termStatus: TerminalStatus;
+  /** epoch ms of the next scheduled reconnect of each socket, for the "Reconnecting…"
+   *  chip's countdown (#6430); null/absent while no attempt is scheduled. */
+  liveRetryAt?: number | null;
+  termRetryAt?: number | null;
   /** which pane owns the keyboard (#1693): "rail" is the default nav mode (j/k move
    *  the selection); "terminal" means keys go to the agent — Escape included, as its
    *  interrupt (#2517) — until ctrl+] hands the keyboard back. Drives the visible
@@ -219,6 +355,15 @@ export interface AppState {
    *  layout mirror), so the tab bar can flag which tabs are already open in a pane.
    *  Defaults to [activeTab] — one pane — for the unsplit case. */
   shownTabs: number[];
+  /** the subset of shownTabs whose pane's stream is open — a connecting or
+   *  reconnecting pane shows its placeholder, not the tab's content, so attention
+   *  acknowledgement waits for the agent tab to land here. */
+  openTabs: number[];
+  /** how many panes the selected session's RETAINED layout holds — distinct
+   *  from shownTabs' length, which the fit can shrink to one while extra
+   *  leaves stay hidden (#6563): close affordances gate on this so a touch
+   *  user can still collapse a pane the layout is only hiding. */
+  paneCount: number;
   /** an actionable message shown as a transient toast when a tab op (create/close)
    *  or a task op (toggle/trigger/remove) fails, or null when there is none. These
    *  ops have no modal to surface an error in (unlike create/kill/archive), so the
@@ -243,6 +388,9 @@ export interface AppState {
   /** the config.toml the values were read from, named in the config view so an
    *  AF_HOME user knows which file they are editing. */
   configPath: string;
+  /** the project scope `config` was read in (#7009): the selected project it was
+   *  asked for, the root the daemon honored, or why it could not. */
+  configScope: ConfigScope;
   /** the outcome of the last config write — the daemon's echo and restart notice,
    *  or the validator's message when it refused — or null when there is none. */
   configStatus: ConfigStatus | null;
@@ -254,6 +402,19 @@ export interface AppState {
    *  daemon host, not a manifest key, and merging the two would be the category
    *  error #3385 asks this surface to avoid. */
   accounts: AccountsState;
+  /** the daemon's usage/quota report (QuotaReport, #2983), the Usage section's
+   *  data. It rides in the config view's state for the same reason `accounts`
+   *  does — it renders there — and is not config: it is computed from the
+   *  daemon host's session records, so merging it into `config` would be the
+   *  same category error. */
+  quota: QuotaState;
+  /** the Hosts section's data (#5571 W10.5): the daemon's hosts-edit
+   *  capability bit, this view's CheckHost results, the last mutation's
+   *  outcome, and which rows are mid-request. It rides beside `accounts`
+   *  rather than inside `config`: the section's rows are DERIVED from the
+   *  `hosts`/`default_host` entries (the parse lives in hosts.ts), so keeping
+   *  them in `config` would double-store one fact. */
+  hosts: HostsState;
   /** the persisted theme preference (redesign PR1): System follows the OS, Light/Dark
    *  force a mode. The config view's Theme picker sets it; theme.ts stamps data-theme on <html>
    *  and re-themes the live terminals. */
@@ -311,6 +472,11 @@ export interface Actions {
    *  handoff-capable selection (canHandoff), and DOES confirm (via the picker
    *  modal) because it stops a working agent, unlike the no-confirm Retry. */
   handoff(): void;
+  /** Opens the proposal modal for the selected session (#6753) — the web's entry
+   *  to `af proposal start|attach|detach`: start a proposal from the doc
+   *  templates, attach to an existing one, or detach. Offered only for a
+   *  proposal-capable selection (canProposal): a live, local-worktree session. */
+  proposal(): void;
   /** Switches the selected session's active tab WITHOUT attaching — the keyboard
    *  stays in rail nav mode (the 1-9 keys, mirroring the TUI). */
   switchTab(index: number): void;
@@ -321,6 +487,10 @@ export interface Actions {
   layoutChanged(): void;
   /** Close the focused split pane; the session itself remains open. */
   closePane?(): void;
+  /** Steps the shared terminal font size for this viewport's device class
+   *  (#5500): ±1 selects the direction; the step size, clamp, and the debounced
+   *  config write all live in terminal-font.ts. */
+  stepTerminalFontSize(delta: number): void;
   /** Switches to a tab AND attaches its terminal (a tab-bar click, mirroring how a
    *  session-row click attaches). */
   openTab(index: number): void;
@@ -359,6 +529,11 @@ export interface Actions {
    *  close. The config pane only reports the intent; the shell owns the token and the
    *  modal host. */
   openConfigAssistant(): void;
+  /** Resolves one config key's provenance through POST /v1/ExplainConfig (#4803)
+   *  — the same config.ResolvedValue `af config get --explain` renders, computed
+   *  daemon-side so the view formats a trace it could not diverge from. Always
+   *  settles: a refusal arrives as `{ok:false}` text. */
+  explainConfig(key: string): Promise<ExplainOutcome>;
   /** Creates an agent account's credential directory on the daemon host (#3385).
    *  Idempotent; the daemon holds the name rule and its refusal is shown verbatim. */
   registerAccount(agent: string, name: string): void;
@@ -366,6 +541,16 @@ export interface Actions {
    *  daemon host and opens its pane here (#3384/#3385). af never reads, stores or
    *  forwards the credential — it points one variable at a directory. */
   openAccountLogin(agent: string, name: string): void;
+  /** POST /v1/CheckHost for one saved host, or every one when `name` is ""
+   *  (#5571 W10.5) — `af hosts check`. The result lands in `hosts.checks`. */
+  hostCheck(name: string): void;
+  /** One atomic hosts_edit add — the same per-entry write `af hosts add` rides
+   *  (#5571 W10.5) — plus the `default_host` write and the probe when the draft
+   *  asks for them. */
+  hostAdd(draft: HostAddDraft): void;
+  /** One atomic hosts_edit remove (#5571 W10.5); `clearDefault` is only ever
+   *  true when the removed host is the default. */
+  hostRemove(name: string, clearDefault: boolean): void;
   /** Renames the tab with the stable IDENTITY `id` (tabIdentity) to `name` (#1813):
    *  the commit of the bar's inline edit. Only offered for a RENAMEABLE tab (web /
    *  process — see isRenameableTab); index.ts resolves the identity to the tab's
@@ -410,6 +595,8 @@ export interface Actions {
   setStatusFilter(kind: OperatorKind, on: boolean): void;
   /** Restores the default filter — every state but archived. */
   resetStatusFilter(): void;
+  /** Reads the next page of the selected project's archive (#6178), or retries a failed read. */
+  loadMoreArchived(): void;
   /** Opens the add-task modal (#1592 Phase 5 PR8). */
   addTask(): void;
   /** Opens the edit-task modal seeded from the task, submitting via UpdateTask (#1935). */
@@ -424,8 +611,9 @@ export interface Actions {
    *  index.ts calls DeleteProject, which removes the project registration and
    *  archives each restorable live session. */
   deleteProject(root: string, label: string): void;
-  /** Opens the add-project modal (#2456): register a git checkout by path via
-   *  RegisterProject so it appears as an empty project you can create into. */
+  /** Opens the add-project modal (#2456): register a git checkout by path or
+   *  git URL via RegisterProject so it appears as an empty project you can
+   *  create into. */
   addProject(): void;
   /** Opens the rebind-project modal (`af projects rebind`): repoint a registered
    *  project's stable identity at the checkout it should track now — the repair
@@ -445,23 +633,7 @@ export function restoreRequiresConfirmation(session: SessionData): boolean {
   return session.backend_type !== undefined && session.backend_type !== "" && session.backend_type !== "local";
 }
 
-/** The backend types whose workspace lives off-box (session/archive_sandbox.go
- *  backendKindForType: docker, ssh, and "remote" — the hook runtime). None of
- *  them can service tab management: every Add*Tab path needs a daemon-side git
- *  worktree they do not have, so the daemon's Capabilities().TabManagement is
- *  false for all three (#1874).
- *
- *  This list is the ONE place the web names backend types. It exists only because
- *  the session envelope carries `backend_type` but not the daemon's capability
- *  bits — the honest fix is to serialize the capability so no client re-derives
- *  it (see #1874). Until then, a NEW off-box runtime must be added here, which is
- *  what ui.test.ts pins. */
-const OFF_BOX_BACKENDS = new Set(["docker", "ssh", "sandbox", "remote"]);
-
-/** The existing backend-type fallback for off-box workspace ownership. */
-export function isOffBoxWorkspace(s: Pick<SessionData, "backend_type">): boolean {
-  return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
-}
+export { isOffBoxWorkspace };
 
 /** The kinds this session may gain a tab of, as the DAEMON decided them.
  *
@@ -566,6 +738,12 @@ export function canMutateTabRoster(s: SessionData): boolean {
  *  agree because one gate serves both. */
 export function canCloseTabs(s: SessionData): boolean {
   return canMutateTabRoster(s);
+}
+
+/** The kinds the header buttons and the t/T shortcuts may create right now. */
+export function offeredNewTabKinds(s: SessionData): NewTabKind[] {
+  if (tabCreationUnavailableReason(s) !== null) return [];
+  return NEW_TAB_MENU_KINDS.filter((kind) => canCreateTabKind(s, kind));
 }
 
 /** A visible explanation for every state in which the tab bar cannot offer its
@@ -688,6 +866,16 @@ export function renderLogin(root: HTMLElement, state: AppState, actions: Actions
   root.replaceChildren(loginView(state, actions));
   const input = root.querySelector<HTMLInputElement>("#af-token");
   if (input) input.value = draft;
+}
+
+/** Forgets the in-memory login draft for `root` so an auth-driven return to the
+ *  login view (a resync 401, a token rejection) does not pre-fill the paste form
+ *  with a credential the daemon just rejected. The draft WeakMap is module-private
+ *  and never cleared by renderLogin itself, so disconnect() must call this on an
+ *  auth rejection; the manual-Disconnect path leaves the draft alone because its
+ *  falsy renderLogin guard already resolves `draft` to "". */
+export function clearLoginDraft(root: HTMLElement): void {
+  loginDrafts.set(root, "");
 }
 
 export function loginView(state: AppState, actions: Actions): HTMLElement {
@@ -1004,10 +1192,16 @@ export class AppShell {
   // change, so patchMainHead toggles it rather than deciding once at build time.
   private handoffBtn: HTMLElement | null = null;
   private handoffVisible = false;
+  private proposalBtn: HTMLElement | null = null;
+  private proposalVisible = false;
   // The tab bar for the selected session, (re)created per selection and patched in
   // place when the tab list or active tab changes (#1592 Phase 5 PR7). null when
   // nothing is selected (the empty state has no tabs).
   private tabBar: HTMLElement | null = null;
+  // Watches the strip's box so the overflow cue (#6408) resyncs on a resize that
+  // changes clientWidth without touching scrollLeft — a viewport change, a pane
+  // split, or the phone composition reparenting the bar into the controls panel.
+  private tabOverflowRO: ResizeObserver | null = null;
   // The tab identities (kind:name) drawn in the bar at its last render, stamped into a
   // dragged tab's payload by the delegated dragstart so a drop can detect a mid-drag
   // tab-set change and cancel (see split.ts). Kept live by renderTabBar.
@@ -1019,6 +1213,8 @@ export class AppShell {
   // A signature of everything the bar DRAWS (see tabBarSig): the bar is rebuilt only
   // when this changes, so an unrelated status snapshot never churns its DOM (#1737).
   private lastTabBarSig = "";
+  /** The (session, active tab) whose strip position was last revealed (#6420). */
+  private lastRevealedActive: string | null = null;
   // The insertion indicator for a reorder drag over the bar (#1813): a thin accent
   // rule drawn in the gap a drop would land in. It lives INSIDE the bar (which CSS
   // makes its containing block) and is re-appended after every rebuild, since
@@ -1037,6 +1233,13 @@ export class AppShell {
   private lastSessions: SessionData[] | null = null;
   private lastSelectedId: string | null = null;
   private lastLive: EventStreamStatus | null = null;
+  /** The "Reconnecting…" chip in the session header and its rail twin (#6430). */
+  private readonly connNotice: HTMLElement;
+  private readonly connRetry: HTMLElement;
+  private readonly railConn: HTMLElement;
+  private connState: AppState | null = null;
+  private connDownSince: number | null = null;
+  private connTimer: number | null = null;
   private lastKb: KeyboardFocus | null = null;
   private lastError: string | null = null;
   // The last value written to document.title, so an unrelated update doesn't
@@ -1053,6 +1256,9 @@ export class AppShell {
 
   // Drawer state is local UI ephemera; closing it restores session-first chrome.
   private readonly navToggle: HTMLButtonElement;
+  /** Count pill on the drawer toggle, and the words line in the drawer (#6405). */
+  private readonly navBadge: HTMLElement;
+  private readonly railAttention: HTMLElement;
   private readonly navScrim: HTMLElement;
   private navOpen = false;
 
@@ -1102,6 +1308,13 @@ export class AppShell {
     this.projectMenu.setAttribute("aria-label", "Switch project");
     this.projectMenu.hidden = true;
     this.projectSwitchWrap = h("div", { class: "af-project-switch-wrap" }, this.projectSwitchBtn, this.projectMenu);
+    this.projectSwitchWrap.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !this.projectMenuOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeProjectMenu();
+      this.projectSwitchBtn.focus();
+    });
     // Dismiss the menu on any click outside the switcher (a click on the button or a
     // menu item is handled by their own listeners, which stopPropagation / close).
     document.addEventListener("click", (e) => {
@@ -1116,6 +1329,10 @@ export class AppShell {
     this.navToggle.setAttribute("aria-controls", "af-rail");
     this.navToggle.setAttribute("aria-expanded", "false");
     this.navToggle.addEventListener("click", () => this.toggleNav());
+    this.navBadge = h("span", { class: "af-nav-badge" });
+    this.navBadge.setAttribute("aria-hidden", "true");
+    this.navBadge.hidden = true;
+    this.navToggle.append(this.navBadge);
 
     // Share one MediaQueryList so app-controls closes its old layout before
     // syncPhone reparents the session controls.
@@ -1126,7 +1343,7 @@ export class AppShell {
       // retires that state, unlike layout-driven programmatic closes.
       const panel = this.terminalChrome?.menu.panel;
       if (panel && this.appControls.panel.contains(panel)) this.terminalChrome?.menu.dismiss();
-    });
+    }, () => this.projectSwitchBtn);
     this.appControls.trigger.addEventListener("click", () => this.closeProjectMenu());
 
     const header = h(
@@ -1182,6 +1399,16 @@ export class AppShell {
     this.filterMenu.setAttribute("aria-label", "Filter sessions");
     this.filterMenu.hidden = true;
     this.filterWrap = h("div", { class: "af-rail-filter-wrap" }, this.filterBtn, this.filterMenu);
+    // Escape closes the menu and hands focus back to its button, the same disclosure
+    // model components.ts gives the app controls. stopPropagation keeps the key from
+    // also reaching a terminal (index.ts forwards Escape to the agent).
+    this.filterWrap.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !this.filterMenuOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeFilterMenu();
+      this.filterBtn.focus();
+    });
     // Dismiss on any click outside (the button + the checkboxes stopPropagation), so
     // the menu stays open across several toggles — the common act is narrowing to a
     // couple of states, not one click.
@@ -1198,10 +1425,19 @@ export class AppShell {
       this.railCount,
       h("div", { class: "af-rail-head-actions" }, this.filterWrap, newBtn),
     );
+    this.connRetry = h("span", { class: "af-term-conn-retry" });
+    this.connNotice = h("div", { class: "af-term-conn", role: "status" },
+      icon("wifi-off", "af-term-conn-glyph"), h("span", { class: "af-term-conn-label" }, "Reconnecting…"), this.connRetry);
+    this.connNotice.hidden = true;
+    this.railConn = h("div", { class: "af-rail-conn", role: "status" });
+    this.railConn.hidden = true;
+    this.railAttention = h("div", { class: "af-rail-attention" });
+    this.railAttention.setAttribute("role", "status");
+    this.railAttention.hidden = true;
     this.railList = h("ul", { class: "af-rail-list" });
     this.railList.setAttribute("role", "listbox");
     this.railList.setAttribute("aria-label", "Sessions");
-    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railList);
+    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railConn, this.railAttention, this.railList);
 
     this.main = h("section", { class: "af-main" });
     // The drawer scrim: a tap-to-dismiss layer over the terminal while the mobile rail
@@ -1226,9 +1462,15 @@ export class AppShell {
     this.configPane = new ConfigPane({
       save: (key: string, value: string) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
+      explain: (key: string) => this.actions.explainConfig(key),
       accounts: {
         register: (agent: string, name: string) => this.actions.registerAccount(agent, name),
         login: (agent: string, name: string) => this.actions.openAccountLogin(agent, name),
+      },
+      hosts: {
+        check: (name: string) => this.actions.hostCheck(name),
+        add: (draft: HostAddDraft) => this.actions.hostAdd(draft),
+        remove: (name: string, clearDefault: boolean) => this.actions.hostRemove(name, clearDefault),
       },
       setTheme: (choice: ThemeChoice) => this.actions.setTheme(choice),
       disconnect: () => this.actions.disconnect(),
@@ -1252,6 +1494,11 @@ export class AppShell {
   /** Stop wall-clock-only rail work when logout replaces this shell. */
   dispose(): void {
     window.clearInterval(this.idleAgeTimer);
+    // The reconnect countdown tick would otherwise outlive a shell that is dropped
+    // mid-outage (logout, auth failure), retaining its DOM and last snapshot.
+    if (this.connTimer !== null) window.clearInterval(this.connTimer);
+    this.connTimer = null;
+    this.connState = null;
     if (this.initialRailFrame !== null) window.cancelAnimationFrame(this.initialRailFrame);
     this.pendingInitialRail = null;
     this.terminalChrome?.dispose();
@@ -1259,6 +1506,8 @@ export class AppShell {
     this.sessionFirst?.setActive(false);
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
+    applyProjectColor(this.el, null, themeSurfaces);
+    applyProjectFavicon(null);
   }
 
   /** Points the browser tab at what is on screen, so a pinned/backgrounded tab and the
@@ -1307,10 +1556,16 @@ export class AppShell {
   update(state: AppState, prioritizeTerminal = false): void {
     const restoresChanged = this.pendingRestores !== state.pendingRestores;
     this.pendingRestores = state.pendingRestores;
+    // Archive state is replaced, never mutated, so identity is the honest gate: any
+    // transition (loading, a page's cursor, exhausted, error, retry) repaints the
+    // rail's footer even when no session changed in the same update (#6201).
+    const archiveChanged = archiveRepaintNeeded(this.lastArchive, state);
+    this.lastArchive = state.archive;
     this.syncDocumentTitle(state);
     const color = projectColor(state.registeredProjects, state.selectedProject);
-    applyProjectColor(this.el, color, () => themeColorMetaContents("system"));
+    applyProjectColor(this.el, color, themeSurfaces);
     applyProjectFavicon(color, scopeToProject(state.sessions, state.selectedProject).some(hasAttention));
+    this.patchNavAttention(state);
     const selectedForPhone = selectedSession(state);
     const tabsForPhone = selectedForPhone ? sessionTabs(selectedForPhone) : null;
     const focusedForPhone = tabsForPhone ? tabsForPhone[state.activeTab] ?? tabsForPhone[0] : null;
@@ -1369,6 +1624,7 @@ export class AppShell {
       this.lastLive = state.live;
       this.el.dataset.live = state.live;
     }
+    this.patchConnection(state);
 
     // View switching: show the active view's body, hide the other, and highlight its
     // appbar tab. The sessions body is only HIDDEN (never removed), so the terminal
@@ -1403,11 +1659,18 @@ export class AppShell {
     // The config pane mirrors the manifest. Global config is NOT project-scoped —
     // config.toml applies to every repo — so unlike the tasks pane it re-renders on
     // the data alone, with no project in the change check.
-    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.themeChoice);
+    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.quota, state.themeChoice, state.hosts, state.configScope);
 
     const sessionsChanged = this.lastSessions !== state.sessions;
     const selectionChanged = this.lastSelectedId !== state.selectedId;
     const projectChanged = this.lastSelectedProject !== state.selectedProject;
+    // A registry-only change (registeredProjects updated without touching
+    // sessions/selection/filter) still moves the skipped-repos notice — its labels
+    // map repo_id -> root via the registry, so a freshly learned root (a rebind, or a
+    // ListProjects recovery on projects.changed) must re-render the rail even though
+    // the row set is unchanged. Captured before the project-switcher block below
+    // overwrites lastRegisteredProjects.
+    const registryChanged = this.lastRegisteredProjects !== state.registeredProjects;
 
     // Selecting a session on a phone should reveal its terminal, so fold the drawer
     // shut whenever the selection lands on a real session — the keyboard/programmatic
@@ -1445,7 +1708,7 @@ export class AppShell {
     // the terminal host (it lives in the main pane), so events never blur it.
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged) {
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
       // Mount/bind a routed terminal before spending the first frame on the rail.
       // Further updates coalesce into that first paint; later gestures stay immediate.
       if (!this.railPainted && prioritizeTerminal) {
@@ -1565,13 +1828,21 @@ export class AppShell {
     const visible = visibleRailSessions(state);
     const count = String(visible.length);
     if (this.railCount.textContent !== count) this.railCount.textContent = count;
-    const filterSignature = JSON.stringify([kindCounts(scoped), state.statusFilter]);
+    const filterSignature = JSON.stringify([railKindCounts(state.archive, state.selectedProject, scoped), state.statusFilter]);
     if (filterSignature !== this.lastFilterSignature) {
       this.lastFilterSignature = filterSignature;
       this.renderFilterMenu(state, scoped);
     }
     const activeBefore = document.activeElement as HTMLElement | null;
+    // The row that owns the rail's DOM focus, captured BEFORE the rebuild:
+    // losing the selection strips a focused row's tabindex mid-reconcile,
+    // which blurs it and drops document.activeElement to body, so after the
+    // rebuild only this knows the rail was holding focus at all (#6409).
+    const activeRowBefore = activeBefore && this.railList.contains(activeBefore)
+      ? activeBefore.closest<HTMLElement>(".af-row")
+      : null;
     let restoreChangedFocus: (() => void) | undefined;
+    const reopened: Array<ReturnType<typeof actionsDisclosure>> = [];
     const rows = this.railRows.reconcile(
       state.selectedProject ? visible : [], sessionKey,
       s => JSON.stringify([s, s.id === state.selectedId, this.pendingRestores?.has(s.id ?? "") === true]),
@@ -1586,7 +1857,8 @@ export class AppShell {
         const row = sessionRow(s, s.id === state.selectedId,
           id => this.runRailExit(() => this.actions.open(id)),
           target => this.rowActions(target, s.id === state.selectedId), previous);
-        if (wasOpen) this.railMenus.get(key)?.open();
+        const menu = wasOpen ? this.railMenus.get(key) : undefined;
+        if (menu) { menu.open(); reopened.push(menu); }
         if (focusedName) restoreChangedFocus = () =>
           row.querySelector<HTMLElement>(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
         return row;
@@ -1595,16 +1867,119 @@ export class AppShell {
     );
     // Preserve the notice too: its controls may own focus during a snapshot.
     const noticeSignature = JSON.stringify([state.selectedProject, scoped.length,
-      scoped.some(s => !isArchived(s)), scoped.filter(isArchived).length,
-      visible.length, state.statusFilter]);
+      scoped.some(s => !isArchived(s)), archivedCount(state.archive, state.selectedProject, scoped),
+      visible.length, state.statusFilter, archiveFooterSignature(state)]);
     if (noticeSignature !== this.lastRailNoticeSignature) {
       this.lastRailNoticeSignature = noticeSignature;
       this.cachedRailNotice = state.selectedProject ? this.railNotice(state, scoped, visible) : null;
+      this.cachedArchiveFooter = state.selectedProject ? this.archiveFooter(state) : null;
     }
-    orderChildren(this.railList, this.cachedRailNotice ? [this.cachedRailNotice, ...rows] : rows);
+    // The skipped-repos notice is independent of the project scope and the status
+    // filter: it reports snapshot incompleteness the daemon carried alongside the
+    // rows, not a per-project empty/filter state, so it is rebuilt only when the
+    // skip set itself changes. Its labels map repo_id -> root via the registry, so
+    // the signature also carries the id/root pairs for the skipped repos — a
+    // ListProjects recovery or a rebind that leaves the skip set untouched still
+    // replaces a bare repo_id (or an obsolete root) with the now-known path.
+    // Prepended before the rail notice so a project that IS the skipped one still
+    // sees WHY its sessions vanished.
+    const skipped = state.skippedRepos ?? [];
+    // Key on RegisteredProject.repo_id (the RepoIDFromRoot hash the snapshot's
+    // skipped_repos[].repo_id carries), not RegisteredProject.id (the `prj_...`
+    // registry identity, which never matches a repo hash). Without this the
+    // notice can never resolve a skipped repo to its root and falls back to the
+    // bare hash even on the initial render.
+    const skippedRoots = state.registeredProjects
+      .filter(p => p.repo_id && skipped.some(s => s.repo_id === p.repo_id))
+      .map(p => [p.repo_id, p.root] as [string, string]);
+    const skippedSig = JSON.stringify([skipped, skippedRoots]);
+    if (skippedSig !== this.lastSkippedNoticeSignature) {
+      this.lastSkippedNoticeSignature = skippedSig;
+      this.cachedSkippedNotice = this.skippedReposNotice(state);
+    }
+    const head: HTMLElement[] = [];
+    if (this.cachedRailNotice) head.push(this.cachedRailNotice);
+    const foot: HTMLElement[] = this.cachedArchiveFooter ? [this.cachedArchiveFooter] : [];
+    orderChildren(this.railList, [...head, ...rows, ...foot]);
+    // The skipped-repos notice is a role="alert": it must be a SIBLING of the
+    // role="listbox", not one of its owned children (which the ARIA listbox contract
+    // expects to be role="option" session rows). Mounting it inside the listbox made
+    // assistive tech either drop the alert or miscount the listbox's options. Render
+    // it just above the list, between the rail head and the listbox, so it is still
+    // announced and visually precedes the rows without joining the listbox's owned
+    // item set. Tracked separately from cachedSkippedNotice so a null notice (the
+    // healthy steady state) removes the previously mounted element.
+    const railNav = this.railList.parentElement;
+    if (this.cachedSkippedNotice !== this.mountedSkippedNotice) {
+      this.mountedSkippedNotice?.remove();
+      if (this.cachedSkippedNotice && railNav) {
+        railNav.insertBefore(this.cachedSkippedNotice, this.railList);
+      }
+      this.mountedSkippedNotice = this.cachedSkippedNotice;
+    }
+    for (const menu of reopened) if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
     restoreChangedFocus?.();
     if (!restoreChangedFocus && activeBefore && this.railList.contains(activeBefore) && document.activeElement !== activeBefore) {
       activeBefore.focus({ preventScroll: true });
+    }
+    // With nothing selected nothing owns the roving stop, so the first real
+    // row carries it — the listbox never vanishes from the Tab order (#6409).
+    // Every row is normalized here, not only at build time: a reused element
+    // keeps whatever tabindex it last had, so a stale fallback would otherwise
+    // sit in the order beside the newly selected row's own stop. Unselected
+    // rows carry NO tabindex, not -1 — a plain click on an unfocusable li moves
+    // no DOM focus, which is what keeps a forced click on a creating
+    // placeholder from landing there either.
+    const railRows = this.railList.querySelectorAll<HTMLElement>(".af-row");
+    let hasStop = false;
+    for (const railRow of railRows) {
+      const isSelected = railRow.classList.contains("af-row-selected");
+      // Write only on a real change: this pass runs on EVERY snapshot, and a
+      // redundant setAttribute/tabIndex= still counts as a DOM write on an
+      // unchanged row (web-perf's rail audit asserts unchanged rows get none).
+      if (isSelected) {
+        if (railRow.getAttribute("tabindex") !== "0") railRow.setAttribute("tabindex", "0");
+      } else if (railRow.hasAttribute("tabindex")) {
+        railRow.removeAttribute("tabindex");
+      }
+      hasStop ||= isSelected;
+      // In-row controls rove with the row (#6409): the selected row's actions
+      // trigger is a stop; other rows' leave the order. The
+      // carve-out mirrors rowActions — a row that can never be selected (the
+      // aria-disabled it carries: kill-only rows, the creating placeholder)
+      // keeps its controls tabbable because they are its only keyboard route.
+      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
+      for (const ctrl of railRow.querySelectorAll<HTMLElement>(".af-row-actions .af-term-more")) {
+        const wanted = reachable ? 0 : -1;
+        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+      }
+    }
+    if (!hasStop) {
+      const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
+      if (fallback && fallback.getAttribute("tabindex") !== "0") {
+        fallback.setAttribute("tabindex", "0");
+      }
+    }
+    // DOM focus follows the j/k selection: without this the ring strands on the
+    // row that lost the selection while Enter attaches the new one. Dead spots
+    // only, though — a restore above may have placed focus on a control inside
+    // a row (an open menu must keep its place across snapshots), so the ring
+    // moves only when it landed on body or on the deselected li itself. The
+    // gate cannot key on the row losing its selection: a row that KEEPS it can
+    // still strand the ring when the focused control's replacement is absent —
+    // an in-flight op drops the whole actions host, leaving the aria-label
+    // restore nothing to land on — and then focus sits on document.body until
+    // some unrelated render rescues it (#6684).
+    if (activeRowBefore) {
+      const after = document.activeElement as HTMLElement | null;
+      const afterRow = after && this.railList.contains(after) ? after.closest<HTMLElement>(".af-row") : null;
+      const deadSpot = !afterRow || (after === afterRow && !afterRow.classList.contains("af-row-selected"));
+      if (deadSpot) {
+        // The selected row first, then the row holding the roving stop when
+        // nothing is selected: either is the rail's own keyboard entry point.
+        (this.railList.querySelector<HTMLElement>(".af-row-selected")
+          ?? this.railList.querySelector<HTMLElement>('.af-row[tabindex="0"]'))?.focus();
+      }
     }
     const selectedMenu = state.selectedId ? this.railMenus.get(`id ${state.selectedId}`) : undefined;
     this.lifecycleBtn = selectedMenu?.panel.querySelector<HTMLElement>(".af-rail-lifecycle") ?? null;
@@ -1615,6 +1990,13 @@ export class AppShell {
   private lastFilterSignature = "";
   private lastRailNoticeSignature = "";
   private cachedRailNotice: HTMLElement | null = null;
+  private cachedArchiveFooter: HTMLElement | null = null;
+  private lastSkippedNoticeSignature = "";
+  private cachedSkippedNotice: HTMLElement | null = null;
+  // The element currently mounted as a sibling of the rail listbox; null when the
+  // skip set is empty. Distinct from cachedSkippedNotice (the latest value) so a
+  // transition to empty removes the previously mounted alert.
+  private mountedSkippedNotice: HTMLElement | null = null;
 
   /** Quiet controls reserved beside every row carrying at least one daemon-owned
    *  capability (#2186, #2223, #2234). Archive/Restore and Kill narrow separately;
@@ -1627,6 +2009,12 @@ export class AppShell {
     const menu = actionsDisclosure(`Actions for ${session.title}`);
     menu.el.dataset.sessionId = session.id;
     this.railMenus.set(sessionKey(session), menu);
+    // Only the selected row's actions button sits in the Tab order (#6409); a
+    // keyboard user reaches another row's menu by moving the selection to it.
+    // A managed row that can NEVER be selected — a kill-only row such as a
+    // startup-unknown session, which j/k skips because it cannot open a pane —
+    // keeps its stop, or its Delete would have no keyboard route at all.
+    menu.trigger.tabIndex = selected || !isOpenableSession(session) ? 0 : -1;
     menu.trigger.replaceChildren("…");
     menu.trigger.addEventListener("click", () => {
       if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
@@ -1733,9 +2121,34 @@ export class AppShell {
    *    with the way back, rather than a rail that looks broken.
    *  - otherwise nothing: rows are showing.
    */
+  /** The control under the archived rows (#6178): the archive is read a page at a
+   *  time, so the rail says how many older sessions are still on the daemon and
+   *  offers the next page, reports a read in flight, or names a failed one and
+   *  offers the retry. Null while the archived group is hidden or fully loaded. */
+  private lastArchive: ArchiveState | undefined;
+
+  private archiveFooter(state: AppState): HTMLElement | null {
+    const a = state.archive;
+    if (!a.lazy || !state.statusFilter.archived) return null;
+    if (a.error) {
+      const retry = h("button", { type: "button", class: "af-rail-empty-new af-rail-archive-retry" }, "Retry");
+      retry.addEventListener("click", () => this.actions.loadMoreArchived());
+      return h("li", { class: "af-rail-archive-status" }, `Could not load archived sessions: ${a.error} `, retry);
+    }
+    if (a.loading) return h("li", { class: "af-rail-archive-status" }, "Loading archived sessions…");
+    if (!archiveHasMore(a, state.selectedProject)) return null;
+    const scoped = scopeToProject(state.sessions, state.selectedProject);
+    const remaining = Math.max(0, archivedCount(a, state.selectedProject, scoped) - scoped.filter(isArchived).length);
+    const more = h("button", { type: "button", class: "af-rail-empty-new af-rail-archive-more" },
+      remaining > 0 ? `Show older archived · ${remaining} more` : "Show older archived");
+    more.addEventListener("click", () => this.actions.loadMoreArchived());
+    return h("li", { class: "af-rail-archive-status" }, more);
+  }
+
   private railNotice(state: AppState, scoped: SessionData[], visible: SessionData[]): HTMLElement | null {
     // The pane owns zero-data guidance; keep only the rail count for that state.
-    if (scoped.length === 0) return null;
+    const archived = archivedCount(state.archive, state.selectedProject, scoped);
+    if (scoped.length === 0 && archived === 0) return null;
     const name = projectName(state.selectedProject ?? "");
     const hasActive = scoped.some((s) => !isArchived(s));
     if (!hasActive) {
@@ -1747,7 +2160,6 @@ export class AppShell {
       );
       newBtn.addEventListener("click", () => this.runRailExit(() => this.actions.newSession()));
       const empty = h("li", { class: "af-rail-empty-project" }, `No active sessions in ${name} — `, newBtn);
-      const archived = scoped.filter(isArchived).length;
       if (archived > 0 && !state.statusFilter.archived) {
         const show = h("button", { type: "button", class: "af-rail-empty-new af-rail-show-archived" }, "Show archived");
         show.addEventListener("click", () => this.actions.setStatusFilter("archived", true));
@@ -1768,13 +2180,62 @@ export class AppShell {
     return null;
   }
 
+  /** A persistent incompleteness notice for the rail, naming the repos the daemon
+   *  dropped at startup and the daemon's reason for each (#4742). This is the web's
+   *  half of the contract the CLI's list/get/whoami honor by refusing or caveating:
+   *  rather than presenting the truncated `instances` as a complete roster, the rail
+   *  shows WHAT is missing and WHY so a user can tell "repo has no sessions" from
+   *  "the daemon dropped this repo's sessions at startup". Returns null when no repo
+   *  was skipped — the healthy steady state — so the rail renders nothing extra.
+   *
+   *  Each skipped repo is named by its project root when the registry knows it (the
+   *  repo_id is a short hash, not a path), falling back to the bare id; the reason
+   *  renders the daemon's stable code plus a one-line repair hint mirroring
+   *  api/skipped_repos.go verbatim so the web and the CLI send the operator to the
+   *  same remedy. An unknown/empty reason is treated as corrupted, which is all an
+   *  older daemon ever sent. */
+  private skippedReposNotice(state: AppState): HTMLElement | null {
+    const skipped = state.skippedRepos ?? [];
+    if (skipped.length === 0) return null;
+    // Map the snapshot's skipped_repos[].repo_id (a RepoIDFromRoot hash) to the
+    // registered project root through RegisteredProject.repo_id — the SAME identity
+    // space — not the project's `id` (a `prj_...` registry key, which never matches
+    // a repo hash). An unresolved registered project (no repo_id) cannot resolve a
+    // skipped repo this way and falls back to the bare hash, which is correct: the
+    // registry has no known root for it either.
+    const knownRoot = new Map<string, string>();
+    for (const p of state.registeredProjects) {
+      if (p.repo_id && !knownRoot.has(p.repo_id)) knownRoot.set(p.repo_id, p.root);
+    }
+    const body = h("div", { class: "af-rail-skipped-body" });
+    for (const s of skipped) {
+      const label = knownRoot.get(s.repo_id) ?? s.repo_id;
+      const reason = skippedRepoReasonLabel(s.reason);
+      const hint = skippedRepoRepairHint(s.reason);
+      const line = h("p", { class: "af-rail-skipped-row" },
+        h("strong", {}, label),
+        ` — ${reason}. `,
+        hint,
+      );
+      if (s.failed_rows && s.failed_rows > 0) {
+        line.append(` (${s.failed_rows} session(s) hidden)`);
+      }
+      body.append(line);
+    }
+    return h("div", { class: "af-rail-skipped", role: "alert" },
+      h("div", { class: "af-rail-skipped-head" },
+        "Some sessions are hidden — a daemon repo could not be loaded."),
+      body,
+    );
+  }
+
   /** (Re)builds the filter menu: one checkbox per session state with its scoped
    *  count, plus a reset. Counts come from the PROJECT-scoped list (the filter is a
    *  rail control, and the rail is single-project), so they always describe the rows
    *  the menu governs. Rebuilt in place — the menu's open state is preserved across
    *  rebuilds so a live event never snaps it shut mid-narrowing. */
   private renderFilterMenu(state: AppState, scoped: SessionData[]): void {
-    const counts = kindCounts(scoped);
+    const counts = railKindCounts(state.archive, state.selectedProject, scoped);
     const narrowed = !isDefaultFilter(state.statusFilter);
     this.filterDot.classList.toggle("af-rail-filter-dot-on", narrowed);
     this.filterBtn.classList.toggle("af-rail-filter-narrowed", narrowed);
@@ -1783,13 +2244,19 @@ export class AppShell {
       children.push(this.filterItem(kind, state.statusFilter[kind], counts[kind]));
     }
     const reset = h("button", { type: "button", class: "af-ghost af-filter-reset" }, "Reset to default");
+    // Keyed, like the checkboxes and the project menu's footer buttons, so an
+    // in-place rebuild while this button holds focus hands focus to the filter
+    // button fallback instead of dropping it to <body>: without a key the focus
+    // helper conflated "focus is on a keyless in-menu child" with "focus is
+    // elsewhere" and returned early after replaceChildren (#1914/#8001).
+    reset.dataset.kind = "reset";
     reset.disabled = !narrowed;
     reset.addEventListener("click", (e) => {
       e.stopPropagation();
       this.actions.resetStatusFilter();
     });
     children.push(h("div", { class: "af-filter-menu-foot" }, reset));
-    this.filterMenu.replaceChildren(...children);
+    replaceFilterMenuChildren(this.filterMenu, children, this.filterBtn);
   }
 
   /** One state's checkbox in the filter menu: a check when shown, the state's label
@@ -1846,7 +2313,7 @@ export class AppShell {
 
     const add = h("button", { type: "button", class: "af-ghost af-project-add" }, "+ Add project");
     add.dataset.projectFocus = "add";
-    add.setAttribute("title", "Register a git checkout by path as a project");
+    add.setAttribute("title", "Register a git checkout by path or git URL as a project");
     add.addEventListener("click", (e) => {
       e.stopPropagation();
       this.closeProjectMenu();
@@ -1918,13 +2385,16 @@ export class AppShell {
     replaceProjectMenuChildren(this.projectMenu, children, focusFallback);
   }
 
+  /** The project whose Space press is armed, awaiting its release (see projectItem). */
+  private projectSpaceArmed: string | null = null;
+
   /** One project row in the switcher menu: a check on the current project, the name +
    *  full path, and the cross-project glance (session + working counts). Clicking it
    *  switches the active project and closes the menu. `record` is the registry
    *  registration behind the row, when there is one — a registration whose
    *  recorded root is gone (path_exists=false) is marked missing, the state the
    *  footer Rebind action repairs. */
-  private projectItem(p: ProjectSummary, current: boolean, record?: RegisteredProject): HTMLElement {
+  private projectItem(p: ProjectSummary, current: boolean, record: RegisteredProject | undefined): HTMLElement {
     const cls = `af-project-item${current ? " af-project-item-current" : ""}`;
     const check = h("span", { class: "af-project-check" }, ...(current ? [icon("check")] : []));
     check.setAttribute("aria-hidden", "true");
@@ -1979,18 +2449,24 @@ export class AppShell {
     // only answers Enter, so restore Space here. Like a button, act on release:
     // acting on press lets held-key repeats land on the switcher button that takes
     // focus after the menu closes, and reopen the menu.
-    let spaceArmed = false;
+    // The armed press lives on the shell, keyed by project root, not in this row's
+    // closure: a live refresh rebuilds the menu between press and release and hands
+    // focus to a fresh row for the same project, which must still see the release.
     item.addEventListener("keydown", (e) => {
       if (e.key !== " " || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       e.preventDefault(); // no page scroll
-      if (!e.repeat) spaceArmed = true;
+      if (!e.repeat) this.projectSpaceArmed = p.root;
     });
     item.addEventListener("keyup", (e) => {
-      if (e.key !== " " || !spaceArmed) return;
-      spaceArmed = false;
+      if (e.key !== " " || this.projectSpaceArmed !== p.root) return;
+      this.projectSpaceArmed = null;
       activate(e);
     });
-    item.addEventListener("blur", () => { spaceArmed = false; });
+    // Focus genuinely leaving the menu disarms; a rebuild's blur (no related target) does not.
+    item.addEventListener("blur", (e) => {
+      const to = e.relatedTarget;
+      if (to instanceof Node && !this.projectMenu.contains(to)) this.projectSpaceArmed = null;
+    });
     return item;
   }
 
@@ -2073,6 +2549,8 @@ export class AppShell {
   }
 
   private toggleFilterMenu(): void {
+    // One rail popover at a time: opening the filter dismisses the project menu.
+    if (!this.filterMenuOpen) this.closeProjectMenu();
     this.filterMenuOpen = !this.filterMenuOpen;
     this.filterMenu.hidden = !this.filterMenuOpen;
     this.filterBtn.setAttribute("aria-expanded", this.filterMenuOpen ? "true" : "false");
@@ -2099,6 +2577,7 @@ export class AppShell {
     if (this.projectSwitchBtn.disabled) {
       return;
     }
+    this.closeFilterMenu();
     this.projectMenuOpen = true;
     this.projectMenu.hidden = false;
     this.projectSwitchBtn.setAttribute("aria-expanded", "true");
@@ -2131,6 +2610,11 @@ export class AppShell {
       this.deliverBtn = null;
       this.deliverVisible = false;
       this.tabBar = null;
+      // The old bar is gone too: stop watching its box for the overflow cue
+      // (#6408) — a detached element's observer is dead weight and its callback
+      // would resync a bar that no longer exists.
+      this.tabOverflowRO?.disconnect();
+      this.tabOverflowRO = null;
       // Detaches the terminal host if it was mounted; index.ts disposes the terminal.
       this.main.className = "af-main af-main-empty";
       delete this.main.dataset.afTheme;
@@ -2154,13 +2638,19 @@ export class AppShell {
     }
     const chrome = terminalChrome({
       title: selected.title,
+      placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
       handoff: () => this.actions.handoff(),
-      newTab: (kind) => this.actions.newTab(kind),
+      proposal: () => this.actions.proposal(),
+      newTab: (kind) => {
+        if (this.appControls.trigger.getAttribute("aria-expanded") === "true") this.appControls.dismiss();
+        this.actions.newTab(kind);
+      },
       retry: () => this.actions.retryLimit(),
       markDelivered: () => this.actions.markDelivered(),
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
+      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -2175,6 +2665,9 @@ export class AppShell {
     this.handoffBtn = chrome.handoff;
     this.handoffVisible = canHandoff(selected);
     chrome.handoff.hidden = !this.handoffVisible;
+    this.proposalBtn = chrome.proposal;
+    this.proposalVisible = canProposal(selected);
+    chrome.proposal.hidden = !this.proposalVisible;
     this.headActions = chrome.actions;
     this.headActionSig = "";
     const tabBar = chrome.tabs;
@@ -2197,9 +2690,16 @@ export class AppShell {
     // Both drags above are HTML5 drag-and-drop, which a finger cannot start. Same
     // delegation again, giving a finger the same two capabilities (#2899).
     this.attachTabTouchDrag(tabBar);
+    // The strip already scrolls when it overflows; what it owed the user was the
+    // SIGNAL (#6408). Same stable-container binding again: the cue classes follow
+    // scroll position AND box width, so they resync on scroll, on render, and on
+    // any resize — a viewport change, a pane split, or the phone composition
+    // moving the bar between parents.
+    this.attachTabOverflow(tabBar);
 
     const head = chrome.head;
-    const warningText = archiveWarningText(selected);
+    head.insertBefore(this.connNotice, chrome.attention.el);
+    const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
     this.archiveWarning = archiveWarning;
@@ -2219,7 +2719,7 @@ export class AppShell {
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);
@@ -2284,13 +2784,21 @@ export class AppShell {
 
     const children: HTMLElement[] = tabs.map((tab, i) =>
       tabButton(tab, i, i === active, shown.has(i), canRename, canClose, this.actions,
-        () => this.openTab(i), () => this.closeTab(i), () => this.liveTabIdentity(i), selected.id ?? ""),
+        () => this.openTab(i), () => this.closeTab(i), () => this.liveTabIdentity(i),
+        (id) => {
+          const at = this.currentTabIds.indexOf(id);
+          if (at > 0) {
+            this.closeTab(at);
+          }
+        },
+        selected.id ?? ""),
     );
     const chrome = this.terminalChrome;
     if (chrome) {
       const unavailable = tabCreationUnavailableReason(selected);
-      chrome.newTerminal.hidden = unavailable !== null || !canCreateTabKind(selected, "shell");
-      chrome.newVSCode.hidden = unavailable !== null || !canCreateTabKind(selected, "vscode");
+      const offered = offeredNewTabKinds(selected);
+      chrome.newTerminal.hidden = !offered.includes("shell");
+      chrome.newVSCode.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";
@@ -2311,6 +2819,18 @@ export class AppShell {
       bar.append(this.tabInsert);
     }
     bar.scrollLeft = scrollLeft;
+    // Reveal the active tab when IT changed (new tab, digit key, another session), and
+    // only then: the line above exists so a deliberate scroll survives a re-render (#6420).
+    const sessionKey = selected.id ?? "";
+    if (shouldRevealActive(this.lastRevealedActive, sessionKey, active)) {
+      this.lastRevealedActive = activeRevealKey(sessionKey, active);
+      const btn = children[active];
+      if (btn) {
+        const b = bar.getBoundingClientRect();
+        const r = btn.getBoundingClientRect();
+        bar.scrollLeft += scrollDeltaToReveal(b.left, b.right, r.left, r.right);
+      }
+    }
     // Rebuilding the bar detaches EVERY tab button — including the source of an
     // in-flight drag. A native dragend can't fire on a detached node, so the delegated
     // dragend (on the bar) would never run and the drag flag would stick, leaving the UI
@@ -2321,6 +2841,10 @@ export class AppShell {
     // Record the signature this render represents, so update() skips a rebuild until
     // the bar's inputs actually change again.
     this.lastTabBarSig = tabBarSig(state);
+    // The rebuild changed which tabs exist (and possibly the scroll position the
+    // reveal set), so the edge cues are restated now — scroll/resize keep them
+    // honest between renders.
+    this.syncTabOverflow();
   }
 
   /** Wires the tab bar as a DRAG SOURCE via event DELEGATION on the (stable) bar
@@ -2448,6 +2972,14 @@ export class AppShell {
         if (press?.held) {
           return; // a drag is already in flight; a second finger must not hijack it
         }
+        // The × owns its whole press on touch exactly as it does on mouse (its
+        // mousedown preventDefault suppresses dragstart there): a press that
+        // begins on .af-tab-close must never arm the long-press pick-up, or a
+        // held touch on the × lifts the tab into a reorder/pane-split and the
+        // close confirm never opens (#6937 parity with #2899).
+        if (e.target instanceof Element && e.target.closest<HTMLElement>(".af-tab-close")) {
+          return;
+        }
         const btn = e.target instanceof Element ? e.target.closest<HTMLElement>(".af-tab") : null;
         if (!btn || !bar.contains(btn)) {
           return;
@@ -2492,11 +3024,20 @@ export class AppShell {
       }
       // Picked up: this gesture is ours, so stop the page reacting to it as a scroll.
       e.preventDefault();
-      // Over a pane → that pane's split zone; otherwise the bar's insertion gap.
-      if (!bar.contains(document.elementFromPoint(e.clientX, e.clientY)) && this.actions.paneDropHintAt(e.clientX, e.clientY)) {
-        this.hideTabInsert();
-      } else {
+      // Three regions, mirroring the pointerup drop decision below: a pane shows its
+      // split zone, the bar shows its insertion gap, and anywhere else (the header,
+      // appbar controls, or empty space) shows nothing — a release there is a cancel,
+      // so the indicator must not track a finger that is no longer over the bar. The
+      // verdict lives in tabtouch.ts for the same reason `tabPressVerdict` does. The
+      // pane hit-test shows its hint as a side effect, so it runs only when the pointer
+      // is off the bar (short-circuit), exactly as before.
+      const hit = document.elementFromPoint(e.clientX, e.clientY);
+      const overBar = bar.contains(hit);
+      const overPane = !overBar && this.actions.paneDropHintAt(e.clientX, e.clientY);
+      if (tabDragFeedbackRegion(overBar, overPane) === "bar") {
         this.showTabInsert(bar, e.clientX);
+      } else {
+        this.hideTabInsert();
       }
     });
 
@@ -2565,6 +3106,39 @@ export class AppShell {
     // would cancel exactly the drag-to-split this exists to enable. Capture also
     // guarantees the pointerup lands here, so there is no state to leak.
     bar.addEventListener("pointercancel", release, { passive: true });
+  }
+
+  /** Binds the overflow cue (#6408) once per bar element: a scroll handler for
+   *  position changes and a ResizeObserver for box changes that move no
+   *  scrollbar — a viewport resize, a pane split, or the phone composition
+   *  reparenting the bar. Called from renderMain with the other one-time wiring;
+   *  renderMain rebuilds the chrome per selection, so the previous observer is
+   *  released before the new bar is watched. */
+  private attachTabOverflow(bar: HTMLElement): void {
+    bar.addEventListener("scroll", () => this.syncTabOverflow(), { passive: true });
+    this.tabOverflowRO?.disconnect();
+    this.tabOverflowRO = null;
+    if (typeof ResizeObserver === "function") {
+      this.tabOverflowRO = new ResizeObserver(() => this.syncTabOverflow());
+      this.tabOverflowRO.observe(bar);
+    }
+  }
+
+  /** Re-derives which strip edges still hide tabs and restates the cue classes.
+   *  Writes are guarded so an unchanged answer emits no DOM write — the same
+   *  steady-state-mutation rule the rail rove obeys (the perf gate counts them). */
+  private syncTabOverflow(): void {
+    const bar = this.tabBar;
+    if (!bar) {
+      return;
+    }
+    const { left, right } = tabOverflowFlags(bar.scrollLeft, bar.clientWidth, bar.scrollWidth);
+    if (bar.classList.contains("af-tabbar-more-left") !== left) {
+      bar.classList.toggle("af-tabbar-more-left", left);
+    }
+    if (bar.classList.contains("af-tabbar-more-right") !== right) {
+      bar.classList.toggle("af-tabbar-more-right", right);
+    }
   }
 
   /** Owns inline rename on the stable bar rather than on an individual button.
@@ -2731,19 +3305,67 @@ export class AppShell {
     }
   }
 
+  /** The "Reconnecting…" state (#6430): drawn once a socket has been down for the
+   *  grace period (a blink of reconnect stays invisible), with the time of the next
+   *  attempt, and cleared on reconnect. Static glyph plus words, so reduced motion
+   *  needs no fallback. The 1s tick runs only while a drop is in progress. */
+  private patchConnection(state: AppState): void {
+    this.connState = state;
+    const down = isDown(connectionInput(state));
+    if (!down) {
+      this.connDownSince = null;
+    } else if (this.connDownSince === null) {
+      this.connDownSince = Date.now();
+    }
+    this.renderConnection();
+    if (down && this.connTimer === null) {
+      this.connTimer = window.setInterval(() => this.renderConnection(), 1000);
+    } else if (!down && this.connTimer !== null) {
+      window.clearInterval(this.connTimer);
+      this.connTimer = null;
+    }
+  }
+
+  private renderConnection(): void {
+    const state = this.connState;
+    const notice = state ? connectionNotice(connectionInput(state), this.connDownSince, Date.now()) : null;
+    const words = notice ? connectionWords(notice) : null;
+    this.connNotice.hidden = !words;
+    this.railConn.hidden = !words;
+    if (!words) return;
+    this.connRetry.textContent = words.retry ? ` ${words.retry.replace("retry in ", "")}` : "";
+    this.connNotice.setAttribute("aria-label", words.full);
+    this.connNotice.title = words.full;
+    if (this.railConn.textContent !== words.full) this.railConn.textContent = words.full;
+  }
+
+  /** Surface other sessions' attention requests without opening the drawer: a count
+   *  on the toggle, the state in words on the toggle's label and at the top of the
+   *  drawer (#6405). Words, not hover: a touch screen has no hover. */
+  private patchNavAttention(state: AppState): void {
+    const scoped = scopeToProject(state.sessions, state.selectedProject);
+    const count = otherAttentionCount(scoped, selectedSession(state)?.id ?? null);
+    const words = attentionWords(count);
+    this.navBadge.hidden = count === 0;
+    if (this.navBadge.textContent !== String(count)) this.navBadge.textContent = count ? String(count) : "";
+    this.navToggle.setAttribute("aria-label", words ? `Toggle sessions, ${words}` : "Toggle sessions");
+    this.navToggle.toggleAttribute("data-attention", count > 0);
+    this.railAttention.hidden = count === 0;
+    if (this.railAttention.textContent !== words) this.railAttention.textContent = words;
+  }
+
   private patchMainHead(state: AppState): void {
     const selected = selectedSession(state);
     if (!selected || !this.headTitle) {
       return;
     }
-    this.headTitle.textContent = selected.title;
-    this.headTitle.title = selected.title;
-    this.headTitle.setAttribute("aria-label", selected.title);
+    applyTerminalTitle(this.headTitle, selected.title);
+    if (this.terminalChrome) applyTerminalPlacement(this.terminalChrome.placement, placementDetail(selected), selected.placement?.kind === "remote");
     if (this.terminalChrome) {
-      this.terminalChrome.closePane.hidden = state.shownTabs.length < 2;
+      this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
     this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
-    const warningText = archiveWarningText(selected);
+    const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
         this.archiveWarning.textContent = warningText;
@@ -2800,6 +3422,15 @@ export class AppShell {
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
+    }
+
+    // Same in-place treatment as Handoff for Proposal (#6753): archiving or
+    // re-hosting the selected session from another client flips proposal
+    // reachability without a selection change.
+    const nowProposal = canProposal(selected);
+    if (this.proposalBtn && nowProposal !== this.proposalVisible) {
+      this.proposalVisible = nowProposal;
+      this.proposalBtn.hidden = !nowProposal;
     }
   }
 
@@ -2921,7 +3552,7 @@ export function tabBarSig(state: AppState): string {
   const shown = [...new Set(state.shownTabs)].sort((a, b) => a - b);
   return JSON.stringify([
     selected.id ?? "",
-    tabs.map((t) => [t.kind, t.name]),
+    tabs.map((t) => [t.kind, t.name, t.exit != null]),
     active,
     shown,
     canRename,
@@ -2965,7 +3596,7 @@ function tabCenters(bar: HTMLElement): number[] {
  *  handled once, via delegation, on the bar container (AppShell.attachTabDrag) so a tab
  *  created after load is a drag source with no per-button rebinding (#1737). */
 function tabButton(
-  tab: { id?: string; name: string; kind: number },
+  tab: { id?: string; name: string; kind: number; exit?: TabExitData | null },
   index: number,
   active: boolean,
   shown: boolean,
@@ -2979,6 +3610,14 @@ function tabButton(
    *  it: it is called when a GESTURE fires, so the identity is the one the roster the
    *  user is looking at carries, not the one `tab` happened to be stamped with. */
   liveIdentity: () => string,
+  /** Closes a tab by IDENTITY, resolving it against the CURRENT roster — the
+   *  press-capture guard's path. Its gesture can span a roster rebuild (another
+   *  client closes or reorders tabs between down and up), where this button's
+   *  bound ordinal would name whichever tab has since moved into the slot —
+   *  the same reason closeSessionTab re-resolves its target while the modal is
+   *  open. A resolution that comes up empty means the pressed tab is already
+   *  gone, and the close refuses rather than guessing at a neighbour. */
+  closeTabByIdentity: (id: string) => void,
   /** The selected session's id as of THIS render — a value, not a getter, precisely
    *  because it must be the session the edit OPENS on: the bar is rebuilt whenever the
    *  selection changes (a new tab set, a new signature), so a button only ever belongs
@@ -2986,7 +3625,13 @@ function tabButton(
    *  commit can tell a vanished tab from the user's own session switch. */
   selectedSessionId: string,
 ): HTMLElement {
-  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}`;
+  // A SHELL tab with a recorded exit owns a dead pane (#7944): the strip dims
+  // it the same way the TUI tree marks the row " · dead", so the strip reads
+  // dead before the pane it points at is even looked at. Shell kind only —
+  // process tabs keep their master's rendering (the pane itself shows "Pane
+  // is dead").
+  const deadShell = tab.exit != null && tab.kind === TabKind.Shell;
+  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}${deadShell ? " af-tab-dead" : ""}`;
   const btn = h("button", { type: "button", class: cls, draggable: true });
   btn.setAttribute("role", "tab");
   btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -3010,7 +3655,7 @@ function tabButton(
   // parameters — one bool here is what stranded closable tabs behind a create
   // verdict (#3060).
   const renameable = canRename && isRenameableTab(tab.kind);
-  btn.title = renameable ? `${tabDisplayLabel(tab)} — double-click to rename` : tabDisplayLabel(tab);
+  btn.title = `${tabDisplayLabel(tab)}${deadShell ? " — dead" : ""}${renameable ? " — double-click to rename" : ""}`;
   if (renameable) {
     tabRenameIntents.set(btn, {
       identity: liveIdentity,
@@ -3026,6 +3671,66 @@ function tabButton(
   if (index > 0 && canClose) {
     const close = h("span", { class: "af-tab-close", title: `Delete tab “${tabDisplayLabel(tab)}”` }, icon("x"));
     close.setAttribute("aria-hidden", "true");
+    // #6937: pressing the × of a tab clipped in the scrolled strip must open the
+    // close flow, never activate the tab. On WebKit the press takes DOM focus —
+    // the button is the ×'s nearest focusable ancestor — and a focus reveal can
+    // then slide the strip between down and up, moving the release onto the
+    // label so its click activates instead. Keeping the press unfocused removes
+    // the reveal's reason to scroll: a touch tap reaches this same path through
+    // the compat mousedown, and keyboard is unaffected since the × is an
+    // aria-hidden span that never held focus to begin with.
+    close.addEventListener("mousedown", (e) => e.preventDefault());
+    // Residual guard for anything that still shifts the strip mid-press (a
+    // reveal armed before the gesture, a rebuild swapping the buttons out):
+    // whatever such a gesture's click lands on inside the strip is a victim,
+    // not a choice — the press began on the ×, so resolve its click back to
+    // the close instead of letting it activate. The close resolves by the
+    // pressed tab's IDENTITY, never this button's bound ordinal, since the
+    // gesture can span a roster change. A fresh press anywhere, a cancel, or
+    // a blur disarms the guard before it could capture an unrelated click;
+    // the same listener also self-clears on the first click it sees, whether
+    // or not it acts on it.
+    close.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0) {
+        return;
+      }
+      const strip = btn.closest<HTMLElement>(".af-tabbar");
+      if (!strip) {
+        return;
+      }
+      // The pressed TAB's identity, captured at gesture start: the gesture can
+      // outlive this button (a roster rebuild swaps the bar's children
+      // mid-press), and only an identity still names the tab the user pressed
+      // on the roster the release lands in.
+      const pressedId = liveIdentity();
+      const disarm = () => {
+        window.removeEventListener("click", onClick, true);
+        window.removeEventListener("pointerdown", disarm, true);
+        window.removeEventListener("pointercancel", disarm, true);
+        window.removeEventListener("blur", disarm);
+      };
+      const onClick = (ev: MouseEvent) => {
+        disarm();
+        const target = ev.target;
+        // detail === 0 is a synthesized click (Enter/Space, .click()): it never
+        // rode a pointer release, so it is no hijack victim — leave it alone.
+        // Resolving the strip off the CLICK's target (not the stale reference
+        // captured at pointerdown) keeps the guard correct even when a roster
+        // rebuild swapped the bar's children mid-gesture.
+        if (ev.detail === 0) {
+          return;
+        }
+        if (target instanceof Element && target !== close && target.closest<HTMLElement>(".af-tabbar") !== null) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeTabByIdentity(pressedId);
+        }
+      };
+      window.addEventListener("click", onClick, true);
+      window.addEventListener("pointerdown", disarm, true);
+      window.addEventListener("pointercancel", disarm, true);
+      window.addEventListener("blur", disarm);
+    });
     close.addEventListener("click", (e) => {
       e.stopPropagation();
       closeTab();
@@ -3162,6 +3867,18 @@ function inertRowReason(s: SessionData): string {
  *  only a lifecycle-actionable session by stable id; a kill-only startup-unknown row
  *  retains its button without becoming attachable. Every inert row carries
  *  aria-disabled, and a managed-but-inert one's title says why (#4394). */
+/** Whether the rail must repaint because the archive state moved. */
+export function archiveRepaintNeeded(last: ArchiveState | undefined, state: Pick<AppState, "archive">): boolean {
+  return last !== state.archive;
+}
+
+/** The inputs archiveFooter reads, as a string, so the rail rebuilds it only when
+ *  they change. */
+function archiveFooterSignature(state: AppState): string {
+  const a = state.archive;
+  return JSON.stringify([a.lazy, a.loading, a.error ?? "", archiveHasMore(a, state.selectedProject), state.statusFilter.archived]);
+}
+
 export function sessionRow(
   s: SessionData,
   selected: boolean,
@@ -3172,17 +3889,26 @@ export function sessionRow(
   const status = rowStatus(s);
   const operator = operatorKind(s);
   const creating = isCreating(s);
-  const actionable = isActionableSession(s);
+  const actionable = isOpenableSession(s);
   const killable = isKillableSession(s);
-  const managed = actionable || killable;
+  const managed = isActionableSession(s) || killable;
 
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
-  const idleDetail = idleReasonDetail(s);
+  // The outage detail outranks the idle reason: it explains why every other
+  // fact on the row may be stale, so it renders even on unselected rows — the
+  // TUI keeps it for the same reason (#5571 W1.3).
+  const outageDetail = unreachableDetail(s);
+  const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
-  if (selected && idleDetail) {
+  if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (s.last_pane_churn_at) {
+    if (outageDetail !== "" && s.unreachable) {
+      // Repaint hook: refreshIdleReasonAges re-ages the outage without a
+      // session event, exactly like the pane-churn arm below.
+      idle.dataset.unreachableSince = s.unreachable.since ?? "";
+      idle.dataset.unreachableError = s.unreachable.error ?? "";
+    } else if (s.last_pane_churn_at) {
       idle.dataset.paneChurnAt = s.last_pane_churn_at;
     }
     branchParts.push(idle);
@@ -3195,8 +3921,17 @@ export function sessionRow(
       h("span", { class: "af-row-branch-name" }, icon("git-branch", "af-branch-icon"), s.branch),
     );
   }
+  const place = placementShort(s);
+  if (place) {
+    const placed = h("span", { class: "af-row-place" }, place);
+    placed.title = placementDetail(s);
+    branchParts.push(" · ", placed);
+  }
   const branch = h("div", { class: "af-row-branch" }, ...branchParts);
-  const main = h("div", { class: "af-row-main" }, title, branch);
+  // The glyph is aria-hidden and the rail shows no state words, so the option's
+  // accessible name carries the state in visually hidden text.
+  const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
+  const main = h("div", { class: "af-row-main" }, title, stateLabel, branch);
 
   const cls = `af-row af-row-operator-${operator}${selected ? " af-row-selected" : ""}${isArchived(s) ? " af-row-archived" : ""}${
     actionable ? "" : " af-row-inert"
@@ -3228,11 +3963,23 @@ export function sessionRow(
   }
   row.setAttribute("role", "option");
   row.setAttribute("aria-selected", selected ? "true" : "false");
+  // The rail pays a bounded Tab cost however many rows it holds (#6409): the
+  // selected row is the one listbox stop, with its in-row controls next. An
+  // unselected row carries NO tabindex, not -1 — it must stay as unfocusable
+  // as a plain li was, or a click would move DOM focus onto it (and a forced
+  // click on a creating placeholder would focus a row that cannot open).
+  if (selected) {
+    row.setAttribute("tabindex", "0");
+  } else {
+    row.removeAttribute("tabindex");
+  }
   const modelChange = s.model_change
     ? `; model changed from ${s.model_change.before} to ${s.model_change.after}`
     : "";
   const idleReason = idleDetail ? `; ${idleDetail}` : "";
   const archiveWarning = archiveWarningText(s);
+  const callbackWarning = callbackUnavailableText(s);
+  const agentConfigSkipped = agentConfigSkippedText(s);
   // A managed-but-inert row keeps its Kill button but cannot be opened; its
   // title says why. The reason rides a dataset fragment like the other title
   // parts so refreshIdleReasonAges preserves it on an idle-age repaint.
@@ -3241,10 +3988,12 @@ export function sessionRow(
   row.dataset.idleTitleBase = `${s.title} — ${OPERATOR_KIND_LABELS[operator]}${reason ? `: ${reason}` : ""}`;
   row.dataset.idleTitleModel = modelChange;
   row.dataset.idleTitleArchive = archiveWarning === "" ? "" : `; ${archiveWarning}`;
+  row.dataset.idleTitleCallback = callbackWarning === "" ? "" : `; ${callbackWarning}`;
+  row.dataset.idleTitleAgentConfig = agentConfigSkipped === "" ? "" : `; ${agentConfigSkipped}`;
   row.dataset.idleTitleInert = inertReason;
   row.setAttribute(
     "title",
-    `${row.dataset.idleTitleBase}${idleReason}${row.dataset.idleTitleModel}${row.dataset.idleTitleArchive}${inertReason}`,
+    `${row.dataset.idleTitleBase}${idleReason}${row.dataset.idleTitleModel}${row.dataset.idleTitleArchive}${row.dataset.idleTitleCallback}${row.dataset.idleTitleAgentConfig}${inertReason}`,
   );
   if (actionable) {
     row.onclick = () => openSession(s.id);
@@ -3261,6 +4010,23 @@ export function sessionRow(
 /** Patch relative pane ages without waiting for a session event or rebuilding
  * the rail. The row's branch, controls, selection, and scroll position survive. */
 export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()): void {
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-unreachable-since]")) {
+    const detail = unreachableDetail(
+      {
+        unreachable: { since: idle.dataset.unreachableSince, error: idle.dataset.unreachableError },
+      } as SessionData,
+      now,
+    );
+    idle.textContent = detail;
+    const row = idle.closest(".af-row") as HTMLElement | null;
+    if (row) {
+      const reason = detail ? `; ${detail}` : "";
+      row.setAttribute(
+        "title",
+        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
+      );
+    }
+  }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
       {
@@ -3275,8 +4041,9 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
       const reason = detail ? `; ${detail}` : "";
       row.setAttribute(
         "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleInert ?? ""}`,
+        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
       );
     }
   }
 }
+

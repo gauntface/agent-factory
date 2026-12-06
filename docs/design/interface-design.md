@@ -3,9 +3,10 @@
 This is P0 of [the polish program](https://github.com/sachiniyer/agent-factory/issues/3906),
 implemented by [#3907](https://github.com/sachiniyer/agent-factory/issues/3907).
 Web is the primary surface. The TUI is a smaller operator surface, not a parity target.
-The web remains vanilla TypeScript with no new runtime dependencies. One exception:
-CodeMirror is allowed in the lazy Docs bundle (`web/dist/lazy/docs-editor.js`),
-which loads only when a proposal Docs tab opens. The shell stays dependency-free.
+The web remains vanilla TypeScript with no new runtime dependencies in the
+shell. Lazy chunks under `web/dist/lazy/` (for example CodeMirror in the Docs
+tab's `docs-editor.js`) may carry their own runtime dependencies, loaded
+only when their feature opens. The shell stays dependency-free.
 The only user-facing theme choice will be **Light / Dark / System**: two fixed
 product palettes, with System selecting between them. No per-token overrides,
 custom palettes or colour configuration keys. This document
@@ -120,7 +121,7 @@ these contracts rather than receiving separate palettes.
 | Family | Web boundary and variants | TUI boundary and variants | Required behaviour |
 | --- | --- | --- | --- |
 | Rail | `ui.ts`, `filter.ts`, `project.ts`: session row, selected row, archived group, filter, project switcher, phone drawer | `sidebar_render.go`, `tree/`: section, session, child tab, selected and archived rows | Stable identity; name before detail; one state treatment; full name available. |
-| Header | AppShell view navigation, project context, connection, install/theme/disconnect tools | Rail header, project context, workspace title | Active view and project always recoverable; secondary tools disclosed on narrow screens. |
+| Header | AppShell view navigation, project context, connection, install | Rail header, project context, workspace title | Active view and project always recoverable; secondary tools disclosed on narrow screens. |
 | Terminal chrome | `split.ts`, `ui.ts`, `terminal.ts`: ordinary, selected, keyboard-owned pane, split divider | `tabbed_window.go`, `workspace.go`: ordinary, focused, interactive and preview | One title line and one focus contract; preserve PTY colours, geometry and input ownership. |
 | Tabs and review | Agent, shell, editor/web tab, active tab, close, add, rename and split | Child tab tree, tab jump and pane header | Selected tab visible without colour; keyboard route to every tab; preserve tab-specific capabilities. |
 | Dialogs and overlays | `modals.ts`, Tasks forms, directory picker, config assistant and account login | `ui/overlay/`, `app/handle_overlay.go`: create, prompt, search, pickers, confirmation, help | Title, fields, inline error, one primary action; busy copy static; preserve input and return focus. Destructive confirmation names the target and consequence. |
@@ -153,7 +154,7 @@ glyphs a space-1 gap. Selection uses surface-raised, a leading accent marker and
 a bold name; retain the same liveness glyph/colour inside that row. TUI selection
 uses a cursor and raised row with no extra frame. Do not colour a whole session
 name by state. Keep one state label, and disclose mechanical churn detail when
-selected. The state glyph never animates or changes the name's starting column.
+selected. The state glyph never animates as decoration or changes the name's starting column.
 
 ### Header and view navigation
 
@@ -170,8 +171,8 @@ same fixed light/dark values, never a derived or user-supplied palette.
 ### Terminal chrome
 
 Use surface and a border outline, with heading-sized ink for the one-line
-Session · Tab title. Keyboard ownership replaces that outline with accent and
-adds the word Keyboard. Green is never focus. Preview is a word in the same
+Session · Tab title. Keyboard ownership replaces that outline with accent; the
+TUI title also adds · keyboard, and the web adds no label. Green is never focus. Preview is a word in the same
 title, not another frame colour. Chrome uses space-2 insets; the agent terminal
 grid gets no decorative inset and retains its own ANSI output. Enter and ctrl+]
 continue to transfer keyboard ownership; Escape still reaches the attached agent.
@@ -317,6 +318,7 @@ show plane separation, not text readability claims.
 | dead | `#883b43` | `#e4c8cd` | 7.244:1 | 10.551:1 | 6.617:1 | 9.063:1 |
 | archived | `#4c566a` | `#d8dee9` | 7.008:1 | 12.201:1 | 6.401:1 | 10.481:1 |
 | limit-reached | `#73436b` | `#dbb9d5` | 7.269:1 | 9.350:1 | 6.639:1 | 8.032:1 |
+| attention | `#856200` | `#f5c400` | 5.327:1 | 10.030:1 | 4.866:1 | 8.616:1 |
 
 Surface text on accent: light **6.441:1**, dark **5.278:1**.
 Ink/muted hierarchy: light **1.693:1**, dark **1.689:1**.
@@ -377,11 +379,14 @@ TUI focus is an accent frame plus text. Web touch targets are at least 44px high
 
 ## Motion and copy
 
-No animated indicators: no spinner, pulse or cycling glyph. The exceptions are in
-the web rail and favicon: the working spinner, and the needs-attention blink, so
-state is visible from across the screen or from another tab. All of them are
-static under reduced motion. Connecting…,
-Creating… and Running are static. This includes connection chrome; agent-owned
+Animated indicators, such as a working spinner or an attention blink, are allowed
+when each carries state, never as decoration. Under reduced motion each falls back
+to a static glyph that still carries the state, and each is pinned by a test under
+both settings. The needs-attention blink on the web rail's dot and on the favicon
+is in use today: it makes a waiting agent visible from across the screen or from
+another tab, and under reduced motion the dot is a static ring and the favicon
+holds still. Connecting… and
+Creating… are static. This includes connection chrome; agent-owned
 terminal output is not an af indicator. User-caused web disclosure may take at
 most 120ms, with 0ms under reduced motion. TUI transitions are immediate.
 Background events never start motion or resize content. There is no motion setting
@@ -436,7 +441,7 @@ feature. No config, API or end-user editor exposes token values.
 `go run ./scripts/gen-design` produces `web/src/tokens.css`, `ui/theme/theme.go`,
 `docs/stylesheets/tokens.css` and `docs/design/style-guide.md`; it also stamps
 this page's contrast report, the HTML shell metas and the manifest colors. CSS has
-exactly 26 custom properties per theme, scoped to `[data-af-theme="light"]` and
+exactly 27 custom properties per theme, scoped to `[data-af-theme="light"]` and
 `[data-af-theme="dark"]`. The docs CSS adds Material's default/slate scheme
 selectors to the same declarations. System selects one of the two palettes. Go
 supplies the same adaptive light/dark roles and prescribed lipgloss component

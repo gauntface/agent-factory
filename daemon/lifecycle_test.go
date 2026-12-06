@@ -147,6 +147,16 @@ func TestRunDaemonUpgradeProbationEndToEnd(t *testing.T) {
 	}
 }
 
+// tcpDisabledConfig is DefaultConfig with the TCP listener off. A test that runs
+// a daemon without exercising the network listener must never bind the shipped
+// 127.0.0.1:8443 default on a shared runner: a held port flakes the bind, and a
+// free one squats the real daemon's address for the test's lifetime (#6625).
+func tcpDisabledConfig() *config.Config {
+	cfg := config.DefaultConfig()
+	cfg.ListenAddr = ""
+	return cfg
+}
+
 func waitForDaemonPhase(t *testing.T, want DaemonPhase) PingResponse {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -233,31 +243,53 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// validation like every other write.
 	"ConfirmHandoffDelivery": blockedDuringProbation,
 	"CreateSession":          blockedDuringProbation,
-	"CreateTab":              blockedDuringProbation,
-	"DeleteProject":          blockedDuringProbation,
-	"DeliverPrompt":          blockedDuringProbation,
-	"HandoffSession":         blockedDuringProbation,
-	"HandoffSessionV2":       blockedDuringProbation,
-	"KillSession":            blockedDuringProbation,
-	"PauseStatusPoll":        blockedDuringProbation,
-	"ReapConfigAgent":        blockedDuringProbation,
-	"RegisterProject":        blockedDuringProbation,
-	"ReloadTasks":            blockedDuringProbation,
-	"RemoveTask":             blockedDuringProbation,
-	"RestartTask":            blockedDuringProbation,
-	"RenameTab":              blockedDuringProbation,
-	"ReorderTab":             blockedDuringProbation,
-	"RestoreArchived":        blockedDuringProbation,
-	"RestoreSession":         blockedDuringProbation,
-	"ResumeFromLimit":        blockedDuringProbation,
-	"ResumeStatusPoll":       blockedDuringProbation,
-	"SendPrompt":             blockedDuringProbation,
-	"SetConfigValue":         blockedDuringProbation,
-	"UnsetConfigValue":       blockedDuringProbation,
-	"SpawnConfigAgent":       blockedDuringProbation,
-	"RebindProject":          blockedDuringProbation,
-	"SetProjectColor":        blockedDuringProbation,
-	"SetAttention":           blockedDuringProbation,
+	// CheckHost looks read-only (it creates nothing on the host) and is NOT
+	// admitted, unlike ListBackends and the other lookups. A lookup answers from
+	// state the daemon already holds; this one acts on the outside world as the
+	// operator: it opens ssh connections to their hosts, and under the accept-new
+	// posture it appends the host's key to the af-owned known_hosts in the shared
+	// home (prepareSSHHostKeyStore). A candidate under validation may be rolled
+	// back, and a rolled-back daemon must not leave behind trust decisions or
+	// readiness verdicts it learned while unproven. A refusal here costs a retry
+	// once probation releases; the readiness cache is only advisory until then,
+	// and the supervisor's refresh timer stands down for the same window.
+	"CheckHost":            blockedDuringProbation,
+	"CreateTab":            blockedDuringProbation,
+	"DeleteProject":        blockedDuringProbation,
+	"DeliverPrompt":        blockedDuringProbation,
+	"HandoffSession":       blockedDuringProbation,
+	"HandoffSessionV2":     blockedDuringProbation,
+	"KillSession":          blockedDuringProbation,
+	"PauseStatusPoll":      blockedDuringProbation,
+	"ReapConfigAgent":      blockedDuringProbation,
+	"RegisterProject":      blockedDuringProbation,
+	"ReloadTasks":          blockedDuringProbation,
+	"RemoveTask":           blockedDuringProbation,
+	"RestartTask":          blockedDuringProbation,
+	"RenameTab":            blockedDuringProbation,
+	"ReorderTab":           blockedDuringProbation,
+	"RestoreArchived":      blockedDuringProbation,
+	"RestoreSession":       blockedDuringProbation,
+	"ResumeFromLimit":      blockedDuringProbation,
+	"ResumeStatusPoll":     blockedDuringProbation,
+	"SendPrompt":           blockedDuringProbation,
+	"SetAttention":         blockedDuringProbation,
+	"SetConfigValue":       blockedDuringProbation,
+	"SetConversation":      blockedDuringProbation,
+	"UnsetConfigValue":     blockedDuringProbation,
+	"SpawnConfigAgent":     blockedDuringProbation,
+	"RebindProject":        blockedDuringProbation,
+	"SetProjectColor":      blockedDuringProbation,
+	"RebindProjectGuarded": blockedDuringProbation,
+	// WorkspaceFacts is a read: it asks an already-bound session's agent-server (or
+	// the local disk) to run git status, rev-list and for-each-ref over the
+	// session's own workspace and reports what it counted. It opens no connection
+	// the session does not already hold (unlike CheckHost), writes no state and
+	// records no verdict, so there is nothing for a rolled-back daemon to leave
+	// behind. A kill confirmation must not have to wait out a probation for the
+	// facts it warns with; a refusal would read as "unmeasured", which is the
+	// worse answer.
+	"WorkspaceFacts": allowedDuringProbation,
 	// AccountLogin registers a credential directory in the daemon host's
 	// agent-factory home and starts a process on it (#3384). Both halves are
 	// mutations of the very candidate an upgrade supervisor is mid-validation on,
@@ -278,6 +310,22 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// in, and a section that cannot read reports "af could not look", which is a
 	// worse answer than the true one.
 	"ListAccounts": allowedDuringProbation,
+	// QuotaReport is a read of the daemon host's session records (#2983): no
+	// manager state, nothing an upgrade window is protecting. It sits with
+	// ListAccounts for the same reason — the usage section a client builds out
+	// of it must not have to wait on a probation it has no stake in, and a
+	// section that cannot read reports "af could not look", which is a worse
+	// answer than the true one.
+	"QuotaReport": allowedDuringProbation,
+	// HandoffStatus is a read of the rails file plus resolved config (#6776
+	// slice 5): no manager mutation, nothing an upgrade window is protecting —
+	// same class as QuotaReport, whose vocabulary its halt state feeds. A
+	// status that refuses during probation would read as "af could not look",
+	// which is the worse answer.
+	"HandoffStatus": allowedDuringProbation,
+	// HandoffReset clears durable rail records — a mutation of the candidate
+	// under validation like every other write. A refusal costs a retry.
+	"HandoffReset": blockedDuringProbation,
 	"TriggerTask":  blockedDuringProbation,
 	"UpdateTask":   blockedDuringProbation,
 	// ApplyConfig was allowed during probation on the reasoning that a blocked
@@ -286,21 +334,29 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// write config.toml around the gate, and an apply is not inert — it swaps the
 	// live config, rebinds listeners, and changes auth posture, mutating the very
 	// daemon the supervisor is mid-validation on. Blocked, like the write itself.
-	"ApplyConfig":  blockedDuringProbation,
-	"GetConfig":    allowedDuringProbation,
-	"ListBackends": allowedDuringProbation,
+	"ApplyConfig": blockedDuringProbation,
+	"GetConfig":   allowedDuringProbation,
+	// A read of the daemon host's on-disk config provenance (#4803): no
+	// manager, no daemon state, nothing an upgrade window is protecting —
+	// same class as GetConfig, whose rows it explains.
+	"ExplainConfig": allowedDuringProbation,
+	"ListBackends":  allowedDuringProbation,
 	// A read of the daemon host's directory names (#2788): no manager, no daemon
 	// state, nothing an upgrade window is protecting. It sits with ListProjects
 	// for the same reason — the Add-project view a client builds out of the two
 	// must not have to wait on a probation it has no stake in.
-	"ListDirectory":           allowedDuringProbation,
-	"ListOnComplete":          allowedDuringProbation, // Pure task constants; no manager or protected daemon state.
-	"ListPrograms":            allowedDuringProbation,
-	"ListProjects":            allowedDuringProbation,
-	"ListTasks":               allowedDuringProbation,
-	"Ping":                    allowedDuringProbation,
-	"Preview":                 allowedDuringProbation,
-	"PreviewSession":          allowedDuringProbation,
+	"ListDirectory":  allowedDuringProbation,
+	"ListOnComplete": allowedDuringProbation, // Pure task constants; no manager or protected daemon state.
+	"ListPrograms":   allowedDuringProbation,
+	"ListProjects":   allowedDuringProbation,
+	"ListTasks":      allowedDuringProbation,
+	"Ping":           allowedDuringProbation,
+	"Preview":        allowedDuringProbation,
+	"PreviewSession": allowedDuringProbation,
+	// Slice 1 (#5136) is a strictly read-only listing — the same admission
+	// class as Snapshot and ListTasks; the mutating --apply lands in the
+	// follow-up and must move this back.
+	"PruneSessions":           allowedDuringProbation,
 	"ReleaseUpgradeProbation": allowedDuringProbation,
 	"Shutdown":                allowedDuringProbation,
 	"Snapshot":                allowedDuringProbation,
@@ -321,9 +377,6 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"WriteProposalDoc":    blockedDuringProbation,
 	"PullProposalChanges": blockedDuringProbation,
 	"CheckpointProposal":  blockedDuringProbation,
-	"SetProposalPushMode": blockedDuringProbation,
-	"HoldProposalPush":    blockedDuringProbation,
-	"SendProposalChanges": blockedDuringProbation,
 }
 
 func TestControlServerProbationAdmissionLedger(t *testing.T) {

@@ -43,11 +43,15 @@ default_program = 'codex'
 ssh_host_key_verification = 'accept-new'
 docker_mount_agent_credentials = true
 sandbox_ssh = 'ssh sandbox-host'
+sandbox_binary = '/opt/af-custom'
 listen_addr = '0.0.0.0:8443'
 preview_listen_addr = '127.0.0.1:8444'
+editor_origin_ports = '9100-9119'
 require_token = true
 require_loopback_token = true
+allow_unauthenticated_network = true
 cors_allowed_origins = ['https://af.example.com']
+allowed_hosts = ['box.tailnet.ts.net']
 `
 
 // TestMigrateRewritesEveryDeprecatedAliasKey is the core of #3624: every
@@ -232,7 +236,7 @@ program = 'codex'
 	require.Len(t, result.Migrated, 2, "the migratable keys still migrate")
 	require.Len(t, result.Left, 1)
 	assert.Equal(t, LegacyRootAgentsKey, result.Left[0].Key)
-	assert.Equal(t, "register the path as a project, set enabled = true plus the optional program in its personal [root_agent], then remove its root_agents entry", result.Left[0].Step)
+	assert.Equal(t, legacyRootAgentsManualStep, result.Left[0].Step)
 	assert.Equal(t, []string{"/home/me/one", "/home/me/two"}, result.Left[0].Detail,
 		"each legacy path is named, sorted, so the reader need not open the file")
 

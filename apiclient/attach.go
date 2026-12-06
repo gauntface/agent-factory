@@ -56,7 +56,8 @@ var (
 var attachDrainTimeout = 2 * time.Second
 
 // AttachStream opens a full-screen interactive attach to tab `tab` of the session
-// (title, optional repoID) over the WS PTY stream and returns a channel closed
+// (addressed as DialStream addresses it — see StreamSession) over the WS PTY
+// stream and returns a channel closed
 // when the user detaches (Ctrl-<detach-key>) or the pane exits. It puts the real
 // terminal into raw mode, proxies stdin→INPUT / PTY_OUT→stdout / SIGWINCH→RESIZE,
 // and restores the terminal on exit. The signature matches the attach seam
@@ -73,8 +74,8 @@ var attachDrainTimeout = 2 * time.Second
 // rooted at Background), so this is a documented property rather than a live
 // exit path — but it is why terminal hand-back is armed against signals instead:
 // see terminalHandback.
-func (c *Client) AttachStream(ctx context.Context, title, repoID, tabID string, tab int) (chan struct{}, error) {
-	sc, err := c.DialStream(ctx, title, repoID, tabID, tab, 0) // 0 = live tail
+func (c *Client) AttachStream(ctx context.Context, s StreamSession, tabID string, tab int) (chan struct{}, error) {
+	sc, err := c.DialStream(ctx, s, tabID, tab, 0) // 0 = live tail
 	if err != nil {
 		return nil, err
 	}
@@ -88,18 +89,20 @@ func (c *Client) AttachStream(ctx context.Context, title, repoID, tabID string, 
 	// byte-for-byte and nothing echoes locally. For the CLI (no bubbletea) this is
 	// the only thing putting the terminal into raw mode; for the TUI it snapshots
 	// bubbletea's termios so Restore hands it back exactly.
-	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
+	// The hand-back is armed in the SAME step as the terminal is taken, with its
+	// owner reachable before the terminal is borrowed, and handed to the driver
+	// rather than the raw termios. Arming it inside the driver instead would leave
+	// a window — raw mode taken, the driver goroutine not yet scheduled — in which
+	// a signal exits with the user's termios raw, which is the very bug this closes
+	// (#2784, #6083).
+	handback, err := beginRawTerminalHandback(attachStdout, func() (*term.State, error) {
+		return term.MakeRaw(int(os.Stdin.Fd()))
+	})
 	if err != nil {
 		_ = in.Close()
 		_ = sc.Conn.Close(websocket.StatusInternalError, "raw mode")
 		return nil, err
 	}
-	// Arm the hand-back HERE, in the statement right after the one that took the
-	// terminal, and hand it to the driver rather than the raw termios. Arming it
-	// inside the driver instead would leave a window — MakeRaw has already run,
-	// the driver goroutine has not been scheduled yet — in which a signal exits
-	// with the user's termios raw, which is the very bug this closes (#2784).
-	handback := beginTerminalHandback(attachStdout, oldState)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

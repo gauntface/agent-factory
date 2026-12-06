@@ -82,7 +82,11 @@ writes when `global_agent_skills` is on.
 ## Codex hooks
 
 The Codex plugin ships one optional hook: a `SessionStart` preflight that reports
-whether `af` is on your `PATH` and, if not, prints the install command.
+whether `af` is on your `PATH` and runs, and prints the install command if `af` is
+missing — or the reinstall command if `af` is on `PATH` but its `af version` probe
+fails (non-zero exit, no output, or a timeout), which covers a corrupt or
+wrong-architecture binary, a missing shebang interpreter, and a wrapper that
+emits a line and exits non-zero.
 
 The preflight deliberately does not fetch or install anything. A plugin hook runs as you,
 with your permissions. Af verifies release checksums, but those checksums are
@@ -96,10 +100,11 @@ convenient it would be. Detect and instruct instead.
 `af` can also *push* this skill into an agent's global config
 (`~/.codex/skills`, `~/.gemini/skills`, `~/.config/amp/skills`,
 `~/.config/devin/skills`) when it launches a session, behind the
-`global_agent_skills` opt-in, which defaults to off. That
-is the same text by a different route. If you install the plugin you do not need
-the push, and you can leave `global_agent_skills` off — the plugin reaches
-sessions `af` never launched, which the push never did.
+`global_agent_skills` opt-in, which defaults to off. That is the same text by a
+different route. For an agent with an installable plugin, installing it means
+you do not need the push and can leave `global_agent_skills` off — the plugin
+reaches sessions `af` never launched, which the push never did. Devin has no
+installable plugin, so for Devin the push is the only route `af` provides.
 
 ## What is not here
 
@@ -117,9 +122,12 @@ sessions `af` never launched, which the push never did.
 
 Everything under `plugins/`, plus `.agents/plugins/marketplace.json` and
 `.claude-plugin/marketplace.json`, is **generated**. The source is
-`afUsageReference` in `session/systemprompt.go` — the one text every af surface
-teaches. `commands/plugins_gen.go` reframes it for a plugin audience (the canonical text opens "You are an AI coding agent running inside Agent Factory (af)", which is false
-for a plugin user) and emits each agent's artifacts from that single body.
+`afUsageReference` in `session/systemprompt.go`; a session the daemon could not
+give a callback credential gets `afUsageReferenceCallbackless` instead, on the
+per-instance seams only. `commands/plugins_gen.go` reframes it for a plugin
+audience (the canonical text opens "You are an AI coding agent running inside
+Agent Factory (af)", which is false for a plugin user) and emits each agent's
+artifacts from that single body.
 
 Change the guidance in `session/systemprompt.go`, then:
 

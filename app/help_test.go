@@ -234,6 +234,34 @@ func TestGeneralHelpNamesEveryNamingFormField(t *testing.T) {
 	}
 }
 
+// TestGeneralHelpTasksRowSaysWhereNewAndRunWork is the #6400 regression. The
+// tasks key opens the selected task's edit form with Name focused (#1249), so
+// "n" and "r" there type into the name. The row used to read "Manage tasks ·
+// n create · r run", and users who followed it typed into the task's name.
+// It must say what the key opens, and offer n and r only as keys of the list
+// that esc reaches from the form.
+func TestGeneralHelpTasksRowSaysWhereNewAndRunWork(t *testing.T) {
+	require.NoError(t, keys.ApplyOverrides(nil))
+	t.Cleanup(func() { require.NoError(t, keys.ApplyOverrides(nil)) })
+
+	var desc string
+	for _, line := range strings.Split(xansi.Strip(helpTypeGeneral{}.toContent()), "\n") {
+		if key, rest, ok := strings.Cut(line, "- "); ok && strings.TrimSpace(key) == helpKey(keys.KeyTaskList) {
+			desc = rest
+			break
+		}
+	}
+	require.NotEmpty(t, desc, "the general help must list the tasks key")
+	require.True(t, strings.HasPrefix(desc, "Edit a task"),
+		"the row must say the key opens a task's edit form: %q", desc)
+	list := strings.Index(desc, "esc for the list")
+	require.GreaterOrEqual(t, list, 0, "the row must name esc as the way to the list: %q", desc)
+	for _, verb := range []string{"n new", "r run"} {
+		require.Greaterf(t, strings.Index(desc, verb), list,
+			"%q types into Name on the form, so it may only appear as a list key, after esc: %q", verb, desc)
+	}
+}
+
 // TestInstanceStartHelpRemoteOmitsUnsupportedTabKeys removed — remote (hook)
 // backends now have full local parity including TabManagement, so the
 // instance-start help advertises the same t/w/1-9 tab keys for remote as for
@@ -291,7 +319,7 @@ func TestInstanceAttachHelpShowsProceedCancelAndDetach(t *testing.T) {
 
 	for _, want := range []string{
 		"The attached program owns input and scrolling",
-		"preview scrolling works only in navigation mode",
+		"pane scrolling works only in navigation mode",
 		"enter attach full-screen · esc cancel",
 		"Detach later with",
 		"ctrl+w",
@@ -299,6 +327,31 @@ func TestInstanceAttachHelpShowsProceedCancelAndDetach(t *testing.T) {
 		if !strings.Contains(content, want) {
 			t.Errorf("attach help missing %q; got:\n%s", want, content)
 		}
+	}
+}
+
+// TestFirstRunInteractiveHelpNamesItsDismissKeys pins #7408: the interactive
+// pane's first-run overlay is a modal, so like its "Session created" sibling it
+// must print the keys that close it, visibly at 80x24, and those keys must do
+// what the row says.
+func TestFirstRunInteractiveHelpNamesItsDismissKeys(t *testing.T) {
+	const hint = "enter continue · esc close"
+	require.Contains(t, xansi.Strip(helpStart(newStartedInstance(t, "local")).toContent()), hint,
+		"precondition: the sibling overlay's wording")
+	require.Contains(t, xansi.Strip(helpTypeInteractive{}.toContent()), hint)
+
+	for _, k := range []tea.KeyMsg{{Type: tea.KeyEnter}, {Type: tea.KeyEsc}} {
+		t.Run(k.String(), func(t *testing.T) {
+			h := newTestHome(t)
+			resizeHome(h, 80, 24)
+			_, _ = h.showHelpScreen(helpTypeInteractive{}, nil)
+			require.Equal(t, stateHelp, h.state)
+			require.Contains(t, xansi.Strip(h.textOverlay.Render()), hint,
+				"the dismiss hint must be on screen at 80x24, not below a scroll marker")
+
+			_, _ = h.handleHelpState(k)
+			require.Equal(t, stateDefault, h.state, "%s must close the overlay its hint names it in", k)
+		})
 	}
 }
 
@@ -381,10 +434,10 @@ func TestHelpAttachOnlyNamesControlsForAgentTab(t *testing.T) {
 		"a remote tab with no local resolved command must not guess controls from Instance.Program")
 }
 
-func TestGeneralHelpSeparatesPreviewAndAttachedScrolling(t *testing.T) {
+func TestGeneralHelpSeparatesPaneAndAttachedScrolling(t *testing.T) {
 	content := helpTypeGeneral{}.toContent()
 
-	require.Contains(t, content, "Scroll preview in navigation mode")
+	require.Contains(t, content, "Scroll the selected tab's pane in navigation mode")
 	require.Contains(t, content, "Claude")
 	require.Contains(t, content, claudeAttachedScrollControls)
 	require.Contains(t, content, "Codex")
@@ -864,10 +917,11 @@ func TestAttachHelpScrollKeyReboundToQuitStillReachesItsPolicy(t *testing.T) {
 
 // TestFirstRunInteractiveHelpKeepsAnyKeyDismissalWhenItOverflows answers the
 // third Codex finding on #3634, and it is #2413's trap in reverse. The
-// interactive help is a press-any-key gate BY DESIGN: the dismiss keystroke is
-// the user's first pane input and gets replayed (#1576). Suspending that gate
-// whenever the content overflows made every non-scroll key inert at small
-// sizes — including ctrl+], the key the overlay's own last line names.
+// interactive help is a press-any-key gate BY DESIGN: a printable dismiss
+// keystroke is the user's first pane input and gets replayed (#1576), while a
+// non-printable one is consumed by the transition (#4722). Suspending that
+// gate whenever the content overflows made every non-scroll key inert at
+// small sizes — including ctrl+], the key the overlay's own last line names.
 func TestFirstRunInteractiveHelpKeepsAnyKeyDismissalWhenItOverflows(t *testing.T) {
 	h := newTestHome(t)
 	resizeHome(h, 80, 24)

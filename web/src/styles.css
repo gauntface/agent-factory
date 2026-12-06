@@ -251,6 +251,32 @@ button:disabled,
   cursor: pointer;
 }
 
+/* Other sessions asking for the user (#6405): the existing attention colour, as a
+ * count pill on the toggle. A number, not a blink, so reduced motion needs no
+ * separate fallback; the same state is also in words in the drawer and the label. */
+.af-nav-toggle { position: relative; }
+.af-nav-badge {
+  position: absolute;
+  top: calc(var(--af-space-1) / -2);
+  right: calc(var(--af-space-1) / -2);
+  min-width: calc(var(--af-space-3) + var(--af-space-1));
+  padding: 0 var(--af-space-1);
+  border-radius: var(--af-radius-control);
+  background: var(--af-attention);
+  color: var(--af-surface);
+  font-size: var(--af-type-caption);
+  font-weight: 700;
+  line-height: 1.5;
+  text-align: center;
+}
+.af-nav-badge[hidden] { display: none; }
+.af-rail-attention {
+  padding: var(--af-space-1) var(--af-space-3);
+  color: var(--af-attention);
+  font-size: var(--af-type-body);
+}
+.af-rail-attention[hidden] { display: none; }
+
 .af-nav-toggle:hover {
   background: var(--af-surface-raised);
   border-color: var(--af-border);
@@ -906,6 +932,51 @@ button:disabled,
   background: var(--af-surface-raised);
 }
 
+/* A persistent incompleteness notice for the rail (#4742): names the repos the
+ * daemon dropped at startup and the reason each, so a user can tell "repo has no
+ * sessions" from "the daemon dropped this repo's sessions at startup" instead of
+ * seeing them silently vanish. Sourced from SnapshotResponse.skipped_repos, so it
+ * is rebuilt only when the skip set changes and stays put across project/filter
+ * switches — the missing sessions are a property of the snapshot, not the view. */
+.af-rail-skipped {
+  /* flex: 0 1 (not 0 0) so a tall notice with several skipped repos, or a short
+   * mobile/landscape viewport, cannot crowd the sessions list to zero height:
+   * the notice shrinks before the list does, and min-height: 0 + overflow-y: auto
+   * makes the overflow scrollable inside the notice instead of spilling the rail
+   * (the rail itself is not a scroll container; only .af-rail-list is). */
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--af-space-2);
+  margin: 0 0 var(--af-space-1) 0;
+  border-left: calc(var(--af-space-1) * 0.5) solid var(--af-dead);
+  background: var(--af-surface-raised);
+  color: var(--af-dead);
+  font-size: var(--af-type-body);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.af-rail-skipped-head {
+  font-weight: 600;
+  margin-bottom: var(--af-space-1);
+}
+
+.af-rail-skipped-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+}
+
+.af-rail-skipped-row {
+  margin: 0;
+}
+
+.af-rail-skipped-row strong {
+  color: var(--af-dead);
+  font-weight: 600;
+}
+
 .af-row {
   display: flex;
   align-items: flex-start;
@@ -1067,7 +1138,8 @@ button:disabled,
   flex: 0 0 var(--af-type-body);
 }
 
-/* Status icon: every shape is static (#1766). */
+/* Status icon: shapes are static, except the working spinner and the attention
+   blink, both still under reduced motion (#1766). */
 .af-dot {
   flex: 0 0 auto;
   line-height: 1.5;
@@ -1104,9 +1176,28 @@ button:disabled,
   to { opacity: 0.25; }
 }
 
+/* Without the blink, a ring keeps attention distinct from the working spinner
+   by shape, not only by colour. */
 @media (prefers-reduced-motion: reduce) {
   .af-dot-attention,
   .af-dot-working .af-icon { animation: none; }
+  .af-dot-attention .af-icon {
+    border-radius: 50%;
+    outline: calc(var(--af-space-1) / 2) solid currentColor;
+    outline-offset: calc(var(--af-space-1) / 4);
+  }
+}
+
+.af-visually-hidden {
+  position: absolute;
+  width: calc(var(--af-space-1) / 4);
+  height: calc(var(--af-space-1) / 4);
+  margin: calc(var(--af-space-1) / -4);
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 .af-dot-lost {
@@ -1241,12 +1332,32 @@ button:disabled,
 .af-app[data-project-color] [data-af-theme="dark"] {
   --af-accent: var(--af-project-accent-dark);
 }
+/* Controls mounted straight on <body> — the phone keybar, its paste sheet —
+ * never inherit from the app root, so the same stamp lands there too. */
+:root[data-af-theme="light"] body[data-project-color],
+body[data-project-color] [data-af-theme="light"] {
+  --af-accent: var(--af-project-accent-light);
+}
+:root[data-af-theme="dark"] body[data-project-color],
+body[data-project-color] [data-af-theme="dark"] {
+  --af-accent: var(--af-project-accent-dark);
+}
 
 /* The app bar takes the raw project color, so the current project reads at a
  * glance. Controls with a raised surface stay as chips on the bar. */
 .af-app[data-project-color] .af-appbar {
   background: var(--af-project-color);
   color: var(--af-project-ink);
+}
+/* The accent can equal the bar color, so a ring in it would vanish on the bar. */
+.af-app[data-project-color] .af-appbar :is(button, summary, a):focus-visible {
+  outline-color: var(--af-project-ink);
+}
+/* The project menu is a raised popover inside the bar, not part of it: a
+ * project-ink ring on its raised surface can be near-invisible, so its
+ * controls keep the project accent. */
+.af-app[data-project-color] .af-appbar .af-project-menu :is(button, summary, a):focus-visible {
+  outline-color: var(--af-accent);
 }
 .af-app[data-project-color] .af-viewnav,
 .af-app[data-project-color] .af-viewtab,
@@ -1258,6 +1369,28 @@ button:disabled,
 .af-app[data-project-color] .af-viewtab-active {
   text-decoration-color: currentColor;
 }
+@media (min-width: 769px) {
+  .af-app[data-project-color] .af-theme-toggle,
+  .af-app[data-project-color] .af-theme-opt,
+  .af-app[data-project-color] .af-theme-opt:hover {
+    background: transparent;
+    color: inherit;
+  }
+  .af-app[data-project-color] .af-theme-opt-active {
+    background: var(--af-surface-raised);
+    color: var(--af-ink);
+  }
+}
+/* On a phone the tools are a raised popover, not part of the colored bar. */
+@media (max-width: 768px) {
+  .af-app[data-project-color] .af-appbar-tools {
+    color: var(--af-ink);
+  }
+  .af-app[data-project-color] .af-appbar-tools :is(button, summary, a):focus-visible {
+    outline-color: var(--af-accent);
+  }
+}
+
 .af-term-head {
   display: flex;
   align-items: center;
@@ -1349,6 +1482,15 @@ button:disabled,
 @container (max-width: 640px) {
   .af-term-new-label { display: none; }
 }
+/* The A−/A+ text-size pair (#5500): same hit area as the copy-link icon button.
+ * These are never toggled by `hidden` — visibility is the phone media rule's
+ * display:none below — so the inline-flex here cannot re-expose a hidden one. */
+.af-term-zoom {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+}
 
 .af-term-action {
   flex: 0 0 auto;
@@ -1432,6 +1574,8 @@ button:disabled,
 .af-term-menu[hidden] { display: none; }
 .af-term-menu button { width: 100%; }
 .af-term-menu button { text-align: left; }
+.af-term-placement { color: var(--af-ink-muted); font-size: var(--af-type-body); padding: var(--af-space-1) var(--af-space-2); overflow-wrap: anywhere; }
+.af-term-placement[hidden] { display: none; }
 .af-term-title-separator { color: var(--af-ink); font-size: var(--af-type-heading); }
 
 /* A durable incomplete-archive notice, sourced from the daemon snapshot rather
@@ -1477,6 +1621,37 @@ button:disabled,
   position: relative;
 }
 
+/* The overflow cue (#6408): which strip edges still hide tabs, told by a fade —
+ * a clipped tab then reads as "there is more" instead of a word cut mid-glyph.
+ * The classes follow scrollLeft/scrollWidth/clientWidth (ui.ts syncTabOverflow);
+ * the "+N more" count is the later P18 redesign (#6436), deliberately not here. */
+.af-tabbar.af-tabbar-more-left {
+  -webkit-mask-image: linear-gradient(to right, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+  mask-image: linear-gradient(to right, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+}
+
+.af-tabbar.af-tabbar-more-right {
+  -webkit-mask-image: linear-gradient(to left, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+  mask-image: linear-gradient(to left, transparent, var(--af-ink) calc(var(--af-space-3) * 1.5));
+}
+
+.af-tabbar.af-tabbar-more-left.af-tabbar-more-right {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    var(--af-ink) calc(var(--af-space-3) * 1.5),
+    var(--af-ink) calc(100% - var(--af-space-3) * 1.5),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    var(--af-ink) calc(var(--af-space-3) * 1.5),
+    var(--af-ink) calc(100% - var(--af-space-3) * 1.5),
+    transparent
+  );
+}
+
 .af-tab {
   display: inline-flex;
   align-items: center;
@@ -1513,6 +1688,13 @@ button:disabled,
 .af-tab-shown {
   color: var(--af-ink);
   border-bottom-color: transparent;
+}
+
+/* A shell tab whose exit is stamped (#7944) — its tmux session is proven gone:
+ * muted ink, matching the TUI tree row's " · dead" marker. The active-tab
+ * underline survives — it still answers "which pane" — only the name dims. */
+.af-tab-dead {
+  color: var(--af-ink-muted);
 }
 
 /* The tab is a drag source (feat: split tabs): a grab cursor cues that it can be
@@ -1683,6 +1865,9 @@ button:disabled,
   flex: 1;
   min-height: 0;
   display: flex;
+  /* Column so the .af-split-narrow notice stacks above the split root when a
+   * degraded layout has to say panes are hidden (#6429). */
+  flex-direction: column;
   background: var(--af-surface);
   overflow: hidden;
 }
@@ -1715,6 +1900,31 @@ button:disabled,
 
 .af-split-column {
   flex-direction: column;
+}
+
+/* The visible half of the pane-minimum degradation (#6429): when the host cannot
+ * give every pane its floor, split.ts hides the leaves that do not fit and says
+ * so here — the TUI's "too narrow" status line ported to the strip — rather than
+ * rendering slivers. A plain notice: no animation, no interactivity. */
+.af-split-narrow {
+  flex: 0 0 auto;
+  padding: var(--af-space-1) var(--af-space-3);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  background: var(--af-surface-raised);
+  border-bottom: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  text-align: center;
+}
+
+/* The in-place half of the pane-minimum degradation (#6555): a leaf the fit
+ * dropped — or a split whose every leaf it dropped — stays mounted (detaching
+ * an <iframe> would destroy its browsing context and lose Web/VS Code state)
+ * but leaves flex layout entirely, so the visible siblings fill the space.
+ * !important so a pane's own display:flex cannot win. */
+.af-pane-hidden,
+.af-split-hidden,
+.af-divider-hidden {
+  display: none !important;
 }
 
 /* The drag handle between two split children. A thin hit target with a hover accent;
@@ -1974,6 +2184,13 @@ button:disabled,
   color: var(--af-accent);
 }
 
+/* Same [hidden] hazard as the open/reload guard above: `display: inline-flex`
+ * outranks the UA rule, so the withdrawn link still rendered on the no-URL and
+ * archived fallbacks (#6584). */
+.af-webpane-fallback-link[hidden] {
+  display: none;
+}
+
 /* The dead-dev-server state (#1813): the pane a developer sees most often, because a
  * tab created before its port answers is the NORMAL first state, not an error. So it
  * is styled exactly like its calm siblings — the same --af-text-2 the archived and
@@ -2136,6 +2353,9 @@ button:disabled,
 /* Modal overlay layer (#1592 Phase 5 PR5): a dimmed backdrop centering a surface
  * card. The host is a passive layer — empty and non-interactive until a modal
  * mounts into it. */
+/* Published by viewport-insets.ts; 0 means the visual viewport fills the layout one. */
+:root { --af-vv-top: 0; --af-vv-bottom: 0; }
+
 .af-modal-host {
   position: relative;
   z-index: var(--af-z-modal);
@@ -2143,7 +2363,10 @@ button:disabled,
 
 .af-modal-backdrop {
   position: fixed;
-  inset: 0;
+  /* The visible area: a soft keyboard shrinks the visual viewport, not the layout
+   * one, so a plain inset: 0 would centre the card partly under it (#6431). Both
+   * variables are 0 on desktop and with the keyboard closed. */
+  inset: var(--af-vv-top) 0 var(--af-vv-bottom) 0;
   background: var(--af-surface);
   display: flex;
   align-items: center;
@@ -2155,7 +2378,7 @@ button:disabled,
 .af-modal-card {
   width: 100%;
   max-width: calc(var(--af-space-1) * 120);
-  max-height: 90vh;
+  max-height: min(90vh, 100%);
   overflow-y: auto;
   /* Keep a scroll inside the modal from chaining into the page behind it (#2493). */
   overscroll-behavior: contain;
@@ -2512,6 +2735,103 @@ button:disabled,
   display: none;
 }
 
+/* The proposal modal's attach picker (proposal.agent-workflow): the same
+ * row/list grammar as .af-dirpicker-list, named for itself so a dirpicker
+ * restyle cannot move it. Rows name the proposal and carry doc count +
+ * attached sessions as meta. */
+.af-prop-list {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--af-space-1) * 40);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--af-surface-raised);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  border-radius: var(--af-radius-control);
+}
+
+.af-prop-list:empty {
+  display: none;
+}
+
+.af-prop-row {
+  display: flex;
+  align-items: center;
+}
+
+.af-prop-row + .af-prop-row {
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-prop-item {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--af-space-2);
+  background: transparent;
+  border: none;
+  color: var(--af-ink);
+  font: inherit;
+  font-size: var(--af-type-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.af-prop-item:hover:not(:disabled) {
+  background: var(--af-surface);
+}
+
+.af-prop-item:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.af-prop-item:focus-visible {
+  outline: calc(var(--af-space-1) * 0.5) solid var(--af-accent);
+  outline-offset: calc(var(--af-space-1) * -0.5);
+}
+
+.af-prop-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.af-prop-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.af-prop-meta {
+  flex: 0 0 auto;
+  color: var(--af-ink);
+  font-size: var(--af-type-caption);
+}
+
+.af-prop-item[aria-selected="true"] .af-prop-meta {
+  color: var(--af-accent);
+}
+
+.af-prop-note {
+  margin: 0;
+  color: var(--af-ink);
+  font-size: var(--af-type-caption);
+  line-height: 1.5;
+}
+
+.af-prop-note:empty {
+  display: none;
+}
+
+.af-prop-detach {
+  flex: 0 0 auto;
+  padding: var(--af-space-1) var(--af-space-2);
+  font-size: var(--af-type-caption);
+}
+
 .af-modal-foot {
   display: flex;
   justify-content: flex-end;
@@ -2771,6 +3091,10 @@ button:disabled,
  * so the main pane keeps the full body width whether the drawer is open or shut, and the
  * terminal's own ResizeObserver never sees a width change when it toggles. */
 @media (max-width: 768px) {
+  /* The head's zoom pair gives way to the keybar's own A−/A+ keys at phone
+   * width — one control set per device class, not two stacked (#5500). */
+  .af-term-zoom { display: none; }
+
   /* The decorative brand yields entirely. The remaining controls keep DOM/focus
    * order in the grid: drawer + top-level views, then a wider project row + rare
    * tools. Width allocation is structural rather than whichever flex child happens
@@ -3033,7 +3357,8 @@ button:disabled,
   }
 
   .af-modal-card {
-    max-height: 92vh;
+    /* Never taller than the visible area above a soft keyboard (#6431). */
+    max-height: min(92vh, 100%);
   }
 }
 
@@ -3260,6 +3585,105 @@ button:disabled,
   padding: var(--af-space-1) var(--af-space-2);
 }
 
+/* The Explain affordance (#4803): the key itself is the disclosure trigger, so
+ * a closed row carries no trace chrome at all — the most repeated control on
+ * the page stays the quietest. The trigger is a button reset to the key's own
+ * box metrics; only the muted caret marks it as expandable. It keeps the
+ * label column narrow (align-self) rather than spanning it, so a click in the
+ * dead space right of the name cannot surprise-toggle the trace. The open
+ * trace panel spans both columns like the write echo — a candidate list is
+ * prose, not a control.
+ *
+ * The .af-config scope outranks the shared button recipes
+ * (:is(.af-appbar, .af-rail, .af-main-term) button and the global control
+ * floor): without it the trigger inherits the touch-target min-height and a
+ * closed row grows ~22px. */
+.af-config .af-config-explain-trigger {
+  align-self: flex-start;
+  appearance: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  line-height: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.af-config-explain-caret {
+  color: var(--af-ink-muted);
+  margin-right: var(--af-space-1);
+}
+
+.af-config-explain-trigger:hover .af-config-explain-caret {
+  color: var(--af-ink);
+}
+
+.af-config-explain {
+  grid-column: 1 / -1;
+}
+
+.af-config-explain-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+  margin: var(--af-space-1) 0 var(--af-space-2);
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  border-radius: var(--af-radius-control);
+  font-size: var(--af-type-caption);
+  font-family: var(--af-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.af-config-explain-effective {
+  color: var(--af-ink);
+  font-weight: 600;
+}
+
+.af-config-explain-line {
+  color: var(--af-ink-muted);
+}
+
+.af-config-explain-layer {
+  color: var(--af-ink);
+}
+
+/* The winner stands out; every other verdict is muted — the trace exists to
+ * answer "which layer supplied this", so that is the line to find first. */
+.af-config-explain-winner .af-config-explain-layer {
+  color: var(--af-accent);
+  font-weight: 600;
+}
+
+.af-config-explain-src {
+  color: var(--af-ink-muted);
+  padding-left: var(--af-space-4);
+}
+
+.af-config-explain-note {
+  color: var(--af-ink-muted);
+  margin-top: var(--af-space-1);
+}
+
+/* A project read's marker line (#7009): under the control, because the control
+ * edits the GLOBAL value and the line is what says the project uses another. */
+.af-config-scope {
+  grid-column: 1 / -1;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Which scope the rows were read in — and, when the daemon fell back, why. */
+.af-config-banner {
+  padding: var(--af-space-2) var(--af-space-3);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  overflow-wrap: anywhere;
+}
+
 /* The Accounts section of the config view (#3385).
  *
  * It sits INSIDE the config view and must not read as part of it: an account is a
@@ -3392,6 +3816,277 @@ button:disabled,
   padding: var(--af-space-1) var(--af-space-2);
 }
 
+/* The Usage section (#2983): the daemon's QuotaReport under the Accounts
+ * section. Same "not config" treatment as Accounts — its own heading, state
+ * cells rather than controls — and the observed cell takes the rail's limit
+ * color when a session is parked. */
+.af-quota {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2) var(--af-space-3) var(--af-space-4);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-quota-head {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-2);
+}
+
+.af-quota-title {
+  font-size: var(--af-type-body);
+  font-weight: 600;
+  color: var(--af-ink);
+}
+
+.af-quota-note,
+.af-quota-empty {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+.af-quota-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+}
+
+.af-quota-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: baseline;
+  gap: var(--af-space-3);
+}
+
+.af-quota-agent {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-body);
+  color: var(--af-ink);
+}
+
+/* Account evidence rows can carry an agent/name identifier near the 64-char
+ * limit; break the unbroken token so it wraps within its grid track instead of
+ * overflowing into the observed/windows columns on a phone-width viewport. */
+.af-quota-account-agent {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  min-width: 0;
+}
+
+.af-quota-cell {
+  font-size: var(--af-type-caption);
+  color: var(--af-ink);
+}
+
+/* The same color the rail gives a session parked at a usage limit, so the
+ * state reads identically in both places. */
+.af-quota-limited {
+  color: var(--af-limit-reached);
+}
+
+.af-quota-detail {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+.af-quota-error,
+.af-quota-warning {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-dead);
+  line-height: 1.5;
+}
+
+/* The per-account evidence block (#6776): the ACCOUNTS table the daemon
+ * pre-renders, mirroring `af quota`'s RenderAccountSection. Sits after the
+ * agent table inside the Usage section. */
+.af-quota-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+  margin-top: var(--af-space-2);
+  padding-top: var(--af-space-2);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-quota-accounts-head {
+  font-size: var(--af-type-body);
+  font-weight: 600;
+  color: var(--af-ink);
+}
+
+.af-quota-accounts-header {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+}
+
+.af-quota-accounts-empty {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+.af-quota-accounts-note {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+/* The Hosts section (#5571 W10.5): the `af hosts` workflow beside the config
+ * list. Its rows describe saved ssh destinations rather than controls, so it
+ * takes the accounts section's shape — own heading, name + detail, ghost
+ * verbs — with the probe verdict lines a row unfolds under itself. */
+.af-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2) var(--af-space-3) var(--af-space-4);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+
+.af-hosts-head {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-2);
+}
+
+.af-hosts-title {
+  font-size: var(--af-type-body);
+  font-weight: 600;
+  color: var(--af-ink);
+}
+
+.af-hosts-check-all {
+  margin-left: auto;
+}
+
+.af-hosts-note,
+.af-hosts-empty {
+  margin: 0;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+}
+
+.af-hosts-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+}
+
+.af-hosts-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2) 0;
+}
+
+.af-hosts-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+  min-width: 0;
+}
+
+.af-hosts-name {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-body);
+  color: var(--af-ink);
+}
+
+/* The destination, wrap-able like the account dir: a half-shown
+ * user@host:port is not one you can act on. */
+.af-hosts-desc {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.af-hosts-default {
+  font-size: var(--af-type-caption);
+  font-weight: 600;
+  color: var(--af-ready);
+}
+
+.af-hosts-verbs {
+  display: flex;
+  gap: var(--af-space-2);
+  align-items: center;
+}
+
+/* The probe verdict lines a row unfolds under itself — the web spelling of
+ * renderHostCheck's output, indented under the row like the CLI's. */
+.af-hosts-check-lines {
+  grid-column: 1 / -1;
+  font-size: var(--af-type-caption);
+  color: var(--af-ink-muted);
+  line-height: 1.5;
+  padding-left: var(--af-space-3);
+}
+
+.af-hosts-echo,
+.af-hosts-error,
+.af-hosts-notice {
+  grid-column: 1 / -1;
+  font-size: var(--af-type-caption);
+  padding: var(--af-space-1) 0;
+  line-height: 1.5;
+}
+
+.af-hosts-echo {
+  color: var(--af-ink);
+}
+
+.af-hosts-error {
+  color: var(--af-dead);
+}
+
+/* Not an error: the capability gate's "edits are refused here" notice — the
+ * same treatment the accounts registration-only notice gets. */
+.af-hosts-notice {
+  color: var(--af-ink);
+  background: var(--af-surface-raised);
+  border-radius: var(--af-radius-control);
+  padding: var(--af-space-1) var(--af-space-2);
+}
+
+/* The add form is a grid of labelled fields inside the disclosure. */
+.af-hosts-addform {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--af-space-2);
+}
+
+.af-hosts-addrow {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.af-host-disclosure {
+  border: calc(var(--af-space-1) / 4) solid var(--af-border);
+  border-radius: var(--af-radius-dialog);
+}
+
+.af-host-disclosure[open] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2);
+}
+
+.af-host-disclosure [hidden] {
+  display: none;
+}
+
 /* The login overlay's explanation of what af is running, above the pane. */
 .af-assistant-note {
   margin: 0 0 var(--af-space-2);
@@ -3450,32 +4145,33 @@ summary:focus-visible { outline: calc(var(--af-space-1) / 2) solid var(--af-acce
 .af-row-actions .af-rail-action { width: 100%; justify-content: flex-start; padding: var(--af-space-2); }
 .af-row-actions .af-term-more { min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
 .af-view-count { padding: 0; border: 0; border-radius: 0; background: transparent; }
-.af-tasks-head, .af-config-head, .af-config-tier, .af-accounts-head { border: 0; }
-.af-config-body, .af-accounts { padding: var(--af-space-3); }
-.af-accounts { margin-top: var(--af-space-4); border: 0; }
-.af-config-title, .af-accounts-title, .af-tasks-title { font-size: var(--af-type-heading); }
-.af-config-desc, .af-config-key, .af-config-value, .af-accounts-note, .af-accounts-name { color: var(--af-ink); font-size: var(--af-type-body); }
-.af-config-path, .af-accounts-dir { color: var(--af-ink-muted); font-size: var(--af-type-caption); white-space: normal; overflow-wrap: anywhere; }
+.af-tasks-head, .af-config-head, .af-config-tier, .af-accounts-head, .af-quota-head, .af-hosts-head { border: 0; }
+.af-config-body, .af-accounts, .af-quota, .af-hosts { padding: var(--af-space-3); }
+.af-accounts, .af-quota, .af-hosts { margin-top: var(--af-space-4); border: 0; }
+.af-config-title, .af-accounts-title, .af-tasks-title, .af-quota-title, .af-hosts-title { font-size: var(--af-type-heading); }
+.af-config-desc, .af-config-key, .af-config-value, .af-accounts-note, .af-accounts-name, .af-quota-note, .af-quota-agent, .af-hosts-note, .af-hosts-name { color: var(--af-ink); font-size: var(--af-type-body); }
+.af-config-path, .af-accounts-dir, .af-hosts-desc { color: var(--af-ink-muted); font-size: var(--af-type-caption); white-space: normal; overflow-wrap: anywhere; }
 .af-empty-title { font-size: var(--af-type-display); }
 .af-empty-hint { color: var(--af-ink); margin-bottom: var(--af-space-4); }
 
 .af-modal-backdrop { background: transparent; isolation: isolate; }
 .af-modal-backdrop::before { content: ""; position: fixed; inset: 0; background: var(--af-surface); opacity: 0.66; z-index: -1; }
 
-.af-config-purpose, .af-config-notice, .af-config-echo, .af-accounts-error, .af-login-note { font-size: var(--af-type-body); }
+.af-config-purpose, .af-config-notice, .af-config-echo, .af-accounts-error, .af-hosts-error, .af-login-note { font-size: var(--af-type-body); }
 .af-config-purpose { color: var(--af-ink); }
 .af-config-list { padding: var(--af-space-3); }
-.af-accounts-row { border: 0; }
+.af-accounts-row, .af-hosts-row { border: 0; }
 
 .af-defaults-account { display: flex; flex-direction: column; gap: var(--af-space-2); }
 
 button[class], input[class], select[class], textarea[class] { font-size: var(--af-type-body); }
 .af-field-label, .af-copy-hint, .af-dirpicker-error, .af-dirpicker-empty, .af-dirpicker-note,
 .af-assistant-status, .af-accounts-empty, .af-accounts-agent, .af-accounts-state-on,
-.af-accounts-state-off, .af-accounts-echo, .af-accounts-error, .af-accounts-notice, .af-assistant-note {
+.af-accounts-state-off, .af-accounts-echo, .af-accounts-error, .af-accounts-notice, .af-assistant-note,
+.af-hosts-empty, .af-hosts-echo, .af-hosts-error, .af-hosts-notice, .af-hosts-check-lines {
  font-size: var(--af-type-body); color: var(--af-ink);
 }
-.af-dirpicker-error, .af-accounts-error { color: var(--af-dead); }
+.af-dirpicker-error, .af-accounts-error, .af-hosts-error { color: var(--af-dead); }
 .af-config-tier-name { font-size: var(--af-type-heading); color: var(--af-ink); }
 
 .af-task-failure { color: var(--af-dead); font-size: var(--af-type-body); overflow-wrap: anywhere; }
@@ -3565,22 +4261,30 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   }
 }
 
-/* Seven primary keys need 348px (7×44px targets + 4px gaps + padding). Below
-   that — the 320px phones the keybar still serves — the keys narrow to a 40px
-   floor so the whole row stays inside the viewport; the 44px height never
-   changes (#5380). layout() sets af-keybar-narrow from visualViewport.width —
-   a media query would read the layout viewport and miss a pinch zoom. The
-   bar's auto grid column would size the row to its max-content, so the track
-   is pinned too, letting flex-shrink actually engage. The floor is capped at
-   the row's fair share — (row width − six 4px gaps) ÷ 7 — so a viewport
-   narrower than 320px keeps fitting instead of clipping Arrows; at 320px and
-   up the share is ≥40px and the 40px floor governs. Without the class both
-   rules are inert. */
-.af-terminal-keybar.af-keybar-narrow { grid-template-columns: minmax(0, 1fr); }
+/* Seven 44px targets need 308px. Below 348px of visual viewport (the 320px phones
+   the keybar still serves) the bar's 4px gaps and 8px side padding no longer fit
+   them, so the narrow state trades that spacing — not the targets — for width:
+   1px gaps, 2px side padding, a caption-size label, and "More" for "More keys"
+   (terminal-keybar.ts; the accessible name stays "More keys"). 7×44 + 6×1 + 2×2
+   = 318px ≤ 320px (#6407; before, the keys shrank to a 40px floor and "Paste",
+   "Arrows" and "More keys" were ellipsised). layout() sets af-keybar-narrow from
+   visualViewport.width — a media query would read the layout viewport and miss
+   a pinch zoom. The bar's auto grid column would size the row to its
+   max-content, so the track is pinned too, letting flex-shrink engage. Under
+   320px (pinch-zoomed) the target is capped at the row's fair share so the row
+   still fits rather than clipping Arrows. Without the class every rule is inert. */
+.af-terminal-keybar.af-keybar-narrow {
+  grid-template-columns: minmax(0, 1fr);
+  gap: calc(var(--af-space-1) / 4);
+  padding-inline: max(calc(var(--af-space-1) / 2), env(safe-area-inset-left)) max(calc(var(--af-space-1) / 2), env(safe-area-inset-right));
+}
+.af-terminal-keybar.af-keybar-narrow .af-keybar-row { gap: calc(var(--af-space-1) / 4); }
 .af-terminal-keybar.af-keybar-narrow .af-keybar-row button {
   min-width: min(
-    calc(var(--af-space-4) + var(--af-space-3)),
-    calc((100% - 6 * var(--af-space-1)) / 7));
+    calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)),
+    calc((100% - 6 * var(--af-space-1) / 4) / 7));
+  padding-inline: 0;
+  font-size: var(--af-type-caption);
 }
 
 /* Focused phone sessions reserve one 48px chrome row and one 44px key row. */
@@ -3596,7 +4300,12 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   }
   .af-session-first .af-nav-toggle { flex-shrink: 0; }
   .af-session-first .af-term-title { order: 1; flex: 1; }
-  .af-session-first .af-term-new-group { order: 3; flex-shrink: 0; }
+  .af-session-first .af-term-attention { order: 2; flex-shrink: 0; }
+  .af-session-first .af-term-attention-label { display: none; }
+  /* The strip of Proposal shortcuts can be as long as the session has Proposal tabs: the group gives way
+   * (its shortcuts scroll) so the app menu behind it, which holds the tab bar, never leaves the screen. */
+  .af-session-first .af-term-new-group { order: 3; flex-shrink: 1; min-width: 0; }
+  .af-session-first .af-term-new-group > .af-term-new { flex-shrink: 0; }
   .af-session-first .af-appbar-tools-wrap { order: 4; flex-shrink: 0; }
   .af-session-first .af-term-head { display: none; }
   .af-session-first .af-appbar-tools { width: calc(100vw - var(--af-space-3)); }
@@ -3620,8 +4329,12 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
     display: flex;
     align-items: center;
     gap: var(--af-space-1);
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
   .af-session-first .af-term-docs {
+    flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
@@ -3736,7 +4449,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 }
 
 /* One row at split width. The strip shrinks first (it scrolls), then the save
- * status, then the push text; both texts ellipsize. Only a very narrow pane moves
+ * status; both texts ellipsize. Only a very narrow pane moves
  * the tools to their own row. */
 .af-docs {
   container-type: inline-size;
@@ -3895,56 +4608,14 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   margin-left: auto;
 }
 
-.af-docs-slot:empty {
-  display: none;
-}
-
-/* The push switch and chip (proposal mode, step 3). The countdown has no
- * animation: only its number changes, once a second. */
-.af-docs-push {
-  display: flex;
-  align-items: center;
-  flex: 0 1 auto;
-  gap: var(--af-space-1) var(--af-space-2);
-  min-width: 0;
-}
-
-.af-docs-push[hidden],
-.af-docs-chip-text[hidden],
-.af-docs-chip-action[hidden],
-.af-docs-push .af-docs-sep[hidden] {
-  display: none;
-}
-
-.af-docs-chip {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 1 auto;
-  gap: var(--af-space-1);
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.af-docs-chip-text,
 .af-docs-status {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.af-docs-chip-text {
-  font-variant-numeric: tabular-nums;
-}
-
-.af-docs-chip-action,
-.af-docs-push .af-docs-sep,
 .af-docs-questions {
   flex: none;
-}
-
-.af-docs-chip-action:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 
 .af-docs-status {
@@ -3972,11 +4643,13 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 
 .af-docs-status:is([data-state="saving"], [data-state="pending"], [data-state="loading"]) .af-icon {
   display: inline-block;
-  animation: af-working-spin 1s linear infinite;
+  animation: af-working-spin 1s linear infinite; /* the keyframes are the working dot's, defined once above */
 }
 
+/* Reduced motion keeps the glyph and drops the spin. The selector repeats the
+ * animated rule's, or its higher specificity would win over this one. */
 @media (prefers-reduced-motion: reduce) {
-  .af-docs-status .af-icon { animation: none; }
+  .af-docs-status:is([data-state="saving"], [data-state="pending"], [data-state="loading"]) .af-icon { animation: none; }
 }
 
 .af-docs-status[data-state="conflict"],
@@ -4047,6 +4720,13 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 
 .af-docs-editor .cm-content {
   max-width: 80ch;
+  /* The scroller is a flex container, so this is a flex item: min-width:auto
+     floors it at the document's min-content, and an unbreakable line — a
+     fenced block's white-space:pre source, a long URL, a wide rendered
+     table — then widens the WHOLE document inside the scroller (max-width
+     only clamps it to 80ch, still wider than a narrow pane). Zero the floor:
+     the content sizes to the pane and the block scrolls inside itself. */
+  min-width: 0;
   padding: var(--af-space-3);
   caret-color: var(--af-ink);
 }
@@ -4195,6 +4875,163 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   font-weight: 600;
 }
 
+/* A ```mermaid fence off the cursor (#6642): the rendered diagram, and under it
+   the same source shown while the library loads or when a render fails. */
+.af-docs-editor .cm-md-mermaid {
+  padding: var(--af-space-1) 0;
+  cursor: text;
+}
+
+.af-docs-editor .cm-md-mermaid svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+/* Mermaid ships edge-animation keyframes in every diagram's <style>; the spec
+   is no animation, so whatever survives the sanitizer still cannot move. */
+.af-docs-editor .cm-md-mermaid svg * {
+  animation: none !important;
+  transition: none !important;
+}
+
+.af-docs-editor .cm-md-mermaid-src {
+  margin: 0;
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  white-space: pre-wrap;
+}
+
+.af-docs-editor .cm-md-mermaid-bad .cm-md-mermaid-src {
+  border-top: calc(var(--af-space-1) / 2) solid var(--af-dead);
+}
+
+.af-docs-editor .cm-md-mermaid-errtext {
+  margin: 0;
+  padding: var(--af-space-1) 0;
+  color: var(--af-dead);
+  font-size: var(--af-type-caption);
+}
+
+/* A fenced code block off the cursor (#6731): the source paints as a finished
+   block — highlighted when the lazy codeblocks chunk knows its language —
+   and the fence markers are gone. A long line scrolls inside the block and
+   never widens the page. */
+.af-docs-editor .cm-md-fence {
+  padding: var(--af-space-1) 0;
+  cursor: text;
+}
+
+.af-docs-editor .cm-md-fence-lang {
+  padding: var(--af-space-1) var(--af-space-2) 0;
+  background: var(--af-surface-raised);
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  text-align: right;
+}
+
+.af-docs-editor .cm-md-fence-code {
+  margin: 0;
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  font-family: var(--af-font-mono);
+  font-size: var(--af-type-caption);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+/* Syntax token colors: theme tokens only, every one already held to 4.5:1 on
+   the raised surface by the design-token validator, in both themes. */
+.af-docs-editor .cm-md-fence-code .tok-keyword,
+.af-docs-editor .cm-md-fence-code .tok-labelName {
+  color: var(--af-callout-todo);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-atom,
+.af-docs-editor .cm-md-fence-code .tok-bool,
+.af-docs-editor .cm-md-fence-code .tok-constant,
+.af-docs-editor .cm-md-fence-code .tok-literal,
+.af-docs-editor .cm-md-fence-code .tok-number {
+  color: var(--af-callout-question);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-string {
+  color: var(--af-callout-decision);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-string2 {
+  color: var(--af-attention);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-builtin,
+.af-docs-editor .cm-md-fence-code .tok-className,
+.af-docs-editor .cm-md-fence-code .tok-macroName,
+.af-docs-editor .cm-md-fence-code .tok-namespace,
+.af-docs-editor .cm-md-fence-code .tok-typeName {
+  color: var(--af-limit-reached);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-function,
+.af-docs-editor .cm-md-fence-code .tok-propertyName {
+  color: var(--af-accent);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-comment {
+  color: var(--af-ink-muted);
+  font-style: italic;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-meta {
+  color: var(--af-lost);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-invalid {
+  color: var(--af-dead);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-inserted {
+  color: var(--af-callout-decision);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-deleted {
+  color: var(--af-dead);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-changed,
+.af-docs-editor .cm-md-fence-code .tok-variableName2 {
+  color: var(--af-attention);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-quote {
+  color: var(--af-ink-muted);
+}
+
+.af-docs-editor .cm-md-fence-code .tok-heading {
+  color: var(--af-accent);
+  font-weight: 600;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-link,
+.af-docs-editor .cm-md-fence-code .tok-url {
+  color: var(--af-accent);
+  text-decoration: underline;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-emphasis {
+  font-style: italic;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-strong {
+  font-weight: 600;
+}
+
+.af-docs-editor .cm-md-fence-code .tok-strikethrough {
+  text-decoration: line-through;
+}
+
 @media (max-width: 768px) {
   .af-docs-head {
     flex-wrap: wrap;
@@ -4210,4 +5047,53 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-docs-editor .cm-content {
     padding: var(--af-space-2);
   }
+}
+
+/* A doc deleted under unsaved work stays in the strip, marked, until it is restored or discarded. */
+.af-docs-tab-gone {
+  font-style: italic;
+  color: var(--af-ink-muted);
+}
+
+/* "Reconnecting…" (#6430): shown only after a socket has been down for the grace
+ * period. Static glyph plus words in the existing "lost" colour: nothing animates,
+ * so reduced motion needs no separate fallback. */
+.af-term-conn {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: var(--af-space-1);
+  padding: 0 var(--af-space-2);
+  border: calc(var(--af-space-1) / 4) solid var(--af-lost);
+  border-radius: var(--af-radius-control);
+  color: var(--af-lost);
+  font-size: var(--af-type-body);
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.af-term-conn[hidden] { display: none; }
+.af-rail-conn {
+  padding: var(--af-space-1) var(--af-space-3);
+  color: var(--af-lost);
+  font-size: var(--af-type-body);
+}
+.af-rail-conn[hidden] { display: none; }
+@media (max-width: 768px) {
+  /* The compact row has no spare width, so while the chip shows it takes the
+   * title's slot (same order, same flex) instead of squeezing the title to "p…"
+   * or growing the header, which would shift the terminal and the keybar. */
+  .af-session-first .af-term-conn {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+    justify-content: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 0;
+    font-size: var(--af-type-caption);
+  }
+  .af-session-first .af-term-conn-glyph { display: none; }
+  .af-session-first .af-appbar:has(.af-term-conn:not([hidden])) .af-term-title { display: none; }
+  /* The rail copy is for the desktop rail; on a phone the header chip is the signal. */
+  .af-rail-conn { display: none; }
 }

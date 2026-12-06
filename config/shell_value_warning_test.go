@@ -149,6 +149,12 @@ func TestWarnedShellValueKeys_EachOneActuallyWarns(t *testing.T) {
 			require.NoError(t, err)
 			return warnings.String()
 		},
+		"move_cmd": func(t *testing.T) string {
+			warnings := captureLog(t, &aflog.WarningLog)
+			_, err := parseConfigTOML([]byte("move_cmd = \"exec -- ./move.sh\"\n"), "global.toml")
+			require.NoError(t, err)
+			return warnings.String()
+		},
 		"sandbox.ssh": func(t *testing.T) string {
 			warnings := captureLog(t, &aflog.WarningLog)
 			_, err := parseConfigTOML([]byte("[sandbox]\nssh = \"exec -- ssh host\"\n"), "global.toml")
@@ -171,6 +177,15 @@ func TestWarnedShellValueKeys_EachOneActuallyWarns(t *testing.T) {
 			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 			repoRoot := t.TempDir()
 			writeInRepoTomlConfig(t, repoRoot, "post_worktree_commands = [\"exec -- make setup\"]\n")
+			warnings := captureLog(t, &aflog.WarningLog)
+			_, _, err := LoadInRepoConfig(repoRoot)
+			require.NoError(t, err)
+			return warnings.String()
+		},
+		"setup_commands": func(t *testing.T) string {
+			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			repoRoot := t.TempDir()
+			writeInRepoTomlConfig(t, repoRoot, "setup_commands = [\"exec -- ./session-setup.sh\"]\n")
 			warnings := captureLog(t, &aflog.WarningLog)
 			_, _, err := LoadInRepoConfig(repoRoot)
 			require.NoError(t, err)

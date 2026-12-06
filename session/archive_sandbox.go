@@ -3,8 +3,6 @@ package session
 import (
 	"errors"
 	"fmt"
-	"github.com/sachiniyer/agent-factory/config"
-	"strings"
 
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -89,8 +87,8 @@ func (i *Instance) ArchiveSandbox() (string, error) {
 	//    backend_local.go's provision, runs INSIDE the sandbox and never mutates this
 	//    Instance; the branch reaches the daemon solely as this Archive() return), and
 	//    a failed Kill sends the session to Lost + recovery-eligible via the caller's
-	//    AbortArchiveToLost (daemon/archive.go). The Lost-restore loop then re-provisions
-	//    from i.Branch (reprovisionRemote → ProvisionSpec.RestoreBranch), and an empty
+	//    AbortArchiveToLost (daemon/archive.go; fenced from auto-restore, #7752). A restore
+	//    re-provisions from this checkpoint (reprovisionRemote → ProvisionSpec.RestoreBranch), and an empty
 	//    RestoreBranch makes the docker/ssh runtimes SKIP the restore fetch and clone the
 	//    repo's DEFAULT branch — a "successful" recovery onto the wrong branch that
 	//    silently strands the work this push just made durable.
@@ -115,7 +113,23 @@ func (i *Instance) ArchiveSandbox() (string, error) {
 		// owned it is gone" is already answered, and leaving it live means a copied
 		// token keeps authenticating until a recovery happens to replace it — or
 		// until the daemon restarts, if none ever does.
+		//
+		// The reap answered definitively on this branch (a known error is a
+		// definite answer, not an unknown one) and latched, so af's teardown
+		// obligation is discharged and the backend's immutable cleanup identity
+		// points at a runtime af already reaped. Clear it too, but leave the
+		// in-memory wiring (runtimeTeardown/remoteClient/agentSrv) for the
+		// abort-to-Lost retry: the in-process re-provision reaps through that
+		// closure (reapRemoteRuntimeForReplacement), not this field.
+		// resetRemoteRuntime clears the same identity on the success path where
+		// the wiring is also dropped; without it here, an ordinary sandbox row's
+		// ForStorage projection persists the discharged handle and a restart's
+		// FromInstanceData rebuilds a teardown for a runtime af already reaped
+		// (#5559 review). The unknown-outcome branch above returns before this
+		// point, so only a runtime whose reap answered definitively and latched
+		// reaches here.
 		i.revokeSandboxCredential()
+		i.clearDischargedRuntimeCleanup()
 		return branch, fmt.Errorf("pushed branch %q but failed to tear the sandbox down for session %q: %w", branch, i.Title, err)
 	}
 	// 4. Drop the dead remote wiring so the instance is an inert archived record
@@ -140,6 +154,10 @@ func (i *Instance) recordArchivePush(branch string) {
 	defer i.mu.Unlock()
 	changed := i.Branch != branch
 	i.Branch = branch
+	i.branchUnpushed = false
+	// A push archive publishes the branch and reaps the host directory, so the
+	// work now lives on origin (#5571 W8.5).
+	i.archivedWorkspace = &ArchivedWorkspaceData{Host: i.Host, Pushed: true, Branch: branch}
 	if branch != "" && !i.archivePushCompleted {
 		i.archivePushCompleted = true
 		changed = true
@@ -156,20 +174,7 @@ func (i *Instance) recordArchivePush(branch string) {
 // the pushed branch state — the code survives via GitHub; a fresh agent runs on
 // it (the pre-archive conversation lived only in the disposed sandbox).
 func (i *Instance) RestoreSandbox() error {
-	if err := i.reprovisionRemote(); err != nil {
-		return err
-	}
-	if err := i.Start(true); err != nil {
-		// The sandbox is up but the agent failed to launch on it — reap the
-		// freshly provisioned sandbox and clear its wiring so a retry re-provisions
-		// from a clean state instead of stranding a container/remote (#1726).
-		if cleanupErr := i.teardownAfterStartFailure(); cleanupErr != nil {
-			return fmt.Errorf("agent start failed and the replacement sandbox's cleanup state is unknown: %w",
-				errors.Join(err, cleanupErr))
-		}
-		return err
-	}
-	return nil
+	return restoreSandboxRuntime(i, false)
 }
 
 // recoverSandbox re-establishes a Lost/restoring sandbox session in place: it
@@ -181,189 +186,75 @@ func (i *Instance) RestoreSandbox() error {
 // transition owns the liveness precondition; ConfirmLive clears the restore fence
 // on success, exactly as the local respawn does.
 func recoverSandbox(i *Instance) error {
-	if err := i.reprovisionRemote(); err != nil {
+	return restoreSandboxRuntime(i, true)
+}
+
+// restoreSandboxRuntime is the body RestoreSandbox and recoverSandbox share. A row
+// whose archive kept its workspace reattaches it (W8.6) and launches the agent
+// with its recorded conversation; any other row gets a fresh sandbox.
+func restoreSandboxRuntime(i *Instance, confirmLive bool) error {
+	return restoreSandboxRuntimeWith(i, confirmLive, i.provisionForRestore, i.Start)
+}
+
+// restoreSandboxRuntimeWith is restoreSandboxRuntime with the provisioning and the
+// launch injected, so the retry behaviour of a failed adopted launch is testable
+// without a host.
+func restoreSandboxRuntimeWith(i *Instance, confirmLive bool, provision func() (*ArchivedWorkspaceData, error), start func(firstTimeSetup bool) error) error {
+	adopted, err := provision()
+	if err != nil {
 		return err
 	}
-	if err := i.Start(true); err != nil {
-		// Same leak guard as RestoreSandbox: reap the fresh sandbox and reset the
-		// remote wiring on a Start failure so the Lost-restore loop's next retry
-		// re-provisions cleanly rather than stacking a second sandbox on the first
-		// still-running one (#1726).
+	if err := start(adopted == nil); err != nil {
+		if adopted != nil {
+			// The workspace is the archive's, not this attempt's: keep it. Reaping
+			// here is what a fresh sandbox's failed start gets, and would delete
+			// the only copy of the work.
+			i.rollbackAdoption(adopted)
+			return fmt.Errorf("the agent did not start in the reattached workspace at %s, which was left as archived: %w", adopted.Dir, err)
+		}
+		// The sandbox is up but the agent failed to launch on it — reap the
+		// freshly provisioned sandbox and clear its wiring so a retry re-provisions
+		// from a clean state instead of stranding a container/remote (#1726).
 		if cleanupErr := i.teardownAfterStartFailure(); cleanupErr != nil {
 			return fmt.Errorf("agent start failed and the replacement sandbox's cleanup state is unknown: %w",
 				errors.Join(err, cleanupErr))
 		}
 		return err
 	}
+	if adopted != nil {
+		// The work is back on a live agent; the row no longer owes a preserved
+		// workspace.
+		i.mu.Lock()
+		i.archivedWorkspace = nil
+		i.touchLocked()
+		i.mu.Unlock()
+	}
+	if !confirmLive {
+		return nil
+	}
+	// A reattach starts a new agent process even though the workspace is the same,
+	// and a fresh sandbox is a replacement outright (#4222). Stamp the verdict
+	// before the edge so the run-end classifier inside it can interrupt a task run
+	// still in flight.
+	i.markAgentRuntimeReplaced(true)
 	_ = i.Transition(ConfirmLive())
 	return nil
 }
 
-// reprovisionRemote provisions a FRESH sandbox for this instance and rebinds the
-// instance to it (#1592 Phase 4 PR6). It resolves the runtime from the instance's
-// persisted backend kind and provisions with RestoreBranch set to the session's
-// branch, so the new sandbox clones the pushed state back; on success the new
-// backend + remote agent-server endpoint + teardown replace the old (dead) ones.
-func (i *Instance) reprovisionRemote() error {
-	// Bound the hook's lifetime to this attempt: clear it on every exit so a
-	// hook registered for this call cannot survive to fire on a later call.
-	// After a successful reap (below) the hook is already taken and fired, so
-	// this defer gets nil — a no-op. After a reap failure the explicit clear
-	// below is reached first; this defer is then also a no-op. For all
-	// pre-reap returns (missing backend, bad kind, unresolvable account,
-	// runtime resolution failure, config/drift check) only this defer runs.
-	defer i.takeOnSandboxRetired()
-	i.mu.RLock()
-	backend := i.backend
-	accountName := i.Account
-	spec := ProvisionSpec{
-		RepoRoot:              i.Path,
-		Title:                 i.Title,
-		Program:               i.Program,
-		CloneURL:              originRemoteURL(i.Path),
-		RestoreBranch:         i.Branch,
-		SessionEnvPassthrough: configuredSessionEnvPassthrough(i.sessionEnvPassthrough),
-	}
-	i.mu.RUnlock()
-	if backend == nil {
-		return fmt.Errorf("cannot re-provision session %q: no backend on record", i.Title)
-	}
-	kind, err := backendKindForType(backend.Type())
-	if err != nil {
-		return fmt.Errorf("cannot re-provision session %q: %w", i.Title, err)
-	}
-	// Refuse a drifted agent BEFORE anything is reaped or provisioned (#3082) —
-	// and before the account resolution below, which would answer a different
-	// question first (#4430): the resolver looks the persisted account up under
-	// the CURRENTLY resolved agent's registry, so a drifted config either finds
-	// no account there or reports the resolved agent "does not support multiple
-	// accounts" — roster answers, when the defect is that the session's
-	// persisted identity no longer matches what its program will launch.
-	//
-	// The create path checks this; reprovision did not, so a restore or recovery
-	// after program_overrides changed would rebuild the container against the same
-	// account while running a different agent — the identity the account names
-	// would be reported, and another one spent. Same question, same helper: two
-	// places deciding "has the program changed?" separately is how they drift.
-	//
-	// A refusal must cost nothing: the old runtime is still live and still
-	// recoverable, and reaping first would destroy it for a create that is
-	// about to be refused anyway.
-	// The namespace is the durable selection record, not a fresh parse of the
-	// recorded enum: a cross-agent handoff can pin an account whose registry
-	// differs from Program, and an override edit must not move it (#4430 review
-	// round 4).
-	scopedAgent := i.AccountAgent()
-	if strings.TrimSpace(accountName) != "" {
-		resolved, cfgErr := resolveRepoConfig(i.Path)
-		if cfgErr != nil {
-			return fmt.Errorf("cannot re-provision session %q: its account cannot be checked against the resolved program: %w", i.Title, cfgErr)
+// provisionForRestore brings up the runtime a restore launches the agent on. It
+// returns the preserved workspace record when it ADOPTED that workspace (the
+// launch is then a reattach, not a first-time setup) and nil when it provisioned
+// a fresh sandbox.
+func (i *Instance) provisionForRestore() (*ArchivedWorkspaceData, error) {
+	if w := i.preservedWorkspaceOwed(); w != nil {
+		// A server af started here and could not confirm stopped is reaped first;
+		// no adoption proceeds beside a survivor (W8.6).
+		if err := i.confirmStoppedBeforeAdopt(); err != nil {
+			return nil, err
 		}
-		if err := refuseAccountAgentDrift(accountName, scopedAgent, config.ResolveProgram(&resolved.Config, i.Program)); err != nil {
-			return fmt.Errorf("cannot re-provision session %q: %w", i.Title, err)
-		}
+		return i.restorePreservedWorkspace(w)
 	}
-	// Resolve the persisted account before reaping the old sandbox. A missing or
-	// cross-agent account makes the replacement unusable, and that is not a reason
-	// to destroy the only runtime the session still has. The drift check above
-	// already proved the resolved program's agent is the durable namespace, so
-	// selection runs inside it directly — re-deriving from spec.Program's enum
-	// would refuse a handoff-scoped pin whose registry is not the recorded
-	// enum's (#4430 review round 4), and restore cannot drift onto ambient
-	// credentials.
-	if kind.CarriesAccount() && strings.TrimSpace(accountName) != "" {
-		account, accountErr := selectAccountInNamespace(scopedAgent, accountName)
-		if accountErr != nil {
-			return fmt.Errorf("cannot re-provision session %q with its persisted account: %w", i.Title, accountErr)
-		}
-		spec.Account = account
-	}
-	rt, err := ResolveRuntime(kind)
-	if err != nil {
-		return fmt.Errorf("cannot re-provision session %q: %w", i.Title, err)
-	}
-	i.mu.RLock()
-	creds := i.sandboxCreds
-	i.mu.RUnlock()
-
-	// A failed archive/recovery can leave the old sandbox wiring live. Reap it
-	// before provisioning a replacement so bindProvisionResult never discards its
-	// only cleanup handle. An unknown outcome keeps the old wiring installed for a
-	// real retry instead of provisioning a second sandbox on a guess.
-	if err := i.reapRemoteRuntimeForReplacement(); err != nil {
-		// Retirement failed: clear any registered hook so it is not inherited by a
-		// later call or fired at the wrong point.
-		i.takeOnSandboxRetired()
-		return fmt.Errorf("cannot re-provision session %q: previous sandbox cleanup state is unknown: %w", i.Title, err)
-	}
-	// The old sandbox is now provably gone: fire the one-shot hook before
-	// continuing. This is the earliest point from which a new Recover episode
-	// can legitimately begin. Pre-reap failures are excluded because the old
-	// sandbox may still be live, and firing there would let repeated pre-reap
-	// failures reset the budget indefinitely.
-	if fn := i.takeOnSandboxRetired(); fn != nil {
-		fn()
-	}
-	// Mint AFTER the reap, through the same helper the create path uses (#3068).
-	//
-	// The ordering is the load-bearing part, and it is now enforced by position
-	// rather than by care: the reap above revokes the old credential on its way out
-	// (resetRemoteRuntime), and it returns early — leaving the old wiring installed
-	// and its credential untouched — when the outcome is unknown. So a retained,
-	// possibly-live sandbox keeps working, and only a runtime that is provably gone
-	// is replaced by a fresh mint. Minting before this point severed callback from
-	// exactly that retained runtime, permanently and silently.
-	cred, err := mintForProvision(&spec, kind, creds)
-	if err != nil {
-		return fmt.Errorf("cannot re-provision session %q: its callback credential could not be re-issued, and restoring it without one would silently leave its agent unable to call af: %w", i.Title, err)
-	}
-	// ARMED HERE, disarmed only once the replacement is bound and live (#3065
-	// review). Every exit below this line abandons a credential minted for a
-	// sandbox that either does not exist or cannot be used, and unlike the create
-	// path there is no session-level cleanup behind them — the old runtime was
-	// already reaped above — so an abandoned credential strands a live token on
-	// nothing.
-	//
-	// Deferred rather than repeated at each return, because repeating it is what
-	// this review kept catching: provision-failure, revalidation-failure and
-	// bind-failure each needed the same line, and each was added only after a
-	// finding named it. A fourth exit added later gets it for free, and gets it
-	// FAIL-CLOSED, which is the direction an auth credential should default in.
-	replacementLive := false
-	defer func() {
-		if !replacementLive && cred.Granted() && creds != nil {
-			creds.Revoke()
-		}
-	}()
-	res, err := rt.Provision(spec)
-	if err != nil {
-		return fmt.Errorf("failed to re-provision sandbox for session %q: %w", i.Title, err)
-	}
-	// EVERY exit below this line disposes of the replacement through
-	// discardUnusableReplacement — the same reason the credential revoke above is a
-	// defer rather than a line per branch. What the exits share is not the message
-	// but the RULE, and a rule each branch restates is a rule each branch can get
-	// wrong: these two got it wrong in opposite directions until #3475, with the
-	// bind exit retaining an unconfirmed cleanup handle and the revalidation exit
-	// beside it discarding one.
-	//
-	// Same post-provision revalidation the create path performs. Doing it in one
-	// and not the other is exactly how these two drifted the first time.
-	if rerr := revalidateAfterProvision(cred); rerr != nil {
-		return fmt.Errorf("re-provisioned sandbox for session %q, but its callback credential was invalidated while it was being provisioned: %w",
-			i.Title, i.discardUnusableReplacement(res, rerr))
-	}
-	// The sandbox is up but its endpoint could not be wired — reap it so a bad
-	// restore never leaks a container/remote.
-	if bindErr := i.bindProvisionResult(res); bindErr != nil {
-		return fmt.Errorf("failed to bind re-provisioned sandbox for session %q: %w",
-			i.Title, i.discardUnusableReplacement(res, bindErr))
-	}
-	// The replacement is bound and live, so its credential belongs to it now. From
-	// here the runtime's own lifetime owns revocation again — resetRemoteRuntime on
-	// the next reap, revokeSandboxCredential on a known archive teardown failure.
-	replacementLive = true
-	return nil
+	return nil, i.reprovisionRemoteWith(nil)
 }
 
 // bindProvisionResult installs a freshly provisioned sandbox's wiring on the
@@ -389,6 +280,20 @@ func (i *Instance) bindProvisionResult(res ProvisionResult) error {
 	i.backend = res.Backend
 	i.remoteClient = rc
 	i.runtimeTeardown = res.Teardown
+	// A bound runtime supersedes the refused cleanup handle a fail-closed
+	// reload may have retained: the live backend's own cleanup identity is
+	// authoritative now, and keeping the stale one would let a later snapshot
+	// republish a refused handle over a working runtime (#6791).
+	i.failedRuntimeCleanup = nil
+	i.callbackUnavailable = res.CallbackUnavailable
+	// The skip list is provision evidence, installed verbatim like the callback
+	// reason above: a fresh runtime that placed every declared file clears a
+	// skip the old one recorded, and a reattach that provisions nothing passes
+	// its prior list back in (#6337).
+	i.agentConfigSkipped = append([]string(nil), res.AgentConfigSkipped...)
+	// Same provision-evidence install: a fresh runtime that ran the setup hook
+	// clean clears the note an older provision recorded (#6667).
+	i.setupHookFailed = res.SetupHookFailed
 	i.touchLocked()
 	if i.runtimeCleanupStateUnknown {
 		i.runtimeCleanupStateUnknown = false
@@ -408,6 +313,10 @@ func (i *Instance) retainProvisionResultCleanup(res ProvisionResult) {
 	i.backend = res.Backend
 	i.remoteClient = nil
 	i.runtimeTeardown = res.Teardown
+	// Same supersede as bindProvisionResult: this backend carries the cleanup
+	// identity of the runtime just provisioned, so a refused handle an earlier
+	// reload retained must not outlive it (#6791).
+	i.failedRuntimeCleanup = nil
 	i.touchLocked()
 	if !i.runtimeCleanupStateUnknown {
 		i.runtimeCleanupStateUnknown = true
@@ -451,6 +360,18 @@ func (i *Instance) resetRemoteRuntime() {
 	i.agentSrv = nil
 	i.remoteClient = nil
 	i.runtimeTeardown = nil
+	// A confirmed reap discharged the off-box runtime this backend's immutable
+	// cleanup identity points at. Clear it under the same lock so the next
+	// checkpoint stages no RuntimeCleanup for a runtime af already reaped:
+	// otherwise a restart's FromInstanceData would rebuild a teardown handle
+	// from it and a later kill/recovery would act on a resource it no longer
+	// owns (#5553 review). The unknown-outcome path returns before this point,
+	// so only a provably-gone runtime reaches here. The reaper itself is the
+	// provisioner's (bound to runtimeTeardown, already nilled above), not this
+	// field, so clearing it does not affect a teardown still in flight.
+	if provider, ok := i.backend.(runtimeCleanupProvider); ok {
+		provider.clearRuntimeCleanupData()
+	}
 	if i.runtimeCleanupStateUnknown {
 		i.runtimeCleanupStateUnknown = false
 		i.touchLocked()
@@ -489,6 +410,31 @@ func (i *Instance) revokeSandboxCredential() {
 	if creds != nil {
 		creds.Revoke()
 	}
+}
+
+// clearDischargedRuntimeCleanup drops the backend's immutable cleanup identity
+// after a reap that answered definitively and latched but left the in-memory
+// wiring in place for a retry. It is the ArchiveSandbox known-failure branch's
+// analogue of resetRemoteRuntime's cleanup clear: the reap returned a known
+// error (a definite answer, success or a definite failure) and latched, so
+// af's teardown obligation is discharged and the cleanup identity points at a
+// runtime af already reaped, but the row aborts to Lost and the in-process
+// retry (reapRemoteRuntimeForReplacement) still needs the in-memory
+// runtimeTeardown/remoteClient/agentSrv to re-enter the reap. Only the
+// persisted identity is cleared, so a restart's FromInstanceData cannot
+// rebuild a teardown for the reaped runtime and the next checkpoint stages no
+// RuntimeCleanup for it (#5559 review). The unknown-outcome branch returns
+// before this is reached, so only a runtime whose reap answered definitively
+// and latched discharges here.
+func (i *Instance) clearDischargedRuntimeCleanup() {
+	i.mu.Lock()
+	if provider, ok := i.backend.(runtimeCleanupProvider); ok {
+		if provider.runtimeCleanupData() != nil {
+			provider.clearRuntimeCleanupData()
+			i.touchLocked()
+		}
+	}
+	i.mu.Unlock()
 }
 
 // markRuntimeCleanupStateUnknown makes an indeterminate reap durable without
@@ -539,10 +485,12 @@ func (i *Instance) teardownAfterStartFailure() error {
 
 // isSandboxBackendType reports whether a persisted backend Type() names a
 // disposable sandbox runtime (docker/ssh/sandbox/hook) — the runtimes archive/restore
-// re-provision (#1592 Phase 4 PR6/PR7).
+// re-provision (#1592 Phase 4 PR6/PR7). The status poll asks this of every
+// session's backend on every tick, so it must answer from the lookup rather
+// than an error construction (#6845).
 func isSandboxBackendType(t string) bool {
-	_, err := backendKindForType(t)
-	return err == nil
+	_, ok := sandboxBackendKindForType(t)
+	return ok
 }
 
 // lostSandboxRecord reports whether a persisted row is a sandbox session that
@@ -609,24 +557,36 @@ func newInertSandboxBackend(t string) Backend {
 	}
 }
 
+// sandboxBackendKindForType maps a persisted backend Type() discriminator to
+// the BackendKind whose Runtime re-provisions it, reporting false for the
+// local runtime and every unknown discriminator. It is the allocation-free
+// half of backendKindForType: callers that only test the verdict — the status
+// poll's sandbox predicates — take it so the probe path never formats the
+// error text it would only compare to nil (#6845).
+func sandboxBackendKindForType(t string) (BackendKind, bool) {
+	switch t {
+	case "docker":
+		return BackendDocker, true
+	case "ssh":
+		return BackendSSH, true
+	case "sandbox":
+		return BackendSandbox, true
+	case "remote":
+		return BackendHook, true
+	}
+	return "", false
+}
+
 // backendKindForType maps a persisted backend Type() discriminator to the
 // BackendKind whose Runtime re-provisions it (#1592 Phase 4 PR6/PR7). Only the
 // off-box runtimes are re-provisionable (they push/re-clone the durable branch);
 // the local runtime never routes here (it relocates a worktree instead), so its
 // type is rejected with an actionable error.
 func backendKindForType(t string) (BackendKind, error) {
-	switch t {
-	case "docker":
-		return BackendDocker, nil
-	case "ssh":
-		return BackendSSH, nil
-	case "sandbox":
-		return BackendSandbox, nil
-	case "remote":
-		return BackendHook, nil
-	default:
-		return "", fmt.Errorf("backend %q is not a re-provisionable sandbox runtime", t)
+	if kind, ok := sandboxBackendKindForType(t); ok {
+		return kind, nil
 	}
+	return "", fmt.Errorf("backend %q is not a re-provisionable sandbox runtime", t)
 }
 
 // RestoreReprovisionsSandbox reports whether a Lost/Dead restore of this session
@@ -641,8 +601,8 @@ func (i *Instance) RestoreReprovisionsSandbox() bool {
 	if b == nil {
 		return false
 	}
-	_, err := backendKindForType(b.Type())
-	return err == nil
+	_, ok := sandboxBackendKindForType(b.Type())
+	return ok
 }
 
 // RestoreWouldDiscardUnpushedWork reports whether restoring this row re-provisions

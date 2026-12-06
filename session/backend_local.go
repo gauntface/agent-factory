@@ -1,13 +1,11 @@
 package session
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
-	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -73,7 +71,7 @@ func (b *LocalBackend) Provision(i *Instance, firstTimeSetup bool) error {
 		// Use existing tmux session (useful for testing)
 		tmuxSession = existingSession
 	} else {
-		repo, err := config.RepoFromPath(i.Path)
+		repo, err := i.restoreContext().RepoFromPath(i.Path)
 		if err != nil {
 			return fmt.Errorf("failed to resolve repository identity for tmux session: %w", err)
 		}
@@ -85,8 +83,23 @@ func (b *LocalBackend) Provision(i *Instance, firstTimeSetup bool) error {
 		// namespace for linked worktrees, including bare clones (#3358).
 		tmuxSession = tmux.NewTmuxSessionForRepo(i.Title, repo.IdentityPath(), i.Program)
 	}
+	// A load whose row stays inert (Dead, Lost, killed, startup-unknown) launches
+	// nothing — launch returns before any reattach or spawn — so a config it
+	// cannot read must not keep the row from loading (#7077 review). It still
+	// SETS both environments, best-effort: the row can go live without Recover
+	// (the status poll lifts a Lost row whose pane is alive), and a tab added
+	// then is built from this handle while every git command its worktree runs
+	// reads the hook list (#7080). A handle whose refresh failed is not marked
+	// resolved, and the next tab spawn reads its own (ensureSpawnEnvironment).
+	inertLoad := !firstTimeSetup && i.loadStaysInert()
+	sessionEnvFailed := false
 	if err := refreshSessionEnvironment(i, tmuxSession); err != nil {
-		return err
+		if !inertLoad {
+			return err
+		}
+		refreshSessionIdentity(i, tmuxSession)
+		sessionEnvFailed = true
+		log.WarningLog.Printf("session %q loads without its environment pass-through; a tab spawn re-reads it: %v", i.Title, err)
 	}
 
 	i.mu.Lock()
@@ -94,34 +107,13 @@ func (b *LocalBackend) Provision(i *Instance, firstTimeSetup bool) error {
 	i.mu.Unlock()
 
 	if firstTimeSetup {
-		var (
-			gitWorktree *git.GitWorktree
-			branchName  string
-			err         error
-		)
-		if i.inPlace {
-			// --here: attach to the repo's own working tree at its current
-			// branch. The worktree is external, so Setup() below is a no-op
-			// and Cleanup()/Kill never removes the user's tree or branch.
-			gitWorktree, branchName, err = git.NewGitWorktreeInPlace(i.Path)
-		} else {
-			branchPrefix := i.branchPrefix
-			if !i.branchPrefixResolved {
-				var cfg *config.Config
-				cfg, err = config.LoadConfig()
-				if err != nil {
-					err = fmt.Errorf("failed to load config: %w", err)
-				} else {
-					branchPrefix = cfg.BranchPrefix
-				}
-			}
-			if err == nil {
-				gitWorktree, branchName, err = git.NewGitWorktree(i.Path, i.Title, branchPrefix)
-			}
-		}
+		gitWorktree, branchName, err := i.newWorktreeHandle()
 		if err != nil {
 			return fmt.Errorf("failed to create git worktree: %w", err)
 		}
+		// Arm the setup-hook payload overlay for a FRESH create only — adoption
+		// attaches a preserved workspace and must not re-apply it (#6667).
+		gitWorktree.SetSetupOverlayDir(setupOverlayDirFor(i))
 		i.mu.Lock()
 		i.setGitWorktreeLocked(gitWorktree)
 		if i.Branch != branchName {
@@ -129,15 +121,39 @@ func (b *LocalBackend) Provision(i *Instance, firstTimeSetup bool) error {
 			i.touchLocked()
 		}
 		i.mu.Unlock()
+	} else if err := i.adoptExistingWorktree(); err != nil {
+		return err
 	}
 	i.mu.RLock()
 	gitWorktree := i.gitWorktree
 	i.mu.RUnlock()
-	if err := refreshWorktreeEnvironment(i, gitWorktree); err != nil {
-		return err
+	switch {
+	case sessionEnvFailed:
+		// The session read already failed; another is no likelier to answer.
+		if gitWorktree != nil {
+			gitWorktree.SetHookScopeSessionID(i.ID)
+		}
+	default:
+		if err := refreshWorktreeEnvironment(i, gitWorktree); err != nil {
+			if !inertLoad {
+				return err
+			}
+			log.WarningLog.Printf("session %q loads without its worktree environment pass-through; a tab spawn re-reads it: %v", i.Title, err)
+		}
 	}
 
+	if firstTimeSetup {
+		warnDiscardedLocalAccountEnvNames(i)
+	}
 	return nil
+}
+
+// loadStaysInert reports whether a load of this row reattaches and spawns
+// nothing: launch returns before both for a recorded Dead/Lost runtime, a
+// tombstone, or an unconfirmed startup (#935/#970/#1108).
+func (i *Instance) loadStaysInert() bool {
+	status := i.GetStatus()
+	return status == Dead || status == Lost || i.UserKilled() || i.StartupStateUnknown()
 }
 
 func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *CreateLaunchPlan) error {
@@ -195,14 +211,9 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 			}
 		} else {
 			i.mu.Lock()
-			if !i.started {
-				i.started = true
-				// Start(false) reconstructs this process-local flag on load.
-				// Actual respawns record their own runtime mutation below.
-				if firstTimeSetup {
-					i.touchLocked()
-				}
-			}
+			// Start(false) reconstructs this process-local flag on load; actual
+			// respawns record their own runtime mutation below.
+			i.markStartedLocked(firstTimeSetup)
 			i.mu.Unlock()
 		}
 	}()
@@ -223,7 +234,7 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		// loop or user-initiated restore (#1108 PR 2, #1300), never a
 		// load-time side effect; a tombstoned record's only future is
 		// having its kill finished.
-		if status := i.GetStatus(); status == Dead || status == Lost || i.UserKilled() || i.StartupStateUnknown() {
+		if i.loadStaysInert() {
 			return nil
 		}
 
@@ -233,11 +244,26 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		// a tmux session without a gitWorktree), pass empty string.
 		i.mu.RLock()
 		gw := i.gitWorktree
+		worktreeMissing := i.worktreeMissing
 		i.mu.RUnlock()
 		var workDir string
-		if gw != nil {
+		if gw != nil && !worktreeMissing {
 			workDir = gw.GetWorktreePath()
 		}
+		// refusedID is a recorded conversation this load refused to resume,
+		// which a confirmed re-spawn retires, exactly as Recover does: left
+		// recorded, it fences every later capture arm, and each restore refuses
+		// it again and starts fresh again (#7209 review).
+		var refusedID string
+		var replacement AgentConversationData
+		// A row flagged worktree-missing (#5102) has no directory to re-spawn
+		// into, so workDir stays empty: Restore may only REATTACH a session that
+		// is still alive, never re-spawn one. Re-spawning would either fail —
+		// and a failed load drops the row, taking with it the archive and kill
+		// that are its remedies — or quietly rebuild the worktree at load time,
+		// behind the user's back. A session that is gone is kept the way a
+		// recorded Lost one is below: bound, killable, archivable, re-confirmed
+		// by the poll.
 		// Re-inject the system prompt so a lazy re-spawn (tmux server died
 		// across a reboot, see #386/#444) starts the agent with the same
 		// program string as the original first-time launch — most
@@ -245,26 +271,110 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		// /af-* slash commands silently vanish post-reboot (#511).
 		// Setting the program on the existing attach path is harmless:
 		// attach-session does not re-exec the program.
+		// resumeNotice holds the blind resume's reason until the restore's
+		// answer is known: a reattach to a live pane resumes nothing, so the
+		// log names it only on the respawn branch (#7609 review).
+		var resumeNotice string
 		if workDir != "" {
-			resolution := resolveLaunchProgramForInstance(i)
+			// A launch-class resolve: this program is what a re-spawn runs. An
+			// unknown project config fails the load instead of arming a re-spawn
+			// with the global config's command (#7077); the daemon's refresh
+			// retries an unloadable row on its next tick.
+			resolution, err := resolveLaunchProgramForInstance(i)
+			if err != nil {
+				setupErr = fmt.Errorf("failed to restore existing session: %w", err)
+				return setupErr
+			}
+			env, err := launchEnvFor(i, i.GetWorktreePath())
+			if err != nil {
+				setupErr = fmt.Errorf("failed to restore existing session: %w", err)
+				return setupErr
+			}
 			runtimeProgram = resolution.command
-			program := injectSystemPrompt(resolution.command, resolveSkillTarget(i, resolution.command))
+			resumeProgram, resumed, refusal := prepareExactResumeConversation(i, resolution.command)
+			// Logged only if this restore actually re-spawns: a reattach to a
+			// live pane resumes nothing, so a refusal there is not news (#7101).
+			var refused tmux.ExactResumeRefusal
+			if resumed {
+				resumeNotice = refusal.notice
+			}
+			if !resumed {
+				r := i.exactResumeRefusal(refusal)
+				refused = r.ExactResumeRefusal
+				// A row in the user's own checkout retires nothing on load, for
+				// either agent: a newer conversation there is not this row's
+				// (newerConversationIsEvidence, #7209 review R1).
+				if r.retire && i.newerConversationIsEvidence(LaunchCaptureWorkingDir(resolution.command, i.GetWorktreePath())) {
+					refusedID = r.ID
+					resumeProgram, replacement = planReplacementConversation(resumeProgram)
+				}
+			}
+			program := injectSystemPromptWithEnv(resumeProgram, resolveSkillTarget(i, resolution.command), i.guidanceCaps(), env)
 			setLaunchProgram(tmuxSession, program,
-				accountLaunchProof(resolution.command, program, resolution.trustBase))
+				accountLaunchProof(resolution.command, program, resolution.trustBase, nil, ""))
+			tmuxSession.SetExactResumeRefusal(refused)
+			// A re-spawn here resumes the session's own recorded conversation or
+			// starts fresh (#4797), never the latest one on a shared account home.
+			tmuxSession.SetExactResumeOnly(true)
 		}
-		restoreResult, err := tmuxSession.RestoreWithResult(workDir)
+		// And a flagged row's reattach is recovery-inert (ReattachInert): it only
+		// keeps a live pane bound. Through RestoreWithResult it also refreshed the
+		// pane's account environment, and a transient failure there is a retained
+		// error that loads the row startup-unknown — which archive refuses, so the
+		// row's one remedy was a tmux hiccup away from being stranded. Every
+		// failure of the inert reattach is therefore the plain one below: warn
+		// and keep the row listed.
+		// A refused resume launches fresh if this restore re-spawns, and Codex
+		// can mint the replacement's rollout before the next deferred arm's
+		// snapshot: baseline the store before the spawn (#6769 review).
+		var preSpawnCapture ConversationCaptureSnapshot
+		if refusedID != "" {
+			preSpawnCapture = i.sessionCodexCaptureBaselineFor(runtimeProgram)
+		}
+		// A Claude replacement is the record before its pane can write, and
+		// durable before it too, on the re-spawn branch only (loadReplacement).
+		var loadRepl *loadReplacement
+		if refusedID != "" && replacement.HasID() && !worktreeMissing {
+			loadRepl = i.armLoadReplacement(tmuxSession, refusedID, replacement)
+			defer tmuxSession.SetBeforeRespawn(nil)
+		}
+		var restoreResult tmux.RestoreResult
+		var err error
+		if worktreeMissing {
+			restoreResult, err = tmux.RestoreReattached, tmuxSession.ReattachInert()
+		} else {
+			restoreResult, err = tmuxSession.RestoreWithResult(workDir)
+		}
+		replaced := loadRepl.settle(err == nil && restoreResult == tmux.RestoreRespawned)
+		if err != nil && worktreeMissing {
+			log.WarningLog.Printf("session %q: tracked worktree is gone and its tmux session could not be reattached (%v); keeping the row listed so it can be archived (its branch is kept)", i.Title, err)
+			return nil
+		}
 		if err != nil {
 			// A spawn-dir refusal likewise keeps the handle: nothing was ever
 			// spawned under it, and FromInstanceData loads the row Lost so the
 			// lost-restore loop can Recover it — which needs this exact
 			// persisted binding to respawn the same name (#5172).
-			preserveAgentHandle = retainsInertInstance(err) || errors.Is(err, tmux.ErrSpawnDirMissing)
-			setupErr = fmt.Errorf("failed to restore existing session: %w", err)
+			preserveAgentHandle = retainsInertInstance(err) || restoreDeferred(err)
+			// Marked as the agent's own, so the loader can tell what it proves.
+			setupErr = fmt.Errorf("failed to restore existing session: %w", &agentRestoreRefusal{err})
 			return setupErr
 		}
 		if restoreResult == tmux.RestoreRespawned {
+			if resumeNotice != "" {
+				log.WarningLog.Printf("session %q: resumed its recorded conversation %s without verifying it first, because %s",
+					i.Title, i.resumableConversation().ID, resumeNotice)
+			}
 			if strings.TrimSpace(runtimeProgram) != "" {
-				i.setRuntimeLaunch(runtimeProgram, tmuxSession)
+				i.setRuntimeLaunch(runtimeProgram, tmuxSession, tmuxSession.SpawnedAt())
+			}
+			// The fresh pane committed after a refused resume: retire the id and
+			// park the pre-spawn baseline. This must precede the runtime
+			// generation advance below, which is what releases the park to the
+			// replacement's deferred arm (TakePendingConversationCaptureForRuntime);
+			// a park stamped after it waits for an advance that never comes.
+			if refusedID != "" && !replaced {
+				i.RetireConversationForFreshRuntime(refusedID, preSpawnCapture)
 			}
 			// The persisted delivery verdict and pane age belonged to the process
 			// that disappeared with the old tmux server. A pure reattach preserves
@@ -272,17 +382,34 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 			i.ClearIdleEvidence()
 			// This also calls noteAgentRuntimeReplaced, which touches UpdatedAt
 			// unconditionally, even when there was no idle evidence to clear.
-			resetAgentBrokerCaptures(i)
+			resetAgentBrokerCaptures(i, true)
 			i.markLoadRuntimeReplaced()
+			// The same verdict the recover path stamps (#4222): a load-time
+			// respawn is a replacement process, so a task run still in flight on
+			// this row ends interrupted rather than finished by the fresh agent's
+			// first idle tick. A respawn: tmux confirmed the agent's session
+			// absent before this branch ran.
+			i.markAgentRespawned()
 		} else {
 			// A tmux name surviving across daemon downtime does not prove that it
 			// still names the process AF launched: an operator can remove and recreate
 			// the session under the same sanitized name. The pane root's (pid,
 			// start-time) identity is the proof — a match keeps the recorded launch
 			// command across the restart, and only a mismatch or an unanswerable
-			// probe retires the claim.
-			if i.clearRuntimeProgramForUnverifiedReattach(tmuxSession) {
+			// probe retires the claim. A reattach that retires the claim could not
+			// prove it kept the prompted process, so it counts as replacement for
+			// the task-run question too (#4222).
+			//
+			// This is deliberately claim-gated where the Lost-restore path is not
+			// (backend_local_respawn.go marks ANY unverified reattach replaced): a
+			// tmux name that survived a routine daemon restart is the EXPECTED
+			// same-runtime case, so a row carrying no recorded identity — a legacy
+			// record — has nothing to distrust and stays a pure reattach. Only a
+			// recorded claim that fails verification — retires it — says the pane
+			// under the af name is not the launch af made.
+			if _, claimRetired := i.settleReattachVerification(tmuxSession); claimRetired {
 				i.markLoadRuntimeReplaced()
+				i.markAgentRuntimeReplaced(true)
 			}
 		}
 	} else {
@@ -290,11 +417,28 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		gw := i.gitWorktree
 		i.mu.RUnlock()
 
+		// Give the create's observer the exact worktree path BEFORE it can
+		// exist on disk (#6259): a daemon task fire binds this into its durable
+		// marker here, so a crash between `worktree add` and the record commit
+		// leaves a leftover whose path the marker already proves. External
+		// trees are attached, never created — there is nothing to bind.
+		if hook := i.beforeWorktreeCreate; hook != nil && !gw.IsExternalWorktree() {
+			hook(gw.GetWorktreePath())
+		}
+
 		// Setup git worktree first
-		if err := gw.Setup(); err != nil {
+		if err := worktreeSetup(gw); err != nil {
 			setupErr = fmt.Errorf("failed to setup git worktree: %w", err)
+			// Tag it: a task fire retries only a start that died inside this
+			// step, and classifying by type must never mean matching git's
+			// stderr (#7969).
+			setupErr = WorktreeSetupError(setupErr)
 			return setupErr
 		}
+		// A staged setup payload that failed to copy in, or post_worktree_commands
+		// that did not run, is non-blocking like the hook failure itself, but the
+		// row must say so (#6667, #7079, #7084).
+		i.noteWorktreeSetup(gw)
 
 		// Inject Agent Factory instructions into the session. The daemon create
 		// path supplies a command frozen after provisioning and before process
@@ -313,15 +457,25 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 			if prepared.conversation.HasID() {
 				i.SetAgentConversation(prepared.conversation)
 			}
+			i.setLaunchStartedOnCarried(prepared.startedOnCarried)
 		} else {
 			// The pre-rewrite command is resolved once and kept with the proof it
 			// produces. A prepared create carries both from its earlier freeze.
-			resolution := resolveLaunchProgramForInstance(i)
+			resolution, err := resolveLaunchProgramForInstance(i)
+			if err != nil {
+				setupErr = err
+				return setupErr
+			}
+			env, err := launchEnvFor(i, i.GetWorktreePath())
+			if err != nil {
+				setupErr = err
+				return setupErr
+			}
 			base := resolution.command
 			runtimeProgram = base
-			program = prepareLaunchConversation(i, base)
-			program = injectSystemPrompt(program, resolveSkillTarget(i, program))
-			proof = accountLaunchProof(base, program, resolution.trustBase)
+			program = prepareLaunchConversation(i, base, i.ID)
+			program = injectSystemPromptWithEnv(program, resolveSkillTarget(i, program), i.guidanceCaps(), env)
+			proof = accountLaunchProof(base, program, resolution.trustBase, nil, "")
 		}
 		setLaunchProgram(tmuxSession, program, proof)
 
@@ -350,13 +504,18 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 			if cleanupErr != nil {
 				err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
 			}
+			if cleanupState == git.CleanupSettled {
+				// The failed create's record is going away — its setup
+				// payload (#6667) would linger under the AF home forever.
+				i.discardLocalSetupPayload()
+			}
 			setupErr = fmt.Errorf("failed to start new session: %w", err)
 			if cleanupState != git.CleanupSettled {
 				setupErr = fmt.Errorf("%w: %w at %s", setupErr, ErrWorkspaceLeftBehind, gw.GetWorktreePath())
 			}
 			return setupErr
 		}
-		i.setRuntimeLaunch(runtimeProgram, tmuxSession)
+		i.setRuntimeLaunch(runtimeProgram, tmuxSession, tmuxSession.SpawnedAt())
 	}
 
 	// Rebuild the tab roster a reaped record handed this create, if any (#2628).
@@ -374,7 +533,7 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		// names it: nilling the ref here would orphan the pane. See the predicate.
 		// A sibling spawn-dir refusal keeps it too — the binding (live or
 		// never-spawned) is what Recover reattaches or re-spawns (#5172).
-		preserveAgentHandle = retainsInertInstance(err) || errors.Is(err, tmux.ErrSpawnDirMissing)
+		preserveAgentHandle = retainsInertInstance(err) || restoreDeferred(err) || isProjectConfigUnknown(err)
 		setupErr = finishLaunchTabFailure(firstTimeSetup, tmuxSession, err)
 		return setupErr
 	}
@@ -473,11 +632,17 @@ func (b *LocalBackend) SwapAgent(i *Instance, plan AgentSwapPlan) error {
 	if workDir == "" {
 		return fmt.Errorf("swap agent: session %q has no worktree path", i.Title)
 	}
-	if _, err := os.Stat(workDir); err != nil {
+	// Bounded (fsprobe, #7279): a worktree on a mount that no longer answers
+	// (NFS, FUSE, a dead sshfs) must fail the swap, before anything is torn
+	// down, rather than hold it forever.
+	if _, err := fsprobe.Stat(workDir); err != nil {
 		// Do NOT rebuild here the way respawn does. A handoff is only ever issued
 		// against a live session the user is looking at; a missing worktree means
 		// something is wrong that a swap should not paper over by recreating an
 		// empty tree and dispatching a fresh agent into it.
+		if stalled := worktreeStalledError(i.Title, workDir, err); stalled != nil {
+			return stalled
+		}
 		return &WorktreeUnavailableError{Title: i.Title, WorktreePath: workDir, Err: err}
 	}
 
@@ -513,7 +678,18 @@ func (b *LocalBackend) SwapAgent(i *Instance, plan AgentSwapPlan) error {
 	}
 
 	ts.SetProgram(plan.program)
+	// The outgoing agent is stopped: apply the pass-through list preflight
+	// resolved rather than re-read config, which could now fail only after the
+	// point where refusing kept an agent running (#7077).
+	if plan.passthroughFrozen {
+		defer i.freezeEnvPassthrough(plan.passthrough)()
+	}
 	if err := refreshSessionEnvironment(i, ts); err != nil {
+		return fmt.Errorf("swap agent: %w", err)
+	}
+	// The last step before the replacement can write anything: a handoff makes
+	// its incoming record durable here (#7215). A refusal leaves nothing running.
+	if err := plan.RunBeforeStart(); err != nil {
 		return fmt.Errorf("swap agent: %w", err)
 	}
 	if err := ts.Start(workDir); err != nil {
@@ -522,9 +698,9 @@ func (b *LocalBackend) SwapAgent(i *Instance, plan AgentSwapPlan) error {
 		}
 		return fmt.Errorf("swap agent: failed to start %s for %q: %w", i.AgentProgram(), i.Title, err)
 	}
-	i.setRuntimeLaunch(plan.baseProgram, ts)
+	i.setRuntimeLaunch(plan.baseProgram, ts, ts.SpawnedAt())
 
-	resetAgentBrokerCaptures(i)
+	resetAgentBrokerCaptures(i, true)
 	return nil
 }
 
@@ -545,9 +721,19 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 	gw := i.gitWorktree
 	account := i.Account
 	tabs := append([]*Tab(nil), i.Tabs...)
+	worktreeMissing := i.worktreeMissing
 	i.mu.RUnlock()
 
-	if agentTmux == nil || gw == nil {
+	// A row flagged worktree-missing (#5102) has no directory for a sibling to
+	// re-spawn into — the same reason Start passes the agent an empty workDir.
+	// Handing the recorded path to the respawn machinery below would fail, and
+	// on an account-scoped row that failure refuses, finishLaunchTabFailure kills
+	// the agent pane that just reattached, and the load drops the row: a daemon
+	// restart would end the live conversation and take the archive that is the
+	// row's remedy with it. Siblings stay recorded but unreattached instead; they
+	// were shells cwd'd into the deleted tree. The account-scope refusals are not
+	// weakened — they are simply never reached without a worktree.
+	if agentTmux == nil || gw == nil || worktreeMissing {
 		return nil
 	}
 	worktreePath := gw.GetWorktreePath()
@@ -616,14 +802,47 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 				i.touchLocked()
 				i.mu.Unlock()
 				recordSiblingLaunch(i, tab.ID, tab.tmux)
+				clearTabExit(i, tab.ID)
 				i.markLoadRuntimeReplaced()
 				if account != "" {
 					respawnedAccountTabs = append(respawnedAccountTabs, tab.tmux)
 				}
 			}
 			if err != nil {
-				if account != "" {
-					return fmt.Errorf("restore account-scoped tab %q for %q: %w", tab.Name, i.Title, err)
+				// One predicate decides every row kind. An account-scoped row refuses
+				// any restore failure (a persisted pane that cannot be replaced would
+				// expose ambient credentials, #3340). A refused restore
+				// (restoreDeferred: tmux.ErrSessionSocketUnverified or
+				// tmux.ErrSpawnDirMissing) is final for the pass for EVERY row kind:
+				// the session is kept as it was. Continuing would let the dead-shell
+				// check below re-probe it with pre-spawn semantics, read a
+				// possibly-live shell as absent and Start it under its own name — a
+				// second tmux server on the recreated socket, an orphaned shell, and
+				// the live agent's unknown liveness turned into absent (#6247).
+				if account != "" || restoreDeferred(err) {
+					return fmt.Errorf("restore tab %q for %q: %w", tab.Name, i.Title, err)
+				}
+				// A refused restore (restoreDeferred — tmux.ErrSpawnDirMissing or
+				// tmux.ErrSessionSocketUnverified) holds the contract "the session is
+				// kept as it was", never respawned, for non-account siblings too. The
+				// account branch above already returns on any error; this is the
+				// non-account path that used to log-and-continue. Continuing would let
+				// the dead-shell check below re-probe with pre-spawn semantics
+				// (ProbeSession: socket-ENOENT is plain absence), classify a
+				// possibly-live shell — its socket unlinked under a still-running
+				// server — as dead, and respawn it under the persisted name via Start,
+				// issuing new-session and recreating the socket path beside the live
+				// server. That orphans the live shell and, worse, makes the live
+				// agent's later liveness probe answer determinate-absent so the daemon
+				// respawns a second agent beside the orphaned one — precisely what
+				// ErrSessionSocketUnverified exists to prevent (#4135/#5765, the
+				// f6f19be5 refusal mechanism launch's agent-tab path already honors via
+				// preserveAgentHandle = ... || restoreDeferred(err)). Propagating the
+				// refusal out of setupTabs needs no new machinery: finishLaunchTabFailure
+				// spares the agent pane and FromInstanceData loads the row Lost so the
+				// lost-restore loop defers instead of respawning.
+				if restoreDeferred(err) {
+					return fmt.Errorf("restore tab %q for %q: %w", tab.Name, i.Title, err)
 				}
 				log.WarningLog.Printf("restore tab %q for %q failed: %v", tab.Name, i.Title, err)
 			} else if refreshUnknownScope && restoreResult != tmux.RestoreRespawned {
@@ -724,10 +943,18 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 	// every restored tab, so the id is a reliable key.
 	i.mu.Lock()
 	for k := range bindings {
-		for _, t := range i.Tabs {
+		for idx, t := range i.Tabs {
 			if t.ID == bindings[k].id {
-				if t.tmux != bindings[k].tmux {
-					t.tmux = bindings[k].tmux
+				hadExit := t.Exit != nil
+				i.replaceTabFieldLocked(idx, func(c *Tab) {
+					c.tmux = bindings[k].tmux
+					// The stamped exit described the OLD incarnation's end —
+					// keeping it would read this live replacement as dead.
+					c.Exit = nil
+				})
+				if hadExit {
+					// replaceTabFieldLocked only touches on identity changes;
+					// the Exit clear is a roster mutation of its own.
 					i.touchLocked()
 				}
 				bindings[k].bound = true
@@ -753,153 +980,4 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 		}
 	}
 	return nil
-}
-
-// CloseAttachOnly releases this instance's hold on its tmux sessions — the
-// attach PTYs and the `tmux attach-session` child processes — WITHOUT running
-// `tmux kill-session`. The server-side tmux sessions and the git worktree
-// behind them are left untouched. The daemon uses this to discard a duplicate
-// Instance built from disk that turned out to already be tracked in memory
-// (#867): the duplicate must surrender the PTYs it opened during restore
-// without tearing down the live sessions the canonical Instance shares.
-func (b *LocalBackend) CloseAttachOnly(i *Instance) error {
-	// Since #930 an instance holds N tabs (agent + shell/process), and restoring
-	// the duplicate opened an attach PTY for EVERY tab (Start restores the agent
-	// tab, setupTabs the rest), so releasing only the agent tab's PTY leaked one
-	// fd per extra tab each time the daemon discarded a duplicate — eventually
-	// EMFILE in the long-running daemon (#1065). The release-PTY mode drops every
-	// tab's attach without kill-session and leaves the worktree intact — see
-	// teardownTabs — returning the joined per-tab close errors.
-	return i.teardownTabs(teardownReleasePTY{})
-}
-
-func (b *LocalBackend) Preview(i *Instance) (string, error) {
-	i.mu.RLock()
-	s := i.started
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if !s || ts == nil {
-		return "", nil
-	}
-	return ts.CapturePaneContent()
-}
-
-// PreviewContext is Preview bound to ctx: the pane capture is cancellable, so a
-// cancelled readiness wait tears down the in-flight `tmux capture-pane` subprocess
-// instead of letting it run to completion (task.WaitForReady's capturePreview).
-func (b *LocalBackend) PreviewContext(ctx context.Context, i *Instance) (string, error) {
-	i.mu.RLock()
-	s := i.started
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if !s || ts == nil {
-		return "", nil
-	}
-	return ts.CapturePaneContentContext(ctx)
-}
-
-func (b *LocalBackend) PreviewFullHistory(i *Instance) (string, error) {
-	i.mu.RLock()
-	s := i.started
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if !s || ts == nil {
-		return "", nil
-	}
-	return ts.CapturePaneContentWithOptions("-", "-")
-}
-
-func (b *LocalBackend) HasUpdated(i *Instance) (updated bool, hasPrompt bool, content string) {
-	i.mu.RLock()
-	s := i.started
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if !s || ts == nil {
-		return false, false, ""
-	}
-	return ts.HasUpdatedExpectingTeardown(i.teardownExpected)
-}
-
-func (b *LocalBackend) SendPromptCommand(i *Instance, prompt string) error {
-	_, err := b.SendPromptCommandWithStatus(i, prompt)
-	return err
-}
-
-func (b *LocalBackend) SendPromptCommandWithStatus(i *Instance, prompt string) (PromptDeliveryStatus, error) {
-	i.mu.RLock()
-	s := i.started
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if !s {
-		return PromptCouldNotConfirm, fmt.Errorf("instance not started")
-	}
-	if ts == nil {
-		return PromptCouldNotConfirm, fmt.Errorf("tmux session not initialized")
-	}
-	return ts.SendKeysCommandObserved(prompt)
-}
-
-func (b *LocalBackend) IsAlive(i *Instance) (bool, error) {
-	i.mu.RLock()
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if ts == nil {
-		// No binding at all: an answer, not a guess.
-		return false, nil
-	}
-	// ProbeSession, not ExistsOrUnknown (#1917 round 8): this result is EVIDENCE —
-	// the daemon's poll turns it into probeAlive, which clears a session's restore
-	// history and marks it Ready. ExistsOrUnknown reports a timed-out probe as
-	// "exists", so taking it here would report a wedged server as a live agent.
-	exists, known := ts.ProbeSession()
-	if !known {
-		return false, fmt.Errorf("%w: has-session while probing liveness", tmux.ErrTmuxTimeout)
-	}
-	return exists, nil
-}
-
-func (b *LocalBackend) CheckAndHandleTrustPrompt(i *Instance) bool {
-	i.mu.RLock()
-	s := i.started
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-
-	if !s || ts == nil {
-		return false
-	}
-	// Dispatch on the agent the pane actually runs (ResolvedAgent) so a
-	// program_overrides entry pointing an agent name at a non-agent binary
-	// never gets an agent's trust-prompt handling (#1116/#1131 defect class),
-	// while restored sessions with legacy free-form Program values (e.g.
-	// "/home/foo/bin/claude") still get it — same persisted-state class of
-	// regression as #677.
-	//
-	// Which agents are in the set, and why, lives with the gate itself in
-	// tmux.ProgramNeedsTrustDismissal — the daemon's config-agent spawn calls the
-	// same function. This site used to hold the list and the daemon's a copy of
-	// it; the copy drifted and lost opencode (#2416).
-	if tmux.ProgramNeedsTrustDismissal(i.ResolvedAgent()) {
-		return ts.CheckAndHandleTrustPrompt()
-	}
-	return false
-}
-
-func (b *LocalBackend) AgentModelChange(i *Instance) *AgentModelChange {
-	i.mu.RLock()
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-	if ts == nil {
-		return nil
-	}
-	before, after, changed := ts.CodexSafetyModelChange()
-	if !changed {
-		return nil
-	}
-	return NewAgentModelChange(before, after)
 }

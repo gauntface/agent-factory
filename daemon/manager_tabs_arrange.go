@@ -81,12 +81,6 @@ func (m *Manager) tabMutationTarget(reqID, reqTitle, reqRepoID string, labels ta
 	if instance == nil {
 		return nil, "", "", nil, fmt.Errorf("failed to restore instance %q", title)
 	}
-	// Still a session-level gate: no user-managed tab can exist on an off-box
-	// session today, because RefuseTabKind admits none of the four kinds there
-	// (#3053) — process tabs need a worktree to spawn in, a vscode tab needs one
-	// to read, and a web tab cannot be SERVED off-box yet (#3062). Relaxing this
-	// belongs with the change that admits the first such tab, not before it:
-	// until then it would be a path nothing can reach.
 	// No blanket refusal any more, and the reason it is safe to drop is a property
 	// of what such a roster can CONTAIN rather than a new per-tab check here.
 	//
@@ -246,7 +240,7 @@ func (m *Manager) RenameTab(req RenameTabRequest) (string, error) {
 		return "", fmt.Errorf("the agent tab of session %q can't be renamed: it always displays as %q", title, "Agent")
 	}
 	if !session.TabKindRenameable(tabs[idx].Kind) {
-		return "", fmt.Errorf("tab %q of session %q can't be renamed: shell tabs always display as %q. Only web, process and VS Code tabs show a custom name — create one with 'af sessions tab-create --kind web' or '--command'", prevName, title, "Terminal")
+		return "", fmt.Errorf("tab %q of session %q can't be renamed: shell tabs always display as %q. Only web, process, VS Code and docs tabs show a custom name — create one with 'af sessions tab-create --kind web' or '--command'", prevName, title, "Terminal")
 	}
 	targetID, err := stableTabTargetID(tabs[idx], title)
 	if err != nil {

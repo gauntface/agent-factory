@@ -55,7 +55,7 @@ func TestAccountValidationWorkIsLinearInWordCount(t *testing.T) {
 	}{
 		{"echo env … env x", func(n int) string { return "echo " + strings.Repeat("env ", n) + "x" }, false},
 		{"env … env x", func(n int) string { return strings.Repeat("env ", n) + "x" }, false},
-		{"strace env … env x", func(n int) string { return "strace " + strings.Repeat("env ", n) + "x" }, false},
+		{"strace env … env x", func(n int) string { return "strace " + strings.Repeat("env ", n) + "x" }, true},
 		{"env … env unset CODEX_HOME", func(n int) string { return strings.Repeat("env ", n) + "unset CODEX_HOME" }, true},
 		{"echo a … a", func(n int) string { return "echo" + strings.Repeat(" a", n) }, false},
 		{"echo a … a /bin/sh -i", func(n int) string { return "echo" + strings.Repeat(" a", n) + " /bin/sh -i" }, false},
@@ -63,8 +63,17 @@ func TestAccountValidationWorkIsLinearInWordCount(t *testing.T) {
 		{"env -u env env -u env … x", func(n int) string { return strings.Repeat("env -u env ", n) + "x" }, false},
 		{"echo A=$x … x", func(n int) string { return "echo" + strings.Repeat(" A=$x", n) + " x" }, false},
 		{"echo env -v env -v … x", func(n int) string { return "echo" + strings.Repeat(" env -v", n) + " x" }, false},
-		{"strace -E x … x", func(n int) string { return "strace" + strings.Repeat(" -E x", n) + " x" }, false},
-		{"nohup … nohup x", func(n int) string { return strings.Repeat("nohup ", n) + "x" }, false},
+		{"strace -E x … x", func(n int) string { return "strace" + strings.Repeat(" -E x", n) + " x" }, true},
+		// nohup's child tail is scanned like ionice's (#5034), so this nesting
+		// fails closed past shadowedChildJudgementLimit instead of staying
+		// admitted — the same budget the taskset family below pins.
+		// A long option run over a long benign child argv (Codex P2 on #5711):
+		// each nested `nice -n` operand interpretation returns the same tail, which
+		// the literal child-tail scan must cache rather than rescan.
+		{"nice -n … echo a …", func(n int) string {
+			return "nice -n" + strings.Repeat(" nice -n", n) + " echo" + strings.Repeat(" a", n)
+		}, false},
+		{"nohup … nohup x", func(n int) string { return strings.Repeat("nohup ", n) + "x" }, true},
 		// #4968: option runs whose operands start nested wrapper layers, and
 		// xargs's env operand-region scan.
 		{"nice -n nice -n … x", func(n int) string { return "nice -n" + strings.Repeat(" nice -n", n) + " x" }, false},
@@ -75,8 +84,18 @@ func TestAccountValidationWorkIsLinearInWordCount(t *testing.T) {
 		{"xargs -I xargs -I … x", func(n int) string { return "xargs -I" + strings.Repeat(" xargs -I", n) + " x" }, false},
 		{"xargs -n 1 xargs -n 1 … x", func(n int) string { return strings.Repeat("xargs -n 1 ", n) + "x" }, false},
 		{"xargs a env … env x", func(n int) string { return "xargs a" + strings.Repeat(" env", n) + " x" }, false},
-		{"xargs env xargs env … x", func(n int) string { return strings.Repeat("xargs env ", n) + "x" }, false},
-		{"xargs -I{} echo env -u env … x", func(n int) string { return "xargs -I{} echo env" + strings.Repeat(" -u env", n) + " x" }, false},
+		// xargs's child tail is scanned like nohup's (#5034 parity), so a long
+		// nested chain whose verdict positions the xargs input walk does not
+		// pre-cache fails closed past shadowedChildJudgementLimit instead of
+		// staying admitted — the same budget the nohup and taskset families
+		// pin. `xargs env xargs env …` leaves each nested xargs a fresh verdict
+		// position, and `xargs -I{} echo env -u env …` consumes each env as a
+		// `-u` operand rather than a command position, so neither is pre-cached.
+		// The plain `xargs a env … env x` and `xargs -I{} echo env … env x`
+		// chains below stay admitted: the input walk pre-caches every env
+		// position's verdict, so the child-tail scan reuses them for free.
+		{"xargs env xargs env … x", func(n int) string { return strings.Repeat("xargs env ", n) + "x" }, true},
+		{"xargs -I{} echo env -u env … x", func(n int) string { return "xargs -I{} echo env" + strings.Repeat(" -u env", n) + " x" }, true},
 		{"xargs -I{} echo env … env x", func(n int) string { return "xargs -I{} echo" + strings.Repeat(" env", n) + " x" }, false},
 		// #4977: replace-mode xargs copies an argv only when a marker is
 		// substituted (Codex on #4979: every layer of `xargs -i xargs -i …`
@@ -86,11 +105,17 @@ func TestAccountValidationWorkIsLinearInWordCount(t *testing.T) {
 		// #4978: the xargs input walk follows the chain through env and
 		// strace and scans nested xargs option regions; every scan is
 		// memoized per position (Codex on #4980: `-a xargs -a …` rescanned
-		// the rest of the argv per xargs word, 5.96s at 8,000 words).
-		{"xargs -I{} echo xargs -a … /tmp/f codex", func(n int) string { return "xargs -I{} echo" + strings.Repeat(" xargs -a", n) + " /tmp/f codex" }, false},
-		{"xargs strace -f xargs strace -f … echo x", func(n int) string { return strings.Repeat("xargs strace -f ", n) + "echo x" }, false},
-		{"xargs env A=1 strace xargs … echo x", func(n int) string { return strings.Repeat("xargs env A=1 strace ", n) + "echo x" }, false},
-		{"xargs strace --fol … echo x", func(n int) string { return "xargs strace" + strings.Repeat(" --fol", n) + " echo x" }, false},
+		// the rest of the argv per xargs word, 5.96s at 8,000 words; `-E`
+		// keeps the same operand-eats-the-next-word shape now that `-a`
+		// refuses outright). The xargs child-tail scan (#5034 parity with
+		// nohup/taskset) runs too,
+		// so the long nested chains below whose verdict positions the input
+		// walk does not pre-cache fail closed past shadowedChildJudgementLimit
+		// instead of staying admitted.
+		{"xargs -I{} echo xargs -E … /tmp/f codex", func(n int) string { return "xargs -I{} echo" + strings.Repeat(" xargs -E", n) + " /tmp/f codex" }, false},
+		{"xargs strace -f xargs strace -f … echo x", func(n int) string { return strings.Repeat("xargs strace -f ", n) + "echo x" }, true},
+		{"xargs env A=1 strace xargs … echo x", func(n int) string { return strings.Repeat("xargs env A=1 strace ", n) + "echo x" }, true},
+		{"xargs strace --fol … echo x", func(n int) string { return "xargs strace" + strings.Repeat(" --fol", n) + " echo x" }, true},
 		{"xargs -I{} strace -o {} … echo x", func(n int) string { return "xargs -I{} strace" + strings.Repeat(" -o {}", n) + " echo x" }, true},
 		{"xargs -I{} strace -f -f … {}", func(n int) string { return "xargs -I{} strace" + strings.Repeat(" -f", n) + " -{} echo" }, true},
 		// Distinct markers past xargsMarkerLimit fail closed (Codex on
@@ -106,6 +131,17 @@ func TestAccountValidationWorkIsLinearInWordCount(t *testing.T) {
 		// child tail holds more than shadowedChildJudgementLimit verdict words, so
 		// this nesting fails closed past the budget instead of staying admitted.
 		{"taskset -c 1 taskset -c 1 … x", func(n int) string { return strings.Repeat("taskset -c 1 ", n) + "x" }, true},
+		// #7604 (independent-review P2): the -c payload pre-pass collects
+		// each runner family's union once per call and dedupes strings, so
+		// a run of `sh -c` invocations behind another launcher or plain
+		// argv words stays linear instead of rescanning the tail per head.
+		// Each later `sh` is itself a candidate (a literal after the first
+		// -c cluster whose role — another shell's payload versus an inert
+		// positional — the gate cannot prove), and a bare shell command is
+		// unproven, so the run refuses; the property pinned is that it
+		// refuses in linear time.
+		{"su -c x (sh -c make)…", func(n int) string { return "su -c x" + strings.Repeat(" sh -c make", n) }, true},
+		{"env (sh -c make)…", func(n int) string { return "env" + strings.Repeat(" sh -c make", n) }, true},
 	}
 	for _, family := range families {
 		t.Run(family.name, func(t *testing.T) {
@@ -135,7 +171,7 @@ func TestFileHasProvenShellWorkIsLinear(t *testing.T) {
 	work := func(n int) int {
 		command := "echo" + strings.Repeat(" /bin/bash", n)
 		return countLiteralShellWordCalls(t, 100*n, func() {
-			require.False(t, commandFeedsProvenShell(command))
+			require.False(t, commandFeedsProvenShell(command, accountEnvironmentMaxPayloadDepth))
 		})
 	}
 	smallWork, largeWork := work(1000), work(4000)

@@ -28,7 +28,7 @@ func (m *Manager) guardRepoGoneRestore(
 	} else if !errors.Is(err, sessiongit.ErrRepoGone) {
 		probeErr := fmt.Errorf("cannot establish origin repo state for %s for session %q: %w", repoPath, title, err)
 		instance.PreserveWorktreeRelocationClaimAsUnresolved(claim)
-		if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+		if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
 			return false, errors.Join(probeErr, fmt.Errorf(
 				"could not persist the unresolved archived worktree identity: %w", persistErr,
 			))
@@ -55,7 +55,7 @@ func (m *Manager) persistRestorePathFailure(
 ) error {
 	pathErr := fmt.Errorf("cannot determine restore location for %q: %w", title, pathCause)
 	instance.PreserveWorktreeRelocationClaimAsUnresolved(claim)
-	if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+	if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
 		return errors.Join(pathErr, fmt.Errorf(
 			"could not persist the unresolved archived worktree identity: %w", persistErr,
 		))
@@ -71,7 +71,7 @@ func (m *Manager) persistUnresolvedRestoreFailure(
 ) error {
 	wrapped := fmt.Errorf("failed to restore worktree for %q: %w", title, restoreErr)
 	instance.PreserveWorktreeRelocationClaimAsUnresolved(claim)
-	if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+	if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
 		return errors.Join(wrapped, fmt.Errorf(
 			"could not persist its unresolved archived worktree identity: %w", persistErr,
 		))
@@ -89,7 +89,7 @@ func (m *Manager) claimRestoreRelocation(
 		return claim, nil
 	}
 	if errors.Is(err, sessiongit.ErrRelocateStateUnknown) {
-		if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+		if persistErr := m.persistUnderAdmission(repoID, instance); persistErr != nil {
 			return sessiongit.RelocationClaim{}, fmt.Errorf(
 				"cannot resolve restore source for session %q and could not persist its recovery record (%v): %w",
 				title, persistErr, err,
@@ -125,7 +125,15 @@ func (m *Manager) persistAndInstallRepoGoneCleanup(
 	operation, repoID, title, repoPath string,
 	instance *session.Instance,
 ) error {
-	if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+	// The restore arm runs under the repository's worktree admission lock (the
+	// archived restore holds it from before destination selection), and the start
+	// lock sits to its LEFT in the documented order, so it must not be taken here
+	// (#6197). The kill arm holds no admission and keeps the ordered write.
+	persist := m.persistInstanceErr
+	if operation == "restore" {
+		persist = m.persistUnderAdmission
+	}
+	if persistErr := persist(repoID, instance); persistErr != nil {
 		wrapped := fmt.Errorf(
 			"cannot %s session %q because its origin repo %s is gone, and could not persist an unresolved archived worktree identity: %w",
 			operation, title, repoPath, persistErr,
@@ -163,14 +171,14 @@ func (m *Manager) persistAndInstallRepoGoneCleanup(
 		// evidence when the cleanup generation cannot be established. Persist that
 		// fail-closed transition before returning; otherwise the previous on-disk
 		// record could still be interpreted as an admissible retry after restart.
-		if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
+		if persistErr := persist(repoID, instance); persistErr != nil {
 			return errors.Join(prepareErr, fmt.Errorf(
 				"could not persist the unresolved archived worktree identity: %w", persistErr,
 			))
 		}
 		return prepareErr
 	}
-	if err := m.persistInstanceErr(repoID, instance); err != nil {
+	if err := persist(repoID, instance); err != nil {
 		// The in-memory cleanup-ready record remains fail-closed. The previous
 		// on-disk recovery record is conservative too.
 		return fmt.Errorf(
@@ -179,6 +187,45 @@ func (m *Manager) persistAndInstallRepoGoneCleanup(
 		)
 	}
 	return nil
+}
+
+// admitWorktreeDestruction runs the live-instance destruction admission and
+// reports the recovery record it discharged, if any. The admission may
+// DISCHARGE a cleanup-ready record whose one authorized directory is
+// conclusively absent: the record leaves the live worktree's memory now, but
+// leaves the durable row only when the kill tombstone persists the discharge.
+// The caller keeps the returned record so a failed tombstone can put the fence
+// back — an aborted kill must not leave this process's instance holding
+// record-free state against a row that still guards the path by identity, or a
+// directory appearing there later is adopted without the identity check the
+// row would have imposed (#6333).
+func admitWorktreeDestruction(instance *session.Instance) (*sessiongit.RelocationRecovery, error) {
+	admissionRecovery, admissionHeld := instance.WorktreeRelocationRecovery()
+	if err := instance.ValidateWorktreeDestructionAdmission(); err != nil {
+		return nil, err
+	}
+	if admissionHeld {
+		if _, stillHeld := instance.WorktreeRelocationRecovery(); !stillHeld {
+			discharged := admissionRecovery
+			return &discharged, nil
+		}
+	}
+	return nil, nil
+}
+
+// rollbackDischargedAdmission reinstates a record admitWorktreeDestruction
+// discharged in memory when the kill's tombstone write fails — the discharge
+// never reached disk, so the durable row still carries the record and this
+// process's instance must keep the identity fence with it. A failure means
+// something re-established lifecycle state in the gap, which is itself the
+// protection needed; it is logged, not retried.
+func (m *Manager) rollbackDischargedAdmission(instance *session.Instance, recovery *sessiongit.RelocationRecovery, title string) {
+	if recovery == nil {
+		return
+	}
+	if err := instance.RestoreWorktreeRelocation(*recovery); err != nil {
+		m.warn().Printf("kill of session %q aborted on a failed tombstone write, and reinstating its discharged worktree recovery record also failed: %v", title, err)
+	}
 }
 
 // prepareDirectRepoGoneKillCleanup is the admission producer for a kill that
@@ -244,8 +291,11 @@ func (m *Manager) prepareDirectRepoGoneKillCleanup(
 			// path protects nothing, and every claim — kill's and restore's —
 			// wraps the same ENOENT, so refusing here would strand the row
 			// forever (#3278 review). Clear the fence durably and let the
-			// ordinary kill settle the missing path.
-			if settleErr := instance.SettleStalledWorktreeRelocationForAbsentPath(); settleErr == nil {
+			// ordinary kill settle the missing path. The claim above discharges
+			// that same record itself once the path is conclusively absent
+			// (#5102), so "nothing left to settle" is the settled outcome too.
+			settleErr := instance.SettleStalledWorktreeRelocationForAbsentPath()
+			if _, stillFenced := instance.WorktreeRelocationRecovery(); settleErr == nil || !stillFenced {
 				if persistErr := m.persistInstanceErr(repoID, instance); persistErr != nil {
 					return fmt.Errorf(
 						"the stalled identity fence for absent archived session %q was cleared but could not be persisted — retry the kill: %w",

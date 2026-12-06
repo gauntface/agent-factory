@@ -1,21 +1,18 @@
 package config
 
 import (
-	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 
-	"github.com/sachiniyer/agent-factory/internal/pathutil"
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -154,6 +151,49 @@ func RegisterProject(path string) (Project, error) {
 					return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has no marker instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, record.CheckoutID, record.ID)
 				}
 			}
+		}
+		// Prove the registration path belongs to nobody else's record BEFORE
+		// the identity/rediscovery loop runs. That loop returns the moment it
+		// finds the matching checkout record, so a path-collision refusal left
+		// inside it would never reach a LATER record claiming this root under a
+		// different identity. Records iterate in opaque (random project ID)
+		// order, so whether such a collision was caught was a coin flip — a
+		// moved checkout landing on another project's last-known root silently
+		// succeeded half the time, rewriting the moved record's root and
+		// leaving two records claiming one path. A global first pass makes the
+		// refusal deterministic and order-independent, mirroring the no-marker
+		// scan above; the identity loop's former in-loop refusal is now dead.
+		//
+		// The probe is BOUNDED: this pass touches every record's root, so an
+		// unbounded os.Stat on a stalled NFS/FUSE mount would hang even an
+		// idempotent registration of a healthy checkout (previously the
+		// identity loop returned before such later records were reached).
+		// sameProjectPathBounded runs the stat inside fsprobe.Stat's flight and
+		// refuses — naming the record and its root — when a probe times out or
+		// errors, rather than collapsing the non-answer to "not the same path"
+		// (which would silently readmit the duplicate-root state this pass
+		// exists to prevent). When every probe answers the verdict is identical
+		// to sameProjectPath.
+		//
+		// This scan runs BEFORE a markerless checkout's marker is minted, so a
+		// probe that refuses leaves no stray marker behind: the marker is
+		// written by ensureCheckoutID only after this scan admits, and no
+		// project record owns one written just before a refusal —
+		// ResetProjectRegistry discovers markers only through loaded records, so
+		// such a marker could not otherwise be removed.
+		for _, record := range records {
+			if sameProjectIdentity(checkoutID, binding.relativeRoot, record.CheckoutID, record.RelativeRoot) {
+				continue
+			}
+			same, err := sameProjectPathBounded(record.Root, binding.root)
+			if err != nil {
+				return fmt.Errorf("refusing to register %s: project %s's last-known root %s could not be probed (the filesystem did not answer — likely a stalled or unreadable mount); an unreadable root is not provably a different path, so registration refuses rather than risk a duplicate root — repair or unmount %s, or remove project %s's record, then retry: %w", binding.root, record.ID, record.Root, record.Root, record.ID, err)
+			}
+			if same {
+				return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has marker %s instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, checkoutID, record.CheckoutID, record.ID)
+			}
+		}
+		if !markerExists {
 			checkoutID, err = ensureCheckoutID(binding.checkoutMarkerPath)
 			if err != nil {
 				return err
@@ -166,9 +206,25 @@ func RegisterProject(path string) (Project, error) {
 					if err != nil {
 						return err
 					}
-					if oldRootHasMarker && projectPathExists(binding.root) &&
-						!projectRootUsesGitCommonDir(record.Root, binding.gitCommonDir) {
-						return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+					if oldRootHasMarker && projectPathExists(binding.root) {
+						competes, err := projectRootCompetesByGitCommonDir(record.Root, binding.gitCommonDir)
+						if err != nil {
+							return err
+						}
+						if competes {
+							return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+						}
+						// The competes probe ran AFTER the marker prescreen. If the
+						// recorded root vanished between those two probes the
+						// prescreen's "marker present" verdict is stale, and
+						// leaving oldRootHasMarker true would skip the rediscovery
+						// below and keep the registry pointed at the dead path.
+						// Recheck the marker so the verdict the rediscovery branch
+						// reads reflects the world the competes probe just observed.
+						oldRootHasMarker, err = projectRootHasCheckoutID(record.Root, checkoutID)
+						if err != nil {
+							return err
+						}
 					}
 					if !oldRootHasMarker {
 						if err := verifyBindingStillCurrent(binding, checkoutID, "rediscovering its moved checkout for"); err != nil {
@@ -207,9 +263,6 @@ func RegisterProject(path string) (Project, error) {
 				registered = projectFromRecord(record)
 				return nil
 			}
-			if sameProjectPath(record.Root, binding.root) {
-				return fmt.Errorf("path %s is already the last-known root of project %s, but this checkout has marker %s instead of %s — run `af projects rebind %s <replacement-path>` if this checkout replaces it; otherwise move the new checkout", binding.root, record.ID, checkoutID, record.CheckoutID, record.ID)
-			}
 		}
 		projectID, err := newOpaqueID(projectIDPrefix)
 		if err != nil {
@@ -246,13 +299,57 @@ func sameProjectIdentity(leftCheckoutID, leftRelativeRoot, rightCheckoutID, righ
 	return leftCheckoutID != "" && leftCheckoutID == rightCheckoutID && leftRelativeRoot == rightRelativeRoot
 }
 
-// RebindProject moves an existing stable project identity to path. It refuses
-// to steal a root already owned by another project. When path belongs to a
-// checkout already present in the registry, its marker is reused unless that
-// would duplicate another project binding. A whole-checkout move carries its
-// marker and therefore its checkout ID; a genuine new clone receives a new
-// checkout ID.
+// ProjectReboundError is RebindProjectIfRoot's refusal when the project's
+// recorded identity is no longer the one the caller observed: another rebind —
+// or a reclone at the same path — landed between the caller reading the record
+// and its request reaching the registry (#4822). It is definitive — nothing
+// was written — and names the root and checkout id the registry holds now, so
+// the caller can show them and let the user decide again.
+type ProjectReboundError struct {
+	ID                string
+	Expected          string
+	ExpectedCheckout  string
+	Current           string
+	CurrentCheckoutID string
+}
+
+func (e *ProjectReboundError) Error() string {
+	return fmt.Sprintf("project %s was rebound elsewhere: it is now bound to %s (checkout %s), not %s (checkout %s) — refresh and retry", e.ID, e.Current, e.CurrentCheckoutID, e.Expected, e.ExpectedCheckout)
+}
+
+// RebindProject moves an existing stable project identity to path with no
+// precondition on where it points now: last writer wins. See
+// RebindProjectIfRoot for the compare-and-set form interactive callers use.
 func RebindProject(id, path string) (Project, error) {
+	return RebindProjectIfRoot(id, "", "", path)
+}
+
+// RebindProjectIfRoot moves an existing stable project identity to path. It
+// refuses to steal a root already owned by another project. When path belongs
+// to a checkout already present in the registry, its marker is reused unless
+// that would duplicate another project binding. A whole-checkout move carries
+// its marker and therefore its checkout ID; a genuine new clone receives a new
+// checkout ID.
+//
+// A guarded rebind — either expected field non-empty — is a compare-and-set on
+// the PAIR the caller observed (#4822 spec, issue comment): the record's stored
+// root must still spell expectedRoot (clean-path TEXT, never resolved through
+// the filesystem, so a stale precondition cannot pass because its old path now
+// aliases the new root), AND the record's stored CheckoutID must equal
+// expectedCheckoutID. The checkout half is what sees a reclone at the same
+// path: the marker is re-minted, so the root spelling can keep matching while
+// the checkout the caller observed is gone (#4888 review). A record with no
+// checkout id — pre-marker vintage — can never satisfy a guarded compare.
+//
+// The one bypass is a replay of the rebind that already landed, and only while
+// the resolved binding still sits on the recorded root AND still carries the
+// recorded checkout marker — a checkout replaced at the same root is a
+// different identity, so its replay is refused like any other stale
+// precondition. Anything else returns *ProjectReboundError. The check runs
+// under the registry lock, so two rebinds made against the same observed pair
+// cannot both apply. Both fields empty skips the check (last writer wins),
+// which is what a caller that predates the precondition sends.
+func RebindProjectIfRoot(id, expectedRoot, expectedCheckoutID, path string) (Project, error) {
 	if err := ValidateProjectID(id); err != nil {
 		return Project{}, err
 	}
@@ -292,9 +389,59 @@ func RebindProject(id, path string) (Project, error) {
 		}
 
 		record := records[index]
-		checkoutID, err := ensureCheckoutID(binding.checkoutMarkerPath)
-		if err != nil {
-			return err
+		var checkoutID string
+		// Guarded iff either expected field was sent — a guarded client always
+		// sends the pair (#4822 spec). The precondition holds only when BOTH
+		// halves match what the caller observed: the stored root still spells
+		// expectedRoot as clean-path text, and the stored CheckoutID still
+		// equals expectedCheckoutID. A pre-marker record (CheckoutID "") can
+		// never satisfy it — the refusal path re-reads and re-arms, so the row
+		// self-heals once the registry has resolved its marker.
+		guarded := expectedRoot != "" || expectedCheckoutID != ""
+		preconditionHolds := !guarded ||
+			(sameProjectPathSpelling(record.Root, expectedRoot) &&
+				expectedCheckoutID != "" && record.CheckoutID == expectedCheckoutID)
+		if guarded && !preconditionHolds {
+			// The precondition no longer names the recorded pair. The only way
+			// through is a replay of the rebind that already landed — the
+			// resolved binding still sits on the recorded root AND still
+			// carries the recorded checkout marker, which the marker is READ
+			// for, not ensured: a refused compare must not mint one. A
+			// replacement checkout at that root is a different identity even
+			// though the path text matches (#4888 review).
+			boundID, bound, rerr := readCheckoutID(binding.checkoutMarkerPath)
+			if rerr != nil {
+				return fmt.Errorf("re-read the checkout marker for %q before accepting a rebind replay: %w", binding.root, rerr)
+			}
+			// The root compare is SPELLING, not filesystem identity — the same
+			// rule the expected-root check applies (#4888 review): a request
+			// that merely ALIASES the recorded root (a bind mount, a second
+			// spelling of the same directory) is not the landed rebind, and
+			// accepting it would rewrite the record's root to the alias.
+			if !sameProjectPathSpelling(record.Root, binding.root) || !bound || boundID != record.CheckoutID {
+				return &ProjectReboundError{
+					ID: id, Expected: expectedRoot, ExpectedCheckout: expectedCheckoutID,
+					Current: record.Root, CurrentCheckoutID: record.CheckoutID,
+				}
+			}
+			// The accepted replay keeps the marker it VERIFIED: re-reading
+			// through ensureCheckoutID would answer with whatever checkout sits
+			// at the path now — minting one for a reclone — and the commit-time
+			// verification would compare that replacement to itself, adopting
+			// an identity the precondition never vouched for (#4888 review).
+			// Carrying boundID through means a swap after this read fails the
+			// marker recheck below instead of passing on the replacement.
+			checkoutID = boundID
+			if projectRegistryCommitRaceHookForTest != nil {
+				projectRegistryCommitRaceHookForTest()
+			}
+		}
+		if checkoutID == "" {
+			var err error
+			checkoutID, err = ensureCheckoutID(binding.checkoutMarkerPath)
+			if err != nil {
+				return err
+			}
 		}
 		for i, candidate := range records {
 			if i == index {
@@ -309,9 +456,14 @@ func RebindProject(id, path string) (Project, error) {
 			if err != nil {
 				return err
 			}
-			if oldRootHasMarker && projectPathExists(binding.root) &&
-				!projectRootUsesGitCommonDir(record.Root, binding.gitCommonDir) {
-				return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+			if oldRootHasMarker && projectPathExists(binding.root) {
+				competes, err := projectRootCompetesByGitCommonDir(record.Root, binding.gitCommonDir)
+				if err != nil {
+					return err
+				}
+				if competes {
+					return fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, record.Root, binding.root)
+				}
 			}
 		}
 		if err := verifyBindingStillCurrent(binding, checkoutID, "rebinding"); err != nil {
@@ -413,258 +565,6 @@ func validateStoredProjectPath(field, path string) error {
 	return nil
 }
 
-// resolveProjectBinding resolves a path to its project binding with no deadline
-// of its own — the shape the admission paths (register, rebind, selector
-// resolution) want, exactly as RepoFromPath is for repository identity.
-func resolveProjectBinding(path string) (projectBinding, error) {
-	return resolveProjectBindingContext(context.Background(), path)
-}
-
-// resolveProjectBindingContext is resolveProjectBinding for callers that
-// promised a budget (#3599). Resolving a binding forks git several times — two
-// probes of its own, plus every probe the identity-root resolution runs — and
-// the daemon's re-attribution probe runs it against a path that may be wedged
-// on a stale mount while a repository it has already gated waits on the answer.
-// Those callers need the probes to end when their deadline does.
-//
-// Each probe's drain allowance comes from that same deadline (#3594) rather
-// than from a second constant here: a caller that promised 400ms may be late by
-// another 400ms, never dragged toward the 2s default.
-func resolveProjectBindingContext(ctx context.Context, path string) (projectBinding, error) {
-	abs, err := ResolveUserPath(path)
-	if err != nil {
-		return projectBinding{}, fmt.Errorf("resolve project path %q: %w", path, err)
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return projectBinding{}, fmt.Errorf("resolve project path %q: %w", abs, err)
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return projectBinding{}, fmt.Errorf("inspect project path %q: %w", resolved, err)
-	}
-	if !info.IsDir() {
-		return projectBinding{}, fmt.Errorf("project path %q is not a directory", resolved)
-	}
-
-	commonCmd := exec.CommandContext(ctx, "git", "-C", resolved, "rev-parse", "--show-toplevel", "--git-common-dir")
-	commonCmd.WaitDelay = repoProbeWaitDelay(ctx)
-	commonOut, err := commonCmd.Output()
-	if err != nil {
-		// Classified where the child ran (#3504): this resolver runs its own
-		// probes, so without this the sentinel never reaches
-		// ResolveProjectSelector and a killed git is still reported to the user
-		// as "not inside a git repository". The caller's ctx, not a fresh
-		// Background: a probe its deadline killed says so in the chain instead
-		// of surfacing as an opaque "signal: killed" (#3517, #3599).
-		return projectBinding{}, fmt.Errorf("resolve git common directory: %w", markUnansweredProbe(ctx, err))
-	}
-	commonParts := strings.SplitN(trimGitOutputLine(commonOut), "\n", 2)
-	if len(commonParts) != 2 {
-		return projectBinding{}, fmt.Errorf("resolve git common directory: unexpected git output %q", strings.TrimSpace(string(commonOut)))
-	}
-	worktreeRoot, err := filepath.EvalSymlinks(commonParts[0])
-	if err != nil {
-		return projectBinding{}, fmt.Errorf("resolve git worktree root: %w", err)
-	}
-	commonDir := commonParts[1]
-	if !filepath.IsAbs(commonDir) {
-		// git reports --git-common-dir relative to the -C working directory,
-		// not relative to --show-toplevel (from a nested path it may be
-		// "../../.git").
-		commonDir = filepath.Join(resolved, commonDir)
-	}
-	commonDir, err = filepath.EvalSymlinks(commonDir)
-	if err != nil {
-		return projectBinding{}, fmt.Errorf("resolve git common directory: %w", err)
-	}
-	bareCmd := exec.CommandContext(ctx, "git", "--git-dir", commonDir, "rev-parse", "--is-bare-repository")
-	bareCmd.WaitDelay = repoProbeWaitDelay(ctx)
-	bareOut, err := bareCmd.Output()
-	if err != nil {
-		return projectBinding{}, fmt.Errorf("inspect git common directory: %w", markUnansweredProbe(ctx, err))
-	}
-	bare := strings.TrimSpace(string(bareOut))
-	if bare != "true" && bare != "false" {
-		return projectBinding{}, fmt.Errorf("inspect git common directory: unexpected git output %q", bare)
-	}
-	markerName, err := checkoutMarkerName()
-	if err != nil {
-		return projectBinding{}, err
-	}
-	checkoutRoot := worktreeRoot
-	// The identity root the probes above have ESTABLISHED, which is a
-	// different question from the workspace root next to it: a bare
-	// repository's identity is the bare common directory shared by all of its
-	// worktrees, while the checkout being registered is the linked worktree.
-	// repoContextFromResolution draws the same line; this names it so the
-	// resolution below can be checked against it.
-	identityRoot := commonDir
-	if bare == "false" {
-		checkoutRoot, err = resolveMainRepoRootContext(ctx, "-C", resolved)
-		if err != nil {
-			return projectBinding{}, fmt.Errorf("project path %q is not inside a git checkout: %w", resolved, err)
-		}
-		checkoutRoot, err = filepath.EvalSymlinks(checkoutRoot)
-		if err != nil {
-			return projectBinding{}, fmt.Errorf("resolve git checkout root: %w", err)
-		}
-		identityRoot = checkoutRoot
-	}
-	if projectBindingIdentityRaceHookForTest != nil {
-		projectBindingIdentityRaceHookForTest()
-	}
-	// A binding that cannot state its identity must not be committed: the
-	// record would be written legacy-shaped, and if the path disappeared
-	// before anything re-resolved it, the project would be addressed by a
-	// provisional id and miss state already stored under the real one (#3530
-	// review id 3914971775). Every other probe here has already succeeded, so
-	// a failure at this one is transient — surface it and let the caller retry.
-	identityRepo, identityErr := RepoFromPath(resolved)
-	if identityErr != nil {
-		return projectBinding{}, fmt.Errorf("resolve repository identity for %q: %w", resolved, identityErr)
-	}
-	// One binding, one repository. The resolution above is a SECOND probe of
-	// the same path, and a path that changed repositories in between answers
-	// both of them successfully — so registration would record repository A's
-	// root, checkout root and marker with repository B's id, permanently, and
-	// a later delete or policy lookup would target B's state (#3530 review id
-	// 3915722459).
-	//
-	// The id itself still comes from RepoFromPath rather than from
-	// RepoIDFromRoot(identityRoot) on purpose: that is the value every runtime
-	// consumer computes for this path, and re-deriving it here from a
-	// differently-normalised spelling would write down an identity nothing
-	// else agrees with — a silent split, which is worse than the collision.
-	// What changes is that it must now AGREE with what the earlier probes
-	// established, and a disagreement refuses the binding instead of
-	// committing a record that describes two repositories at once. Comparison
-	// is by identity of the directory, not by spelling, so the normalisation
-	// difference above is not itself a disagreement.
-	if !sameProjectPath(identityRepo.IdentityPath(), identityRoot) {
-		return projectBinding{}, fmt.Errorf("project path %q changed repositories while af was resolving it: its checkout root and marker describe the repository rooted at %s, but its identity now resolves to %s — nothing was registered; retry once the path is stable", resolved, identityRoot, identityRepo.IdentityPath())
-	}
-	identity := identityRepo.ID
-	return projectBinding{
-		repoID:             identity,
-		root:               filepath.Clean(checkoutRoot),
-		checkoutRoot:       filepath.Clean(checkoutRoot),
-		relativeRoot:       ".",
-		gitCommonDir:       filepath.Clean(commonDir),
-		checkoutMarkerPath: filepath.Join(commonDir, checkoutMarkerDirName, markerName),
-	}, nil
-}
-
-// checkoutMarkerName scopes a checkout identity to one canonical AF home. The
-// marker still moves with the Git common directory, while a factory reset of a
-// different home has a different file to remove. Hashing keeps an absolute
-// home path out of the repository's machine-local metadata.
-func checkoutMarkerName() (string, error) {
-	home, err := GetConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve AF home for checkout marker: %w", err)
-	}
-	absHome, err := filepath.Abs(home)
-	if err != nil {
-		return "", fmt.Errorf("resolve absolute AF home for checkout marker: %w", err)
-	}
-	digest := sha256.Sum256([]byte(pathutil.ResolveForCompare(absHome)))
-	return checkoutMarkerFilePrefix + hex.EncodeToString(digest[:opaqueIDBytes]), nil
-}
-
-func ensureCheckoutID(markerPath string) (string, error) {
-	checkoutID := ""
-	err := WithFileLock(markerPath, func() error {
-		data, err := os.ReadFile(markerPath)
-		if err == nil {
-			checkoutID = strings.TrimSpace(string(data))
-			if !checkoutIDPattern.MatchString(checkoutID) {
-				return fmt.Errorf("checkout marker %s contains invalid id %q", markerPath, checkoutID)
-			}
-			return nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("read checkout marker %s: %w", markerPath, err)
-		}
-		checkoutID, err = newOpaqueID(checkoutIDPrefix)
-		if err != nil {
-			return err
-		}
-		if !checkoutIDPattern.MatchString(checkoutID) {
-			return fmt.Errorf("invalid checkout id %q", checkoutID)
-		}
-		if err := AtomicWriteFile(markerPath, []byte(checkoutID+"\n"), 0o644); err != nil {
-			return fmt.Errorf("write checkout marker %s: %w", markerPath, err)
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return checkoutID, nil
-}
-
-func readCheckoutID(markerPath string) (id string, exists bool, err error) {
-	data, err := os.ReadFile(markerPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("read checkout marker %s: %w", markerPath, err)
-	}
-	id = strings.TrimSpace(string(data))
-	if !checkoutIDPattern.MatchString(id) {
-		return "", false, fmt.Errorf("checkout marker %s contains invalid id %q", markerPath, id)
-	}
-	return id, true, nil
-}
-
-func projectRootHasCheckoutID(root, checkoutID string) (bool, error) {
-	return projectRootHasCheckoutIDContext(context.Background(), root, checkoutID)
-}
-
-func projectRootHasCheckoutIDContext(ctx context.Context, root, checkoutID string) (bool, error) {
-	info, statErr := os.Stat(root)
-	// Same rule as storedProjectMarkerPath above: a root that resolves to nothing
-	// carries no marker, and saying so is what lets a moved checkout re-register
-	// against a dead old path (#2949 review). Ambiguous failures still error.
-	if determinatelyAbsent(statErr) {
-		return false, nil
-	}
-	if statErr != nil {
-		return false, fmt.Errorf("inspect last-known project root %s: %w", root, statErr)
-	}
-	if !info.IsDir() {
-		return false, nil
-	}
-	binding, err := resolveProjectBindingContext(ctx, root)
-	if err != nil {
-		// A caller-owned directory may legitimately reuse a moved checkout's
-		// old path. With no .git entry it cannot carry this checkout marker.
-		//
-		// This shortcut survives an UNANSWERED probe (#3599) because it does not
-		// rest on one: the Lstat is independent evidence, and a registered
-		// project's root always has a .git entry — resolveProjectBinding refuses
-		// a bare repository, which is the one repository shape without one. Every
-		// other failure, a killed probe included, propagates as an error, so a
-		// caller cannot read "we could not ask git" as "the marker is not there".
-		if _, statErr := os.Lstat(filepath.Join(root, ".git")); errors.Is(statErr, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspect existing Git metadata at last-known project root %s: %w", root, err)
-	}
-	id, exists, err := readCheckoutID(binding.checkoutMarkerPath)
-	if err != nil {
-		return false, err
-	}
-	return exists && id == checkoutID, nil
-}
-
-func projectRootUsesGitCommonDir(root, commonDir string) bool {
-	binding, err := resolveProjectBinding(root)
-	return err == nil && sameProjectPath(binding.gitCommonDir, commonDir)
-}
-
 func writeNewProjectRecord(dir string, record projectRecord) error {
 	if err := ensureStorageParent(filepath.Join(dir, ".registry")); err != nil {
 		return err
@@ -739,13 +639,22 @@ func newOpaqueID(prefix string) (string, error) {
 }
 
 func projectFromRecord(record projectRecord) Project {
+	return projectFromRecordWithExists(record, projectPathExists(record.Root))
+}
+
+// projectFromRecordWithExists is projectFromRecord with the root-existence
+// verdict supplied by the caller, so a registry read that has already bounded
+// the per-root stats concurrently (projectsFromRecords) can reuse the same
+// record→Project mapping without re-statting. Single-record callers keep
+// projectFromRecord, which stats through the bounded flight itself.
+func projectFromRecordWithExists(record projectRecord, exists bool) Project {
 	return Project{
 		ID:           record.ID,
 		CheckoutID:   record.CheckoutID,
 		Root:         record.Root,
 		RelativeRoot: record.RelativeRoot,
 		RepoID:       record.RepoID,
-		PathExists:   projectPathExists(record.Root),
+		PathExists:   exists,
 		Color:        loadProjectColor(record.ID),
 	}
 }
@@ -773,8 +682,17 @@ func projectFromRecord(record projectRecord) Project {
 // It also moves the two registration guards that consult this in the safe
 // direction: an ambiguous re-registration is REFUSED rather than allowed to
 // proceed on the strength of a stat nobody could perform.
+//
+// The stat runs inside fsprobe.Stat's bounded flight: ListProjects is the
+// registry read the TUI's project-union derivation (buildProjectListFromCounted)
+// performs synchronously on the bubbletea event loop, and an unbounded
+// os.Stat on a stalled NFS/FUSE/sshfs mount would park Update — key input,
+// repaint and the Ctrl+C hard exit with it — until the process is killed. A
+// wedged stat surfaces the bounded non-answer, which is not determinate
+// absence, so it fails closed to "present" exactly as an unreadable-but-there
+// root already does (#7272).
 func projectPathExists(path string) bool {
-	info, err := os.Stat(path)
+	info, err := fsprobe.Stat(path)
 	if err != nil {
 		return !determinatelyAbsent(err)
 	}
@@ -839,13 +757,70 @@ func sameProjectPath(left, right string) bool {
 	return leftErr == nil && rightErr == nil && os.SameFile(leftInfo, rightInfo)
 }
 
-// projectBindingIdentityRaceHookForTest, when non-nil, runs between the probes
-// that establish a path's checkout root, common directory and marker and the
-// resolution that names its repository identity. That window is #3530 review
-// id 3915722459's entire subject and nothing else can hold it open: a real
-// mount flip or worktree re-point lands inside microseconds, so a test that
-// races it pins nothing.
-var projectBindingIdentityRaceHookForTest func()
+// sameProjectPathBounded is sameProjectPath whose filesystem probes run inside
+// fsprobe.Stat's bounded flight, with an indeterminate result propagated
+// instead of collapsed.
+//
+// sameProjectPath collapses every stat failure — including a timeout on a
+// stalled NFS/FUSE mount — to "not the same path" (false). That collapse is
+// safe for the identity loop's only in-loop caller: it takes the "path changed"
+// branch on false and immediately re-probes the same root through
+// projectRootHasCheckoutID, which propagates the identical failure as an error
+// so the registration fails loudly. RegisterProject's global first-pass
+// collision scan has no such mask: a false there just SKIPS the record and
+// moves on, so a timed-out root was read as "not the same path" and the
+// collision was silently missed — readmitting the duplicate-root state this PR
+// exists to prevent, and hanging the registration on the stalled mount into the
+// bargain.
+//
+// This variant refuses instead. left is the record's last-known root and right
+// is the live registration path; left is probed first. A probe that times out
+// or fails for anything other than a determinate absence — the same set
+// projectPathExists and projectRootHasCheckoutID already treat as evidence of
+// NOTHING — returns (false, err), so the scan refuses naming the record and its
+// root rather than guessing not-same. A determinately-absent root cannot name
+// the same directory as the live registration path, so provable absence stays a
+// determinate "not the same" (no error): only an UNANSWERED probe refuses.
+// When every probe answers the verdict is identical to sameProjectPath's.
+func sameProjectPathBounded(left, right string) (bool, error) {
+	if filepath.Clean(left) == filepath.Clean(right) {
+		return true, nil
+	}
+	leftInfo, leftErr := fsprobe.Stat(left)
+	if leftErr != nil {
+		if determinatelyAbsent(leftErr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("probe last-known root %s: %w", left, leftErr)
+	}
+	rightInfo, rightErr := fsprobe.Stat(right)
+	if rightErr != nil {
+		if determinatelyAbsent(rightErr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("probe registration root %s: %w", right, rightErr)
+	}
+	return os.SameFile(leftInfo, rightInfo), nil
+}
+
+// sameProjectPathSpelling is the first half of sameProjectPath WITHOUT the
+// filesystem fallback — clean path text only. It exists for the rebind
+// compare-and-set's precondition compares (#4888 review): the expected root
+// names the registry value the caller OBSERVED, and the replay bypass asks the
+// same question of the request's bound root — a path that merely resolves to
+// the same inode today (a symlink or bind mount created at the old root after
+// the record moved) must satisfy neither. The collision checks that keep
+// sameProjectPath's os.SameFile fallback ask a different question (does this
+// path occupy the same directory), so only the precondition compares are
+// spelling-only.
+//
+// A var, not a func, for the same reason the race hooks below are: producing a
+// real same-inode/different-spelling pair needs a bind mount, which an
+// unprivileged test cannot create — the seam lets a test observe which
+// compare the replay actually consults.
+var sameProjectPathSpelling = func(left, right string) bool {
+	return filepath.Clean(left) == filepath.Clean(right)
+}
 
 // projectRegistryCommitRaceHookForTest, when non-nil, runs inside the
 // registration lock, immediately before the identity re-check that guards the

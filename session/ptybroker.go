@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -40,6 +41,13 @@ import (
 // not const, so tests can shrink it.
 var ptyRingMaxBytes = 256 * 1024
 
+// ptyBrokerTrace gates the #6964 stray-writer log lines on the broker: a resize
+// echo names no author, so an echoed grid with no matching client frame at the
+// WS boundary can only be told apart from a broker-side adoption by logging
+// BOTH. With AF_PTY_TRACE set the broker logs every resize's generation and
+// every new subscriber; unset in production, nothing logs.
+var ptyBrokerTrace = os.Getenv("AF_PTY_TRACE") != ""
+
 // clientlessChannel is the local runtime's clientless tmux binding (#1592 PR5):
 // output capture and input/size WITHOUT a tmux client. The real implementation
 // (tmuxClientlessChannel) drives `tmux pipe-pane`/`send-keys`/`resize-window`;
@@ -68,6 +76,12 @@ type clientlessChannel interface {
 	// artifact). HasCursor is false when the channel cannot report a position (the
 	// remote REST-preview snapshot), in which case the repaint omits cursor restore.
 	Snapshot() (PaneSnapshot, error)
+	// PaneDead reports whether the pane's terminal is gone and tmux holds it
+	// dead (remain-on-exit). pipe-pane refuses such a pane FOREVER — it can
+	// never produce another byte — so a dead pane is a terminal stream state,
+	// not a recoverable outage (#5330). A channel that cannot answer reports
+	// false and the ordinary capture/retry paths apply.
+	PaneDead() bool
 }
 
 // ptyBroker is the per-session data plane. Guarded by mu; the ring buffer, the
@@ -88,6 +102,17 @@ type ptyBroker struct {
 	// pipe to the true desired state. Lock ordering: captureMu THEN mu, never the
 	// reverse.
 	captureMu sync.Mutex
+
+	// paneDeathPoll is the pane-death watcher's tick; set at construction.
+	paneDeathPoll time.Duration
+	// captureDrainGrace and captureJoinTimeout bound a capture teardown's wait on
+	// its read loop (joinCapture, #7302); set at construction.
+	captureDrainGrace  time.Duration
+	captureJoinTimeout time.Duration
+	// watchers tracks live pane-death watchers so close/closeTab can wait for
+	// them: none may outlive its broker. The wait happens AFTER shutdown drops
+	// captureMu, because a watcher mid-recovery needs that lock.
+	watchers sync.WaitGroup
 
 	mu   sync.Mutex
 	buf  []byte // ring: recent output bytes, buf[0] is at seq `base`
@@ -177,7 +202,12 @@ type ptyBroker struct {
 	// failure count — a dial that succeeds and then dies immediately consumes a
 	// rung, because that is the storm shape (#2450).
 	redialAttempts int
-	closed         bool
+	// abandonedReaders counts the read loops this broker's teardowns gave up
+	// joining, and abandonedReturned how many of those later returned anyway
+	// (#7302). Diagnostics only; nothing gates on them.
+	abandonedReaders  int
+	abandonedReturned int
+	closed            bool
 	// closedCh is closed exactly once, by shutdown, so a recovery goroutine parked
 	// on its backoff wakes immediately instead of sleeping up to redialMaxBackoff
 	// past the teardown. Reading `closed` under mu answers the same question, but
@@ -197,6 +227,10 @@ func newPTYBroker(ch clientlessChannel) *ptyBroker {
 		maxBytes: ptyRingMaxBytes,
 		subs:     make(map[uint64]*ptySub),
 		closedCh: make(chan struct{}),
+
+		paneDeathPoll:      defaultPaneDeathPollInterval,
+		captureDrainGrace:  defaultCaptureDrainGrace,
+		captureJoinTimeout: defaultCaptureJoinTimeout,
 	}
 }
 
@@ -289,6 +323,9 @@ func (b *ptyBroker) subscribe(since Seq) (*ptySub, error) {
 		sub.resizeSeen = b.resizeGen - 1
 	}
 	b.subs[sub.id] = sub
+	if ptyBrokerTrace {
+		log.InfoLog.Printf("pty trace: broker %p subscribe sub=%d since=%d needRepaint=%v gen=%d", b, sub.id, since, needRepaint, b.resizeGen)
+	}
 	b.mu.Unlock()
 
 	// Bring up the clientless capture through the serialized reconcile — NOT inline
@@ -297,8 +334,39 @@ func (b *ptyBroker) subscribe(since Seq) (*ptySub, error) {
 	// concurrent last-leaver teardown re-checking the count won't tear down the
 	// capture this subscriber needs.
 	if err := b.ensureCaptureStarted(); err != nil {
-		b.remove(sub.id)
-		return nil, err
+		// A held dead pane can never produce output again — pipe-pane refuses
+		// it — so the ordinary bring-up fails and the pane renders blank
+		// (#5330). Serve a repaint-only subscription instead: the channel's
+		// dead-pane snapshot carries the buffer's bottom-anchored tail and the
+		// "Pane is dead" marker through the same pendingRepaint a live pane's
+		// snapshot uses. The subscription then has no bytes, which is correct:
+		// a dead pane emits none.
+		if !b.ch.PaneDead() {
+			b.remove(sub.id)
+			return nil, err
+		}
+		b.mu.Lock()
+		genBefore := b.resizeGen
+		b.mu.Unlock()
+		snap, snapErr := b.ch.Snapshot()
+		if snapErr != nil {
+			// With no snapshot there is no repaint source AND no capture to
+			// retry it — a subscription kept here sits blank forever (unlike a
+			// live bring-up, where ring bytes still arrive). Fail like the
+			// non-dead path so the caller can retry.
+			b.remove(sub.id)
+			return nil, snapErr
+		}
+		b.adoptSnapshotSize(snap, genBefore)
+		if snapshotHasRepaintState(snap) {
+			rp := buildRepaintSnapshot(snap)
+			b.mu.Lock()
+			sub.cursor = b.headLocked()
+			sub.pendingRepaint = &rp
+			b.mu.Unlock()
+			sub.wake()
+		}
+		return sub, nil
 	}
 
 	// Re-evaluate the repaint decision after ensureCaptureStarted() unblocks.
@@ -438,11 +506,13 @@ func (b *ptyBroker) ensureCaptureStartedLocked() error {
 	if err != nil {
 		return fmt.Errorf("start clientless pty capture: %w", err)
 	}
-	done := make(chan struct{})
+	run := &captureRun{done: make(chan struct{})}
+	quit := make(chan struct{})
 	b.mu.Lock()
 	b.capturing = true
 	b.captureStarted = time.Now()
 	b.stopCapture = func() {
+		close(quit) // ends this capture's pane-death watcher
 		if err := b.ch.StopCapture(); err != nil {
 			// A stop that is RELEASING an already-dead capture is expected to fail
 			// to close cleanly: remoteClientlessChannel does
@@ -465,11 +535,14 @@ func (b *ptyBroker) ensureCaptureStartedLocked() error {
 				log.WarningLog.Printf("pty broker: stop clientless capture: %v", err)
 			}
 		}
-		_ = r.Close()
-		<-done
+		// Close the reader and join its loop, bounded: a stop never holds
+		// captureMu forever, whatever the reader does (#7302).
+		b.joinCapture(run, r)
 	}
 	b.mu.Unlock()
-	go b.readLoop(r, done)
+	go b.readLoop(r, run)
+	b.watchers.Add(1) // under captureMu, which shutdown holds to latch closed
+	go b.watchPaneDeath(quit)
 	return nil
 }
 
@@ -518,15 +591,30 @@ func (b *ptyBroker) maybeStopCapture() {
 // takes only mu — never captureMu, which a teardown holds while parked on
 // `<-done` (see ensureCaptureStartedLocked, where the reconcile happens).
 //
+// A loop its teardown ABANDONED (joinCapture, #7302) is fenced: the teardown
+// marks it under mu, and from then on it feeds nothing into the ring and its exit
+// touches no broker state. By the time it returns, a newer capture may own
+// `capturing`, and latching captureEnded or handing off to redialLoop would act
+// on that one.
+//
 // The latch alone only makes the dead capture RECOVERABLE — by the next
 // subscribe. With one client attached over a healthy daemon-browser WebSocket
 // there is no next subscribe, so this exit also HANDS OFF to redialLoop, which
 // is what actually brings the pane back (#2450). The hand-off is a goroutine for
 // the same reason the latch is not a teardown: stopCapture ends in `<-done`, so
 // this loop cannot run its own release inline. See ptybroker_recovery.go.
-func (b *ptyBroker) readLoop(r io.Reader, done chan struct{}) {
+func (b *ptyBroker) readLoop(r io.Reader, run *captureRun) {
 	defer func() {
 		b.mu.Lock()
+		if run.abandoned {
+			b.abandonedReturned++
+			late := time.Since(run.abandonedAt)
+			b.mu.Unlock()
+			close(run.done)
+			log.InfoLog.Printf("pty broker: an abandoned capture read loop returned %v after it was abandoned", late)
+			return
+		}
+		run.exited = true
 		b.captureEnded = true
 		// Distinguish "the upstream died under us" from "a teardown stopped us".
 		// Every teardown — maybeStopCapture, recoverCapture, shutdown, and the
@@ -555,7 +643,7 @@ func (b *ptyBroker) readLoop(r io.Reader, done chan struct{}) {
 			}
 		}
 		b.mu.Unlock()
-		close(done)
+		close(run.done)
 		// Started AFTER close(done): a teardown parked on `<-done` holds captureMu,
 		// which the recovery needs, so handing off first would just make the new
 		// goroutine wait — and then find `capturing` cleared and do nothing anyway.
@@ -567,7 +655,7 @@ func (b *ptyBroker) readLoop(r io.Reader, done chan struct{}) {
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			b.feed(buf[:n])
+			b.feedFrom(run, buf[:n])
 		}
 		if err != nil {
 			return
@@ -577,8 +665,17 @@ func (b *ptyBroker) readLoop(r io.Reader, done chan struct{}) {
 
 // feed appends output bytes to the ring, evicting the oldest bytes past the cap,
 // and wakes every subscriber.
-func (b *ptyBroker) feed(p []byte) {
+func (b *ptyBroker) feed(p []byte) { b.feedFrom(nil, p) }
+
+// feedFrom is feed for a capture's read loop: bytes from a run its teardown
+// abandoned are dropped (#7302). The check is under the same mu hold as the
+// append, so a loop abandoned mid-read can never land a byte afterwards.
+func (b *ptyBroker) feedFrom(run *captureRun, p []byte) {
 	b.mu.Lock()
+	if run != nil && run.abandoned {
+		b.mu.Unlock()
+		return
+	}
 	b.buf = append(b.buf, p...)
 	if len(b.buf) > b.maxBytes {
 		drop := len(b.buf) - b.maxBytes
@@ -616,6 +713,9 @@ func (b *ptyBroker) resize(rows, cols uint16) error {
 	b.rows, b.cols = rows, cols
 	b.hasSize = true
 	b.resizeGen++
+	if ptyBrokerTrace {
+		log.InfoLog.Printf("pty trace: broker %p resize %dx%d gen=%d", b, rows, cols, b.resizeGen)
+	}
 	b.wakeAllLocked()
 	b.mu.Unlock()
 
@@ -719,16 +819,23 @@ func (b *ptyBroker) remove(id uint64) {
 	}
 }
 
+// liveSubscribers reports how many subscriptions are attached right now.
+func (b *ptyBroker) liveSubscribers() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
+}
+
 // close tears down the broker: every subscriber's NextEvent returns io.EOF and
 // the clientless capture is stopped. Called when the session is killed.
-func (b *ptyBroker) close() { b.shutdown(false) }
+func (b *ptyBroker) close() { b.shutdown(false); b.watchers.Wait() }
 
 // closeTab is close for a broker whose TAB was closed (#2136) — the same
 // teardown, but each subscriber's NextEvent reports ErrTabClosed so the WS writer
 // can tell the client its tab went away rather than leaving it to time out on the
 // keepalive. Only the closed tab's broker is shut down; a sibling tab of the same
 // session has its own broker and keeps streaming.
-func (b *ptyBroker) closeTab() { b.shutdown(true) }
+func (b *ptyBroker) closeTab() { b.shutdown(true); b.watchers.Wait() }
 
 // shutdown is the shared teardown behind close/closeTab. Holds captureMu
 // (captureMu-then-mu ordering) so it cannot race a concurrent

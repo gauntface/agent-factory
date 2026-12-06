@@ -548,3 +548,125 @@ func TestBackendChoicesFromDescribesTheDefaultHonestly(t *testing.T) {
 		assert.Equal(t, config.BackendHook, choices[1].value, "…while still sending the literal wire key")
 	})
 }
+
+// TestBackendPickerCallbacklessBackendStaysSelectable is the W3.1 advisory
+// contract (#5571): a backend the daemon says will create WITHOUT an af
+// callback is neither refused nor silent — the row is flagged before the
+// keypress, the select proceeds and attaches the backend, and the answer lands
+// as a NOTICE (advisory), not an error, because the create succeeds.
+func TestBackendPickerCallbacklessBackendStaysSelectable(t *testing.T) {
+	h := newTestHome(t)
+	h.errBox.SetSize(200, 1)
+	info, errorLogs := captureHomeMessageLogs(t)
+	const refusal = "refusing to give this sandbox a callback credential: require_token is false"
+	stubBackends(t, daemon.ListBackendsResponse{
+		Backends: []daemon.BackendOption{
+			{Name: config.BackendLocal, Label: "local", Status: daemon.BackendAvailable},
+			{Name: config.BackendSSH, Label: "ssh", Status: daemon.BackendAvailable,
+				CallbackUnavailableReason: refusal},
+		},
+		Default:       config.BackendLocal,
+		DefaultStatus: daemon.BackendAvailable,
+	}, nil)
+	startNaming(t, h, "callbackless")
+
+	openBackendField(t, h)
+	require.Contains(t, h.backendPickerChoices[2].item(), "no af callback",
+		"the row itself must flag the advisory before any keypress")
+	pickBackend(t, h, "ssh")
+
+	assert.Equal(t, config.BackendSSH, h.pendingBackend,
+		"an advisory must not block the select — a callback-less session beats no session")
+	assert.Contains(t, h.errBox.FullError(), "af callback unavailable: "+refusal,
+		"the notice repeats the same refusal the create will degrade with")
+	assert.Contains(t, info.String(), refusal,
+		"the advisory is ordinary user feedback — it filed at notice severity")
+	assert.Empty(t, errorLogs.String(),
+		"nothing failed; the advisory must not reach ERROR monitoring")
+}
+
+// TestBackendChoicesFromKeepsRefusalsOverAdvisories: an unavailable backend
+// keeps its OWN precondition reason even when the daemon also reports a
+// callback refusal — the advisory describes a create that would succeed, which
+// this backend cannot do yet.
+func TestBackendChoicesFromKeepsRefusalsOverAdvisories(t *testing.T) {
+	const refusal = "no control-plane listener is accepting"
+	choices := backendChoicesFrom(daemon.ListBackendsResponse{
+		Backends: []daemon.BackendOption{
+			{Name: config.BackendLocal, Label: "local", Status: daemon.BackendAvailable},
+			{Name: config.BackendSSH, Label: "ssh", Status: daemon.BackendUnavailable,
+				Reason:                    "backend=ssh requires ssh.host",
+				CallbackUnavailableReason: refusal},
+		},
+		Default:       config.BackendLocal,
+		DefaultStatus: daemon.BackendAvailable,
+	})
+
+	var ssh *backendChoice
+	for i := range choices {
+		if choices[i].value == config.BackendSSH {
+			ssh = &choices[i]
+		}
+	}
+	require.NotNil(t, ssh)
+	assert.Equal(t, daemon.BackendUnavailable, ssh.status)
+	assert.Equal(t, "backend=ssh requires ssh.host", ssh.reason,
+		"the precondition names what to fix; the advisory would say what would also be missing")
+	assert.False(t, ssh.callbackless, "a create that cannot run has no 'will lack callback' to flag")
+}
+
+// TestBackendChoicesFromCarriesHostReadinessNote is #5785: the web renders the
+// readiness note of an unprobed or stale host beside the available backend; the
+// TUI must too, still selectable, joined to any callback advisory.
+func TestBackendChoicesFromCarriesHostReadinessNote(t *testing.T) {
+	const note = "not probed yet — the host is checked when a session is created"
+	choices := backendChoicesFrom(daemon.ListBackendsResponse{
+		Backends: []daemon.BackendOption{
+			{Name: config.BackendSandbox, Label: "sandbox", Status: daemon.BackendAvailable, Note: note},
+			{Name: config.BackendSSH, Label: "ssh", Status: daemon.BackendAvailable, Note: note, CallbackUnavailableReason: "no listener"},
+		},
+		Default:       config.BackendSandbox,
+		DefaultStatus: daemon.BackendAvailable,
+	})
+	byValue := map[string]backendChoice{}
+	for _, c := range choices {
+		byValue[c.value] = c
+	}
+	assert.Equal(t, "Host "+note, byValue[config.BackendSandbox].reason)
+	assert.Equal(t, daemon.BackendAvailable, byValue[config.BackendSandbox].status)
+	assert.Equal(t, "Host "+note, byValue[repoDefaultBackend].reason, "the repo-default row resolves to the same backend")
+	assert.False(t, byValue[config.BackendSandbox].callbackless)
+	assert.Equal(t, "Host "+note+" · "+"af callback unavailable: no listener", byValue[config.BackendSSH].reason)
+	assert.True(t, byValue[config.BackendSSH].callbackless)
+}
+
+// TestBackendChoicesFromListsHostsAfterBackends is the TUI half of W6.3 (#5571):
+// each listed host is a row after the backends, carrying the daemon's status and
+// reason verbatim, and a host row never carries a backend value — a host pick IS
+// the ssh placement and the daemon refuses a host paired with another backend.
+func TestBackendChoicesFromListsHostsAfterBackends(t *testing.T) {
+	choices := backendChoicesFrom(daemon.ListBackendsResponse{
+		Backends: []daemon.BackendOption{
+			{Name: config.BackendLocal, Label: "local", Status: daemon.BackendAvailable},
+		},
+		Default:       config.BackendLocal,
+		DefaultStatus: daemon.BackendAvailable,
+		Hosts: []daemon.HostOption{
+			{Name: "box1", Address: "box1.example", Status: daemon.BackendAvailable},
+			{Name: "box2", Address: "box2.example", Status: daemon.BackendUnavailable, Reason: "ssh identity file is missing"},
+		},
+		DefaultHost: "box1",
+	})
+	require.Len(t, choices, 4, "repo default, local, box1, box2")
+
+	box1, box2 := choices[2], choices[3]
+	assert.Equal(t, "box1", box1.host)
+	assert.Equal(t, repoDefaultBackend, box1.value)
+	assert.Equal(t, "host: box1 (box1.example) · default", box1.label)
+	assert.Equal(t, daemon.BackendAvailable, box1.status)
+
+	assert.Equal(t, "box2", box2.host)
+	assert.Equal(t, daemon.BackendUnavailable, box2.status)
+	assert.Equal(t, "ssh identity file is missing", box2.reason, "the daemon's reason, verbatim")
+	assert.Contains(t, box2.item(), "unavailable")
+}

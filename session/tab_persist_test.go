@@ -1,10 +1,13 @@
 package session
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
@@ -17,6 +20,58 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// tmuxAbsentExitErr returns a genuine *exec.ExitError whose Stderr is tmux's
+// exact "can't find session: <name>" absence diagnostic — the shape the close
+// post-kill probe's strict existence check (probeSessionStrict, via
+// missingTmuxSession / tmuxProvedSessionAbsent) recognizes as positively
+// confirmed absence, rather than the generic success a plain OutputFunc stub
+// would report. The base ExitError is built once (it carries only the
+// process-shape: exit code 1) and cloned per call so concurrent tests never race
+// on the Stderr field.
+//
+// sh is resolved to an ABSOLUTE path at package initialization (before any test
+// rewrites PATH via t.Setenv), so the fixture keeps working in tests that replace
+// PATH: exec.Command skips LookPath for an absolute path.
+var baseTmuxAbsentExitErr = func() *exec.ExitError {
+	var e *exec.ExitError
+	if err := exec.Command(shForSessionTests, "-c", "exit 1").Run(); err != nil {
+		_ = errors.As(err, &e)
+	}
+	if e == nil {
+		// Should not happen on a Posix test host; keep a syntactic fallback so a
+		// missing sh degrades to Unknown rather than panicking on a nil
+		// ProcessState.
+		e = &exec.ExitError{}
+	}
+	return e
+}()
+
+var shForSessionTests = func() string {
+	if p, err := exec.LookPath("sh"); err == nil {
+		return p
+	}
+	return "/bin/sh"
+}()
+
+// tmuxAbsentExitErr returns the absence *exec.ExitError for the named session.
+func tmuxAbsentExitErr(name string) *exec.ExitError {
+	cp := *baseTmuxAbsentExitErr
+	cp.Stderr = []byte("can't find session: " + name)
+	return &cp
+}
+
+// hasSessionTargetName reads the session name a has-session command targeted.
+// probeSessionStrict/has-session uses the bare-name `has-session -t=<name>` form,
+// so the `-t=<name>` arg carries the name verbatim.
+func hasSessionTargetName(args []string) string {
+	for _, a := range args {
+		if name, ok := strings.CutPrefix(a, "-t="); ok {
+			return name
+		}
+	}
+	return ""
+}
 
 // persistPtyFactory is a tmux.PtyFactory returning a real temp file as the PTY,
 // so the attach path in Restore can open and close it without crashing. Like
@@ -52,6 +107,9 @@ func nameKeyedExecWithFinishedPanes(alive map[string]bool, finished map[string]f
 	for k, v := range alive {
 		existing[k] = v
 	}
+	// Concurrent spawns can drive the same mock from two goroutines (a raced
+	// same-id tab create), so every read/write of the maps goes through mu.
+	var mu sync.Mutex
 	nameOf := func(cmd *exec.Cmd) string {
 		for i, a := range cmd.Args {
 			switch {
@@ -71,6 +129,8 @@ func nameKeyedExecWithFinishedPanes(alive map[string]bool, finished map[string]f
 		RunFunc: func(cmd *exec.Cmd) error {
 			s := cmd.String()
 			n := nameOf(cmd)
+			mu.Lock()
+			defer mu.Unlock()
 			switch {
 			case strings.Contains(s, "has-session"):
 				if existing[n] {
@@ -78,6 +138,12 @@ func nameKeyedExecWithFinishedPanes(alive map[string]bool, finished map[string]f
 				}
 				return assertNoSession
 			case strings.Contains(s, "new-session"):
+				// Real tmux can never create a session over a name that already
+				// exists — the duplicate rejection is exactly what dedupes two
+				// concurrent spawns that derived the same name (#5571 W4.3).
+				if existing[n] {
+					return fmt.Errorf("duplicate session: %s", n)
+				}
 				existing[n] = true
 				return nil
 			case strings.Contains(s, "kill-session"):
@@ -87,10 +153,26 @@ func nameKeyedExecWithFinishedPanes(alive map[string]bool, finished map[string]f
 			return nil
 		},
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
 			if pane, ok := finished[tmuxTarget(cmd)]; ok && existing[tmuxTarget(cmd)] {
 				if answer, ok := pane.answer(cmd); ok {
 					return []byte(answer), nil
 				}
+			}
+			// has-session is probed through the Output seam by the close
+			// post-kill probe's strict existence check (probeSessionStrict), so
+			// a dead session must answer with tmux's real absence diagnostic
+			// (a genuine *exec.ExitError carrying "can't find session: <name>")
+			// rather than the generic success stub below — otherwise the strict
+			// probe reads a dead session as still alive and the idempotent #967
+			// teardown refuses. A live session answers success (exit 0).
+			if strings.Contains(cmd.String(), "has-session") {
+				n := nameOf(cmd)
+				if existing[n] {
+					return nil, nil
+				}
+				return nil, tmuxAbsentExitErr(n)
 			}
 			// list-panes is asked for `#{pane_pid}` and its answer is PARSED, so a
 			// generic "content" stub is not a neutral default — it reads as a pane

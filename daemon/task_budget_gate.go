@@ -30,12 +30,19 @@ func (m *Manager) taskBudgetGate(t task.Task) planusage.Gate {
 	program := t.Program
 	if program == "" {
 		// Validation accepts an empty program, and the default can name another agent.
-		program = defaultProgramFor(cfg.DefaultProgram, t.ProjectPath)
+		resolved, err := defaultProgramFor(cfg.DefaultProgram, t.ProjectPath)
+		if err != nil {
+			return planusage.Gate{Name: planusage.GateProgram, Reason: "Can't resolve the task's program · " + err.Error()}
+		}
+		program = resolved
 	}
 	if program != tmux.ProgramClaude {
 		return planusage.Gate{Name: planusage.GateProgram, Reason: fmt.Sprintf("The budget gate reads Claude plan use only, and this task runs %s", program)}
 	}
-	account := m.claudeAccountFor(t.ProjectPath)
+	account, err := m.claudeAccountFor(t.ProjectPath)
+	if err != nil {
+		return planusage.Gate{Name: planusage.GateNoReading, Reason: "Can't pick the task's Claude account · " + err.Error()}
+	}
 	reading, err := planusage.LoadReading(account)
 	if err != nil {
 		return planusage.Gate{Name: planusage.GateNoReading, Reason: "Can't read the plan usage · " + err.Error()}
@@ -78,9 +85,17 @@ func (s *taskScheduler) skipClosedBudgetGate(taskID string) bool {
 
 // claudeAccountFor names the Claude account a new session in the repo at path
 // launches with when no account is asked for.
-func (m *Manager) claudeAccountFor(path string) string {
-	project, global := config.DefaultAccountLayersFor(m.Config(), path, tmux.ProgramClaude)
-	return planAccount(agentaccount.Resolve("", project.Name, global.Name))
+func (m *Manager) claudeAccountFor(path string) (string, error) {
+	var resolved *config.ResolvedConfig
+	if strings.TrimSpace(path) != "" {
+		var err error
+		resolved, err = checkProjectConfigForLaunch(path)
+		if session.IsProjectConfigUnknown(err) {
+			return "", err
+		}
+	}
+	project, global := config.DefaultAccountLayersFromResolved(m.Config(), resolved, tmux.ProgramClaude)
+	return planAccount(agentaccount.Resolve("", project.Name, global.Name)), nil
 }
 
 // claudeUsageLimit reports whether the Claude account has a usage limit that
@@ -110,11 +125,11 @@ func (m *Manager) claudeUsageLimit(account string, now time.Time) (bool, time.Ti
 		path, _ := accountLimitLedgerPath()
 		return false, time.Time{}, fmt.Errorf("af cannot read %s; fix or remove it", path)
 	}
-	limited, until := activeLimit(append(obs, ledger...), tmux.ProgramClaude, account, now)
+	limited, until := activeLimit(append(obs, ledger.Observations...), ledger.Retractions, tmux.ProgramClaude, account, now)
 	return limited, until, nil
 }
 
-func activeLimit(obs []session.AccountLimitObservationData, agent, account string, now time.Time) (bool, time.Time) {
+func activeLimit(obs []session.AccountLimitObservationData, retractions []session.AccountLimitRetractionData, agent, account string, now time.Time) (bool, time.Time) {
 	limited := false
 	var until time.Time
 	for _, o := range obs {
@@ -122,6 +137,9 @@ func activeLimit(obs []session.AccountLimitObservationData, agent, account strin
 			continue
 		}
 		if !o.ResetAt.IsZero() && !now.Before(o.ResetAt.Add(limitResumeGrace)) {
+			continue
+		}
+		if observationRetracted(o, retractions) {
 			continue
 		}
 		limited = true
@@ -139,4 +157,13 @@ func planAccount(name string) string {
 		return planusage.DefaultAccount
 	}
 	return name
+}
+
+func observationRetracted(o session.AccountLimitObservationData, retractions []session.AccountLimitRetractionData) bool {
+	for _, r := range retractions {
+		if session.AccountLimitObservationRetracted(o, r) {
+			return true
+		}
+	}
+	return false
 }

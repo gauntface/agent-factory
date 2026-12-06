@@ -34,6 +34,8 @@ func gitEnv() []string {
 	return append(env,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME="+committerName,
 		"GIT_AUTHOR_EMAIL="+committerEmail,
@@ -42,13 +44,31 @@ func gitEnv() []string {
 	)
 }
 
-var gitFixedConfig = []string{
-	"-c", "core.hooksPath=" + os.DevNull,
-	"-c", "commit.gpgSign=false",
-	"-c", "core.autocrlf=false",
-	"-c", "core.quotePath=false",
-	"-c", "init.defaultBranch=main",
+// gitFixedConfig pins the settings that could make git run a program. The
+// repository config already lives outside the folder agents write; this is
+// defence in depth.
+var gitFixedConfig = gitConfigArgs(
+	"core.hooksPath="+os.DevNull,
+	"core.fsmonitor=false",
+	"core.attributesFile="+os.DevNull,
+	"commit.gpgSign=false",
+	"core.autocrlf=false",
+	"core.quotePath=false",
+	"init.defaultBranch=main",
+)
+
+func gitConfigArgs(settings ...string) []string {
+	var args []string
+	for _, kv := range settings {
+		args = append(args, "-c", kv)
+	}
+	return args
 }
+
+// gitDir is the store's git directory. It sits beside the docs folder, not in
+// it, so nothing an agent writes there (a .git dir or file, a config) can
+// choose the repository af commits to or a program git runs.
+func (s *Store) gitDir() string { return s.dir + ".git" }
 
 func (s *Store) git(stdin []byte, args ...string) (string, error) {
 	out, err := s.gitOutput(stdin, args...)
@@ -61,8 +81,12 @@ func (s *Store) git(stdin []byte, args ...string) (string, error) {
 // gitOutput runs git and returns its stdout also when git fails, for commands
 // such as merge-file whose exit code carries a result.
 func (s *Store) gitOutput(stdin []byte, args ...string) (string, error) {
-	full := append(append([]string{"-C", s.dir}, gitFixedConfig...), args...)
-	cmd := exec.Command("git", full...)
+	return s.gitIn(s.gitDir(), stdin, args...)
+}
+
+func (s *Store) gitIn(gitDir string, stdin []byte, args ...string) (string, error) {
+	full := append([]string{"--git-dir=" + gitDir, "--work-tree=" + s.dir, "-C", s.dir}, gitFixedConfig...)
+	cmd := exec.Command("git", append(full, args...)...)
 	cmd.Env = gitEnv()
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -82,28 +106,69 @@ func (s *Store) gitTrim(args ...string) (string, error) {
 }
 
 func (s *Store) initialized() bool {
-	_, err := os.Stat(filepath.Join(s.dir, ".git"))
-	return err == nil
+	info, err := os.Lstat(s.gitDir())
+	return err == nil && info.IsDir()
+}
+
+// present reports whether the store has a repository. A legacy in-folder
+// repository is imported first, so read paths see its history.
+func (s *Store) present() (bool, error) {
+	if s.initialized() {
+		return true, nil
+	}
+	if info, err := os.Lstat(s.legacyGitDir()); err != nil || !info.IsDir() {
+		return false, nil
+	}
+	if err := s.withLock(func() error { return nil }); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ensureRepo creates the store repository with one empty root commit, so HEAD
-// always names a commit that cursors can point at. Call it with the lock held.
+// always names a commit that cursors can point at. A store made by a build
+// that kept its git dir inside the docs folder is imported instead. The
+// repository is built in a temporary directory and renamed into place, so a
+// crash never leaves a half-made one. Call it with the lock held.
 func (s *Store) ensureRepo() error {
 	if s.initialized() {
 		return nil
 	}
-	if _, err := s.git(nil, "init", "-q", "--template="); err != nil {
+	tmp, err := os.MkdirTemp(filepath.Dir(s.dir), filepath.Base(s.gitDir())+".init-")
+	if err != nil {
 		return err
 	}
-	info := filepath.Join(s.dir, ".git", "info")
+	defer os.RemoveAll(tmp)
+	if _, err := s.gitIn(tmp, nil, "init", "-q", "--template="); err != nil {
+		return err
+	}
+	info := filepath.Join(tmp, "info")
 	if err := config.MkdirAllUnderAFHome(info, 0o755); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(info, "exclude"), []byte(excludePatterns), 0o644); err != nil {
 		return err
 	}
-	_, err := s.git(nil, "commit", "-q", "--allow-empty", "-m", commitMessage("initialize proposal store", AuthorExternal, ""))
-	return err
+	legacy, err := s.importLegacyGitDir(tmp)
+	if err != nil {
+		return fmt.Errorf("import proposal history from %s: %w; move that folder away to start a new history", s.legacyGitDir(), err)
+	}
+	if legacy {
+		if _, err := s.gitIn(tmp, nil, "read-tree", "HEAD"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := s.gitIn(tmp, nil, "commit", "-q", "--allow-empty", "-m", commitMessage("initialize proposal store", AuthorExternal, "")); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmp, s.gitDir()); err != nil {
+		return err
+	}
+	if legacy {
+		return os.RemoveAll(s.legacyGitDir())
+	}
+	return nil
 }
 
 func (s *Store) head() (string, error) {
@@ -118,26 +183,46 @@ func commitMessage(subject string, author Author, sessionID string) string {
 	return msg
 }
 
-// commitPaths stages pathspecs and commits them when anything changed. It
-// returns the new commit, or "" when there was nothing to commit.
+// commitPaths stages the docs that pathspecs name and commits them when
+// anything changed. It returns the new commit, or "" when there was nothing to
+// commit. On failure the index goes back to HEAD. It uses only plumbing that
+// reads the index, so git never scans the docs folder (see stage).
 func (s *Store) commitPaths(subject string, author Author, sessionID string, pathspecs ...string) (string, error) {
-	addArgs := append([]string{"add", "-A", "--"}, pathspecs...)
-	if _, err := s.git(nil, addArgs...); err != nil {
+	commit, err := s.commitStaged(subject, author, sessionID, pathspecs)
+	if err != nil {
+		_, _ = s.git(nil, "read-tree", "HEAD")
+	}
+	return commit, err
+}
+
+func (s *Store) commitStaged(subject string, author Author, sessionID string, pathspecs []string) (string, error) {
+	if err := s.stage(pathspecs); err != nil {
 		return "", err
 	}
-	diffArgs := append([]string{"diff", "--cached", "--quiet", "--"}, pathspecs...)
-	_, err := s.git(nil, diffArgs...)
-	if err == nil {
+	head, err := s.head()
+	if err != nil {
+		return "", err
+	}
+	tree, err := s.gitTrim("write-tree")
+	if err != nil {
+		return "", err
+	}
+	headTree, err := s.gitTrim("rev-parse", "--verify", head+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	if tree == headTree {
 		return "", nil
 	}
-	if !isExitCode(err, 1) {
+	out, err := s.git([]byte(commitMessage(subject, author, sessionID)), "commit-tree", tree, "-p", head)
+	if err != nil {
 		return "", err
 	}
-	commitArgs := append([]string{"commit", "-q", "-m", commitMessage(subject, author, sessionID), "--"}, pathspecs...)
-	if _, err := s.git(nil, commitArgs...); err != nil {
+	commit := strings.TrimSpace(out)
+	if _, err := s.git(nil, "update-ref", "HEAD", commit, head); err != nil {
 		return "", err
 	}
-	return s.head()
+	return commit, nil
 }
 
 // snapshot commits every uncommitted change outside the excluded pathspecs as

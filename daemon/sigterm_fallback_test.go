@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
@@ -94,7 +93,7 @@ func TestRunDaemonPIDFileLifecycle(t *testing.T) {
 		t.Fatalf("PID file already exists before daemon start, stat err=%v", err)
 	}
 
-	cfg := config.DefaultConfig()
+	cfg := tcpDisabledConfig()
 	cfg.DaemonPollInterval = 50
 
 	done := make(chan error, 1)
@@ -208,7 +207,7 @@ func stubDaemonScan(t *testing.T, pids []int, err error) {
 // the zombie, defeating any "did it die?" check based on signal probes.
 func spawnFakeDaemonWithDaemonFlag(t *testing.T) *exec.Cmd {
 	t.Helper()
-	cmd := spawnFakeDaemonProc(t, "af", "sleep 60; :", "--daemon", "af-test")
+	cmd := spawnFakeDaemonHomeProc(t, "af", "sleep 60; :", "--daemon")
 	// Wait until the crafted post-exec argv is visible. Event-driven with a
 	// generous bound so a loaded CI runner cannot miss the window — the old
 	// fixed ~500ms wait could expire just before the exec landed, failing the
@@ -892,7 +891,7 @@ func spawnFakeDaemonIn(t *testing.T, home, binDir, cwd string) int {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_, _ = cmd.Process.Wait()
 	})
-	waitForArgv(t, pid, argv0)
+	waitForFakeDaemon(t, cmd, argv0)
 	return pid
 }
 
@@ -1039,7 +1038,7 @@ func spawnFakeDaemonWithDefaultHome(t *testing.T, homeEnv string) int {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_, _ = cmd.Process.Wait()
 	})
-	waitForArgv(t, pid, argv0)
+	waitForFakeDaemon(t, cmd, argv0)
 	return pid
 }
 
@@ -1110,7 +1109,7 @@ func spawnFakeDaemonWithTildeHome(t *testing.T, afHome, homeEnv string) int {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_, _ = cmd.Process.Wait()
 	})
-	waitForArgv(t, pid, argv0)
+	waitForFakeDaemon(t, cmd, argv0)
 	return pid
 }
 

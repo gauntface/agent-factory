@@ -96,6 +96,8 @@ var verbatimInstanceFields = map[string]string{
 
 	"Branch":                 "the username segment collapses via scrub; the branch SUFFIX is deliberately retained — see TestScrubRedactsUsernameEndingInNonWordChar, which asserts \"[user]/fix-login-bug\"",
 	"Worktree.BranchName":    "same branch-name policy as Branch above",
+	"PruneIntent.Branch":     "the kept branch of a pruned session (#5189): same branch-name policy as Branch above",
+	"PruneIntent.Head":       "git object id the prune verdict proved equal to the branch tip, machine-minted",
 	"Worktree.BaseCommitSHA": "git SHA, machine-minted",
 	// Two shapes, both machine-minted: "af-hook-<instance id>", built from the
 	// same minted ID classified above, or "af-hook-wt<16 hex>", the leading half
@@ -104,12 +106,13 @@ var verbatimInstanceFields = map[string]string{
 	// report with `systemctl --user list-units 'af-hook-*'` (#3650).
 	"Worktree.HookScopeUnitPrefix": "systemd unit prefix derived from the minted instance id, or a SHA-256 digest of the worktree path — never the path or any user text (#3650)",
 
-	"IdleReason":                               "bounded IdleReason enum (#3168)",
-	"LastPromptDeliveryStatus":                 "bounded PromptDeliveryStatus enum (#3162)",
-	"HandoffDeliveryStatus":                    "bounded PromptDeliveryStatus enum for mission-scoped retry evidence (#4018)",
-	"PendingAccountSwap.MissionDeliveryStatus": "bounded PromptDeliveryStatus enum tied to a pending handoff mission",
-	"LifecycleAction":                          "bounded LifecycleAction enum (\"archive\"/\"restore\")",
-	"RootRecreateContext":                      "bounded RootRecreateContext enum (#2629)",
+	"IdleReason":                                "bounded IdleReason enum (#3168)",
+	"LastPromptDeliveryStatus":                  "bounded PromptDeliveryStatus enum (#3162)",
+	"HandoffDeliveryStatus":                     "bounded PromptDeliveryStatus enum for mission-scoped retry evidence (#4018)",
+	"PendingAccountSwap.MissionDeliveryStatus":  "bounded PromptDeliveryStatus enum tied to a pending handoff mission",
+	"PendingAccountSwap.ResumeUnverifiedReason": "af-authored constant clause (session's blindCommittedResumeReason), never user text or an account name (#7602 review)",
+	"LifecycleAction":                           "bounded LifecycleAction enum (\"archive\"/\"restore\")",
+	"RootRecreateContext":                       "bounded RootRecreateContext enum (#2629)",
 
 	"ModelChange.Before": "model identifier reported by the agent, not user text",
 	"ModelChange.After":  "model identifier reported by the agent, not user text",
@@ -118,8 +121,20 @@ var verbatimInstanceFields = map[string]string{
 	"AgentConversation.CaptureKind": "bounded capture-kind enum",
 
 	"AccountLimitObservations[].Agent": "agent enum name (tmux.SupportedPrograms); the account label beside it is redacted",
+	"LastLimitWall.Agent":              "agent enum name (tmux.SupportedPrograms); the account label beside it is redacted",
 
 	"PendingTabCleanup[].TabID": "minted tab id (#1738) — never derived from user text, and kept for triage; the TmuxName beside it is redacted",
+
+	// Off-box tab lifecycle (#5571, #5996). Every value below is minted by
+	// newTabID (random hex) when a tab or its process incarnation is created; none
+	// is derived from a name, command, path or host. The record they sit in names
+	// no tmux session or command, so there is nothing beside them to redact.
+	"PendingRemoteTabClose[].TabID": "minted tab id (#1738) — random hex, never derived from user text; the stable handle triage needs to see a close stuck",
+	"PendingRemoteTabClose[].Gen":   "minted tab incarnation id (newTabID) — random hex, never derived from user text",
+	"Tabs[].Gen":                    "minted tab incarnation id (newTabID) — random hex, never derived from user text",
+	"PendingTabs[].Gen":             "minted tab incarnation id (newTabID) — random hex, never derived from user text",
+	"Tabs[].RestoreState":           "fixed enum (empty, \"unknown\", \"gone\") — never user text",
+	"PendingTabs[].RestoreState":    "fixed enum (empty, \"unknown\", \"gone\") — never user text",
 
 	"Tabs[].ID":                          "minted tab id (#1738)",
 	"Tabs[].Conversation.Agent":          "agent enum name; the resumable ID beside it is cleared",
@@ -129,7 +144,11 @@ var verbatimInstanceFields = map[string]string{
 	"Tabs[].Handoffs[].Reason":           "bounded HandoffReason* constant",
 	"Tabs[].Handoffs[].From.Agent":       "outgoing agent enum name; the resumable ID beside it is cleared (#3405)",
 	"Tabs[].Handoffs[].From.CaptureKind": "bounded capture-kind enum",
-	"Tabs[].Exit.StoppedBy":              "bounded TabStoppedBy* constant (#4506)",
+	// Conversation.CarryFailure is NOT here: it can name an unregistered
+	// account the registry scrub cannot find, so redactHandoffAccount marks it
+	// like the pending record's CarryFallback (#6768 review).
+	"Tabs[].Handoffs[].Conversation.ResumeUnverified": "af-authored constant clause (session's blindCommittedResumeReason), never user text or an account name (#7602 review)",
+	"Tabs[].Exit.StoppedBy":                           "bounded TabStoppedBy* constant (#4506)",
 
 	"PendingTabs[].ID":                          "minted tab id (#1738)",
 	"PendingTabs[].Conversation.Agent":          "agent enum name; the resumable ID beside it is cleared",
@@ -139,7 +158,9 @@ var verbatimInstanceFields = map[string]string{
 	"PendingTabs[].Handoffs[].Reason":           "bounded HandoffReason* constant",
 	"PendingTabs[].Handoffs[].From.Agent":       "outgoing agent enum name; the resumable ID beside it is cleared (#3405)",
 	"PendingTabs[].Handoffs[].From.CaptureKind": "bounded capture-kind enum",
-	"PendingTabs[].Exit.StoppedBy":              "same bounded TabStoppedBy* constant under the staging roster",
+	// PendingTabs[].Handoffs[].Conversation.CarryFailure: same — redacted.
+	"PendingTabs[].Handoffs[].Conversation.ResumeUnverified": "same af-authored constant clause under the staging roster",
+	"PendingTabs[].Exit.StoppedBy":                           "same bounded TabStoppedBy* constant under the staging roster",
 
 	"TabKinds[].Kind":   "bounded tab-kind enum",
 	"TabKinds[].Reason": "the daemon's OWN refusal text (#3060), not user input",
@@ -162,17 +183,34 @@ var verbatimInstanceFields = map[string]string{
 	// tmux or git, and blanking it costs triage the reason automatic recovery
 	// stopped (#3588).
 	"LostRestoreFailure.Error": "af-authored restore diagnostic, sanitized by scrubDiagnostic in redactInstanceData (titles, tmux names, path roots, $HOME, username, credentials) rather than blanked, because it is the only record of why recovery gave up — see TestRedactInstancesJSONScrubsLostRestoreFailureError (#3588)",
+	// Kind is written only from session's named constants (currently
+	// LostRestoreFailureArchiveDidNotFinish) or left empty — a machine-minted
+	// discriminator like the capture-kind enums, never user text.
+	"LostRestoreFailure.Kind": "machine-minted discriminator written only from session's named LostRestoreFailure kind constants (#7754)",
 	// Same class as the line above: daemon/lostrestore.go stores the
 	// environmental error that armed the wait, and it quotes tmux/git output
 	// the same way — so it gets the identical scrubDiagnostic pass rather than
 	// a blank, and the same end-to-end test proves it (#5295).
 	"LostRestoreWait.Error": "af-authored environmental-wait diagnostic, sanitized by scrubDiagnostic in redactInstanceData alongside LostRestoreFailure.Error — it is the only record of why restore is waiting on the environment — see TestRedactInstancesJSONScrubsLostRestoreFailureError (#5295)",
+	// tmux mints the session id ($N) when it creates the session — a bounded
+	// machine token, never user text. The socket path beside it CAN carry
+	// user-chosen text (TMUX_TMPDIR, a username) and is collapsed in
+	// redactInstanceData.
+	"RuntimeServerSessionID": "tmux-minted session id ($N), never derived from user text",
+	"RuntimeServerPIDNS":     "kernel pid-namespace inode id (pid:[N]), machine identity, never user text",
 	"ArchiveReport.RollbackFence.OriginalRelocationRecovery.CleanupGeneration": "minted cleanup-generation token",
 	"ArchiveReport.RollbackFence.OriginalRelocationRecovery.CleanupLifecycle":  "bounded RelocationRecoveryState enum",
 	"ArchiveReport.RollbackFence.OriginalRelocationRecovery.State":             "bounded RelocationRecoveryState enum",
-	"Worktree.RelocationRecovery.CleanupGeneration":                            "minted cleanup-generation token",
-	"Worktree.RelocationRecovery.CleanupLifecycle":                             "bounded RelocationRecoveryState enum",
-	"Worktree.RelocationRecovery.State":                                        "bounded RelocationRecoveryState enum",
+	// The in-flight swap's identity (#7793) is crypto-random hex accountSwapID
+	// mints per request — never user text, and the only handle that pairs a
+	// fenced row with the agent-server's terminal record for it. The account
+	// labels beside it (From/To) are user-picked and redacted in redact.go.
+	"OffBoxSwapInFlight.SwapID": "crypto-random swap id minted by session.accountSwapID (#7793), never derived from user text; the account labels beside it are redacted",
+
+	"Worktree.RelocationRecovery.CleanupGeneration":  "minted cleanup-generation token",
+	"Worktree.RelocationRecovery.CleanupLifecycle":   "bounded RelocationRecoveryState enum",
+	"Worktree.RelocationRecovery.MissingFencedState": "bounded RelocationRecoveryState enum",
+	"Worktree.RelocationRecovery.State":              "bounded RelocationRecoveryState enum",
 }
 
 // knownUnredactedFields are paths that DO reach a shared bundle verbatim and
@@ -212,18 +250,32 @@ var unplantableInstanceFields = map[string]string{
 	"ArchiveReport.RetainedTrees[].Inode":         "st_ino from Lstat; a filesystem inode number",
 	"ArchiveReport.RetainedTrees[].FileType":      "os.FileMode type bits, machine-derived",
 	"ArchiveReport.RetainedTrees[].IdentityKnown": "bool — whether the Lstat identity was captured at all",
+	"ArchiveReport.RetainedTrees[].CreationTime":  "inode birth time in unix nanos (statx btime / Stat_t.Btim); a machine-minted timestamp",
 
-	"Tabs[].WebProxied":                  "derived bool — IsLoopbackWebTarget proxy decision, not secret text",
-	"PendingTabs[].WebProxied":           "same derived proxy bool under the staging roster",
-	"Tabs[].Kind":                        "bounded TabKind enum integer; its word is emitted beside it as kind_name (#3631)",
-	"PendingTabs[].Kind":                 "same bounded TabKind enum under the staging roster",
-	"Tabs[].Handoffs[].Automatic":        "bool — whether the handoff was automatic rather than user-initiated",
-	"PendingTabs[].Handoffs[].Automatic": "same handoff bool under the staging roster",
-	"Tabs[].Exit.Status":                 "exit code tmux reported for a finished process tab (#4479); machine-minted int",
-	"PendingTabs[].Exit.Status":          "same machine-minted exit code under the staging roster",
-	"Tabs[].Exit.StatusKnown":            "bool — whether tmux reported an exit code at all",
-	"PendingTabs[].Exit.StatusKnown":     "same exit-code bool under the staging roster",
-	"TabKinds[].Allowed":                 "bool — whether this backend admits the kind (#3060)",
+	"Tabs[].WebProxied":                             "derived bool — IsLoopbackWebTarget proxy decision, not secret text",
+	"PendingTabs[].WebProxied":                      "same derived proxy bool under the staging roster",
+	"Tabs[].Kind":                                   "bounded TabKind enum integer; its word is emitted beside it as kind_name (#3631)",
+	"PendingTabs[].Kind":                            "same bounded TabKind enum under the staging roster",
+	"Tabs[].Handoffs[].Automatic":                   "bool — whether the handoff was automatic rather than user-initiated",
+	"PendingTabs[].Handoffs[].Automatic":            "same handoff bool under the staging roster",
+	"Tabs[].Handoffs[].Conversation.Carried":        "bool — whether the handoff carried its conversation",
+	"PendingTabs[].Handoffs[].Conversation.Carried": "same handoff bool under the staging roster",
+	"Tabs[].Exit.Status":                            "exit code tmux reported for a finished process tab (#4479); machine-minted int",
+	"PendingTabs[].Exit.Status":                     "same machine-minted exit code under the staging roster",
+	"Tabs[].Exit.StatusKnown":                       "bool — whether tmux reported an exit code at all",
+	"PendingTabs[].Exit.StatusKnown":                "same exit-code bool under the staging roster",
+	"TabKinds[].Allowed":                            "bool — whether this backend admits the kind (#3060)",
+	// RepairStamped says only whether an operator repair's stamp was taken;
+	// the thread id it stamps (RepairHeldID) is cleared like the record's ID.
+	"Tabs[].Conversation.RepairStamped":           "bool — whether an operator repair recorded what the runtime held (#7122)",
+	"PendingTabs[].Conversation.RepairStamped":    "same repair-stamp bool under the staging roster",
+	"Tabs[].Handoffs[].From.RepairStamped":        "same repair-stamp bool on the outgoing record a handoff ledger keeps",
+	"PendingTabs[].Handoffs[].From.RepairStamped": "same repair-stamp bool under the staging roster",
+	// RepairHeldObserved says only how that stamp was taken (#7129).
+	"Tabs[].Conversation.RepairHeldObserved":           "bool — whether the repair's stamp was observed by the request or taken later (#7129)",
+	"PendingTabs[].Conversation.RepairHeldObserved":    "same stamp-kind bool under the staging roster",
+	"Tabs[].Handoffs[].From.RepairHeldObserved":        "same stamp-kind bool on the outgoing record a handoff ledger keeps",
+	"PendingTabs[].Handoffs[].From.RepairHeldObserved": "same stamp-kind bool under the staging roster",
 }
 
 // ---------------------------------------------------------------------------

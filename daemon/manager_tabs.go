@@ -21,10 +21,16 @@ import (
 // the same repo can't race the tab list or derive a duplicate name. The new tab
 // is persisted immediately (ToInstanceData serializes its command + tmux name,
 // and restoreLocalTabs reconnects it by exact name on reload) so it survives a
-// daemon/af restart — Sachin's hard #930 requirement. Rejected for off-box
-// instances, which have no daemon-side worktree from which to spawn a
-// user-managed tab; also rejected for an empty command or an instance already at
-// no tab-count cap since #3023.
+// daemon/af restart — Sachin's hard #930 requirement. Off-box
+// instances have no daemon-side worktree from which to spawn a process, shell
+// or vscode tab, so admission there follows the instance's capabilities
+// (Instance.Capabilities / Capabilities.RefuseTabKind), not a fixed roster:
+// docs tabs are always admitted; web tabs on an external target are admitted,
+// and on a loopback target only where the runtime has LoopbackRelay (current
+// off-box runtimes do); shell and process tabs are admitted only when
+// TabManagement is on, which an agent-server lifts by advertising "tab-api"
+// (#5571 W4.5) — otherwise they are refused. Also
+// rejected for an empty command; there has been no tab-count cap since #3023.
 func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 	// An empty kind is the default (shell-or-process, per req.Shell), not a kind;
 	// every explicit kind resolves through session.ParseTabKindName, the shared
@@ -238,6 +244,68 @@ func (m *Manager) CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
 	}, nil
 }
 
+// publishShellExitEdge is KickShellExitProbe's onChanged for a local instance:
+// a probe pass that stamped (or un-stamped) a shell row publishes the refreshed
+// projection under the repo ordering lock the other roster publishers hold
+// (repoStartLock, CreateTab's ordering contract) and the row-write lock the
+// admission-class whole-row writers hold — the row-write protocol of #6210/#6211
+// — so the event announces in the same order the roster mutations persisted and
+// a late pass can never regress a fresher admission write
+// (restore/recover/limit-resume/settlement) with its older snapshot. The tracked
+// check, taken inside the same hold, keeps a pass that outlived its session from
+// re-adding a killed row: m.instances maps a key to THE instance object, so
+// identity decides "still tracked", never a surviving title (#7944 review).
+//
+// The row-write lock is held from the fence re-check through the write, mirroring
+// persistPollChangeWithIdleEvidence: the admission writers
+// (persistUnderAdmission, persistSettlementUnderAdmission, rebuildTeardownNotify)
+// deliberately bypass repoStartLock (#6197), so without the row lock a restore's
+// targeted write could land between this snapshot and the persist and this older
+// whole-row snapshot (persistInstanceData replaces the matched row wholesale)
+// would then overwrite it. The fence re-check cedes to an in-flight op the same
+// way the poll does — the op's executor owns the durable row, and ForStorage
+// strips the transient op axis, so persisting here would store a pre-/mid-op
+// snapshot and regress the op's checkpoints across a daemon exit. Ceding only
+// defers the roster announcement; the next poll or snapshot re-projects the
+// stamp.
+//
+// The callback runs on the probe goroutine, so a blocked repoStartLock stalls
+// a background pass, never the poll loop or a snapshot. Persist-then-publish
+// mirrors CreateTab's order so no client reads a stamp that isn't durable.
+func (m *Manager) publishShellExitEdge(key string, inst *session.Instance) {
+	repoID, _ := splitDaemonInstanceKey(key)
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+
+	m.mu.Lock()
+	tracked := m.instances[key] == inst
+	m.mu.Unlock()
+	if !tracked {
+		return
+	}
+
+	// Hold the row-write lock from the snapshot through the write, the same span
+	// as persistPollChangeWithIdleEvidence, so an admission writer that bypasses
+	// repoStartLock cannot land a fresher row between this snapshot and the
+	// persist (#6210).
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	data := inst.ToInstanceData()
+	// Cede to an in-flight op: the op's executor owns the durable row, and
+	// persisting a pre-/mid-op snapshot could regress the op's checkpoints.
+	if data.InFlightOp != session.OpNone {
+		rowLock.Unlock()
+		return
+	}
+	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
+		m.warn().Printf("shell-exit edge for %q could not persist (%v); publishing the in-memory roster anyway", inst.Title, err)
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, data)
+}
+
 // tabTmuxNameByID returns the persisted tmux session name of the tab with this
 // stable id, or "" when it has none (a web/vscode tab) or the id is absent.
 func tabTmuxNameByID(tabs []session.TabData, id string) string {
@@ -323,17 +391,28 @@ func (m *Manager) closeTabRequestedBy(req CloseTabRequest, requester string) (st
 		// Stop before removing the last durable UI retry handle. An unknown result
 		// leaves the tab intact so the user can retry instead of orphaning an editor.
 		vscodeKey = daemonInstanceKey(repoID, title)
+		m.stopRemoteEditor(instance)
 		if err := m.stopVSCodeForInstance(vscodeKey, instance.ID); err != nil {
 			return "", fmt.Errorf("cannot close the last VS Code tab because editor teardown could not be confirmed: %w", err)
 		}
 	}
 
+	// Nothing below may call a locking Instance method from inside the commit
+	// callback (it runs under instance.mu), so the remote stop is resolved here.
+	stopRemote := func() {}
+	if lastVSCode {
+		stopRemote = m.remoteEditorStopper(instance)
+	}
 	committed, err := instance.CloseTabByIDWithCommit(targetID, func(staged session.InstanceData) error {
 		// A proxy that resolved the tab before the first stop can still reach
 		// editor admission without the session op-lock. Sweep again while the
 		// roster is staged but before committing it. An unknown result makes the
 		// transaction restore the exact tab, preserving its durable retry handle.
 		if lastVSCode {
+			// A remote start in flight when the first stop ran can have finished
+			// since (#6089); stop it again before the tab is gone for good.
+			// Resolved before this callback: it runs under instance.mu.
+			stopRemote()
 			if err := m.stopVSCodeForInstance(vscodeKey, instance.ID); err != nil {
 				return fmt.Errorf("final editor teardown stayed unknown: %w", err)
 			}
@@ -359,7 +438,7 @@ func (m *Manager) closeTabRequestedBy(req CloseTabRequest, requester string) (st
 		// abandoned either — the commit persisted a cleanup handle for it, which the
 		// next daemon start sweeps and which reserves its name against a colliding
 		// spawn in the meantime (#2669).
-		m.warn().Printf("CloseTab %q committed, but runtime teardown could not be confirmed; its tmux session is retained for cleanup: %v", name, committed.TeardownErr)
+		m.warn().Printf("CloseTab %q committed, but runtime teardown could not be confirmed; its cleanup handle (tmux session or sandbox tab) is retained and retried: %v", name, committed.TeardownErr)
 	case committed.Settled != nil:
 		// Teardown confirmed the session is gone, so retire its cleanup handle on
 		// disk. Best-effort by design: a failed write only leaves a handle whose

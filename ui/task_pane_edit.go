@@ -13,6 +13,12 @@ import (
 	"github.com/sachiniyer/agent-factory/task"
 )
 
+// taskLabelWidth is the form's label column, in cells. It must exceed the
+// longest label ("Max runs:", 9 cells) so a value never touches its label, and
+// every width budget — inputs, wrapped explanations and their continuation
+// indent — derives from it.
+const taskLabelWidth = 10
+
 // validateForm enforces the shared create/edit form contract, mirroring
 // `af tasks add` (api/tasks.go). The trigger-type selector already guarantees
 // at most one trigger, so validation reduces to: a name, a non-empty value
@@ -42,6 +48,16 @@ func (s *TaskPane) validateForm() (string, int) {
 		}
 	}
 
+	// The cap field is editable only while the shape can carry one, so an
+	// inapplicable buffer never reaches this check — and an applicable one is
+	// parsed by the same rule the web form uses (task.ParseCapInput, pinned by
+	// the shared vectors in task/testdata/cap_vectors.json).
+	if s.capApplies() {
+		if _, ok := task.ParseCapInput(s.editMaxRuns.Value()); !ok {
+			return "max runs must be a non-negative integer", taskFocusMaxRuns
+		}
+	}
+
 	// Expand a leading ~ (filepath.Abs does not), resolve to absolute, and
 	// require a real git repo — the same check RunTask/the watcher apply at
 	// fire time (git.IsGitRepo). Persist the normalized value back into the
@@ -50,9 +66,15 @@ func (s *TaskPane) validateForm() (string, int) {
 	if rawPath == "" {
 		return "project path is required", taskFocusPath
 	}
-	absPath, err := config.ResolveUserPath(rawPath)
+	absPath, err := ResolveTaskProjectPath(rawPath)
 	if err != nil {
 		return fmt.Sprintf("invalid path: %v", err), taskFocusPath
+	}
+	if isRemoteTaskTarget() {
+		// The path is on the daemon's host: this machine's git cannot vouch for
+		// it, and the daemon refuses a non-repository when it takes the task.
+		s.editPath.SetValue(absPath)
+		return "", -1
 	}
 	if err := git.CheckGitRepo(absPath); err != nil {
 		if config.RepoProbeUnanswered(err) {
@@ -67,28 +89,60 @@ func (s *TaskPane) validateForm() (string, int) {
 	return "", -1
 }
 
+// textFocusStop reports whether the focused form stop accepts free-text input.
+// The list verbs r/x/D route only at selector/button stops, so a text field
+// always receives the rune as a typed character rather than triggering the
+// verb: typing r, x, or D into Name, the watch command, the prompt, the
+// target session, or the path must insert the character. The cron trigger
+// value is a text stop too — although its numeric cells ignore letters, the
+// schedule picker's Custom/raw-cron cell is a free-text input that r/x/D must
+// reach — so the verbs never fire while the trigger value is focused.
+func (s *TaskPane) textFocusStop() bool {
+	return textStopAt(s.focusIndex, s.capApplies())
+}
+
+// textStopAt is the pure form of textFocusStop. capApplies is whether the form's
+// current shape carries a run cap, which decides if the cap row is a text stop.
+func textStopAt(focusIndex int, capApplies bool) bool {
+	switch focusIndex {
+	case taskFocusName, taskFocusTriggerValue, taskFocusPrompt, taskFocusTarget, taskFocusHost, taskFocusPath:
+		return true
+	case taskFocusMaxRuns:
+		// The cap row is a live text input only when the shape carries one;
+		// inapplicable it renders a reason line and routes verbs like a
+		// selector, matching the input gate in handleEditMode (#4180).
+		return capApplies
+	}
+	return false
+}
+
 func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 	// Retain unsaved form text after a failed refresh, but do not act on the
 	// stale selected task until a successful refresh restores availability.
+	// In recovery the verb glyphs are inert at every stop — no run, toggle,
+	// or delete, and not typed either — so a stale keystroke can't act on a
+	// task the pane cannot safely touch; ordinary letters still type.
 	if s.unavailable != "" && s.editing && !s.creating {
 		switch msg.String() {
 		case "r", "x", "D":
 			return true
 		}
 	}
-	if s.editing && !s.creating {
+	// The list verbs stay reachable from selector/button stops so the #1249
+	// one-step edit flow does not hide them (#1288). They are routed ONLY at
+	// non-text stops: when Name, the watch command, the prompt, the target
+	// session, the path, or the cron picker's raw-cron cell is focused, r/x/D
+	// must be typed characters, not triggers. D is deliberately absent here —
+	// an edit-form delete is confirmed by the app layer (handleStateTasks)
+	// exactly like list mode, so a text field can type a capital D and no
+	// delete is ever immediate.
+	if s.editing && !s.creating && !s.textFocusStop() {
 		switch msg.String() {
 		case "r":
 			s.runSelectedTask()
 			return true
 		case "x":
 			s.toggleSelectedTask()
-			return true
-		case "D":
-			s.deleteSelectedTask()
-			s.editing = false
-			s.editError = ""
-			s.editErrorField = -1
 			return true
 		}
 	}
@@ -133,12 +187,20 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 			s.pendingCreate = true
 			s.creating = false
 		} else {
+			// A discard that removed the form's row closes the form, so this
+			// branch should never run with the cursor out of range. The guard
+			// keeps a future row-removal path from writing the form's stale
+			// buffers into whatever row the cursor re-clamped onto (#4798
+			// follow-up): consume the keystroke without saving.
+			if !s.selectedTaskInRange() {
+				return true
+			}
 			// Mirror the create path (app.handleTaskCreate): expand a
 			// leading ~ then resolve to an absolute form so an empty or
 			// relative value behaves the same when the scheduler fires
 			// as it does in the TUI trigger (#641, #924). validateForm
 			// already normalized editPath, so this is idempotent.
-			absPath, err := config.ResolveUserPath(s.editPath.Value())
+			absPath, err := ResolveTaskProjectPath(s.editPath.Value())
 			if err != nil {
 				s.editError = fmt.Sprintf("invalid path: %v", err)
 				s.editErrorField = taskFocusPath
@@ -150,6 +212,8 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 			s.tasks[s.selectedIdx].WatchCmd = watch
 			s.tasks[s.selectedIdx].TargetSession = s.editTarget.Value()
 			s.tasks[s.selectedIdx].OnComplete = s.onCompleteValue()
+			s.tasks[s.selectedIdx].MaxConcurrentRuns = s.capValue()
+			s.tasks[s.selectedIdx].Host = strings.TrimSpace(s.editHost.Value())
 			s.tasks[s.selectedIdx].ProjectPath = absPath
 			s.tasks[s.selectedIdx].Program = s.programValue()
 			s.markTaskDirty(s.tasks[s.selectedIdx].ID)
@@ -174,6 +238,15 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 			s.editTarget, _ = s.editTarget.Update(msg)
 		case taskFocusOnComplete:
 			s.handleOnCompleteKey(msg)
+		case taskFocusMaxRuns:
+			// Same refusal as the lifecycle selector's: a shape that cannot
+			// carry a cap must not accept digits for one either — its row
+			// renders the reason instead of the input.
+			if s.capApplies() {
+				s.editMaxRuns, _ = s.editMaxRuns.Update(msg)
+			}
+		case taskFocusHost:
+			s.editHost, _ = s.editHost.Update(msg)
 		case taskFocusPath:
 			s.editPath, _ = s.editPath.Update(msg)
 		case taskFocusProgram:
@@ -246,6 +319,8 @@ func (s *TaskPane) updateEditFocus() {
 	s.editPrompt.Blur()
 	s.editWatch.Blur()
 	s.editTarget.Blur()
+	s.editMaxRuns.Blur()
+	s.editHost.Blur()
 	s.editPath.Blur()
 	// The schedule picker is active only while it is the focused trigger value
 	// on a cron task; blur it otherwise so its raw-cron cursor stays hidden.
@@ -262,6 +337,10 @@ func (s *TaskPane) updateEditFocus() {
 		s.editPrompt.Focus()
 	case taskFocusTarget:
 		s.editTarget.Focus()
+	case taskFocusMaxRuns:
+		s.editMaxRuns.Focus()
+	case taskFocusHost:
+		s.editHost.Focus()
 	case taskFocusPath:
 		s.editPath.Focus()
 	}
@@ -283,7 +362,7 @@ func (s *TaskPane) renderEditMode() string {
 		Background(t.Accent).
 		Foreground(t.Surface)
 
-	inputWidth := s.width - 9
+	inputWidth := s.width - taskLabelWidth
 	if inputWidth < 1 {
 		inputWidth = 1
 	}
@@ -299,6 +378,8 @@ func (s *TaskPane) renderEditMode() string {
 	s.schedule.setWidth(s.width)
 	s.editWatch.Width = inputWidth
 	s.editTarget.Width = inputWidth
+	s.editMaxRuns.Width = inputWidth
+	s.editHost.Width = inputWidth
 	s.editPath.Width = inputWidth
 
 	// The prompt's role depends on the trigger: cron tasks require it, watch
@@ -310,7 +391,7 @@ func (s *TaskPane) renderEditMode() string {
 	}
 
 	label := func(text string) string {
-		return labelStyle.Render(fmt.Sprintf("%-9s", text))
+		return labelStyle.Render(fmt.Sprintf("%-*s", taskLabelWidth, text))
 	}
 	// fieldErr renders the inline validation message directly under the
 	// field it belongs to, instead of a global error footer — ellipsized to
@@ -344,7 +425,7 @@ func (s *TaskPane) renderEditMode() string {
 
 	if s.creating {
 		b.WriteString(editTitleStyle.Render("New task"))
-	} else {
+	} else if s.selectedTaskInRange() {
 		tsk := s.tasks[s.selectedIdx]
 		b.WriteString(editTitleStyle.Render(fmt.Sprintf("Edit task %s", tsk.ID)))
 	}
@@ -402,6 +483,18 @@ func (s *TaskPane) renderEditMode() string {
 	b.WriteString(s.renderOnCompleteSelector())
 	b.WriteString("\n")
 	markEnd(taskFocusOnComplete)
+	markStart(taskFocusMaxRuns)
+	b.WriteString(label("Max runs:"))
+	b.WriteString(s.renderCapField())
+	b.WriteString("\n")
+	b.WriteString(fieldErr(taskFocusMaxRuns))
+	markEnd(taskFocusMaxRuns)
+	markStart(taskFocusHost)
+	b.WriteString(label("Host:"))
+	b.WriteString(s.editHost.View())
+	b.WriteString("\n")
+	b.WriteString(fieldErr(taskFocusHost))
+	markEnd(taskFocusHost)
 	markStart(taskFocusPath)
 	b.WriteString(label("Path:"))
 	b.WriteString(s.editPath.View())
@@ -430,57 +523,104 @@ func (s *TaskPane) renderEditMode() string {
 	b.WriteString("\n")
 	markEnd(taskFocusSave)
 	b.WriteString("\n")
-	quitHint := configuredQuitHelp() + " quit"
+	// Every hint below names only keys that do what it says at the focused
+	// stop (#6400). Two keys are never advertised for that reason. The
+	// configured quit key is gated on !IsEditing && !IsCreating in
+	// handleStateTasks (#1961), so it types into a text field and is dead at
+	// every other form stop. And Enter types a newline into the prompt
+	// (handleEditMode), so the prompt's hints leave the submit key out.
 	if s.creating {
-		hint := "tab/shift+tab fields · enter create · esc cancel · " + quitHint
-		if s.width > 0 && lipgloss.Width(hint) > s.width {
-			hint = "tab fields · enter · esc cancel · " + quitHint
+		tiers := []string{
+			"tab/shift+tab fields · enter create · esc cancel",
+			"tab fields · enter create · esc cancel",
+			"tab fields · esc cancel",
 		}
-		b.WriteString(ActionHint(fitLine(hint, s.width)))
+		if s.focusIndex == taskFocusPrompt {
+			tiers = []string{"tab/shift+tab fields · esc cancel", "tab fields · esc cancel"}
+		}
+		b.WriteString(ActionHint(fitLine(firstFittingTier(tiers, s.width), s.width)))
 	} else if unavailable {
 		b.WriteString(s.unavailableEditNotice())
 		b.WriteString("\n")
 		b.WriteString(ActionHint(fitLine("tab fields · typing · esc back", s.width)))
 	} else {
-		hint := "tab/shift+tab fields · enter save"
-		if s.width > 0 && lipgloss.Width(hint) > s.width {
-			hint = "tab fields · enter save"
+		hint := []string{"tab/shift+tab fields · enter save", "tab fields · enter save"}
+		if s.focusIndex == taskFocusPrompt {
+			hint = []string{"tab/shift+tab fields", "tab fields"}
 		}
-		b.WriteString(ActionHint(fitLine(hint, s.width)))
+		b.WriteString(ActionHint(fitLine(firstFittingTier(hint, s.width), s.width)))
 		b.WriteString("\n")
-		// Three tiers, not two (#3630). The old ladder jumped straight from the
-		// full 51-cell row to a 39-cell one, and of everything it dropped it
-		// dropped esc's LABEL — the one key here whose destination ("back to the
-		// list", not "out of the manager") is not guessable from the glyph. The
-		// middle tier abbreviates the verbs and keeps every destination; the
-		// narrowest tier is unchanged, because below 44 cells the only way to
-		// keep esc's label is to drop the quit key, which
-		// TestTaskPaneEditModeCompactActionFooterShowsQuitKey pins.
-		tiers := []string{
-			"r run now · x toggle · D delete · esc list · " + quitHint,
-			"r run · x toggle · D del · esc list · " + quitHint,
-			"r run · x toggle · D del · esc · " + quitHint,
-		}
-		// A watch task can't be manually run (#1758): drop "r run" so the
-		// editor never advertises an action that always fails.
-		if s.selectedTaskIsWatch() {
+		// The action row is contextual (#5538), the same contract the Trigger
+		// selector's "←/→ switch" already follows: r/x/D fire only from
+		// selector/button stops. At a text stop they are typed input (#4838).
+		var tiers []string
+		if s.textFocusStop() {
+			// A text stop lists no verb at all, not even as a destination
+			// (#6400). The row used to read "tab → r run now · …", and
+			// play-testers pressed r and renamed the task. It names only
+			// what works in the field: typing, tab to move on, esc for the
+			// list, where n and r are live. The verbs appear on this row at
+			// the stops where they fire. The schedule picker prints its own
+			// per-cell key hint above, and most of its cells take no typing,
+			// so the row leaves the typing claim to that hint.
 			tiers = []string{
-				"x toggle · D delete · esc list · " + quitHint,
-				"x toggle · D del · esc list · " + quitHint,
-				"x toggle · D del · esc · " + quitHint,
+				"type to edit · tab next · esc list",
+				"tab next · esc list",
+				"esc list",
+			}
+			if s.focusIndex == taskFocusTriggerValue && !s.editTriggerIsWatch {
+				tiers = tiers[1:]
+			}
+		} else {
+			// Three tiers, not two (#3630). The old ladder jumped straight from
+			// the full row to a much shorter one, and of everything it dropped
+			// it dropped esc's LABEL — the one key here whose destination
+			// ("back to the list", not "out of the manager") is not guessable
+			// from the glyph. The middle tier abbreviates the verbs and keeps
+			// every destination.
+			//
+			// x flips the draft's enabled flag, and the form has no Enabled
+			// field, so the toggle carries the list row's [✓]/[✗] glyph
+			// (#7135). Without it x changed nothing on screen, and a second
+			// press silently undid the first. It rides on this row, not the
+			// title, because this is the one row that is always visible when
+			// x is advertised: the title scrolls away at the lower stops of
+			// a windowed form. The narrowest tier is 34 cells, the overlay's
+			// content width at the 40-column hard minimum.
+			toggle := "x toggle"
+			if s.selectedTaskInRange() {
+				toggle = taskEnabledGlyph(s.tasks[s.selectedIdx].Enabled) + " " + toggle
+			}
+			tiers = []string{
+				"r run now · " + toggle + " · D delete · esc list",
+				"r run · " + toggle + " · D del · esc list",
+				"r run · " + toggle + " · D del · esc",
+			}
+			// A watch task can't be manually run (#1758): drop "r run" so the
+			// editor never advertises an action that always fails.
+			if s.selectedTaskIsWatch() {
+				tiers = []string{
+					toggle + " · D delete · esc list",
+					toggle + " · D del · esc list",
+					toggle + " · D del · esc",
+				}
 			}
 		}
-		actions := tiers[len(tiers)-1]
-		for _, tier := range tiers {
-			if s.width <= 0 || lipgloss.Width(tier) <= s.width {
-				actions = tier
-				break
-			}
-		}
-		b.WriteString(ActionHint(fitLine(actions, s.width)))
+		b.WriteString(ActionHint(fitLine(firstFittingTier(tiers, s.width), s.width)))
 	}
 
 	return fitBlockToSize(s.clampFormToHeight(b.String(), focusStart, focusEnd), s.width, 0, 0)
+}
+
+// firstFittingTier returns the first hint in tiers (longest first) that fits
+// width, or the last one when none does. An unsized pane takes the full hint.
+func firstFittingTier(tiers []string, width int) string {
+	for _, tier := range tiers {
+		if width <= 0 || lipgloss.Width(tier) <= width {
+			return tier
+		}
+	}
+	return tiers[len(tiers)-1]
 }
 
 // clampFormToHeight windows the rendered edit form to the pane height, keeping
@@ -584,7 +724,7 @@ func (s *TaskPane) renderOnCompleteSelector() string {
 	t := CurrentTheme()
 	hintStyle := DialogHintStyle()
 	if !s.onCompleteApplies() {
-		return hintStyle.Render(s.wrapOnCompleteText("Target session is kept."))
+		return hintStyle.Render(s.wrapFieldText("Target session is kept."))
 	}
 
 	focused := s.focusIndex == taskFocusOnComplete
@@ -598,24 +738,37 @@ func (s *TaskPane) renderOnCompleteSelector() string {
 	if focused {
 		picker := SelectionMarker("◂ ") + selectedStyle.Render(value) + SelectionMarker(" ▸")
 		hint := "←/→ " + onCompleteHint(value)
-		if s.width > 0 && 9+lipgloss.Width(picker)+3+lipgloss.Width(hint) > s.width {
-			return picker + "\n         " + hintStyle.Render(s.wrapOnCompleteText(hint))
+		if s.width > 0 && taskLabelWidth+lipgloss.Width(picker)+3+lipgloss.Width(hint) > s.width {
+			return picker + "\n" + strings.Repeat(" ", taskLabelWidth) + hintStyle.Render(s.wrapFieldText(hint))
 		}
 		return picker + hintStyle.Render("   "+hint)
 	}
 	return dimSelectedStyle.Render(value)
 }
 
+// renderCapField renders the watch-task concurrency-cap input, or the reason
+// the current shape cannot carry one — the same inapplicable-row pattern as
+// renderOnCompleteSelector: showing an editable field there would offer a cap
+// ValidateTrigger refuses, so the row says why instead. The reason text is
+// task.CapUnavailableReason — the same words the daemon's validator gives and
+// the web modal shows (#4180).
+func (s *TaskPane) renderCapField() string {
+	if reason := task.CapUnavailableReason(s.editTriggerIsWatch, s.editTarget.Value()); reason != "" {
+		return DialogHintStyle().Render(s.wrapFieldText(reason))
+	}
+	return s.editMaxRuns.View()
+}
+
 // Keep consequences readable in the actual modal content width, which is
 // narrower than the terminal. Continuations align with the value after the
-// nine-cell label; the form's focus range includes these lines so scrolling
+// label column (taskLabelWidth); the form's focus range includes these lines so scrolling
 // keeps the whole explanation visible when this field is selected.
-func (s *TaskPane) wrapOnCompleteText(text string) string {
+func (s *TaskPane) wrapFieldText(text string) string {
 	if s.width <= 0 {
 		return text
 	}
-	width := max(1, s.width-9)
-	return strings.ReplaceAll(xansi.Wrap(text, width, ""), "\n", "\n         ")
+	width := max(1, s.width-taskLabelWidth)
+	return strings.ReplaceAll(xansi.Wrap(text, width, ""), "\n", "\n"+strings.Repeat(" ", taskLabelWidth))
 }
 
 // onCompleteHint says what the SELECTED verb does to the session a run created,

@@ -18,7 +18,11 @@ import (
 //     asserted instance's row — restoring the tab sub-selection when the
 //     cursor was on one of its tab rows (lastCursor*); a dangling or nil
 //     assertion leaves the clamped cursor as-is, matching the old "selected
-//     title gone → sidebar clamp behavior" rule.
+//     title gone → sidebar clamp behavior" rule;
+//   - except when the cursor's own session is still present but its row moved
+//     out from under the index: archived into the Archived folder, or its tab
+//     rows folded by an in-flight op. The cursor follows it (followCursorRow,
+//     #7229).
 //
 // Afterwards the cursor's row (if it rests on an instance or tab row) is
 // pushed back into the store so the display binding, the active tab, and the
@@ -27,19 +31,27 @@ func (s *Sidebar) syncFromStore() {
 	if s.structureSig() == s.seenSig && s.proj.SelectionSeq() == s.seenSelSeq {
 		return
 	}
+	prev := s.builtCursorRow()
 	s.rebuildVisibleItems()
 	// treeCollapsed is the user's fold of the BOUND live row's tab subtree.
 	// Archiving re-homes that row into the flat Archived folder, where the
 	// override no longer folds anything — it only suppresses the ▾ marker the
 	// header fallback keys on, leaving an adoptable row that looks unselected
-	// (#4755 review). Clear the dead override on the transition.
-	if s.treeCollapsed != "" {
+	// (#4755 review). Clear the dead override on the transition; the
+	// session-identity check also drops it across a #765 same-title swap (a new
+	// ID) but not across a same-session pointer replacement (#5651), which
+	// re-points the override at the replacement instead.
+	if s.treeCollapsed != nil {
 		if sel := s.proj.GetSelectedInstance(); sel == nil ||
-			sel.Title != s.treeCollapsed || sel.ShownArchived() {
-			s.treeCollapsed = ""
+			!sameSession(sel, s.treeCollapsed) || sel.ShownArchived() {
+			s.treeCollapsed = nil
+			s.rebuildVisibleItems()
+		} else if sel != s.treeCollapsed {
+			s.treeCollapsed = sel
 			s.rebuildVisibleItems()
 		}
 	}
+	s.followCursorRow(prev)
 	if s.proj.SelectionSeq() != s.seenSelSeq {
 		if inst := s.proj.GetSelectedInstance(); inst != nil {
 			s.moveCursorToInstance(inst)
@@ -74,7 +86,7 @@ func (s *Sidebar) moveCursorToInstance(target *session.Instance) {
 		return
 	}
 	wantTab := -1
-	if s.lastCursorTitle == target.Title {
+	if s.proj.SameRow(s.lastCursorInst, target) {
 		tabs := target.GetTabs()
 		// A replacement is any same-title swap to a different instance identity:
 		// a kill/recreate mints an entirely new session whose tab ids all differ
@@ -190,30 +202,37 @@ func (s *Sidebar) pushSelection() {
 		s.lastCursorTabID = ""
 		s.lastCursorTabName = ""
 	}
-	s.lastCursorTitle = inst.Title
+	s.lastCursorInst = inst
 	if prev != inst {
-		s.treeCollapsed = ""
+		s.treeCollapsed = nil
 		s.rebuildPreservingCursor()
 	}
 }
 
 // rowIdentity is the rebuild-stable identity of a visible row: instances are
-// keyed by title (stable across index shifts and #765 same-title swaps), tab
-// rows by title + slot.
+// keyed by pointer, tab rows by pointer + slot. Every caller re-derives the rows
+// of an unchanged instance list (a fold, a section toggle, a selection move), so
+// the pointer is exact — a title could only add a wrong match: an earlier row
+// carrying the same title, such as the session the naming row's draft spells
+// (#7060).
 type rowIdentity struct {
 	kind   SidebarSectionKind
 	header bool
-	title  string
+	inst   *session.Instance
 	isTab  bool
 	tab    int
 }
 
 func (s *Sidebar) rowIdentityAt(item SidebarItem) rowIdentity {
 	id := rowIdentity{kind: item.Kind, header: item.IsHeader, isTab: item.IsTab, tab: item.TabIndex}
-	if item.Kind == SectionInstances && !item.IsHeader {
+	// Archived rows are instance rows too (isInstanceRow), so they resolve the
+	// same projection pointer identity — without it the cursor parked on an
+	// archived row has no re-pin and drifts onto a neighbor when the folder
+	// re-sorts (#7551's twin for the Archived folder).
+	if isInstanceRow(item) {
 		instances := s.proj.GetInstances()
 		if item.ItemIndex >= 0 && item.ItemIndex < len(instances) {
-			id.title = instances[item.ItemIndex].Title
+			id.inst = instances[item.ItemIndex]
 		}
 	}
 	return id
@@ -221,7 +240,9 @@ func (s *Sidebar) rowIdentityAt(item SidebarItem) rowIdentity {
 
 // rebuildPreservingCursor re-derives the row list and keeps the cursor on the
 // same logical row (by rowIdentity) when it still exists; otherwise the
-// rebuild's index clamp applies.
+// rebuild's index clamp applies. Archived rows carry the same pointer identity
+// as live rows, so they are matched by it too — matching by kind alone would
+// re-pin onto the folder's first archived row whenever the list shifted.
 func (s *Sidebar) rebuildPreservingCursor() {
 	id := s.rowIdentityAt(s.rawSelection())
 	s.rebuildVisibleItems()
@@ -234,9 +255,9 @@ func (s *Sidebar) rebuildPreservingCursor() {
 			s.selectedIdx = j
 			return
 		}
-		if item.Kind == SectionInstances {
+		if item.Kind == SectionInstances || item.Kind == SectionArchived {
 			if item.ItemIndex < 0 || item.ItemIndex >= len(instances) ||
-				instances[item.ItemIndex].Title != id.title {
+				instances[item.ItemIndex] != id.inst {
 				continue
 			}
 			if item.IsTab && item.TabIndex != id.tab {
@@ -305,6 +326,7 @@ func (s *Sidebar) rebuildVisibleItems() {
 		}
 	}
 	s.visibleItems = items
+	s.rowInstances = append(s.rowInstances[:0], instances...)
 	// Clamp selectedIdx
 	if s.selectedIdx >= len(s.visibleItems) {
 		s.selectedIdx = len(s.visibleItems) - 1
@@ -438,7 +460,13 @@ func (s *Sidebar) selectTabStop(stop sidebarTabStop) bool {
 
 	s.proj.SetSelectedInstance(inst)
 	s.proj.SetActiveTab(stop.tabIndex)
-	s.treeCollapsed = ""
+	// The folded-instance-Down case is handled in tryMoveVerticalNavStop, which
+	// moves the cursor to the next instance row instead of targeting this
+	// instance's hidden tabs, so selectTabStop is reached for the same instance
+	// only on a normal dive into its (expanded) tabs. From a header or archived
+	// cursor the target tab must be revealed and selected normally. In both
+	// cases clearing the explicit-collapse override is the right thing.
+	s.treeCollapsed = nil
 	for i, sec := range s.sections {
 		if sec.Kind == SectionInstances {
 			s.sections[i].Expanded = true
@@ -507,7 +535,24 @@ func (s *Sidebar) tryMoveVerticalNavStop(dir int) bool {
 		target = cur + dir
 	} else if sel.Kind == SectionInstances && !sel.IsTab {
 		if dir > 0 {
-			target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex)
+			instances := s.proj.GetInstances()
+			if s.treeCollapsed != nil && sel.ItemIndex >= 0 && sel.ItemIndex < len(instances) &&
+				sameSession(s.treeCollapsed, instances[sel.ItemIndex]) {
+				if s.moveCursorToNextInstanceRow() {
+					return true
+				}
+				// Last live instance, folded: a Down must not target this
+				// instance's hidden tabs (that would re-expand the fold, #4770).
+				// Fall through to the next stop strictly past this instance —
+				// the Archived rows moveVerticalNavStop's #1518 reveal fallback
+				// exposes below it — so the tail lands on the first archived
+				// session instead of trapping on the folded row. Until that
+				// fallback runs there is no such stop, so target stays -1 and the
+				// fallback reveals it.
+				target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex+1)
+			} else {
+				target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex)
+			}
 		} else {
 			target = lastTabStopBeforeInstance(stops, sel.ItemIndex)
 		}
@@ -594,107 +639,6 @@ func (s *Sidebar) Up() {
 	s.afterCursorMove()
 }
 
-// ToggleSection expands or collapses the section of the current selection.
-func (s *Sidebar) ToggleSection() {
-	s.syncFromStore()
-	sel := s.rawSelection()
-	if !sel.IsHeader {
-		return
-	}
-	for i, sec := range s.sections {
-		if sec.Kind == sel.Kind {
-			s.sections[i].Expanded = !s.sections[i].Expanded
-			break
-		}
-	}
-	s.rebuildVisibleItems()
-	s.afterCursorMove()
-}
-
-// ExpandInstancesSection ensures the Instances section is expanded.
-func (s *Sidebar) ExpandInstancesSection() {
-	for i, sec := range s.sections {
-		if sec.Kind == SectionInstances {
-			s.sections[i].Expanded = true
-			break
-		}
-	}
-	s.rebuildVisibleItems()
-}
-
-// ExpandSection expands the tree node under the cursor: on a section header
-// the whole section; on an instance row the instance's tab children (clearing
-// an explicit h/← collapse). Tab rows are already inside an expanded node, so
-// they no-op.
-func (s *Sidebar) ExpandSection() {
-	s.syncFromStore()
-	sel := s.rawSelection()
-	if sel.Kind == SectionInstances && !sel.IsHeader && !sel.IsTab {
-		if s.treeCollapsed != "" {
-			s.treeCollapsed = ""
-			s.rebuildPreservingCursor()
-		}
-		s.afterCursorMove()
-		return
-	}
-	if !sel.IsHeader {
-		return
-	}
-	for i, sec := range s.sections {
-		if sec.Kind == sel.Kind {
-			s.sections[i].Expanded = true
-			break
-		}
-	}
-	s.rebuildVisibleItems()
-	s.afterCursorMove()
-}
-
-// CollapseSection collapses the tree node under the cursor: a tab row folds
-// its parent instance (cursor moves up onto it); an expanded instance row
-// folds its tab children in place; an already-collapsed instance row falls
-// back to the pre-tree behavior — jump to the section header and collapse the
-// whole section. Headers collapse their section as before.
-func (s *Sidebar) CollapseSection() {
-	s.syncFromStore()
-	sel := s.rawSelection()
-	if sel.Kind == SectionInstances && !sel.IsHeader {
-		instances := s.proj.GetInstances()
-		if sel.ItemIndex >= 0 && sel.ItemIndex < len(instances) {
-			inst := instances[sel.ItemIndex]
-			if s.instanceExpanded(inst) {
-				s.treeCollapsed = inst.Title
-				if sel.IsTab {
-					// Fold to the parent: the cursor lands on the instance row.
-					s.rebuildVisibleItems()
-					s.moveCursorToInstanceRow(sel.ItemIndex)
-				} else {
-					s.rebuildPreservingCursor()
-				}
-				s.afterCursorMove()
-				return
-			}
-		}
-	}
-	if !sel.IsHeader {
-		// If on a child, jump to parent header
-		for i, item := range s.visibleItems {
-			if item.Kind == sel.Kind && item.IsHeader {
-				s.selectedIdx = i
-				break
-			}
-		}
-	}
-	for i, sec := range s.sections {
-		if sec.Kind == sel.Kind {
-			s.sections[i].Expanded = false
-			break
-		}
-	}
-	s.rebuildVisibleItems()
-	s.afterCursorMove()
-}
-
 // moveCursorToInstanceRow places the cursor on the instance row (not a tab
 // child) of the instance at instIdx, if visible.
 func (s *Sidebar) moveCursorToInstanceRow(instIdx int) {
@@ -704,6 +648,38 @@ func (s *Sidebar) moveCursorToInstanceRow(instIdx int) {
 			return
 		}
 	}
+}
+
+// moveCursorToNextInstanceRow advances the cursor to the next live instance
+// row below the current cursor, if one is visible in the Instances section,
+// and reports whether the cursor moved. It returns false when the cursor
+// already rests on the last instance row (there is nothing below it to move
+// to within the section). Used by Down off an explicitly folded instance to
+// move past it instead of diving into its hidden tabs.
+//
+// The row predicate mirrors the one normal vertical nav (liveTabStops) uses
+// to decide what is a stop: the IsRootSep hairline (#2513) is a display-only
+// SectionInstances item that is neither a header nor a tab — it must be
+// excluded so the cursor never lands on its ItemIndex == -1 row, and in-flight
+// (non-expandable) instance rows are skipped so a folded-Down does not
+// retarget selection onto a transient session that normal j/k navigation
+// never stops on. When no next expandable instance row is visible, this
+// returns false so the caller's reveal-Archived fallback (or a no-op) takes
+// over instead of trapping the cursor on a non-target row.
+func (s *Sidebar) moveCursorToNextInstanceRow() bool {
+	instances := s.proj.GetInstances()
+	for j := s.selectedIdx + 1; j < len(s.visibleItems); j++ {
+		item := s.visibleItems[j]
+		if item.Kind != SectionInstances || item.IsHeader || item.IsTab || item.IsRootSep {
+			continue
+		}
+		if item.ItemIndex >= 0 && item.ItemIndex < len(instances) && !tree.Expandable(instances[item.ItemIndex]) {
+			continue
+		}
+		s.selectedIdx = j
+		return true
+	}
+	return false
 }
 
 // GetSelectedInstance returns the instance under the cursor — including when
@@ -863,8 +839,8 @@ func (s *Sidebar) SelectInstance(target *session.Instance) {
 //
 // Both are avoided by rebuilding here — while the store still selects the
 // acting instance, so its subtree stays expanded — and re-pinning the cursor
-// by captured title BEFORE any selection is pushed, rather than routing through
-// syncFromStore and trying to undo the drift afterward. Bare tab jumps/cycles
+// by the captured instance BEFORE any selection is pushed, rather than routing
+// through syncFromStore and trying to undo the drift afterward. Bare tab jumps/cycles
 // don't change the structure, so the rebuild is a no-op for them; both paths go
 // through the same capture-first flow. Any pending #969 SelectInstance
 // assertion has already been consumed by the GetSelectedInstance sync at the
@@ -879,16 +855,18 @@ func (s *Sidebar) SyncCursorToActiveTab() {
 	if pre.ItemIndex < 0 || pre.ItemIndex >= len(instances) {
 		return
 	}
-	// Key the parent instance by title: the rebuild below re-derives the row
-	// list and flat/instance indices are only stable across it by identity.
-	title := instances[pre.ItemIndex].Title
+	// Key the parent instance by pointer: the rebuild below re-derives the row
+	// list of an unchanged instance list, and flat/instance indices are only
+	// stable across it by identity. A title could match another row that
+	// carries it (#7060).
+	parent := instances[pre.ItemIndex]
 	s.rebuildVisibleItems()
 	instances = s.proj.GetInstances()
 	found := false
 	for j, item := range s.visibleItems {
 		if item.Kind == SectionInstances && !item.IsHeader && item.IsTab &&
 			item.ItemIndex >= 0 && item.ItemIndex < len(instances) &&
-			instances[item.ItemIndex].Title == title && item.TabIndex == want {
+			instances[item.ItemIndex] == parent && item.TabIndex == want {
 			s.selectedIdx = j
 			found = true
 			break
@@ -906,7 +884,7 @@ func (s *Sidebar) SyncCursorToActiveTab() {
 		for j, item := range s.visibleItems {
 			if item.Kind == SectionInstances && !item.IsHeader && !item.IsTab &&
 				item.ItemIndex >= 0 && item.ItemIndex < len(instances) &&
-				instances[item.ItemIndex].Title == title {
+				instances[item.ItemIndex] == parent {
 				s.selectedIdx = j
 				break
 			}
@@ -950,11 +928,12 @@ func (s *Sidebar) ClickHeaderKind(kind SidebarSectionKind) {
 // such row no-ops rather than guessing.
 func (s *Sidebar) SelectTabRow(title string, idx int) {
 	s.syncFromStore()
+	target := s.proj.GetInstanceByTitle(title)
 	instances := s.proj.GetInstances()
 	for j, item := range s.visibleItems {
 		if item.Kind == SectionInstances && !item.IsHeader && item.IsTab &&
 			item.ItemIndex >= 0 && item.ItemIndex < len(instances) &&
-			instances[item.ItemIndex].Title == title && item.TabIndex == idx {
+			target != nil && instances[item.ItemIndex] == target && item.TabIndex == idx {
 			s.selectedIdx = j
 			s.afterCursorMove()
 			return
@@ -969,10 +948,11 @@ func (s *Sidebar) SelectTabRow(title string, idx int) {
 // instance toggles its explicit h/← collapse override.
 func (s *Sidebar) ToggleInstanceTree(title string) {
 	s.syncFromStore()
+	target := s.proj.GetInstanceByTitle(title)
 	instances := s.proj.GetInstances()
 	instIdx := -1
 	for i, inst := range instances {
-		if inst.Title == title {
+		if inst == target {
 			instIdx = i
 			break
 		}
@@ -980,17 +960,16 @@ func (s *Sidebar) ToggleInstanceTree(title string) {
 	if instIdx < 0 {
 		return
 	}
-	sel := s.proj.GetSelectedInstance()
-	wasSelected := sel != nil && sel.Title == title
+	wasSelected := s.proj.SameRow(s.proj.GetSelectedInstance(), target)
 	wasExpanded := s.instanceExpanded(instances[instIdx])
 	s.SetSelectedInstance(instIdx)
 	if !wasSelected {
 		return
 	}
 	if wasExpanded {
-		s.treeCollapsed = title
+		s.treeCollapsed = instances[instIdx]
 	} else {
-		s.treeCollapsed = ""
+		s.treeCollapsed = nil
 	}
 	s.rebuildVisibleItems()
 	s.moveCursorToInstanceRow(instIdx)

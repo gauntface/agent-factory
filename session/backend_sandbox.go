@@ -7,15 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
-	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -51,8 +51,9 @@ import (
 
 const (
 	// sandboxTunnelReadyTimeout bounds the wait for the `ssh -L` child to make
-	// the local port answer. A forward that never comes up must fail the
-	// provision rather than hand back an endpoint nothing is listening on.
+	// the local socket answer AND prove af's own ssh child accepted it. A
+	// forward that never comes up must fail the provision rather than hand
+	// back an endpoint nothing is listening on (#7495).
 	sandboxTunnelReadyTimeout = 20 * time.Second
 	sandboxTunnelReadyPoll    = 100 * time.Millisecond
 	// sandboxTunnelWaitDelay bounds how long a killed tunnel child may take to
@@ -74,11 +75,20 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=sandbox: cannot resolve repo config for %q: %w", spec.RepoRoot, err)
 	}
-	if err := BackendConfigError(BackendSandbox, cfg); err != nil {
-		return ProvisionResult{}, err
-	}
-	if spec.CloneURL == "" {
-		return ProvisionResult{}, missingOriginError(BackendSandbox, spec.RepoRoot)
+	adopting := spec.Adopt != nil
+	if adopting {
+		// The archived row's own recorded transport reaches the host, whatever the
+		// current sandbox.ssh says (#5571 W8.6); there is nothing to clone.
+		if spec.Adopt.Transport == nil || strings.TrimSpace(spec.Adopt.Transport.SSHCmd) == "" {
+			return ProvisionResult{}, errors.New("backend=sandbox: the archived row recorded no transport to reach its preserved workspace")
+		}
+	} else {
+		if err := BackendConfigError(BackendSandbox, cfg); err != nil {
+			return ProvisionResult{}, err
+		}
+		if spec.CloneURL == "" {
+			return ProvisionResult{}, missingOriginError(BackendSandbox, spec.RepoRoot)
+		}
 	}
 	afBin, err := sshSelfBinary()
 	if err != nil {
@@ -86,14 +96,21 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 	}
 
 	p := &sandboxProvisioner{
-		spec:    spec,
-		sshCmd:  strings.TrimSpace(cfg.SandboxSSH),
-		afBin:   afBin,
-		program: config.ResolveProgram(&cfg.Config, spec.Program),
+		spec:   spec,
+		sshCmd: adoptedTransportOr(spec, strings.TrimSpace(cfg.SandboxSSH)),
+		afBin:  afBin,
+		// The wire program is the configured name and flags — never af's
+		// auto-detected daemon path, which the sandbox's filesystem does not
+		// have. The agent-server resolves it on the host's login PATH (#5571).
+		program: remoteProgramForHost(cfg, spec.Program),
+		// sandbox.binary is the operator's daemon-local override for air-gapped
+		// or unbuilt hosts (#5571 W2.2) — global-only config, so it can never be
+		// repo-supplied.
+		sandboxBinary: strings.TrimSpace(cfg.Config.SandboxBinary),
 	}
 	res, err := p.provision()
 	if err != nil {
-		return ProvisionResult{}, p.reapProvisionFailure(err)
+		return p.failedProvision(err)
 	}
 	return res, nil
 }
@@ -102,10 +119,20 @@ func (sandboxRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 // and (since #3052) `backend = "ssh"` alike. There is no persistent client: every
 // step is its own `ssh` invocation, so the only long-lived child is the tunnel.
 type sandboxProvisioner struct {
-	spec    ProvisionSpec
-	sshCmd  string
-	afBin   string
-	program string
+	spec   ProvisionSpec
+	sshCmd string
+	// readinessKey is where this provisioner's prerequisite probe records its
+	// verdict. Empty means the ssh command, the key an unnamed sandbox.ssh host
+	// has always used; a session on a LISTED host sets HostReadinessKey(name) so
+	// create, CheckHost and the supervisor refresh all write the one key the
+	// catalog reads (#5840).
+	readinessKey string
+	afBin        string
+	program      string
+	// sandboxBinary is the operator's sandbox.binary override — a daemon-local
+	// af build to stream instead of the daemon's own binary or a release
+	// fetch (#5571 W2.2). Empty in production means "platform selection".
+	sandboxBinary string
 	// backendLabel is the name the OWNING backend puts on this transport's errors.
 	// Empty means "sandbox". Since #3052 `backend = "ssh"` provisions through this
 	// same type, and an auth, host-key, clone, tunnel or cleanup failure reported
@@ -119,78 +146,349 @@ type sandboxProvisioner struct {
 
 	sessionDir string
 	remotePID  string
+	// hostProgram is the program the sandbox host actually resolved and bound,
+	// reported back in the startup banner (#5571 W2.1). Empty until the banner
+	// arrives; remoteAgentBackend falls back to the wire program without it.
+	hostProgram string
+	// launchAttempted records that provision() reached the startAgentServer
+	// call. An empty remotePID after that point is not the "nothing to signal"
+	// pre-launch case (a clone/binary-copy failure before startAgentServer, where
+	// no nohup'd server exists): the launch ran, and a wrapper that suppressed
+	// `echo $!` left no PID to reap by even though the agent-server may still be
+	// detached and running. reap() uses this to fail closed on an empty post-launch
+	// PID rather than `rm -rf`-ing the workspace of a possibly-running server.
+	launchAttempted bool
 
-	tunnel   *exec.Cmd
-	tunnelLn net.Listener
+	// The reattach half of the runtime identity (#5571 W1.1), recorded at
+	// provision so the backend's cleanup handle — and therefore the persisted
+	// row — carries everything reattach and reap need:
+	//
+	//	tokenRef           the opaque nonce the row stores; the daemon's
+	//	                   runtime-identity key derives the agent-server's
+	//	                   expected bearer token from it. Never the token.
+	//	remoteAddr         the agent-server's loopback address on the sandbox
+	//	                   (the banner's addr) — the -L forward's destination.
+	//	agentServerVersion the version the remote binary reported in its banner.
+	tokenRef string
+	// launchScript is the exact command that started the agent-server, persisted
+	// so a crashed one can be relaunched from the row alone (W1.4). It names the
+	// session dir's env files and flags, never a secret.
+	launchScript string
+	adoptPending bool // a restarted server has not adopted its workspace yet (W1.4)
+	// panePathDir is the colon-free pane-PATH indirection THIS provision
+	// staged for a ':'-bearing session dir (#7770) — the link path itself,
+	// set only when ensurePanePathDir created one, and RE-set when a restart's
+	// re-ensure mints a fresh root because the recorded one could not be
+	// verified (#7787). It is the persisted
+	// cleanup handle for an object that lives outside the session dir (a
+	// mktemp-built root is unpredictable — nothing re-derives it), and
+	// abandonAdoption keys its removal on it being set: an attempt refused
+	// before that step never staged a link, and the link a still-running
+	// previous agent-server created is its session's own — deleting it would
+	// break that server's pane PATH while its workspace is left untouched.
+	panePathDir string
+	// panePathRemintFrom is the recorded link a restart abandoned when its
+	// root could not be verified, kept until the adoption that follows the
+	// restart surfaces the warning it owes: a remint fixes the NEW server's
+	// environment only — an agent pane that survived the crash still resolves
+	// in-pane af through the abandoned PATH entry (#7787).
+	panePathRemintFrom string
+	// persistIdentity is the daemon-installed durable write of the row a W1.4
+	// restart fires before it spawns, before it adopts and when adoption ends.
+	// In memory only; the daemon reinstalls it per reattach attempt.
+	persistIdentity    func(*Instance) error
+	remoteAddr         string
+	agentServerVersion string
+
+	// tunnel is the currently published generation of the supervised ssh
+	// transport (#5571 W1.2): nil between a death and its re-dial, and after
+	// stopTunnel. forward/socketPath pin the -L contract — socketPath is the
+	// unix socket every consumer dials, minted inside this daemon's own
+	// generation dir at provision (#7495) and re-bound verbatim on every
+	// re-dial so a consumer's cached endpoint is never stale — and forward
+	// embeds the remote agent-server's listen address it targets. reverseFwds
+	// is W3.4's -R slot (the in-sandbox callback), set at provision when a
+	// credential was granted; each element is composed into the spawn as
+	// `-R "$N"` so the reverse forward gets the same ExitOnForwardFailure
+	// fatality, group teardown, and supervision.
+	tunnel      *tunnelChild
+	forward     string
+	socketPath  string
+	reverseFwds []string
+	// tunnelLeader is the lock-free snapshot of tunnel's spawn the peer proof
+	// reads on EVERY fresh unix dial (#7495): it moves atomically with tunnel
+	// under setTunnel, because a dial must never take reapMu — account swaps
+	// hold it across the very REST calls that dial through the proof, and a
+	// dial that needed it would stall until its deadline.
+	tunnelLeader atomic.Pointer[tunnelLeaderRef]
+	// callbackRef is the reference the granted callback credential derives from
+	// (W3.6). It persists with the runtime identity, together with the -R spec in
+	// reverseFwds, so a reattach after a daemon restart re-registers the credential
+	// and re-establishes the same forward. Empty when no callback was granted.
+	callbackRef string
+	// callbackSocket is the sandbox-side socket the -R slot creates, removed
+	// before a re-dial so a socket file a killed sshd left behind cannot make the
+	// bind fail forever (the client would otherwise retry a dead path).
+	callbackSocket string
+
+	// account is the workspace that carries this provision's synced account, for
+	// the teardown's write-back and removal (W7.3). nil without an account.
+	account *sandboxWorkspace
 
 	reapMu  sync.Mutex
 	reaped  bool
 	reapErr error
+	// reaping tells StopAllSandboxTunnels (#5564) that reap() owns this
+	// provisioner's stopTunnel, so a daemon exit skips it rather than park
+	// behind the remote teardown's timeouts. reap's own stopTunnel is its
+	// first act under reapMu, so skipping loses nothing.
+	reaping atomic.Bool
+	// stopped latches in stopTunnel under reapMu (#5564): a provisioner whose
+	// tunnel was stopped is spent. A tunnel spawn that completes after the
+	// stop ran — a daemon exit that overtook the provision — must be killed
+	// by its spawner rather than published to a provisioner no remaining stop
+	// will reach. stoppedCh is closed under the same latch so the transport
+	// supervisor can wake out of a re-dial backoff immediately rather than
+	// sleep through a teardown (#5571 W1.2); it is built lazily by
+	// stoppedChanLocked because reap-only provisioners never spawn one.
+	stopped   bool
+	stoppedCh chan struct{}
+
+	// runCtx, when set, parents every command Run starts, so cancelling it kills
+	// the ssh process group. nil means context.Background (a create, which must
+	// not be torn down by anything but its own timeout). Set only by an advisory
+	// probe (CheckHost), which a daemon shutdown has to be able to abandon.
+	runCtx context.Context
 
 	// runCommandFn is a per-instance seam so a test can drive the traps below
 	// without a real sshd. Production leaves it nil.
 	runCommandFn func(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error)
+	// startTunnelFn is the same kind of seam for the -L child: a provision()
+	// test substitutes it rather than needing a real forward, handing back a
+	// stand-in endpoint (usually a test server's TCP URL — TCP endpoints never
+	// get the tunnel's peer proof, which is exactly what keeps the seam honest).
+	// nil ⇒ startTunnel.
+	startTunnelFn func(remoteAddr string) (endpoint *AgentServerEndpoint, err error)
+}
+
+// hostReadinessKey is the readiness-cache key this provisioner's probe records
+// under: the listed host's canonical key when it has one, else the ssh command.
+func (p *sandboxProvisioner) hostReadinessKey() string {
+	if p.readinessKey != "" {
+		return p.readinessKey
+	}
+	return p.sshCmd
 }
 
 func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	w := &sandboxWorkspace{shell: p, spec: p.spec, program: p.program}
-	if err := w.makeSessionDir(sshShortStepTimeout); err != nil {
+	// Before anything is created on the host: a missing tool refuses the create
+	// with its fix instead of failing a later step half-provisioned (#5571 W2.3).
+	if err := w.checkHostPrereqs(p.hostReadinessKey(), sshShortStepTimeout); err != nil {
 		return ProvisionResult{}, p.sandboxErr(err)
 	}
-	p.sessionDir = w.SessionDir
-	if err := w.configureGit(sshShortStepTimeout); err != nil {
-		return ProvisionResult{}, p.sandboxErr(err)
+	if p.spec.Adopt != nil {
+		if err := p.beginAdoption(w); err != nil {
+			return ProvisionResult{}, err
+		}
+		// The spec carries the link path the preserved workspace's row
+		// recorded: re-ensure AT it — the new launch then names the same PATH
+		// entry — rather than mint a second root the old record still names
+		// (#7770). p.panePathDir stays untouched until the step below stages
+		// the link, so a failed adoption never deletes one it merely
+		// inherited the name of.
+		w.panePathDir = p.spec.Adopt.PanePathDir
+	} else {
+		if err := w.makeSessionDir(sshShortStepTimeout); err != nil {
+			return ProvisionResult{}, p.sandboxWriteErr(err)
+		}
+		w.resolveSessionDirSymlinks(sshShortStepTimeout)
+		p.sessionDir = w.SessionDir
 	}
-	if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
-		return ProvisionResult{}, p.sandboxErr(err)
+	// The session dir is final in both arms — before the workspace and binary
+	// are staged, make the pane-PATH dir colon-free: the session dir itself,
+	// or an af-owned indirection the link step chooses (#7770). A refusal here
+	// still reaps as a pre-launch attempt.
+	if err := w.ensurePanePathDir(sshShortStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
-	binary, err := os.Open(p.afBin)
+	// The link a ':'-bearing session dir just gained is this attempt's to
+	// remove on failure — and ONLY this attempt's (#7770): an adoption refused
+	// before this point never staged it, and a still-running previous
+	// agent-server's own link must not be deleted under it. The path persists
+	// on the cleanup handle, because a mktemp-built root is unpredictable —
+	// nothing can re-derive it.
+	if w.panePathDir != "" && w.panePathDir != w.SessionDir {
+		p.panePathDir = w.panePathDir
+	}
+	if p.spec.Adopt == nil {
+		// The identity is repo-local (#5571 W2.7), so it is written after the clone
+		// that creates the repository.
+		if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+			return ProvisionResult{}, p.sandboxWriteErr(err)
+		}
+		if err := w.configureGit(sshShortStepTimeout); err != nil {
+			return ProvisionResult{}, p.sandboxWriteErr(err)
+		}
+	}
+	// The binary stage is platform-aware (#5571 W2.2): probe the host's uname,
+	// pick the af build it can actually run (sandbox.binary override / the
+	// daemon's own binary / a sha256-verified release artifact), install it
+	// into the host's shared cache, and run `af version` on the host before
+	// any agent-server launch is attempted.
+	if err := p.stageRemoteBinary(w); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
+	// Mint the session's runtime identity BEFORE the agent-server launches
+	// (#5571 W1.1): the derived token reaches it only through the 0600 file
+	// beside its binary, and the ref is what the row persists so a restart can
+	// re-derive the credential. Minting needs the daemon's runtime-identity key
+	// in AF_HOME — an unwritable home fails the provision HERE rather than
+	// stranding an agent-server whose expected token nobody recorded.
+	ref, err := runtimetoken.NewTokenRef()
 	if err != nil {
-		return ProvisionResult{}, fmt.Errorf("backend=%s: opening the af binary %q to stream to the sandbox failed: %w", p.label(), p.afBin, err)
+		return ProvisionResult{}, p.sandboxErr(err)
 	}
-	copyErr := w.copyAfBinary(sshProvisionStepTimeout, binary)
-	_ = binary.Close()
-	if copyErr != nil {
-		return ProvisionResult{}, p.sandboxErr(copyErr)
+	key, err := runtimetoken.EnsureKey()
+	if err != nil {
+		return ProvisionResult{}, p.sandboxErr(err)
 	}
-	if err := p.verifyCopiedBinary(); err != nil {
-		return ProvisionResult{}, err
+	token, err := runtimetoken.DeriveAgentServerToken(key, ref)
+	if err != nil {
+		return ProvisionResult{}, p.sandboxErr(err)
+	}
+	p.tokenRef, w.tokenRef, w.agentServerToken = ref, ref, token
+	if err := w.writeRuntimeIdentity(sshShortStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
+	// Re-check the callback credential at the LAST step that can still keep a
+	// dead grant out of the launched agent-server's environment (#5571 W3.1,
+	// PR #5577 review — see revalidateCallbackBeforeEnv for why this point).
+	callbackLost := w.revalidateCallbackBeforeEnv()
+	// The callback's carrier is decided BEFORE its env is committed: a granted
+	// credential with no -R to ride is as dead as a revoked one, so it degrades
+	// the same way rather than leaving the agent a URL nothing answers (W3.4).
+	reverse, carrierLost := w.callbackReverseForward()
+	if callbackLost == "" {
+		callbackLost = carrierLost
+	}
+	p.reapMu.Lock()
+	p.reverseFwds, p.callbackRef = nil, ""
+	p.callbackSocket = ""
+	if reverse != "" {
+		p.reverseFwds = []string{reverse}
+		p.callbackRef = w.spec.CallbackRef
+		p.callbackSocket = w.CallbackSocketPath()
+	}
+	p.reapMu.Unlock()
+	p.clearStaleAdoptedCallbackSocket()
+	if err := w.writePolicy(sshShortStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
 	if err := w.writeCallbackEnv(sshShortStepTimeout); err != nil {
-		return ProvisionResult{}, p.sandboxErr(err)
+		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
+	// W7.3: the session-scoped account, before the agent-server can launch the
+	// agent. Refuses (sending nothing) when the target is not a listed host.
+	if err := w.syncAccountIn(sshProvisionStepTimeout); err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
+	agentConfigSkipped, err := w.syncAgentConfigIn(sshProvisionStepTimeout)
+	if err != nil {
+		return ProvisionResult{}, p.sandboxWriteErr(err)
+	}
+	p.account = w
+	// Reached only past the pre-launch steps (clone, binary copy, callback env),
+	// so a startAgentServer failure here is not the pre-launch empty-PID case: a
+	// nohup'd agent-server may have started even when the captured PID is empty or
+	// garbage. Set the flag before the call so the reap refuses on either.
+	p.launchAttempted = true
 	if err := w.startAgentServer(sshShortStepTimeout); err != nil {
-		return ProvisionResult{}, p.sandboxErr(err)
+		p.remotePID = w.RemotePID
+		return ProvisionResult{}, p.sandboxWriteErr(err)
 	}
-	p.remotePID = w.RemotePID
+	p.remotePID, p.launchScript = w.RemotePID, w.launchScript
 	banner, err := w.readBanner(sshBannerPollTimeout, sshBannerPollInterval, sshShortStepTimeout)
 	if err != nil {
 		return ProvisionResult{}, p.sandboxErr(err)
 	}
-	localAddr, err := p.startTunnel(banner.Addr)
+	// The banner must echo the credential we supplied. Any other value means the
+	// remote agent-server did not read af-server-token — the streamed binary was
+	// stale or foreign — and would gate on a different, shared ambient
+	// credential, which is exactly the credential-confusion this exists to
+	// remove. The message names the file, never either token.
+	if banner.Token != token {
+		return ProvisionResult{}, p.sandboxErr(fmt.Errorf(
+			"the remote agent-server reported a different bearer token than the session-scoped one provisioned for it; the streamed binary did not read %s",
+			runtimetoken.TokenFileName))
+	}
+	// The banner's addr is the agent-server's own loopback port on the sandbox —
+	// the destination a reattach's -L forward re-dials — and its version is the
+	// remote binary's self-report. Both persist with the cleanup handle.
+	p.remoteAddr, p.agentServerVersion = banner.Addr, banner.Version
+	// The banner's program is the command the HOST resolved and bound — the
+	// true runtime evidence (#5108); the wire value is only its pre-resolution
+	// form, kept as the fallback for a banner from an older agent-server.
+	p.hostProgram = banner.Program
+	if p.hostProgram == "" {
+		p.hostProgram = p.program
+	}
+	endpoint, err := p.startTunnel(banner.Addr)
 	if err != nil {
 		return ProvisionResult{}, err
 	}
+	// The endpoint presents the token WE minted — identical to the banner's per
+	// the check above, but the provenance matters: the daemon must never adopt
+	// a credential the remote happened to report.
+	endpoint.Token = token
 
-	endpoint := &AgentServerEndpoint{URL: "http://" + localAddr, Token: banner.Token}
+	if err := p.awaitAdoptedServer(endpoint); err != nil {
+		return ProvisionResult{}, err
+	}
+
 	teardown := p.reap
+	localDesc := endpoint.SocketPath
+	if localDesc == "" {
+		localDesc = endpoint.URL // a non-tunnel endpoint (test seam, hook contract)
+	}
 	log.InfoLog.Printf("sandbox runtime: session %q running via %q (dir %s), agent-server tunneled at %s",
-		p.spec.Title, p.sshCmd, p.sessionDir, endpoint.URL)
+		p.spec.Title, p.sshCmd, p.sessionDir, localDesc)
 	return ProvisionResult{
+		// Only the branch this runtime actually handed the agent-server via
+		// --branch is the one it ran on (#5971). A runtime that does not take
+		// the daemon's name leaves this empty rather than guess.
+		Branch: strings.TrimSpace(p.spec.Branch),
 		Backend: &sandboxBackend{
 			// The command the sandbox's agent-server was bound to launch
 			// (#5108) — recorded as runtime evidence when the launch RPC
-			// returns.
-			remoteAgentBackend: remoteAgentBackend{resolvedProgram: p.program},
+			// returns. The host resolved it (#5571 W2.1), so the banner's
+			// value is the truth, not the wire program af sent.
+			remoteAgentBackend: remoteAgentBackend{resolvedProgram: p.hostProgram},
 			provisioner:        p,
 			cleanup: &SandboxRuntimeCleanupData{
-				SSHCommand: p.sshCmd,
-				SessionDir: p.sessionDir,
-				RemotePID:  p.remotePID,
+				SSHCommand:         p.sshCmd,
+				SessionDir:         p.sessionDir,
+				RemotePID:          p.remotePID,
+				RemoteAddr:         p.remoteAddr,
+				AgentServerVersion: p.agentServerVersion,
+				TokenRef:           p.tokenRef,
+				LaunchScript:       p.launchScript,
+				CallbackRef:        p.callbackRef,
+				CallbackReverse:    p.callbackReverse(),
+				AccountSyncHost:    p.accountSyncHost(),
+				PanePathDir:        p.panePathDir,
 			},
 		},
 		Endpoint: endpoint,
 		Teardown: teardown,
+		// A credential that died mid-provision (the re-check above, before the
+		// env commit) is reported here — the caller's own revalidation names the
+		// residual window after launch, and the later write must not clobber an
+		// earlier, more precise reason.
+		CallbackUnavailable: callbackLost,
+		// Every agent-config file the account-scope placement refused, so the
+		// session row can warn rather than appear fully provisioned (#6337).
+		AgentConfigSkipped: agentConfigSkipped,
 	}, nil
 }
 
@@ -225,21 +523,43 @@ func (p *sandboxProvisioner) Run(timeout time.Duration, script string, stdin io.
 }
 
 func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, stdin io.Reader, combined bool) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parent := p.runCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	cmd := p.buildRunCommand(ctx, script, stdin)
 
+	// execgroup's Output, not os/exec's plus a group Reap. When the step exits
+	// with a member of its group still holding one of its pipes past
+	// WaitDelay, such as a wedged transport helper, that member would otherwise
+	// keep running after the step reported its result, so it is SIGKILLed
+	// (#7108). Only members proven to hold one of the step's pipes are.
+	//
+	// Do not go back to a group reap. Under ControlMaster/ControlPersist,
+	// OpenSSH detaches the master into its own session but leaves its
+	// ProxyCommand, or ProxyJump's `ssh -W`, in this group as the master's
+	// transport. Since OpenSSH 8.0 that proxy's stderr is /dev/null, so it holds
+	// none of the step's pipes. Killing it kills the master: every later step
+	// re-authenticates, a concurrent step multiplexed over it fails with exit 255
+	// (ssh's own failure code, see reap), and forwards attached to it die
+	// (#7115). A group kill reaches the proxy whenever any other member is a
+	// straggler, so the reap names its targets per process instead (#7121). A
+	// step still running at its deadline is different: KillOnCancel tears down
+	// the whole group, members like that included.
+	canceled := execgroup.WatchCancel(cmd)
 	var out []byte
 	var err error
 	if combined {
-		out, err = cmd.CombinedOutput()
+		out, err = execgroup.CombinedOutput(cmd)
 	} else {
-		out, err = cmd.Output()
+		out, err = execgroup.Output(cmd)
 	}
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// The child exited cleanly (a non-zero exit surfaces as an *exec.ExitError,
-		// not ErrWaitDelay) and only a descendant held the capture pipe open past
+		// not ErrWaitDelay) and only a descendant held a pipe open past
 		// WaitDelay. The output is already complete, so this is not a failure —
 		// consistent with backend_docker.go and doctor/remote.go, which normalize
 		// a bare ErrWaitDelay to nil before any deadline check. (Previously this
@@ -249,7 +569,13 @@ func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, st
 		// sentinel-present case into ErrWorkspaceStateUnknown instead of latching.)
 		err = nil
 	}
-	if err != nil && ctx.Err() != nil {
+	// The timeout label describes the command, not its cleanup. "Timed out"
+	// means the deadline ended the child while it ran, which is the Cancel
+	// having run (execgroup.WatchCancel). ctx.Err() is not that: WaitDelay and
+	// the straggler reap both run after the child has exited, and a deadline
+	// that passes while they do must not relabel the child's own exit, a status
+	// or a signal it died of before the deadline, as a timeout (#7115, #7241).
+	if err != nil && canceled() {
 		return out, fmt.Errorf("%q timed out after %s: %w", p.sshCmd, timeout, ctx.Err())
 	}
 	return out, err
@@ -258,8 +584,18 @@ func (p *sandboxProvisioner) runCommand(timeout time.Duration, script string, st
 // buildRunCommand composes the child. Split out so the WaitDelay rule below is
 // exercised by a test against the real constructor rather than a restatement of
 // it.
+// remoteShScript wraps a provisioning or reap script as an explicit POSIX
+// `sh -c` invocation. ssh hands its command argument to the remote account's
+// LOGIN shell, so a bare script is parsed by fish or csh when that is what the
+// account uses — and every `&&`, `$(...)`, `$!` and `mktemp -d "$HOME/..."` in
+// these scripts is POSIX. The wrapper is a single-quoted word, which fish and
+// POSIX shells both read the same way (#5571 W2.9).
+func remoteShScript(script string) string {
+	return "sh -c " + shellQuote(script)
+}
+
 func (p *sandboxProvisioner) buildRunCommand(ctx context.Context, script string, stdin io.Reader) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "sh", "-c", p.sshCmd+` "$@"`, "af-sandbox", script)
+	cmd := exec.CommandContext(ctx, "sh", "-c", p.sshCmd+` "$@"`, "af-sandbox", remoteShScript(script))
 	cmd.Stdin = stdin
 	// Its own process group, so the deadline tears down the whole tree rather
 	// than the `sh` alone. exec.CommandContext's default Cancel kills only the
@@ -269,19 +605,7 @@ func (p *sandboxProvisioner) buildRunCommand(ctx context.Context, script string,
 	// clone or binary copy keeps running on the sandbox while provisioning starts
 	// cleanup, racing remote work against its own deletion and orphaning local
 	// transport processes. Same shape as boundedTmuxCommand and the hook runtime.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		// Negative pid targets the whole group. A group already gone (ESRCH) maps
-		// to os.ErrProcessDone, which Wait ignores rather than reporting as a
-		// command failure.
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 	// TRAP 1, with a correction the handoff's rule did not anticipate.
 	//
 	// The recorded guidance was "WaitDelay on the tunnel child, NEVER on the
@@ -290,9 +614,10 @@ func (p *sandboxProvisioner) buildRunCommand(ctx context.Context, script string,
 	// much later somewhere unrelated. That reasoning holds ONLY while nothing else
 	// catches a truncated copy.
 	//
-	// Two things make bounding the right call here instead. verifyCopiedBinary now
-	// compares the byte count ON the sandbox, so a truncated copy fails AT the copy
-	// rather than silently. And a zero WaitDelay is not neutral: os/exec documents
+	// Two things make bounding the right call here instead. installRemoteBinary
+	// now compares the sha256 ON the sandbox (#5571 W2.2), so a truncated copy
+	// fails AT the copy rather than silently. And a zero WaitDelay is not neutral:
+	// os/exec documents
 	// that it makes Wait block until every orphaned descriptor-holder closes, which
 	// for this backend is precisely the ProxyCommand/wrapper it exists to support —
 	// so the copy's advertised timeout would not bound provisioning at all.
@@ -304,107 +629,14 @@ func (p *sandboxProvisioner) buildRunCommand(ctx context.Context, script string,
 	return cmd
 }
 
-// verifyCopiedBinary re-checks the streamed `af` ON THE SANDBOX, because the
-// copy's failure mode is silent. A short write, a cut stream, or a full disk all
-// leave a binary that exists and is executable but is not the one we sent; the
-// next step would then fail with "exec format error" or a version mismatch far
-// from the cause. Comparing the byte count against the local file turns that
-// into an error naming the copy.
-func (p *sandboxProvisioner) verifyCopiedBinary() error {
-	local, err := os.Stat(p.afBin)
-	if err != nil {
-		return fmt.Errorf("backend=%s: cannot stat the local af binary %q: %w", p.label(), p.afBin, err)
-	}
-	remotePath := p.sessionDir + "/" + sshAfBinaryName
-	out, err := p.Run(sshShortStepTimeout, "wc -c < "+shellQuoteSandbox(remotePath), nil, false)
-	if err != nil {
-		return fmt.Errorf("backend=%s: cannot verify the streamed af binary on the sandbox: %w", p.label(), err)
-	}
-	got := strings.TrimSpace(string(out))
-	want := fmt.Sprintf("%d", local.Size())
-	if got != want {
-		return fmt.Errorf("backend=%s: the af binary streamed to %s is %s bytes but the local one is %s — "+
-			"the copy was truncated, so the sandbox holds a binary that would fail later with an unrelated error; "+
-			"retry the session", p.label(), remotePath, got, want)
-	}
-	return nil
-}
-
-// startTunnel runs `<sandbox_ssh> -N -L <local>:<remote>` as a long-lived child.
-//
-// The local port is chosen by binding :0 and closing it, rather than asking ssh
-// for one: `ssh -L` has no "pick a port and tell me" form, so af must name the
-// port it will dial. The listener is closed before ssh binds it, which is a
-// small race — the readiness probe below is what actually establishes that the
-// forward came up, so a lost race fails the provision rather than handing back a
-// dead endpoint.
-func (p *sandboxProvisioner) startTunnel(remoteAddr string) (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", fmt.Errorf("backend=%s: opening a local port for the tunnel failed: %w", p.label(), err)
-	}
-	localAddr := ln.Addr().String()
-	_ = ln.Close()
-
-	forward := fmt.Sprintf("%s:%s", localAddr, remoteAddr)
-	// -o ExitOnForwardFailure=yes is load-bearing, not hygiene. The local port is
-	// reserved by binding :0 and closing it, so another process can win it in the
-	// gap. OpenSSH defaults this to NO (`ssh -G` confirms), which would leave this
-	// -N child alive after a FAILED bind — and the readiness probe below would then
-	// connect to whatever DID win the port and report a healthy tunnel owned by an
-	// unrelated process. With it, ssh exits on the failed forward and the probe
-	// times out honestly.
-	cmd := exec.Command("sh", "-c", p.sshCmd+` -o ExitOnForwardFailure=yes -N -L "$1"`, "af-sandbox", forward)
-	// Its own group so stopTunnel can kill the ssh client and any ProxyCommand
-	// helper together, not just the `sh` that launched them.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// No stdin payload here, so WaitDelay is correct and wanted: a tunnel that
-	// ignores its kill must not hold af's pipes open forever. This is the child
-	// TRAP 1 says it belongs on.
-	cmd.WaitDelay = sandboxTunnelWaitDelay
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("backend=%s: starting the ssh tunnel failed: %w", p.label(), err)
-	}
-	p.tunnel = cmd
-
-	if err := waitForSandboxTunnelWithin(p.label(), localAddr, sandboxTunnelReadyTimeout, sandboxTunnelReadyPoll); err != nil {
-		return "", err
-	}
-	return localAddr, nil
-}
-
-// sandboxTransportConfigKey names the setting that holds the ssh invocation for
-// this backend, so a transport failure points the operator at something they can
-// run by hand. The two backends reach the same transport from different config
-// surfaces, and telling an `ssh.host` user to check `sandbox_ssh` is worse than
-// saying nothing.
-func sandboxTransportConfigKey(label string) string {
-	if label == string(BackendSSH) {
-		return "ssh.host"
-	}
-	return "sandbox.ssh"
-}
-
-// waitForSandboxTunnel probes the local end until it answers. Without this the
-// provision would return an endpoint whose first request races the forward.
-func waitForSandboxTunnelWithin(label, localAddr string, timeout, poll time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := net.DialTimeout("tcp", localAddr, poll)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("backend=%s: the ssh tunnel to %s never started listening within %s — "+
-				"check that the transport af runs for %s works by hand and that the remote permits port forwarding",
-				label, localAddr, timeout, sandboxTransportConfigKey(label))
-		}
-		time.Sleep(poll)
-	}
-}
-
 func (p *sandboxProvisioner) reapProvisionFailure(provisionErr error) error {
+	// Probe BEFORE the reap: removing the partial workspace frees space and
+	// could mask the very condition being measured (#5382 item 1). Doing it here
+	// — the one failure path sandbox, ssh and hook provisioning all share —
+	// keeps the classification identical across them (#5686).
+	if evidence := p.remoteCapacityEvidence(provisionErr); evidence != nil {
+		provisionErr = errors.Join(provisionErr, evidence)
+	}
 	reapErr := p.reap()
 	if reapErr == nil {
 		return provisionErr
@@ -427,6 +659,11 @@ func (p *sandboxProvisioner) reapProvisionFailure(provisionErr error) error {
 // generated (#3449) is one of them — the script is never built, so ssh never
 // runs and the sandbox is untouched.
 func (p *sandboxProvisioner) reap() error {
+	// Advertised before the lock: a daemon-exit StopAllSandboxTunnels reads
+	// this to leave the tunnel stop to us rather than wait out the remote
+	// teardown below, and our own stopTunnel is this body's first act under
+	// reapMu, so the claim is never empty.
+	p.reaping.Store(true)
 	p.reapMu.Lock()
 	defer p.reapMu.Unlock()
 	if p.reaped {
@@ -436,6 +673,36 @@ func (p *sandboxProvisioner) reap() error {
 	if p.sessionDir == "" {
 		p.reaped = true
 		return nil
+	}
+
+	if p.remotePID != "" && !positivePID(p.remotePID) {
+		reapErr := fmt.Errorf("%w: backend=%s: refusing to reap %q with invalid remote PID %q — the agent-server may still be running; inspect before retrying",
+			ErrWorkspaceStateUnknown, p.label(), p.sessionDir, p.remotePID)
+		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+		return reapErr
+	}
+	// A launch that returned no PID at all is not the pre-launch empty-PID path
+	// (a clone or binary-copy failure, where no nohup'd server exists): the
+	// nohup ran, and a wrapper that suppressed `echo $!` left the agent-server
+	// detached with no PID to reap by. The empty-PID branch of reapScript would
+	// `rm -rf` the session dir without a kill and latch a clean reap, leaking the
+	// server. Refuse the same way an unverifiable non-empty PID does: no latch, no
+	// removal, the record is retained for retry/manual inspection.
+	if p.launchAttempted && p.remotePID == "" {
+		reapErr := fmt.Errorf("%w: backend=%s: refusing to reap %q after a launch returned no remote PID — the agent-server may still be running; inspect before retrying",
+			ErrWorkspaceStateUnknown, p.label(), p.sessionDir)
+		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+		return reapErr
+	}
+
+	// W7.3: write the account back and remove it BEFORE the session dir goes, while
+	// the agent-server is still reachable. Best-effort — the session-dir removal
+	// below is the backstop — so a failure is logged, never a reason to leave the
+	// sandbox in place.
+	if p.account != nil {
+		if aerr := p.account.teardownAccount(sshShortStepTimeout); aerr != nil {
+			log.WarningLog.Printf("sandbox runtime: account teardown for %q: %v", p.sessionDir, aerr)
+		}
 	}
 
 	nonce, nonceErr := sandboxReapNonce()
@@ -556,17 +823,40 @@ func sandboxReapChallenge(nonce string) (send, expect string) {
 // facts and lets reap's `default:` branch latch.
 func (p *sandboxProvisioner) reapScript(nonce string) (script, expect string) {
 	send, expect := sandboxReapChallenge(nonce)
-	rm := "rm -rf " + shellQuoteSandbox(p.sessionDir)
+	rm := "rm -rf " + shellQuote(p.sessionDir)
 	// The remote shell must TRANSFORM the challenge, so the answer never appears
 	// in the text a logging wrapper would echo.
-	respond := "printf '%s' " + shellQuoteSandbox(send) + " | tr 'a-z' 'A-Z'"
+	respond := "printf '%s' " + shellQuote(send) + " | tr 'a-z' 'A-Z'"
+	// A ':'-bearing session dir could not lead the pane PATH itself, so the
+	// provision staged a colon-free indirection outside the dir this rm reaps
+	// (#7770) — under $HOME/.af-path, $XDG_RUNTIME_DIR/.af-path, or a mktemp
+	// root. The path is the persisted panePathDir — or, for the orphan sweep
+	// (#7787), the link the dir's own marker recorded: no derivation could
+	// name a mktemp-built one. The removal still PROVES the object is af's
+	// before deleting — a symlink whose readlink equals this session dir —
+	// because a repointed or planted leaf is not af's to delete. Its status is
+	// deliberately discarded: the session dir's rm remains the group's answer,
+	// and a leftover link can only dangle into a dir that no longer exists.
+	// rmdir drops the link's parent only when af left it empty.
+	linkRm := ""
+	if p.panePathDir != "" {
+		linkRm = "; l=" + shellQuote(p.panePathDir) + "; if [ -L \"$l\" ] && [ \"$(readlink \"$l\")\" = " + shellQuote(p.sessionDir) + " ]; then rm -f -- \"$l\"; fi" +
+			"; rmdir -- " + shellQuote(path.Dir(p.panePathDir)) + " 2>/dev/null"
+	}
 	// A subshell so `exit "$rc"` reports rm's status as this group's status
 	// without terminating anything that might follow it.
-	removeAndConfirm := "( " + rm + "; rc=$?; " + respond + `; exit "$rc" )`
+	removeAndConfirm := "( " + rm + "; rc=$?" + linkRm + "; " + respond + `; exit "$rc" )`
+	afPath := p.sessionDir + "/" + sshAfBinaryName
+	// A restart records the PID it launched on the HOST before af learns it, so a
+	// daemon that exited in between leaves a row naming the dead server while the
+	// restarted one runs. Reaping removes the session directory under whatever
+	// still runs there, so the host's record is consulted too and a live match is
+	// stopped (or the reap refused) first.
+	hostKill := "( " + remoteRecordedPIDKillScript(p.agentServerPIDPath(), p.remotePID, afPath, p.tokenRef) + " )"
 	if p.remotePID == "" {
-		return removeAndConfirm, expect
+		return hostKill + " && " + removeAndConfirm, expect
 	}
-	kill := remotePIDIdentityKillScript(p.remotePID, p.sessionDir+"/"+sshAfBinaryName)
+	kill := remotePIDIdentityKillScript(p.remotePID, afPath, p.tokenRef)
 	// A SUBSHELL, not a { } group. The identity-kill script ends in `exit 0` when
 	// the process is already gone — the common case after a clean shutdown — and a
 	// group command runs in the CURRENT shell, so that exit terminated the whole
@@ -574,7 +864,7 @@ func (p *sandboxProvisioner) reapScript(nonce string) (script, expect string) {
 	// looked like "exited 0, never confirmed": the directory survived and the
 	// record was retained forever. A subshell contains the exit and yields it as
 	// the group's status, which is what `&&` needs.
-	return "( " + kill + " ) && " + removeAndConfirm, expect
+	return hostKill + " && ( " + kill + " ) && " + removeAndConfirm, expect
 }
 
 // sandboxReapNonce makes each reap's challenge unique, so a marker captured from
@@ -599,25 +889,25 @@ func isSandboxAmbiguousExit(err error) bool {
 }
 
 func (p *sandboxProvisioner) stopTunnel() {
-	if p.tunnel == nil || p.tunnel.Process == nil {
-		return
+	// Unregistered even when there was never a child: the entry exists from
+	// before the spawn, and StopAllSandboxTunnels must not revisit this
+	// provisioner while the kill below is still in flight. stopped latches
+	// with it — and stoppedCh closes — so a spawn still in flight kills its
+	// own newborn rather than publish to a provisioner the registry no longer
+	// names, and the transport supervisor parked on a backoff wakes and exits
+	// (#5571 W2 supervision). The latch is checked because a retried reap
+	// runs this again and a second close would panic.
+	unregisterSandboxTunnel(p)
+	if !p.stopped {
+		p.stopped = true
+		close(p.stoppedChanLocked())
 	}
-	// Negative pid: the whole group, so a ProxyCommand helper does not outlive
-	// the client it was opened for.
-	if err := syscall.Kill(-p.tunnel.Process.Pid, syscall.SIGKILL); err != nil {
-		_ = p.tunnel.Process.Kill()
-	}
-	_ = p.tunnel.Wait()
-	p.tunnel = nil
-	if p.tunnelLn != nil {
-		_ = p.tunnelLn.Close()
-		p.tunnelLn = nil
-	}
-}
-
-// shellQuoteSandbox single-quotes a path for the remote shell.
-func shellQuoteSandbox(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	killTunnel(p.tunnel)
+	p.setTunnel(nil)
+	// The dead generation's socket file is unlinked here — hygiene inside this
+	// daemon's own generation dir only (#7495): the dir itself is swept by the
+	// next daemon's startup pass once its lock proves the owner exited.
+	p.removeTunnelSocketLocked()
 }
 
 type sandboxBackend struct {

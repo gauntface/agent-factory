@@ -117,6 +117,12 @@ const DEAD_PORT = process.env.AF_WEB_DEAD_PORT ?? "8892";
 // gamma(process)] in creation order. The tests below permute and rename these, so
 // they run in file order against the state the previous one left.
 const SESSION_ORDER = process.env.AF_WEB_SESSION_ORDER ?? "probe-order";
+// The #2347 geometry-reclaim session: dedicated because the assertion samples the
+// emulator ~50ms after activation, and on SHARED probe-a the peer's pane sat on
+// the agent stream until peer-fit-2347's roster row landed — then re-bound on
+// activation, a fresh attach force-sending the peer's grid inside the read
+// window (run 42244518786, #6892). No other test may open tabs on this session.
+const SESSION_GEOM = process.env.AF_WEB_SESSION_GEOM ?? "probe-geometry";
 
 /** session.TabKindWeb — the kind travels as a bare int in the snapshot projection
  *  (web/src/types.ts TabKind.Web), never as a name. */
@@ -1128,6 +1134,9 @@ let page: Page;
 // module state, so a worker restart resets it — which is exactly why the two flows
 // that share it live in one serial describe rather than at the top level.
 let createdTitle = "";
+// The hook-backend twin of createdTitle, handed between the remote create and
+// remote kill pair below — module state for the same worker-restart reason.
+let remoteCreatedTitle = "";
 let realRailUnavailable = "";
 // Keep the tagged details at each declaration (instead of registering through a
 // wrapper) so a failure still reports its real source line; beforeEach uses the tag
@@ -1677,22 +1686,20 @@ test("status semantics (#1766, #3220): action groups are legible and only the wo
   await p.mouse.move(0, 0);
   await expect(waitingActions).toHaveCSS("opacity", "0");
 
-  // Put focus on the preceding button in DOM order, then use a real Tab keystroke to
-  // enter this row. The opacity-zero action remains tabbable and :focus-within makes
-  // it visible as soon as focus arrives.
+  // #6409: the rail's quiet controls reveal on keyboard focus too, but the Tab
+  // order is bounded — only the SELECTED row and its actions button are stops.
+  // An unselected row's button leaves the order entirely.
   const keyboardTarget = row(p, "probe-needs-you").getByRole("button", { name: "Actions for probe-needs-you", exact: true });
-  await keyboardTarget.evaluate((target) => {
-    const buttons = [...document.querySelectorAll<HTMLButtonElement>('button:not([disabled])')].filter((button) => button.getClientRects().length > 0);
-    const before = buttons[buttons.indexOf(target as HTMLButtonElement) - 1];
-    if (!before) {
-      throw new Error("archive action has no preceding tab stop");
-    }
-    before.focus();
-  });
+  await expect(keyboardTarget).toHaveJSProperty("tabIndex", -1);
+  const selectedRow = row(p, "probe-limit");
+  await selectedRow.focus();
+  await expect(selectedRow).toBeFocused();
+  await expect(selectedActions).toHaveCSS("opacity", "1");
+  const selectedTrigger = selectedRow.getByRole("button", { name: "Actions for probe-limit", exact: true });
   await p.keyboard.press("Tab");
-  await expect(keyboardTarget).toBeFocused();
-  await expect(waitingActions).toHaveCSS("opacity", "1");
-  await keyboardTarget.evaluate((el) => el.blur());
+  await expect(selectedTrigger).toBeFocused();
+  await expect(selectedActions).toHaveCSS("opacity", "1");
+  await selectedTrigger.evaluate((el) => el.blur());
   await row(p, "probe-needs-you").click();
   await expect(retry).toBeHidden();
 
@@ -2772,9 +2779,17 @@ test("#2682 mobile: one finger scrolls the terminal, and keeps doing so under ap
     const xterm = host.locator(".xterm");
     const viewport = host.locator(".xterm-viewport");
     const mouseHint = host.locator(".af-mouse-capture-hint");
-    await p.keyboard.type("for i in $(seq 1 200); do printf 'touch-scroll-%s\\n' \"$i\"; done");
+    // Seed off the live grid, not a constant: #5492 halves the phone font, so a
+    // count sized for the 13px grid underflows the doubled row count. Five lines
+    // per visible row also keeps the scrollback deeper in PIXELS than the flick
+    // plus its coast can cross — the margin 200 lines bought on ~15px cells.
+    const hostRows = host.locator(".xterm-rows > div");
+    await expect.poll(() => hostRows.count()).toBeGreaterThan(0);
+    const lineCount = (await hostRows.count()) * 5;
+    const lastLine = `touch-scroll-${lineCount}`;
+    await p.keyboard.type(`for i in $(seq 1 ${lineCount}); do printf 'touch-scroll-%s\\n' "$i"; done`);
     await p.keyboard.press("Enter");
-    await expect(host).toContainText("touch-scroll-200", { timeout: 20_000 });
+    await expect(host).toContainText(lastLine, { timeout: 20_000 });
 
     // Aim at the screen — the element a finger actually lands on. The scrollable
     // .xterm-viewport is its SIBLING, which is the whole reason a browser has nothing
@@ -2799,7 +2814,7 @@ test("#2682 mobile: one finger scrolls the terminal, and keeps doing so under ap
       /enable-mouse-events/,
     );
     const bottom = await viewport.evaluate((el) => el.scrollTop);
-    expect(bottom, "200 lines of fresh output must leave real scrollback above the view").toBeGreaterThan(0);
+    expect(bottom, `${lineCount} lines of fresh output must leave real scrollback above the view`).toBeGreaterThan(0);
     await dragIntoHistory();
     await expect
       .poll(() => viewport.evaluate((el) => el.scrollTop), { message: "a one-finger drag must reach scrollback in a plain shell" })
@@ -4320,6 +4335,426 @@ test("config: a same-key Enter-save keeps focus on the rebuilt field", REAL_FIXT
   }
 });
 
+test("config: a Save-button click keeps focus on the rebuilt field", REAL_FIXTURE, async ({ browser }) => {
+  // The Save-button sibling of the same-key Enter-save test above and the
+  // checkbox/select/click-focused-text siblings below (#5531/#5562). A text row's
+  // Save button (button.af-config-save) is the primary commit gesture, and clicking
+  // it in Chromium focuses the button; its own commit() then rebuilds the pane and
+  // detaches that focused button. The restoration ladder captured only
+  // selects/checkbox/text inputs (focusedConfigControlKey) plus the typed-edit,
+  // toggle, explain, and account controls — no rung named the Save button — so the
+  // rebuild dropped focus to <body> and the user's next `[`/`]` cycled the top-level
+  // view out of config (other printable keys were silently swallowed), the exact
+  // body-focus hazard rerenderKeepingUserState's own header comment warns about.
+  // The fix captures the row's key from its input's `aria-label` (the button itself
+  // carries none) and re-locates the rebuilt row's input after the rebuild.
+  //
+  // The route is intercepted, so the daemon is NOT mutated: network.listen_addr
+  // applies live and would otherwise rebind this very daemon's listener. Only the
+  // canned reply drives configStatus + ConfigPane.update/render.
+  const ctx = await browser.newContext();
+  let releaseSave: (() => void) | undefined;
+  try {
+    const p = await ctx.newPage();
+    let markSaveStarted!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { markSaveStarted = resolve; });
+    const saveMayFinish = new Promise<void>((resolve) => { releaseSave = resolve; });
+    await p.route("**/v1/SetConfigValue", async (route) => {
+      const body = route.request().postDataJSON() as { key: string; value: string };
+      markSaveStarted();
+      await saveMayFinish;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            result: { key: body.key, value: body.value, path: "/tmp/config.toml", requires_restart: false },
+            restart_notice: "",
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    // Entering Config starts independent config + account reads. Let both settle
+    // so the held save response below is the one rebuild under test.
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    // network.listen_addr — a text row. Mark it dirty with a nonce the daemon does
+    // not hold and place the caret at offset 3, then commit by clicking the row's
+    // Save button. The click focuses the button and fires commit() → save, so the
+    // save round-trip begins while the button — not the input — holds focus.
+    const field = pane.locator('.af-config-row[data-key="network.listen_addr"] input');
+    await field.evaluate((input: HTMLInputElement) => {
+      input.focus();
+      input.value = "abcdef";
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "abcdef", inputType: "insertText" }));
+      input.setSelectionRange(3, 3);
+    });
+    const save = pane.locator('.af-config-row[data-key="network.listen_addr"] .af-config-save');
+    await save.click();
+    await saveStarted;
+    releaseSave!();
+
+    // The echo proves configStatus drove ConfigPane.update (the close-on-save clear
+    // + the rebuild ran) — the exact path that dropped focus before.
+    await expect(pane.locator('.af-config-row[data-key="network.listen_addr"] .af-config-echo')).toBeVisible();
+    // RED without the fix: the rebuilt input replaced the focused Save button and
+    // the restoration ladder had no rung for it, so focus fell to <body>.
+    await expect(field).toBeFocused();
+
+    // Downstream contract — the user-visible symptom from the report: with focus
+    // on a native INPUT the document-level keydown gate (isNativeControl) returns
+    // early, so a bare `[` is NOT a view-cycle shortcut. RED without the fix: focus
+    // on <body> let `[` cycle the view out from under the user mid-edit.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+
+    // Typing reaches the rebuilt input at its restored focus instead of falling
+    // onto <body> (where it would be discarded or interpreted as a view shortcut).
+    await p.keyboard.type("Z");
+    await expect.poll(() => field.evaluate((input: HTMLInputElement) => input.value)).toContain("Z");
+  } finally {
+    releaseSave?.();
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("config: a Save-button commit via Tab then Enter keeps focus on the rebuilt field", REAL_FIXTURE, async ({ browser }) => {
+  // The keyboard sibling of the Save-button click test above. The mouse gesture
+  // focuses the button via click; the keyboard gesture Tabs onto it (the dirty
+  // status span between the input and the Save button is not focusable, so Tab
+  // lands directly on the Save button) and commits with Enter — the path the
+  // report reproduced (Tab→Enter). Enter on a <button type=button> activates it
+  // without moving focus, so the button genuinely holds focus through the save
+  // round-trip, exactly as the click path does. Before the fix the same body-focus
+  // hazard followed: the rebuild detached the focused button and the restoration
+  // ladder had no rung for it.
+  //
+  // The route is intercepted, so the daemon is NOT mutated.
+  const ctx = await browser.newContext();
+  let releaseSave: (() => void) | undefined;
+  try {
+    const p = await ctx.newPage();
+    let markSaveStarted!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { markSaveStarted = resolve; });
+    const saveMayFinish = new Promise<void>((resolve) => { releaseSave = resolve; });
+    await p.route("**/v1/SetConfigValue", async (route) => {
+      const body = route.request().postDataJSON() as { key: string; value: string };
+      markSaveStarted();
+      await saveMayFinish;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            result: { key: body.key, value: body.value, path: "/tmp/config.toml", requires_restart: false },
+            restart_notice: "",
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    const field = pane.locator('.af-config-row[data-key="network.listen_addr"] input');
+    await field.evaluate((input: HTMLInputElement) => {
+      input.focus();
+      input.value = "abcdef";
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "abcdef", inputType: "insertText" }));
+    });
+    const save = pane.locator('.af-config-row[data-key="network.listen_addr"] .af-config-save');
+    // Tab from the input onto the Save button — the keyboard gesture. Asserting
+    // the button is focused first proves the precondition: the gesture genuinely
+    // puts focus on the button, so the rebuild's focus loss is the thing under test
+    // (not a Tab that never reached the button).
+    await field.press("Tab");
+    await expect(save).toBeFocused();
+    // Enter activates the focused Save button (click) without moving focus, so
+    // commit() fires while the button holds focus.
+    await save.press("Enter");
+    await saveStarted;
+    releaseSave!();
+
+    await expect(pane.locator('.af-config-row[data-key="network.listen_addr"] .af-config-echo')).toBeVisible();
+    // RED without the fix: the rebuilt input replaced the focused Save button and
+    // the restoration ladder had no rung for it, so focus fell to <body>.
+    await expect(field).toBeFocused();
+
+    // Downstream contract: with focus on a native INPUT the document-level keydown
+    // gate (isNativeControl) returns early, so a bare `[` is NOT a view-cycle
+    // shortcut. RED without the fix: focus on <body> let `[` cycle the view.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+
+    await p.keyboard.type("Z");
+    await expect.poll(() => field.evaluate((input: HTMLInputElement) => input.value)).toContain("Z");
+  } finally {
+    releaseSave?.();
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("config: a checkbox save keeps focus on the rebuilt control", REAL_FIXTURE, async ({ browser }) => {
+  // The checkbox sibling of the same-key Enter-save test above. A bool row commits
+  // on `change` — toggling IS the edit — and the save round-trip rebuilds the whole
+  // pane, so the focused checkbox is destroyed and replaced. The restoration
+  // ladder only knew about `editingInput` (text rows), `advancedToggle`, and the
+  // account fields, so a checkbox save dropped focus to <body>: the app's
+  // document-level keydown gate then ran, and in config view the user's next
+  // `[`/`]` cycled the top-level view (other keystrokes were silently swallowed) —
+  // the exact body-focus hazard rerenderKeepingUserState's own comments describe.
+  // The fix captures the focused checkbox's `aria-label` (the config key) before
+  // the rebuild and re-locates its replacement afterward.
+  //
+  // The route is intercepted, so the daemon is NOT mutated.
+  const ctx = await browser.newContext();
+  let releaseSave: (() => void) | undefined;
+  try {
+    const p = await ctx.newPage();
+    let markSaveStarted!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { markSaveStarted = resolve; });
+    const saveMayFinish = new Promise<void>((resolve) => { releaseSave = resolve; });
+    await p.route("**/v1/SetConfigValue", async (route) => {
+      const body = route.request().postDataJSON() as { key: string; value: string };
+      markSaveStarted();
+      await saveMayFinish;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            result: { key: body.key, value: body.value, path: "/tmp/config.toml", requires_restart: false },
+            restart_notice: "",
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    // Entering Config starts independent config + account reads. Let both settle
+    // so the held checkbox response below is the one rebuild under test.
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    // auto_update is a core-tier bool row, visible without expanding advanced.
+    // Clicking it focuses it and fires `change` → save.
+    const box = pane.locator('.af-config-row[data-key="auto_update"] input');
+    await box.click();
+    await saveStarted;
+
+    releaseSave!();
+    // The echo proves configStatus drove ConfigPane.update (the rebuild ran) — the
+    // exact path that dropped focus before.
+    await expect(pane.locator('.af-config-row[data-key="auto_update"] .af-config-echo')).toBeVisible();
+    // RED without the fix: the rebuilt checkbox replaced the focused one and the
+    // restoration ladder had no branch for it, so focus fell to <body>.
+    await expect(box).toBeFocused();
+
+    // Downstream contract — the user-visible symptom from the report: with focus
+    // on a native INPUT the document-level keydown gate (isNativeControl) returns
+    // early, so a bare `[` is NOT a view-cycle shortcut. RED without the fix:
+    // focus on <body> let `[` cycle the view out from under the user.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+  } finally {
+    releaseSave?.();
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("config: a select save keeps focus on the rebuilt control", REAL_FIXTURE, async ({ browser }) => {
+  // The select sibling of the checkbox test above. An enumerated row commits on
+  // `change` and the save round-trip rebuilds the pane, so the focused select is
+  // destroyed and replaced. The restoration ladder had a branch for the
+  // account-agent select but none for a per-key config select, so a select save
+  // dropped focus to <body> and the user's next `[`/`]` cycled the view. The fix
+  // captures the focused select's `aria-label` (the config key) before the rebuild
+  // and re-locates its replacement afterward.
+  //
+  // The route is intercepted, so the daemon is NOT mutated.
+  const ctx = await browser.newContext();
+  let releaseSave: (() => void) | undefined;
+  try {
+    const p = await ctx.newPage();
+    let markSaveStarted!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { markSaveStarted = resolve; });
+    const saveMayFinish = new Promise<void>((resolve) => { releaseSave = resolve; });
+    await p.route("**/v1/SetConfigValue", async (route) => {
+      const body = route.request().postDataJSON() as { key: string; value: string };
+      markSaveStarted();
+      await saveMayFinish;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            result: { key: body.key, value: body.value, path: "/tmp/config.toml", requires_restart: false },
+            restart_notice: "",
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    // update_channel is a core-tier enum row (stable | preview). Pick the option
+    // the select does not already hold so `change` actually fires.
+    const channel = pane.locator('.af-config-row[data-key="update_channel"] select');
+    const current = await channel.evaluate((sel: HTMLSelectElement) => sel.value);
+    const target = current === "stable" ? "preview" : "stable";
+    // Focus the select first, mirroring the real gesture the bug report
+    // reproduced ("clicking a config-row <select>, changing the option"): a mouse
+    // click on the select focuses it and opens the dropdown, and Tabbing to it
+    // focuses it the same way. Playwright's `selectOption` from a NON-focused
+    // state dispatches the change event without transferring focus to the
+    // select, so the element never holds DOM focus and the bug's "rebuild
+    // destroys the focused select" scenario never materializes. Focus() first
+    // makes the select genuinely hold focus at change time, exactly as a user's
+    // own click-to-open or Tab would — so the assertion below proves the fix
+    // catches the same focus loss the bug report observed.
+    await channel.focus();
+    await channel.selectOption(target);
+    await saveStarted;
+
+    releaseSave!();
+    // The echo proves configStatus drove ConfigPane.update (the rebuild ran).
+    await expect(pane.locator('.af-config-row[data-key="update_channel"] .af-config-echo')).toBeVisible();
+    // RED without the fix: the rebuilt select replaced the focused one and the
+    // restoration ladder had no branch for it, so focus fell to <body>.
+    await expect(channel).toBeFocused();
+
+    // Downstream contract: with focus on a native SELECT the document-level keydown
+    // gate (isNativeControl) returns early, so a bare `[` is NOT a view-cycle
+    // shortcut. RED without the fix: focus on <body> let `[` cycle the view.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+  } finally {
+    releaseSave?.();
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("config: a click-focused-but-untyped text field keeps focus across an unrelated rebuild", REAL_FIXTURE, async ({ browser }) => {
+  // The text-input sibling of the #4244/checkbox/select family. #4244 types into
+  // the field first, so the `input` event assigns `this.editingInput` and the
+  // `wasEditing` branch (caret-preserving) restores focus. This test deliberately
+  // SKIPS the `input` event: the user has only CLICKED into the field.
+  // `editingInput` is therefore null (it is set only on the `input` event in
+  // renderControl, i.e. once the user has typed), so `wasEditing` is false, and
+  // before the fix the restoration ladder had no branch for a click-focused text
+  // input — `focusedConfigControlKey` matched only checkbox/select — so the
+  // rebuild detached the focused input and focus fell to <body>. The user's next
+  // `[` then cycled the view out of config mid-edit, and any other printable key
+  // was silently swallowed. The fix extends `focusedConfigControlKey` to
+  // `type === "text"`, and because render() already sets `aria-label = e.key` on
+  // every text input, the unchanged querySelector restore re-locates the rebuilt
+  // input — exactly the path already used for checkbox/select. The `wasEditing`
+  // check is first in the ladder, so a TYPED text row keeps the caret-preserving
+  // branch; this branch only fires for the untyped, click-focused case.
+  //
+  // The route is intercepted, so the daemon is NOT mutated.
+  const ctx = await browser.newContext();
+  let releaseSave: (() => void) | undefined;
+  try {
+    const p = await ctx.newPage();
+    let markSaveStarted!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { markSaveStarted = resolve; });
+    const saveMayFinish = new Promise<void>((resolve) => { releaseSave = resolve; });
+    await p.route("**/v1/SetConfigValue", async (route) => {
+      const body = route.request().postDataJSON() as { key: string; value: string };
+      markSaveStarted();
+      await saveMayFinish;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            result: { key: body.key, value: body.value, path: "/tmp/config.toml", requires_restart: false },
+            restart_notice: "",
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    // Entering Config starts independent config + account reads. Let both settle
+    // so the held checkbox response below is the one rebuild under test.
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    // Hold an unrelated save response so its rebuild lands only after this field
+    // has been click-focused. The daemon is not mutated: the intercepted reply is
+    // enough to drive configStatus and the same ConfigPane.update/render path.
+    await pane.locator('.af-config-row[data-key="auto_update"] input').click();
+    await saveStarted;
+
+    // Click-focus the text field WITHOUT typing. The #4244 sibling dispatches an
+    // `input` event here (setting `editingInput`); this test deliberately does not,
+    // so `wasEditing` is false and only the `focusedConfigControlKey` branch can
+    // restore focus.
+    const field = pane.locator('.af-config-row[data-key="network.listen_addr"] input');
+    await field.click();
+    // Place the caret at a NON-default position (the middle of the value) before
+    // the rebuild lands. The `focusedConfigControlKey` branch must restore not only
+    // focus but the caret, so the user's first keystroke lands where they clicked
+    // rather than at the field's default selection. RED without the caret
+    // preservation: focus comes back but at position 0 (the input's default), so
+    // the next keystroke inserts at the start instead of where the user aimed.
+    const fieldValue = await field.inputValue();
+    const caretStart = Math.max(1, Math.floor(fieldValue.length / 2));
+    await field.focus();
+    await field.evaluate((el, start) => {
+      const input = el as HTMLInputElement;
+      input.setSelectionRange(start, start);
+    }, caretStart);
+    expect(await field.evaluate((el) => (el as HTMLInputElement).selectionStart)).toBe(caretStart);
+
+    releaseSave!();
+    // The echo proves configStatus drove ConfigPane.update (the rebuild ran) — the
+    // exact path that dropped focus before.
+    await expect(pane.locator('.af-config-row[data-key="auto_update"] .af-config-echo')).toBeVisible();
+    // RED without the fix: the rebuilt input replaced the focused one and the
+    // restoration ladder had no branch for a click-focused text field, so focus
+    // fell to <body>.
+    await expect(field).toBeFocused();
+    // The caret survived the rebuild and is still where the user placed it — not
+    // reset to the input's default. RED without the caret-preservation fix.
+    expect(await field.evaluate((el) => (el as HTMLInputElement).selectionStart)).toBe(caretStart);
+    expect(await field.evaluate((el) => (el as HTMLInputElement).selectionEnd)).toBe(caretStart);
+
+    // Downstream contract — the user-visible symptom from the report: with focus
+    // on a native INPUT the document-level keydown gate (isNativeControl) returns
+    // early, so a bare `[` is NOT a view-cycle shortcut. RED without the fix:
+    // focus on <body> let `[` cycle the view out from under the user mid-edit.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+  } finally {
+    releaseSave?.();
+    await ctx.close().catch(() => {});
+  }
+});
+
 test("config: a later save's status does not pull focus out of the field the user is in", REAL_FIXTURE, async ({ browser }) => {
   // The third case in this family, and the only one that moves focus to the WRONG
   // ROW rather than to <body>. Saves are serialized PER KEY (createKeyedQueue), and
@@ -4462,6 +4897,212 @@ test("accounts: one Add account disclosure preserves a refused name and keyboard
     await add.click();
     await expect(p.locator(".af-accounts-register:visible")).toHaveCount(0);
   } finally { await ctx.close(); }
+});
+
+test("accounts: a Register button keeps focus on the rebuilt button after a refused registration", REAL_FIXTURE, async ({ browser }) => {
+  // The Accounts-section sibling of the Save-button focus test above (#6051). The
+  // Register button (button.af-accounts-add) lives OUTSIDE `.af-config-list`, so the
+  // Save-button rung (gated on `closest(".af-config-list")`) never matched it, and
+  // the restoration ladder had no other rung for it either. Clicking Register in
+  // Chromium focuses the button; the refusal reply's `.then`→`.catch` writes the
+  // account status that rebuilds the pane, detaching the focused button — focus
+  // fell to <body>, and the next `[`/`]` cycled the top-level view out of config
+  // (the body-focus hazard rerenderKeepingUserState's own header comment warns
+  // about). The Enter-on-the-input path is already covered by the disclosure-focus
+  // test above; this covers the mouse-click path the ladder missed.
+  //
+  // The route is intercepted, so the daemon is NOT mutated: no real account is
+  // created. The canned refusal drives setAccountStatus + ConfigPane.update/render.
+  const ctx = await browser.newContext();
+  try {
+    const p = await ctx.newPage();
+    await p.route("**/v1/RegisterAccount", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ data: null, error: { message: "simulated registration refusal" } }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    // Entering Config starts independent config + account reads. Let both settle
+    // so the refusal response below is the one rebuild under test.
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    const add = pane.locator(".af-account-disclosure summary");
+    await add.click();
+    await expect(pane.locator(".af-accounts-register:visible")).toHaveCount(1);
+    await p.getByLabel("Account agent", { exact: true }).selectOption("claude");
+    const name = p.getByLabel("New claude account name", { exact: true });
+    await name.fill("focus-probe-account");
+    // Commit by CLICKING the Register button (the Enter path is already covered).
+    // The click focuses the button, so the button — not the input — holds focus
+    // when the refusal-driven rebuild lands.
+    const register = pane.locator(".af-accounts-register:visible .af-accounts-add");
+    await register.click();
+
+    // The refusal alert proves setAccountStatus drove ConfigPane.update (the
+    // .catch wrote the refusal + the rebuild ran) — the exact path that dropped
+    // focus to <body> before. The drafted name survives via the accounts-drafts
+    // capture (readAccountDrafts/restoreAccountDrafts).
+    await expect(pane.locator(".af-accounts-register:visible [role=alert]")).toBeVisible();
+    await expect(name).toHaveValue("focus-probe-account");
+    // RED without the fix: the rebuilt Register button replaced the focused one
+    // and the restoration ladder had no rung for it, so focus fell to <body>.
+    await expect(register).toBeFocused();
+
+    // Downstream contract — the user-visible symptom from the report: with focus
+    // on a native BUTTON the document-level keydown gate (isNativeControl) returns
+    // early, so a bare `[` is NOT a view-cycle shortcut. RED without the fix: focus
+    // on <body> let `[` cycle the view out from under the user mid-flow.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+  } finally { await ctx.close().catch(() => {}); }
+});
+
+test("accounts: a Log in button keeps focus on the rebuilt button across its own status writes", REAL_FIXTURE, async ({ browser }) => {
+  // The other Accounts-section sibling the focus ladder was missing. The Log in
+  // button (button.af-accounts-login) is per-row, and its flow writes its "Starting
+  // the … login…" status SYNCHRONOUSLY inside the click dispatch (index.ts
+  // doOpenAccountLogin → setAccountStatus → store.set, whose listeners fire
+  // synchronously — see store.ts), so the pane rebuild detaches the focused button
+  // BEFORE the click returns. The `.then` then re-rebuilds on the outcome. Both
+  // rebuilds ran while the button held focus and, with no matching rung, left focus
+  // on <body>. The no-pane exit (finished=true) is the branch the report flags as
+  // never masked by term.focus(): the outcome lands on the account's own row, not
+  // behind an overlay, so nothing re-focuses anything afterwards — the honest
+  // worst case for focus loss here.
+  //
+  // The route is intercepted, so the daemon spawns nothing: the canned no-pane
+  // reply drives setAccountStatus + refreshAccounts + ConfigPane.update/render.
+  const ctx = await browser.newContext();
+  try {
+    const p = await ctx.newPage();
+    await p.route("**/v1/AccountLogin", async (route) => {
+      const body = route.request().postDataJSON() as { agent: string; name: string };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            agent: body.agent,
+            name: body.name,
+            dir: "/tmp/af-accounts",
+            program: `${body.agent} login`,
+            session_name: "",
+            socket_path: "",
+            reused: false,
+            finished: true,
+            logged_in: false,
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    // An existing-account row carries the Log in button. The harness seeds at
+    // least one account; click the first row's button. The locator is live, so it
+    // re-queries the rebuilt row after every rerender.
+    const row = pane.locator(".af-accounts-row[data-account]").first();
+    await expect(row).toBeVisible();
+    const login = row.locator(".af-accounts-login");
+    await expect(login).toBeVisible();
+    await login.click();
+
+    // The synchronous "Starting…" rebuilt the pane during the click dispatch; the
+    // no-pane finished status (logged_in=false → error → role=alert) then re-built
+    // on the row, and refreshAccounts re-read (preserving this status) re-built
+    // once more. The role=alert landing proves the outcome rebuild ran — the path
+    // that left focus on <body> before. RED without the fix: the rebuilt Log in
+    // button replaced the focused one and the ladder had no rung for it.
+    await expect(row.locator("[role=alert]")).toBeVisible();
+    await expect(login).toBeFocused();
+
+    // Downstream contract — the user-visible symptom from the report: with focus
+    // on a native BUTTON the document-level keydown gate returns early, so a bare
+    // `[` is NOT a view-cycle shortcut. RED without the fix: focus on <body> let
+    // `[` cycle the view out from under the user mid-flow.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+  } finally { await ctx.close().catch(() => {}); }
+});
+
+test("accounts: a Register button keeps focus after a successful registration (the .then + refreshAccounts rebuilds)", REAL_FIXTURE, async ({ browser }) => {
+  // The success sibling of the refusal test above. `doRegisterAccount`'s `.then`
+  // (not `.catch`) is the other Register rebuild trigger: it writes a NON-ERROR
+  // status, CLEARS the just-submitted name (registrationSucceeded in config.ts
+  // update()), and re-reads the accounts (refreshAccounts) — a SECOND rebuild that
+  // lands while the button still holds focus. Both rebuilds detached the focused
+  // button and, with no rung, left focus on <body>; the report flags this path (no
+  // overlay, no re-focus) as unmasked. The route is intercepted, so the daemon is
+  // NOT mutated: the canned success drives setAccountStatus + refreshAccounts +
+  // ConfigPane.update/render.
+  const ctx = await browser.newContext();
+  try {
+    const p = await ctx.newPage();
+    await p.route("**/v1/RegisterAccount", async (route) => {
+      const body = route.request().postDataJSON() as { agent: string; name: string };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            entry: {
+              agent: body.agent,
+              name: body.name,
+              dir: `/tmp/af/accounts/${body.agent}/${body.name}`,
+              registration_only: false,
+              logged_in: false,
+            },
+            notices: [],
+          },
+          error: null,
+        }),
+      });
+    });
+
+    await openTokenless(p);
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    const pane = p.locator(".af-config");
+    await expect(pane).toBeVisible();
+    await expect(pane.locator(".af-account-disclosure")).toHaveCount(1);
+
+    const add = pane.locator(".af-account-disclosure summary");
+    await add.click();
+    await expect(pane.locator(".af-accounts-register:visible")).toHaveCount(1);
+    await p.getByLabel("Account agent", { exact: true }).selectOption("claude");
+    const name = p.getByLabel("New claude account name", { exact: true });
+    await name.fill("focus-probe-account");
+    // The click focuses the Register button, so the button — not the input —
+    // holds focus when the success-driven rebuilds land.
+    const register = pane.locator(".af-accounts-register:visible .af-accounts-add");
+    await register.click();
+
+    // The success status is a non-error echo on the register form (not an alert);
+    // its landing proves the `.then` rebuild ran. registrationSucceeded cleared the
+    // submitted name, so the rebuilt input is empty — distinct from the refusal
+    // path that keeps the drafted name.
+    await expect(pane.locator(".af-accounts-register:visible .af-accounts-echo")).toBeVisible();
+    await expect(name).toHaveValue("");
+    // RED without the fix: the rebuilt Register button replaced the focused one
+    // across both the status rebuild and the refreshAccounts rebuild, so focus
+    // fell to <body>.
+    await expect(register).toBeFocused();
+
+    // Downstream contract: focus on a native BUTTON gates the document keydown,
+    // so a bare "[" does not cycle the view out of config.
+    await p.keyboard.press("[");
+    await expect(p.locator('.af-viewtab[data-view="config"]')).toHaveClass(/af-viewtab-active/);
+  } finally { await ctx.close().catch(() => {}); }
 });
 
 test("config assistant (#2467): open → live stream → close reaps → reopen spawns fresh", REAL_FIXTURE, async () => {
@@ -5755,6 +6396,111 @@ test("split panes (#1817 follow-up): Alt+j onto a WEB pane returns the keyboard 
   await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1, { timeout: 15_000 });
 });
 
+test("split panes (#1737 a11y): Enter on the keyboard-focused pane-close × closes the pane (Space parity)", REAL_FIXTURE, async () => {
+  // The bug: onKeydown's native-control exemption used `!inTerminal`, so the per-pane close
+  // <button> (rendered INSIDE termHost by SplitView, unlike af-term-head's buttons which are
+  // a SIBLING of termHost) was NOT exempted. Enter on the focused × flowed to decideKey,
+  // which in rail mode with a selection returned {kind:"attach"}, so onKeydown preventDefault'd
+  // the button's native Enter→click and focusTerminal()'d instead — the pane stayed open while
+  // Space still activated it. The fix keys the exemption on the xterm <textarea> tag, not on
+  // "anything in termHost", so every native control EXCEPT the xterm textarea keeps its keys.
+  await row(page, SESSION_A).click();
+  await expect(page.locator(".af-main.af-main-term")).toBeVisible();
+  await resetToAgentTab(page);
+  await expect(page.locator(".af-term-host")).toContainText(READY_MARKER);
+
+  // Give A a second tab, so there is a distinct tab to drag into a split (dragging the only
+  // tab onto itself just moves it — no split).
+  const tabbar = page.locator(".af-tabbar");
+  await createTerminalTab(page);
+  await expect(tabbar.locator(".af-tab")).toHaveCount(2, { timeout: 30_000 });
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1);
+
+  // Drag the Agent tab (index 0) onto the RIGHT edge → the pane splits into two.
+  await dragTabToPane(page, "Agent", "right");
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(2, { timeout: 15_000 });
+  await expect(page.locator(".af-term-host .af-pane.af-pane-multi")).toHaveCount(2);
+
+  // The × is inside termHost (the bug's root cause): prove the containment the guard saw, so
+  // this test stays readable as "the exemption must cover a button inside termHost too".
+  const inTermHost = await page.evaluate(() => {
+    const btn = document.querySelector(".af-pane-close");
+    return btn ? document.querySelector(".af-term-host")!.contains(btn) : false;
+  });
+  expect(inTermHost, "the pane-close button lives inside .af-term-host").toBe(true);
+
+  // Detach to the rail so state.focus is "rail" — the exact mode that resolves Enter→attach,
+  // i.e. the path that used to hijack the ×'s Enter before the fix.
+  await page.keyboard.press("Control+]");
+  await expect(page.locator(".af-app.af-kb-rail")).toBeVisible();
+
+  // Keyboard-focus the × of one pane (NOT a click). Tabbing from outside termHost lands on it
+  // because paneChrome's head precedes .af-pane-host in DOM order (split.ts:979).
+  const pane = page.locator(".af-term-host .af-pane").first();
+  const closeBtn = pane.locator(".af-pane-close");
+  await closeBtn.focus();
+  await expect(closeBtn).toBeFocused();
+
+  // G1/G5: Enter must activate the button (native button activation) and close the pane —
+  // exactly as Space already did. The pane count drops 2 → 1…
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1, { timeout: 15_000 });
+  // …and the underlying tab is NOT closed (closing a pane is NOT closing a tab).
+  await expect(tabbar.locator(".af-tab")).toHaveCount(2);
+
+  // Restore A to a single tab for the flows that follow.
+  await tabbar.locator(".af-tab", { hasText: "Terminal" }).locator(".af-tab-close").click();
+  await page.getByRole("button", { name: "Delete tab", exact: true }).click();
+  await expect(tabbar.locator(".af-tab")).toHaveCount(1, { timeout: 30_000 });
+});
+
+test("split panes (#1737 a11y): Space still closes the focused ×; Escape does NOT close the pane", REAL_FIXTURE, async () => {
+  await row(page, SESSION_A).click();
+  await expect(page.locator(".af-main.af-main-term")).toBeVisible();
+  await resetToAgentTab(page);
+  await expect(page.locator(".af-term-host")).toContainText(READY_MARKER);
+
+  const tabbar = page.locator(".af-tabbar");
+  await createTerminalTab(page);
+  await expect(tabbar.locator(".af-tab")).toHaveCount(2, { timeout: 30_000 });
+  await dragTabToPane(page, "Agent", "right");
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(2, { timeout: 15_000 });
+  await page.keyboard.press("Control+]");
+  await expect(page.locator(".af-app.af-kb-rail")).toBeVisible();
+
+  // G5 (no regression): Space still closes the focused × (decideKey returns {kind:"none"} for
+  // Space, so onKeydown never preventDefaults, and the button's native Space→click fires).
+  const pane = page.locator(".af-term-host .af-pane").first();
+  await pane.locator(".af-pane-close").focus();
+  await expect(pane.locator(".af-pane-close")).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1, { timeout: 15_000 });
+  await expect(tabbar.locator(".af-tab")).toHaveCount(2);
+
+  // Re-split for the Escape assertion. The two original tabs (Agent + Terminal) are still
+  // present — closing a pane does NOT close a tab — so re-drag the Agent tab into a split
+  // without creating a third tab.
+  await dragTabToPane(page, "Agent", "right");
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(2, { timeout: 15_000 });
+  await page.keyboard.press("Control+]");
+
+  // G6: Escape on the focused × must NOT close the pane. decideKey returns {kind:"none"} for
+  // Escape in rail mode (no modal, not terminal mode), so onKeydown does not preventDefault;
+  // a <button>'s native Escape is a no-op. The pane count stays at 2.
+  const pane2 = page.locator(".af-term-host .af-pane").first();
+  await pane2.locator(".af-pane-close").focus();
+  await expect(pane2.locator(".af-pane-close")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(2);
+
+  // Cleanup: collapse back to a single tab for the flows that follow.
+  await pane2.locator(".af-pane-close").click();
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1, { timeout: 15_000 });
+  await tabbar.locator(".af-tab", { hasText: "Terminal" }).locator(".af-tab-close").click();
+  await page.getByRole("button", { name: "Delete tab", exact: true }).click();
+  await expect(tabbar.locator(".af-tab")).toHaveCount(1, { timeout: 30_000 });
+});
+
 test("split panes (fix): a pane iframe is inert ONLY while dragging — normal interaction is untouched", REAL_FIXTURE, async () => {
   // The fix must not cost the web tab its interactivity: the frame is inert for the drag
   // and immediately usable again afterwards. Both states are asserted on the live frame.
@@ -6774,6 +7520,132 @@ test.describe("create → kill (one session, two flows)", () => {
   });
 });
 
+test.describe("remote create → kill (one hook session, two flows)", () => {
+  // The hook-backend twin of the pair above: its create hands a title to its
+  // kill through module state, so the same serial binding applies — scoped to
+  // its own two tests for the same #1898 blast-radius reason, so a local-create
+  // failure cannot also blind the remote proof (or vice versa).
+  test.describe.configure({ mode: "serial" });
+
+  test("create remote: the + New modal provisions a hook session and its row appears", REAL_FIXTURE, async () => {
+    // This submit picks backend=hook, so the daemon provisions a real remote
+    // sandbox (clone + agent-server + remote readiness) — seconds warm, tens of
+    // seconds cold in this container. The default test budget leaves no margin
+    // for the asserting half on a cold box; triple it like the slow-create tests.
+    test.setTimeout(180_000);
+    const created = `probe-remote-${Date.now().toString(36)}`;
+
+    // Same regression guard as the local create (#1592 PR7 review): move the
+    // CURRENT session onto a NON-agent tab first, so a create path that wrongly
+    // preserved activeTab would build a ?tab=1 stream URL for the brand-new
+    // session (which has only the agent tab). SESSION_B carries the guard so the
+    // pair does not stack a second terminal on SESSION_A's bar.
+    await row(page, SESSION_B).click();
+    await expect(page.locator(".af-main.af-main-term")).toBeVisible();
+    await createTerminalTab(page);
+    await expect(page.locator(".af-tabbar .af-tab")).toHaveCount(2, { timeout: 30_000 });
+    await expect(page.locator(".af-tab.af-tab-active .af-tab-label")).toHaveText("Terminal");
+
+    // Capture every PTY stream WebSocket opened from here on, so we can assert the
+    // new session's stream carries NO stale tab= selector — the remote pane
+    // arrives over the daemon's remote-pane proxy, and this URL is the seam a
+    // wrong selector would hide in.
+    const streamUrls: string[] = [];
+    page.on("websocket", (ws) => {
+      if (ws.url().includes("/stream")) {
+        streamUrls.push(ws.url());
+      }
+    });
+
+    await page.locator("button.af-rail-new").click();
+    const modal = page.locator(".af-modal-card");
+    await expect(modal).toBeVisible();
+
+    // Capture the submit's request body: a session that comes up locally
+    // satisfies every assertion below while proving nothing about the remote
+    // path, so the picked backend must be read off the wire, not inferred.
+    let createBody: { backend?: string } | undefined;
+    await page.route("**/v1/CreateSession", async (route) => {
+      createBody = route.request().postDataJSON() as { backend?: string };
+      await route.continue();
+    });
+
+    // The picker chain — daemon ListBackends → rendered options → reasoned
+    // hints — is already proven by the local create above; here the field only
+    // has to carry hook to the submit, the seam this pair exists to cover.
+    if (!await modal.locator(".af-defaults").evaluate((el) => (el as HTMLDetailsElement).open)) await modal.locator(".af-defaults summary").click();
+    const backendSelect = modal.locator('select[aria-label="Backend"]');
+    await expect(backendSelect.locator("option")).not.toHaveCount(1, { timeout: 30_000 });
+    await backendSelect.selectOption("hook");
+    await expect(modal.locator(".af-backend-hint")).toHaveText("");
+    await expect(modal.locator("button.af-primary")).toBeEnabled();
+
+    // Title is required; project and program stay at the same defaults the
+    // local create leaves them on, so the ONLY thing this submit changes is
+    // the backend.
+    await modal.locator('input[aria-label="Session title"]').fill(created);
+
+    // The submit goes out with backend=hook (#1933/#5107): the picker already
+    // proved the option exists and enables Create; sending it is the seam a
+    // regression could silently break — daemon-side remote create is covered by
+    // integration's TestWebCreateSessionOnHookBackend, so the browser half must
+    // carry the modal-to-createSession propagation all the way to a WORKING
+    // remote session. The fixture's coder-launch.sh is a real provisioner, so
+    // everything asserted below — row ready, Agent tab attached, ready marker —
+    // arrives over the daemon's remote-pane proxy, not a local PTY.
+    await modal.locator("button.af-primary").click();
+    expect(createBody?.backend, "the modal must send the picked backend — a dropped " +
+      "field would create locally and pass every later assertion without touching " +
+      "the remote path").toBe("hook");
+
+    // The remote create crosses OpCreating for real: the row lands as an inert
+    // creating row while launch_cmd provisions, and only the completed
+    // projection selects it — so the waits below are sized for remote
+    // provisioning, not the local fast path.
+    await expect(modal).toBeHidden();
+    await expect(row(page, created)).toBeVisible({ timeout: 30_000 });
+
+    // The new session is auto-selected AND attached at its AGENT tab (index 0):
+    // its tab bar has just the agent tab, and its terminal shows the fake
+    // agent's ready marker — which could only arrive over the remote proxy if
+    // the stream bound to the right session's right tab.
+    await expect(page.locator(".af-tabbar .af-tab")).toHaveCount(1, { timeout: 90_000 });
+    await expect(page.locator(".af-tab.af-tab-active .af-tab-label")).toHaveText("Agent");
+    await expect(page.locator(".af-term-host")).toContainText(READY_MARKER, { timeout: 60_000 });
+
+    // And the new session's stream URL carries no stale tab= selector (the agent tab
+    // is the default, sent only for a non-agent tab).
+    const lastStream = streamUrls[streamUrls.length - 1];
+    expect(lastStream, "a PTY stream WS should have opened for the new session").toBeTruthy();
+    expect(lastStream).not.toContain("tab=");
+
+    await page.unroute("**/v1/CreateSession");
+
+    // Stash it for the kill flow.
+    remoteCreatedTitle = created;
+  });
+
+  test("kill remote: the kill confirm removes the remote session's row", REAL_FIXTURE, async () => {
+    // The session it kills is the remote hook one from the serial pair above —
+    // KillSession tears down the agent-server transport and runs delete_cmd,
+    // slower than a local tmux teardown but well inside this budget.
+    test.setTimeout(90_000);
+    expect(remoteCreatedTitle).not.toBe("");
+    // The created session is the current selection, so its rail row reveals the
+    // quiet actions. Delete session it and confirm.
+    await row(page, remoteCreatedTitle).click();
+    await expect(page.locator(".af-main.af-main-term")).toBeVisible();
+    await clickRailAction(page, remoteCreatedTitle, "Delete session");
+
+    const modal = page.locator(".af-modal-card");
+    await expect(modal).toBeVisible();
+    await modal.getByRole("button", { name: "Delete session", exact: true }).click();
+
+    // The killed row disappears from the rail (the killed event removes it).
+    await expect(row(page, remoteCreatedTitle)).toHaveCount(0, { timeout: 30_000 });
+  });
+});
+
 test("#2680: archive retires an unselected row even when the follow-up Snapshot fails", REAL_FIXTURE, async () => {
   // Keep A selected, then invoke B's hover-revealed action. The modal target must be
   // the row that owns the button; deriving it from the current selection would archive
@@ -7214,7 +8086,7 @@ test("add + delete a registered empty project (#2456): appears while another is 
   await add.click();
   const addModal = page.locator(".af-modal-card");
   await expect(addModal.locator(".af-modal-title")).toHaveText("Add project");
-  const pathInput = addModal.locator('input[aria-label="Repository path"]');
+  const pathInput = addModal.locator('input[aria-label="Repository path or git URL"]');
   await pathInput.fill("/work/definitely-not-a-git-repo");
   await addModal.locator("button.af-primary").click();
   await expect(addModal.locator(".af-modal-error")).toBeVisible();
@@ -7403,7 +8275,7 @@ test("add-project directory picker (#2788): descend, ascend, pick a repo — and
 
   // Picking fills the free-text field — the escape hatch stays the single input
   // the submit reads, so what gets registered is always what is on screen.
-  const pathInput = addModal.locator('input[aria-label="Repository path"]');
+  const pathInput = addModal.locator('input[aria-label="Repository path or git URL"]');
   await dirRow(browseRepo).locator(".af-dirpicker-use").click();
   await expect(pathInput).toHaveValue(`${browseRoot}/${level1}/${level2}/${browseRepo}`);
 
@@ -7492,7 +8364,7 @@ test("#2549: deleting a registered project whose session is still STARTING is RE
   await expect(add).toBeVisible();
   await add.click();
   const addModal = page.locator(".af-modal-card");
-  await addModal.locator('input[aria-label="Repository path"]').fill(emptyRepo!);
+  await addModal.locator('input[aria-label="Repository path or git URL"]').fill(emptyRepo!);
   await addModal.locator("button.af-primary").click();
   await expect(addModal).toBeHidden();
   await page.locator(".af-project-switch").click();
@@ -7625,7 +8497,7 @@ test("empty state (#1592 PR9, #2456): an empty Snapshot + registry renders the z
   // With no project registered the recovery pane offers registration.
   await expect(page.locator(".af-main-empty")).toContainText("No project registered");
 
-  // #2456: the zero-projects switcher is still OPENABLE (the dead end lane-detail-backlog
+  // #2456: the zero-projects switcher is still OPENABLE (the dead end it replaced
   // removed its dead-end "+ New" for), and its ONE coherent action is the "+ Add project"
   // footer — the empty state points the user straight at it. With no project selected
   // there is no Delete-project action alongside it.
@@ -7904,6 +8776,25 @@ async function terminalGeometry(host: Locator, includeHost = false): Promise<Ter
   );
 }
 
+// #6964 stray-writer diagnostics: install the opt-in flag before the bundle's
+// first fit so every terminal appends its resize-machinery events to
+// window.__afTermTrace (see terminal.ts). A late OpResize then names its
+// producer — arm, delivery, decision, or connect — in the run log. The flag is
+// off in production; the trace stays inert.
+const TERM_DIAG_INIT = "window.__afTermDiag = true; window.__afTermTrace = [];";
+const dumpTermTrace = async (p: Page, label: string): Promise<void> => {
+  try {
+    const trace = await p.evaluate(
+      () => (window as unknown as { __afTermTrace?: unknown[] }).__afTermTrace ?? [],
+    );
+    if (trace.length > 0) {
+      console.log(`[6964-diag] ${label}: ${JSON.stringify(trace)}`);
+    }
+  } catch {
+    // The page/context is already gone — nothing to dump.
+  }
+};
+
 /** Proves the #2347 failure boundary and the user-visible repair against two real
  *  browser subscribers to one PTY. The tall peer deliberately owns a grid larger
  *  than all emitted output, collapsing the first client's scroll range to zero. */
@@ -8104,13 +8995,14 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
   const shellName = "peer-fit-2347";
 
   const firstCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  await firstCtx.addInitScript(TERM_DIAG_INIT);
   let secondCtx: BrowserContext | null = null;
   let created = false;
   try {
     const first = await firstCtx.newPage();
     await openTokenless(first);
-    await row(first, SESSION_A).click();
-    af("sessions", "tab-create", SESSION_A, "--command", "bash", "--name", shellName);
+    await row(first, SESSION_GEOM).click();
+    af("sessions", "tab-create", SESSION_GEOM, "--command", "bash", "--name", shellName);
     created = true;
     const firstShell = first.locator(".af-tabbar .af-tab", { hasText: shellName });
     await expect(firstShell).toHaveCount(1, { timeout: 15_000 });
@@ -8142,9 +9034,10 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
     await first.mouse.move(0, 0);
 
     secondCtx = await browser.newContext({ viewport: { width: 1280, height: 2000 } });
+    await secondCtx.addInitScript(TERM_DIAG_INIT);
     const second = await secondCtx.newPage();
     await openTokenless(second);
-    await row(second, SESSION_A).click();
+    await row(second, SESSION_GEOM).click();
     const secondShell = second.locator(".af-tabbar .af-tab", { hasText: shellName });
     await expect(secondShell).toHaveCount(1, { timeout: 15_000 });
     await secondShell.click();
@@ -8181,6 +9074,8 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
         .poll(firstRows, { message: "the tall peer must own the grid before returning it to local size" })
         .toBeGreaterThan(60);
       await second.setViewportSize(localViewport!);
+      await awaitFrame(second, "the peer restoring the first host's viewport size");
+      await awaitFrame(first, "the first client repainting the echoed grid");
       await expect
         .poll(firstRows, { message: "the peer's second resize must already match the first host's local rows" })
         .toBe(localRows);
@@ -8203,11 +9098,13 @@ test("#2347: activating a terminal repairs peer-owned geometry before scrolling"
       ).toHaveText(secondReadingLine);
     });
   } finally {
+    for (const p of firstCtx.pages()) await dumpTermTrace(p, "2347-first");
+    for (const p of secondCtx?.pages() ?? []) await dumpTermTrace(p, "2347-second");
     await secondCtx?.close();
     await firstCtx.close();
     if (created) {
       try {
-        af("sessions", "tab-delete", SESSION_A, "--name", shellName);
+        af("sessions", "tab-delete", SESSION_GEOM, "--name", shellName);
       } catch {
         // The throwaway daemon may already have removed a failed startup.
       }
@@ -8224,11 +9121,10 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
     execFileSync(afBin as string, ["--repo", mockRepo as string, ...args], { stdio: "pipe" });
   };
   const sessionName = "peer-agent-2347";
-  const lineCount = 40;
-  const lastLine = `peer-agent-line-${lineCount}`;
   af("sessions", "create", "--name", sessionName, "--program", "claude");
 
   const firstCtx = await browser.newContext({ viewport: { width: 375, height: 667 } });
+  await firstCtx.addInitScript(TERM_DIAG_INIT);
   let secondCtx: BrowserContext | null = null;
   try {
     const first = await firstCtx.newPage();
@@ -8240,6 +9136,23 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
     const firstHost = first.locator(".af-term-host");
     const firstRows = (): Promise<number> => firstHost.locator(".xterm-rows > div").count();
     await expect.poll(firstRows).toBeGreaterThan(0);
+    // lineCount has to sit between the two grids this test drives: above the live
+    // local rows so the seeded output overflows them, yet under HALF the tall
+    // peer's — every typed line emits two rows (the PTY echo plus cat's copy),
+    // and the peer check only proves its point while the tall grid swallows all
+    // of them. Size it from the settled grid, not a constant: #5492's font
+    // halving roughly doubled the phone row count a fixed count was sized for.
+    let localRows = 0;
+    await expect
+      .poll(async () => {
+        const next = await firstRows();
+        const settled = next > 0 && next === localRows;
+        localRows = next;
+        return settled;
+      }, { message: "the phone grid must finish its attach fit before it is measured" })
+      .toBe(true);
+    const lineCount = Math.floor((localRows * 3) / 2);
+    const lastLine = `peer-agent-line-${lineCount}`;
     await expect.poll(firstRows).toBeLessThan(lineCount);
 
     // The fixture's `claude` is the real agent-tab PTY path with a deterministic
@@ -8266,6 +9179,7 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
     await first.mouse.move(0, 0);
 
     const peerContext = await browser.newContext({ viewport: { width: 375, height: 2000 } });
+    await peerContext.addInitScript(TERM_DIAG_INIT);
     secondCtx = peerContext;
     const openTallPeer = async (label: string): Promise<Page> => {
       const peer = await peerContext.newPage();
@@ -8357,6 +9271,8 @@ test("#2347: the mobile agent terminal also reclaims peer-owned geometry", REAL_
       true,
     );
   } finally {
+    for (const p of firstCtx.pages()) await dumpTermTrace(p, "2347m-first");
+    for (const p of secondCtx?.pages() ?? []) await dumpTermTrace(p, "2347m-peer");
     await secondCtx?.close();
     await firstCtx.close();
     try {
@@ -9563,6 +10479,7 @@ test("#2219/#3981: phone tab scrolling never moves the header's new-tab buttons"
   }
   await row(page, SESSION_ORDER).click();
   await page.setViewportSize({ width: 375, height: 700 });
+  await awaitFrame(page, "the 375px viewport change");
   await expect(page.locator(".af-app")).toHaveClass(/af-session-first/);
   const terminal = page.locator(".af-appbar .af-term-new-shell");
   await expect(terminal).toBeVisible();
@@ -9576,6 +10493,7 @@ test("#2219/#3981: phone tab scrolling never moves the header's new-tab buttons"
   await page.keyboard.press("Escape");
   await expect(page.locator(".af-appbar-more")).toBeFocused();
   await page.setViewportSize({ width: 1280, height: 720 });
+  await awaitFrame(page, "the desktop viewport change");
   await expect(page.locator(".af-app")).not.toHaveClass(/af-session-first/);
 });
 
@@ -9668,6 +10586,7 @@ test("#2224/#3981: desktop keeps title + tabs; phone consolidates session contro
               await expect(more).toBeFocused();
               await expect(panel).toBeHidden();
               await p.setViewportSize({ width: 1280, height: 720 });
+              await awaitFrame(p, "the desktop viewport change");
               await expect(p.locator(".af-app")).not.toHaveClass(/af-session-first/);
               await expect(p.locator(".af-term-head .af-term-title")).toBeVisible();
               await expect(p.locator(".af-term-head .af-tabbar")).toBeVisible();
@@ -10973,8 +11892,18 @@ test("#1813: renaming from the UI repaints the tab bar AND an open pane, live", 
   await row(page, SESSION_ORDER).click();
   // Put alpha in its own pane, so the rename has an open pane header to repaint —
   // the case reconcile() used to miss entirely (it set a pane's label only when the
-  // pane was created or rebound, and a rename does neither).
-  await dragTabToPane(page, "alpha", "right");
+  // pane was created or rebound, and a rename does neither). Reload first for a
+  // single-pane start (the retained trees are in-memory): under #6429's pane
+  // minimum, an inherited three-leaf layout can legitimately hide a leaf — and a
+  // drop onto a pane's own tab opens the COMPANION tab, not a copy, which is how
+  // a hidden beta sliver replaced the alpha pane this assertion reads.
+  await page.reload();
+  await expect(page.locator(".af-app")).toBeVisible();
+  await assertRealRailFixture(page);
+  await row(page, SESSION_ORDER).click();
+  await expect(page.locator(".af-term-host .af-pane")).toHaveCount(1, { timeout: 15_000 });
+  await tabByLabel(page, "alpha").click();
+  await dragTabToPane(page, "Agent", "right");
   await expect(page.locator(".af-term-host .af-pane-label")).toContainText(["alpha"]);
 
   await renameTabViaUI(page, "alpha", "storefront");
@@ -12039,6 +12968,29 @@ async function horizontalOverflow(p: Page): Promise<number> {
   });
 }
 
+/** One rendered frame must follow any viewport change: ResizeObserver delivery,
+ *  matchMedia change events, and xterm's rAF row renderer all go silent with the
+ *  same compositor stall, so every paint-gated predicate after `setViewportSize`
+ *  would otherwise die on an opaque timeout on the wrong assertion — exactly what
+ *  the 15s row-count timeout in run 41592002500 was (#6215). A stalled browser
+ *  still answers `evaluate`, so a single armed rAF plus a plain property read is
+ *  enough to name the real fault: no frame, not no refit. */
+async function awaitFrame(p: Page, note: string): Promise<void> {
+  await p.evaluate(() => {
+    const w = window as unknown as { __afFrame?: number };
+    w.__afFrame = 0;
+    requestAnimationFrame((t) => {
+      w.__afFrame = t;
+    });
+  });
+  await expect
+    .poll(() => p.evaluate(() => (window as unknown as { __afFrame?: number }).__afFrame ?? 0), {
+      message: `browser produced no frame after ${note} — the compositor stalled (see #6215)`,
+      timeout: 10_000,
+    })
+    .toBeGreaterThan(0);
+}
+
 /** Waits on the browser's own drawer/descendant animation timeline, then captures the
  *  CURRENT row and all relevant geometry in one page task. Live session events rebuild
  *  the rail with replaceChildren(); resolving action locators and later measuring a row
@@ -12219,6 +13171,7 @@ test("#3981 mobile: session-first budget and drawer navigation survive viewport 
         await expect.poll(rows, { message: "the selected mobile tab has fitted terminal rows" }).toBeGreaterThan(0);
         const beforeResizeRows = await rows();
         await p.setViewportSize({ width, height: height + 120 });
+        await awaitFrame(p, `the ${width}px viewport growing to height ${height + 120}`);
         await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
         await expect
           .poll(rows, { message: "a taller mobile viewport refits the active terminal without manual recovery" })
@@ -12526,7 +13479,7 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
         // tabindex or CSS-only reordering would still leave assistive technology
         // jumping between rows, so walk the native DOM sequence end to end.
         await toggle.focus();
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < (await viewTabs.count()); i++) {
           await p.keyboard.press("Tab");
           await expect(viewTabs.nth(i), `view tab ${i + 1} follows the drawer toggle`).toBeFocused();
         }
@@ -12641,15 +13594,18 @@ test("#3981: a split terminal fills the phone and restores both panes on desktop
     await expect(p.locator(".af-pane")).toHaveCount(2);
     for (const width of [360, 390, 430]) {
       await p.setViewportSize({ width, height: 812 });
+      await awaitFrame(p, `the ${width}px viewport change`);
       await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
       await expect(p.locator(".af-pane:visible")).toHaveCount(1);
       await expect(p.locator(".af-pane-head:visible")).toHaveCount(0);
       await expect.poll(() => p.locator(".af-pane-focused .xterm").evaluate(el => el.getBoundingClientRect().height / visualViewport!.height)).toBeGreaterThanOrEqual(0.85);
     }
     await p.setViewportSize({ width: 1280, height: 812 });
+    await awaitFrame(p, "the desktop viewport change");
     await expect(p.locator(".af-app")).not.toHaveClass(/af-session-first/);
     await expect(p.locator(".af-pane:visible")).toHaveCount(2);
     await p.setViewportSize({ width: 360, height: 812 });
+    await awaitFrame(p, "the 360px viewport change");
     await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
     await openSessionActions(p);
     await p.getByRole("button", { name: "Hide pane", exact: true }).click();
@@ -12697,6 +13653,7 @@ test("320px focused keybar keeps its last button inside the viewport", async ({ 
     await openTokenless(p);
     await row(p, SESSION_A).click();
     await p.setViewportSize({ width: 320, height: 812 });
+    await awaitFrame(p, "the 320px viewport change");
     await p.locator(".af-pane-host .xterm").first().click();
     const arrows = p.locator(".af-terminal-keybar:visible").getByRole("button", { name: "Arrows", exact: true });
     await expect(arrows).toBeVisible();

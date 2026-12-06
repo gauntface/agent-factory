@@ -74,14 +74,6 @@ func statusPollLeaseKey(repoID, title, id string) string {
 	return statusPollTitleKey(repoID, title)
 }
 
-// PauseStatusPoll pauses the daemon's capture-pane liveness poll for one
-// attached session for statusPollLease from now (#1160). Renewing (the TUI's
-// heartbeat) just pushes the expiry out; the pause is per stable identity, so a
-// same-title successor never inherits the old attach's lease (#2358).
-func (m *Manager) PauseStatusPoll(repoID, title, id string) {
-	m.PauseStatusPollFor(repoID, title, id, "")
-}
-
 // PauseStatusPollFor is PauseStatusPoll for a client that identifies itself, so a
 // release only lifts the pause when the LAST holder leaves (#3027).
 //
@@ -103,18 +95,6 @@ func (m *Manager) PauseStatusPollFor(repoID, title, id, holder string) {
 	}
 	holders[holder] = nowFunc().Add(statusPollLease)
 	m.pausedMu.Unlock()
-}
-
-// ResumeStatusPoll clears a pause immediately on a clean detach so the poll
-// resumes on the next tick rather than waiting out the lease (#1160).
-//
-// It also frees the session's backstop-timer entry (#2015). That entry is keyed
-// by stableSessionKey (the stable instance ID), so an ID-bearing resume can delete
-// it directly. Legacy title-only callers resolve the tracked instance as before.
-// sweepPausedPollState reclaims any entry this cannot (a crashed TUI that never
-// resumes, a session torn down mid-pause), so a lookup miss here is harmless.
-func (m *Manager) ResumeStatusPoll(repoID, title, id string) {
-	m.ResumeStatusPollFor(repoID, title, id, "")
 }
 
 // ResumeStatusPollFor is ResumeStatusPoll for an identified holder; see
@@ -277,94 +257,6 @@ type taskRunTurnWatchEntry struct {
 	watch    *task.TurnWatch
 }
 
-// noteTaskRunTurnEvidence feeds this tick's pane capture through the run's
-// chrome watcher and, when the agent's own in-turn chrome is demonstrated,
-// stamps the run's turn boundary (#5219). Boot output, the prompt's own echo,
-// and ACP init all arrive as ordinary churn — only the chrome proves the agent
-// took the turn, so only it (or the fallback's sustained quiet) may release a
-// held idle edge. Returns true when the boundary was newly recorded, so the
-// caller can force the row durable even while the session stays Running.
-//
-// The watcher state lives under pausedMu — the paused-path observation feeds
-// the same map — while the evidence write follows the observation epoch fence,
-// same as RecordPaneChurnCheckpointAtEpoch above.
-func (m *Manager) noteTaskRunTurnEvidence(key string, instance *session.Instance, obs session.Observation, capturedAt time.Time, epoch uint64) bool {
-	// Only a confirmed frame feeds the watch: an unanswered capture
-	// (obs.Captured false — a local capture-pane failure the backend swallows
-	// into an all-false frame) carries no pane evidence at all. A confirmed
-	// EMPTY frame does feed it — a scoped agent needs an indicator-absent
-	// capture before a present one can prove the turn, and for the timed
-	// agents an empty frame merely clears the row baseline (#5221 review).
-	if !instance.TaskRunActive() || !obs.Captured {
-		return false
-	}
-	content := obs.Content
-	// ResolvedAgent, not Program: the pane runs what the last handoff or
-	// program override installed, and only that agent's chrome proves a turn.
-	// Read under i.mu BEFORE pausedMu — the sweep takes the two separately and
-	// never nests them.
-	agent := instance.ResolvedAgent()
-	boundary := instance.TaskRunPromptAttemptAt()
-	// The frame must predate nothing: if a redelivery stamped a boundary
-	// AFTER this capture started, the pane in `content` never saw the new
-	// prompt — feeding it now would arm a fresh watcher off a pre-boundary
-	// frame (an indicator-absent capture primes the scoped agents' absent→
-	// present contract), after which unrelated pre-boundary chrome can pass
-	// as the redelivery's turn. The epoch fence below guards the write; this
-	// timestamp fence guards the watcher's mutation itself (#5221 review).
-	if boundary.After(capturedAt) {
-		return false
-	}
-	m.pausedMu.Lock()
-	entry, ok := m.taskRunTurnWatches[key]
-	if !ok || entry.agent != agent || !entry.boundary.Equal(boundary) {
-		// A mid-run handoff swaps the signatures the pane can produce, and a
-		// redelivery retires primed state from the previous window — either way
-		// the watcher must be rebuilt rather than read the pane through rules
-		// or a prev frame that no longer belong to this boundary (#5221 review).
-		entry = &taskRunTurnWatchEntry{agent: agent, boundary: boundary, watch: task.NewTurnWatch(agent, boundary)}
-		m.taskRunTurnWatches[key] = entry
-	}
-	turning := entry.watch.Observe(content, capturedAt)
-	m.pausedMu.Unlock()
-	if !turning {
-		return false
-	}
-	return instance.RecordTaskRunTurnAtEpoch(nowFunc(), epoch)
-}
-
-// sweepTaskRunTurnWatches drops per-run chrome watchers whose run is no longer
-// in flight — the watcher exists only to fence the run's completion edge, so a
-// finished run or a torn-down row never needs it again. The map is keyed by
-// stableSessionKey, so a same-title replacement session cannot inherit the old
-// run's partially-fed watcher either. Called once per poll from
-// RefreshStatuses, beside sweepRemoteLossStates; m.mu and pausedMu are taken
-// separately, never nested, per pausedPolls' lock discipline.
-func (m *Manager) sweepTaskRunTurnWatches() {
-	m.pausedMu.Lock()
-	size := len(m.taskRunTurnWatches)
-	m.pausedMu.Unlock()
-	if size == 0 {
-		return // nothing armed: skip the instance walk in the common case
-	}
-	m.mu.Lock()
-	live := make(map[string]struct{}, size)
-	for key, inst := range m.instances {
-		if inst.TaskRunActive() {
-			repoID, _ := splitDaemonInstanceKey(key)
-			live[stableSessionKey(repoID, inst)] = struct{}{}
-		}
-	}
-	m.mu.Unlock()
-	m.pausedMu.Lock()
-	defer m.pausedMu.Unlock()
-	for key := range m.taskRunTurnWatches {
-		if _, ok := live[key]; !ok {
-			delete(m.taskRunTurnWatches, key)
-		}
-	}
-}
-
 // isPollPaused reports whether an instance's poll is currently paused (#1160).
 // A present-but-expired lease is lazily deleted and reported unpaused, so a
 // crashed TUI that never sent Resume auto-resumes within one lease — the
@@ -380,6 +272,11 @@ func (m *Manager) isPollPaused(repoID, title, id string) bool {
 // title fallback written only by legacy clients. Expired entries are reclaimed
 // lazily. The caller holds pausedMu.
 func (m *Manager) pollLeaseActiveLocked(repoID, title, id string, now time.Time) bool {
+	// With no pauses outstanding — the steady state of a daemon with no TUI
+	// attached — the answer is known without minting either lookup key (#6845).
+	if len(m.pausedPolls) == 0 {
+		return false
+	}
 	keys := []string{statusPollTitleKey(repoID, title)}
 	if id != "" {
 		keys = append([]string{statusPollIDKey(id)}, keys...)
@@ -434,6 +331,7 @@ func (m *Manager) pollLeaseActiveLocked(repoID, title, id string, now time.Time)
 func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *session.Instance) {
 	before := instance.GetLiveness()
 	beforeReset, _ := instance.LimitResetAt()
+	beforeEvidence := instance.LimitResetEvidence()
 	taskRunWasActive := instance.TaskRunActive()
 	// Paired with the op axis, and skipped on, for the same reason as the plain poll
 	// (#2997). This is a SECOND path out of refreshInstanceStatus and it returns
@@ -445,6 +343,7 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 	op, _ := instance.InFlightOpAndEpoch()
 	if op != session.OpNone {
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 	releaseObservationSettlement := instance.HoldAgentObservationSettlement()
@@ -454,18 +353,21 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 	// have been taken. Feeding it to the turn watch keeps the boundary-age
 	// check from being inflated by the round trip's own latency (#5221 review).
 	capturedAt := nowFunc()
-	obs, _, _, observedOp, epoch, err := instance.SnapshotAgent()
-	// Whatever happened, no loss episode survives an attach (see above).
+	obs, _, backstopGeneration, observedOp, epoch, err := instance.SnapshotAgent()
+	// Whatever happened, no loss episode (or outage flag, #5571 W1.3) survives an attach.
 	m.clearRemoteLoss(key)
+	instance.ClearUnreachable()
 	if observedOp != session.OpNone {
 		return
 	}
+	m.noteHandoffObservation(key, err == nil && obs.Captured, obs.Content)
 	if err != nil {
 		// A transport error is the same blind window a failed capture is: the
 		// streak must break here too, not merely fail to extend, or the next
 		// success inside the gap horizon inherits silence nobody watched
 		// (#5221 review).
 		instance.NotePaneCaptureFailed()
+		markUnreachableIfCurrent(instance, backstopGeneration, err)
 		return
 	}
 	// A probe that cannot answer is dropped whole — the doc above's own rule.
@@ -498,16 +400,31 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 		// else this tick writes, so a restart cannot reopen a closed window.
 		churnCheckpoint = true
 	}
+	// Pending task-send re-verifications feed on the same paused-path captures
+	// (#6590) — an attached target's poll is still the daemon's.
+	m.noteUnverifiedSendEvidence(key, instance, obs, capturedAt)
 	if obs.Baseline || obs.Updated || obs.HasPrompt {
 		// Updated/prompt proves the run remains active; a baseline cannot establish
 		// that it finished. Either way, the cap has no completion to learn this tick.
-		m.persistPollChangeWithIdleEvidence(repoID, instance, before, beforeReset, projectionChanged, churnCheckpoint)
+		m.persistPollChangeWithIdleEvidence(repoID, instance, before, beforeReset, beforeEvidence, projectionChanged, churnCheckpoint)
 		return
 	}
 	// Idle output. The normal poll would probe liveness here to tell a healthy idle
 	// session from a vanished one; this path deliberately does not, because it must
 	// never conclude death. The attach already answers that question.
 	m.resolveIdleLiveness(instance, obs.Content, epoch)
+	// The same runtime just answered and crossed out of Lost; its restore
+	// give-up/wait verdict is stale, the same rule as the unpaused poll's
+	// observedAlive block. Make the retirement durable so a restart cannot
+	// reload the old outage and suppress a later genuine loss's recovery.
+	if instance.GetLiveness() != session.LiveLost {
+		if instance.ClearLostRestoreFailureAtObservation(backstopGeneration) {
+			churnCheckpoint = true
+		}
+		if instance.ClearLostRestoreWaitAtObservation(backstopGeneration) {
+			churnCheckpoint = true
+		}
+	}
 	// The run-marker flip is durable on its own: a held gate releasing on a
 	// Ready→Ready observation moves no liveness, and nothing else on this
 	// path writes — a restart would resurrect the finished run into its held
@@ -515,7 +432,14 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 	if taskRunWasActive && !instance.TaskRunActive() {
 		churnCheckpoint = true
 	}
-	m.persistPollChangeWithIdleEvidence(repoID, instance, before, beforeReset, projectionChanged, churnCheckpoint)
+	// A run that ended failed — its initial delivery proven undelivered (#5278)
+	// — reports that on the task. Not gated on this tick's edge: the send that
+	// ended the run lands between polls, and whichever tick first observes the
+	// cleared marker stamps.
+	if instance.ConsumeTaskRunFailed() {
+		m.stampTaskRunFailed(instance)
+	}
+	m.persistPollChangeWithIdleEvidence(repoID, instance, before, beforeReset, beforeEvidence, projectionChanged, churnCheckpoint)
 	// The run may have just ended here, on the one path that cannot act on it: the
 	// attach owns this session's tmux. Park the declared lifecycle so the first
 	// unpaused tick applies it, instead of losing the edge entirely (#2595).
@@ -531,6 +455,7 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 func (m *Manager) RefreshStatuses() {
 	sweepStart := nowFunc()
 	type entry struct {
+		key      string
 		repoID   string
 		instance *session.Instance
 	}
@@ -538,7 +463,7 @@ func (m *Manager) RefreshStatuses() {
 	entries := make([]entry, 0, len(m.instances))
 	for key, inst := range m.instances {
 		repoID, _ := splitDaemonInstanceKey(key)
-		entries = append(entries, entry{repoID: repoID, instance: inst})
+		entries = append(entries, entry{key: key, repoID: repoID, instance: inst})
 	}
 	// Reclaim lifecycle intents whose session is gone, in the same hold that
 	// already has the instance map (#2595).
@@ -552,10 +477,31 @@ func (m *Manager) RefreshStatuses() {
 	m.sweepRemoteLossStates()
 	m.sweepPausedPollState()
 	m.sweepTaskRunTurnWatches()
+	m.sweepUnverifiedSendWatches()
+	m.sweepStagedDraftWatches()
+	m.sweepDialogHolds()
 
+	// Worktree presence first, on its own bounded fan-out (#5102): it is a
+	// filesystem probe, not a tmux one, and running it inline here would let one
+	// stalled mount cost a deadline per session on it, serially.
+	probes := make([]worktreeProbeTarget, 0, len(entries))
 	for _, e := range entries {
-		m.refreshInstanceStatus(e.repoID, e.instance)
+		probes = append(probes, worktreeProbeTarget{repoID: e.repoID, instance: e.instance})
+		// Shell-exit evidence also refreshes here: a web-only client takes no
+		// snapshots, so the poll's kick is the only thing that ever looks
+		// (#7944 N3). The pass is once-in-flight and never blocks the loop —
+		// its stamp lands on a later read, and an edge publishes
+		// session.updated itself through the ordered roster channel.
+		inst := e.instance
+		key := e.key
+		inst.KickShellExitProbe(func() {
+			m.publishShellExitEdge(key, inst)
+		})
 	}
+	m.refreshWorktreesMissing(probes)
+
+	m.refreshStatusProbes(probes)
+
 	lastStatusSweepNs.Store(int64(nowFunc().Sub(sweepStart)))
 }
 
@@ -647,6 +593,7 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	key := stableSessionKey(repoID, instance)
 	if instance.UserKilled() {
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		m.finishUserKill(repoID, instance)
 		return
 	}
@@ -657,18 +604,38 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// explicit user action may move this record into the UserKilled branch above.
 	if instance.StartupStateUnknown() {
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 	manualSwap, _ := instance.PendingManualAccountSwap()
-	if _, _, pending := instance.PendingAccountSwap(); pending && (manualSwap || instance.GetLiveness() == session.LiveLimitReached) {
+	liveness := instance.GetLiveness()
+	recordedGone := liveness == session.LiveLost || liveness == session.LiveDead
+	if _, _, pending := instance.PendingAccountSwap(); pending && (manualSwap || liveness == session.LiveLimitReached || recordedGone) {
 		// The selected identity is durable but its replacement launch/notice is not
 		// complete. ResumeLimitedSessions owns this row later in the same tick; a
 		// normal status probe must not rewrite its checkpointed liveness and route
-		// it through ordinary recovery. Manual checkpoints can also be healthy.
+		// it through ordinary recovery. A recorded-dead row under ANY swap kind
+		// stays skipped for the same reason in reverse: the pending record owns
+		// its recovery door (the committed retry restore re-proves), and an
+		// ordinary probe answering alive here would undo the recorded death and
+		// strand an automatic swap on Running + pending — restore-ineligible,
+		// scheduler-ineligible, kill-only (#8022). Manual checkpoints can also
+		// be healthy.
+		// Its pane still feeds the notice re-verification watch (#6767): the one
+		// observation this row needs while every other consumer stays skipped.
+		// The skip protects the checkpointed liveness from an ordinary probe's
+		// rewrite — it never protected the row from a CONCLUSIVE absence answer,
+		// which is the one observation that hands the row to the pending record's
+		// own recovery (#8022).
+		m.notePendingSwapNoticeEvidence(repoID, key, instance)
+		m.notePendingSwapRuntimeGone(repoID, key, instance)
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 	if !instance.Started() {
+		// An archived row is unstarted; its outage flag must not outlive the archive.
+		instance.ClearUnreachable()
 		return
 	}
 	if instance.GetInFlightOp() != session.OpNone {
@@ -678,15 +645,30 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// the old Loading/Deleting skip (#1195). The op may also be REPLACING the
 		// runtime under us, which is the other reason its failure history dies here.
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 	if instance.GetLiveness() == session.LiveArchived {
 		// Archived (#1028): no tmux to probe, inert (started=false) so already
 		// skipped by !Started above — belt-and-suspenders against a future change.
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 	if m.isPollPaused(repoID, instance.Title, instance.ID) {
+		// The pause is not blindness (#8024): a CONCLUSIVE "the runtime is gone"
+		// is still observed and recorded while a client is attached — the pause
+		// exists to keep capture-pane traffic out of the attached client's way
+		// (#1160), not to hide a death the data plane can prove. See
+		// notePausedRuntimeGone for the probe and the compatibility argument. A
+		// recorded-gone row is done here: RestoreLostSessions owns its respawn
+		// later in this same tick, an unanswered probe falls through to the
+		// ordinary paused skip, and an in-flight op keeps its own writer.
+		if m.notePausedRuntimeGone(repoID, key, instance) {
+			m.clearRemoteLoss(key)
+			instance.ClearUnreachable()
+			return
+		}
 		// EXCEPT when a task run is still in flight: the concurrency cap (#1892)
 		// releases that run's slot when the agent goes idle, and this poll is the
 		// only thing that can see that happen. Left un-probed for the whole attach,
@@ -696,7 +678,11 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// observeTaskRunWhilePaused for why it can end a run but never conclude
 		// death, and taskRunPollBackstop for why this is not a return to per-tick
 		// probing.
-		if instance.TaskRunActive() && m.taskRunBackstopDue(stableSessionKey(repoID, instance)) {
+		// A pending task-send re-verification earns the same bounded probe: an
+		// attached pane's unobserved turn would otherwise expire the watch
+		// unanswered even though the queued draft was answered under it
+		// (#6592 review).
+		if (instance.TaskRunObservable(nowFunc()) || m.unverifiedSendWatchPending(stableSessionKey(repoID, instance))) && m.taskRunBackstopDue(stableSessionKey(repoID, instance)) {
 			m.observeTaskRunWhilePaused(repoID, key, instance)
 			return
 		}
@@ -704,19 +690,19 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// shared tmux server for the attach duration; the daemon's capture-pane
 		// liveness probe here would needlessly contend with the live attach and
 		// hurt input responsiveness (Fix A follow-up to #1157). Skip the probe.
-		// The status is left UNCHANGED — a paused instance is known-attached-and-
-		// alive, never marked Lost (#1108): it has not vanished. Leak-safe: the
-		// pause is lease-bounded (statusPollLease), so a crashed TUI that never
-		// sends Resume auto-resumes within one lease and real death is detected
-		// on the next tick — the pause can never permanently blind the daemon.
+		// Reaching here means the conclusive-absence probe above already answered
+		// alive or ambiguous, so the status is left UNCHANGED: an unanswered probe
+		// is never evidence of death (#1794). Leak-safe: the pause is
+		// lease-bounded (statusPollLease), so a crashed TUI that never sends
+		// Resume auto-resumes within one lease — the pause can never permanently
+		// blind the daemon.
 		//
-		// The attach is also positive evidence: the client is streaming this
-		// session's PTY off the sandbox, which no dead sandbox can serve. Dropping
-		// the episode here is not merely conservative, it is what the counter's
-		// definition demands — a pause can outlast remoteLostGracePeriod (the TUI
-		// renews it for the whole attach), so a surviving count would let the first
-		// blip after detach re-provision a sandbox the user was just typing into.
+		// The pause also keeps the remote-loss episode dropped: a pause can
+		// outlast remoteLostGracePeriod (the TUI renews it for the whole
+		// attach), so a surviving count would let the first blip after detach
+		// re-provision a sandbox the user was just typing into.
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 
@@ -734,10 +720,12 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	op, _ := instance.InFlightOpAndEpoch()
 	if op != session.OpNone {
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
 	before := instance.GetLiveness()
 	beforeReset, _ := instance.LimitResetAt()
+	beforeEvidence := instance.LimitResetEvidence()
 	// The task run's own in-flight marker, captured beside the liveness it will be
 	// compared against. Reading it here rather than deriving it later is what makes
 	// the completion edge observable: taskRunActive flips true→false exactly once,
@@ -751,6 +739,21 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// observation lock. It retries transport I/O retired before return; the
 	// generation below fences daemon-owned side effects if replacement lands after
 	// that final transport check, while the epoch fences Instance mutations.
+	// The staged-draft flag (#7545) is raised after the observation fence
+	// releases — lock-order hygiene, not deadlock prevention: the raise
+	// TryLocks the session op lock and the repo start lock, so even under
+	// the fence it could not park the sweep behind a sendPromptGuarded that
+	// holds the op lock while it waits on this fence — it would just fail
+	// the TryLock and keep the due mark (Codex #7547). noteStagedDraftEvidence
+	// below therefore only RECORDS a due flag, and this defer — registered
+	// before the fence's own release defer, so LIFO runs it after release —
+	// lands it under the opLock→repoStartLock order every other attention
+	// write uses. On every early return before the fence is taken the mark
+	// simply carries to the next tick.
+	defer func() { m.raiseDueStagedDraftFlag(repoID, key, instance) }()
+	// The held-dialog notice (#7635) is flagged the same way and for the same
+	// reason: recorded under the fence, written after it releases.
+	defer func() { m.flushDialogHold(repoID, key, instance) }()
 	releaseObservationSettlement := instance.HoldAgentObservationSettlement()
 	defer releaseObservationSettlement()
 	// Same request-start bound as the paused-path feed below: the pane is
@@ -760,8 +763,10 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	obs, as, observationGeneration, observedOp, epoch, err := instance.SnapshotAgent()
 	if observedOp != session.OpNone {
 		m.clearRemoteLoss(key)
+		instance.ClearUnreachable()
 		return
 	}
+	m.noteHandoffObservation(key, err == nil && obs.Captured, obs.Content)
 	if err != nil {
 		// The observation probe failed. The local agent-server never errors here,
 		// so this is the REMOTE runtime's path (#1592 Phase 4): the REST call to
@@ -796,7 +801,9 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 			observationGeneration,
 			before,
 			beforeReset,
+			beforeEvidence,
 			epoch,
+			err,
 		)
 		return
 	}
@@ -837,11 +844,27 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// window the observation already closed.
 		settlementCheckpoint = true
 	}
+	// The same capture feeds any task send still re-verifying its unproven
+	// verdict (#6590, #6819): its watch fires only on the send-bound turn
+	// evidence, and a fire promotes the task's recorded verdict to sent.
+	m.noteUnverifiedSendEvidence(key, instance, obs, capturedAt)
 	// The Snapshot answered, so the transport works and any loss episode is over.
 	// This is the ONLY thing the debounce tracks — see remoteloss.go: it counts
 	// unanswerable probes, not "looks dead" observations.
 	if !m.clearRemoteLossAtGeneration(key, instance, observationGeneration) {
 		return
+	}
+	// The answer retires the outage flag under the same generation gate: a stale
+	// predecessor success must not un-mark an outage a successor runtime earned.
+	instance.ClearUnreachableAtObservation(observationGeneration)
+	// A trust gate holding a launch dialog on an unchanged pane says so on the
+	// observation (#7635). Record it; no hold on a later observation withdraws
+	// the flag this path raised. "No hold" is evidence only from a snapshot
+	// that captured the pane: a snapshot that answered without capturing saw
+	// nothing, and counting it would take a notice down — and forget a
+	// dismissal — for a dialog nobody observed to be gone.
+	if obs.Captured || obs.DialogHold != nil {
+		m.noteDialogHold(key, instance, observationGeneration, obs.DialogHold)
 	}
 
 	// AFFIRMATIVE liveness evidence for this tick, decided in ONE place and only
@@ -869,7 +892,7 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// Fresh output. Only a live pane produces bytes, and a dead one yields "" —
 		// so this is affirmative on its own, no probe needed.
 		observedAlive = true
-		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning).AtEpoch(epoch))
+		m.settleChurnedLiveness(instance, obs.Captured, content, epoch, obs.Reflow)
 	case hasPrompt:
 		// A matched prompt means the CAPTURE SUCCEEDED: hasPrompt is a substring test
 		// over content, and every failure path in HasUpdated returns content "". So
@@ -931,6 +954,16 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		}
 	}
 
+	// The staged-draft recheck (#7545) reads this tick's SETTLED liveness, so
+	// it feeds after the resolution above: a row the poll just found Ready
+	// with a send still recorded sent-unverified may hold its bound draft in
+	// the idle composer, and the watch flags it for attention once the staged
+	// reading has been sustained. A mid-turn Running never reaches it — that
+	// is the #4622 exclusion. It is fed only here, never on the paused path:
+	// its verdict needs its own bounded capture, and a user's attach must not
+	// share the pane with a daemon probe.
+	m.noteStagedDraftEvidence(repoID, key, instance, as)
+
 	// The run-marker flip is durable on its own: a held gate releasing on a
 	// Ready→Ready observation moves no liveness, and with on_complete=keep
 	// nothing below writes either — a restart would resurrect the finished
@@ -939,8 +972,15 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	if taskRunWasActive && !instance.TaskRunActive() {
 		settlementCheckpoint = true
 	}
+	// A run that ended failed — its initial delivery proven undelivered (#5278)
+	// — reports that on the task. Not gated on this tick's edge: the send that
+	// ended the run lands between polls, and whichever tick first observes the
+	// cleared marker stamps.
+	if instance.ConsumeTaskRunFailed() {
+		m.stampTaskRunFailed(instance)
+	}
 	// Persist a liveness OR usage-limit reset-time change (#1146); see limit.go.
-	m.persistPollChangeWithIdleEvidence(repoID, instance, before, beforeReset, projectionChanged, settlementCheckpoint)
+	m.persistPollChangeWithIdleEvidence(repoID, instance, before, beforeReset, beforeEvidence, projectionChanged, settlementCheckpoint)
 
 	// The run this session was spawned for may have just finished on the idle edge
 	// above. Apply the owning task's declared lifecycle (#2595) — last, after the
@@ -951,9 +991,3 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// attached, now that it is being polled normally again.
 	m.applyDeferredTaskSessionLifecycle(repoID, instance)
 }
-
-// SaveInstances writes the manager's authoritative in-memory instances to disk
-// as a straight per-repo marshal (#960 PR 4). With the daemon the sole writer of
-// instances.json there is no competing snapshot to reconcile, so this is no
-// longer a merge. Every mutation already persists through a targeted writer
-// (appendInstanceData / persistInstanceData / DeleteInstanceByStableID) as it happens; this

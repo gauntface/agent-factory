@@ -39,7 +39,7 @@ func (m *home) showJumpTabPrompt() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.store.GetSelectedInstance() == nil {
-		return m, nil // nothing to jump within
+		return m, m.handleNotice(m.tabRosterRefusal("jump to a tab"))
 	}
 	m.promptOverlay = overlay.NewPromptOverlay("Jump to tab (number or name)", "")
 	// The widget is the naming form's initial-prompt field; handleStateJumpTab
@@ -48,6 +48,10 @@ func (m *home) showJumpTabPrompt() (tea.Model, tea.Cmd) {
 	// enter submitted, and "tab done" while tab did nothing (#4172).
 	m.promptOverlay.SetPlaceholder("Tab number or name…")
 	m.promptOverlay.SetHints("enter jump · esc cancel", "enter jump · esc cancel")
+	// One line of input deserves a one-line dialog (#5587): without compact the
+	// textarea fills the frame the layout fit gives it and the box renders as a
+	// screen of blank lines around a single field.
+	m.promptOverlay.SetCompact()
 	m.layoutPromptOverlay()
 	m.state = stateJumpTab
 	return m, nil
@@ -74,6 +78,10 @@ func (m *home) handleStateJumpTab(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// fall through to resolve
 	default:
 		m.promptOverlay.HandleKeyPress(msg)
+		// Say where the current query would land while it is still editable
+		// (#5587): the prompt used to hold its answer until Enter, so a miss
+		// cost the whole jump — type, submit, get told no, retype blind.
+		m.promptOverlay.SetStatus(m.jumpTabStatus(m.promptOverlay.Value()))
 		return m, nil
 	}
 	query := m.promptOverlay.Value()
@@ -108,13 +116,20 @@ func (m *home) handleStateJumpTab(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // jumpTargetTabs returns the tabs of whichever instance a jump would act on: the
-// focused pane's, or the sidebar selection when no pane is
-// focused. Mirrors handleTabJump's own target choice deliberately — a resolver that
-// disagrees with the mover is how a jump lands somewhere the user did not name.
+// focused pane's effective binding — what it is ACTUALLY SHOWING — or the sidebar
+// selection when no pane is focused. Mirrors handleTabJump's own target choice
+// deliberately — a resolver that disagrees with the mover is how a jump lands
+// somewhere the user did not name. Reading the raw committed binding here while
+// handleTabJump read the on-screen one made the `g` prompt list the hidden
+// committed session's tabs while the digit keys acted on the visible one (#1884),
+// so this resolves the effective binding the same way the digit jump does: a
+// pane previewing a different session names THAT session's roster.
 func (m *home) jumpTargetTabs() []*session.Tab {
 	inst := m.store.GetSelectedInstance()
-	if p := m.focusedOpenPane(); p != nil && p.Instance() != nil {
-		inst = p.Instance()
+	if p := m.focusedOpenPane(); p != nil {
+		if b := m.effectivePaneBinding(p); b.instance != nil {
+			inst = b.instance
+		}
 	}
 	if inst == nil {
 		return nil
@@ -135,6 +150,36 @@ func resolveTabJump(query string, tabs []*session.Tab) int {
 		return 0
 	}
 	return ui.ResolveTabJump(query, labels)
+}
+
+// jumpTabStatus is the live answer the prompt shows while the query is being
+// typed (#5587): the tab Enter would land on, "more than one match" while the
+// query still names several, or "no match" once it names none. Empty stays
+// silent — the placeholder already says what to type. Resolved through the
+// same resolver Enter uses, so the line never promises a jump Enter refuses.
+func (m *home) jumpTabStatus(query string) string {
+	if strings.TrimSpace(query) == "" {
+		return ""
+	}
+	tabs := m.jumpTargetTabs()
+	if idx := resolveTabJump(query, tabs); idx != 0 {
+		if tab := tabs[idx-1]; tab != nil {
+			label := session.TabLabel(tab)
+			if tab.Name != "" && label != tab.Name {
+				return fmt.Sprintf("→ %s (%s)", label, tab.Name)
+			}
+			return "→ " + label
+		}
+	}
+	names, labels := tabJumpNamesAndLabels(tabs)
+	candidates := ui.ResolveTabJumpCandidates(query, names)
+	if candidates == 0 {
+		candidates = ui.ResolveTabJumpCandidates(query, labels)
+	}
+	if candidates > 1 {
+		return "more than one match"
+	}
+	return "no match"
 }
 
 // jumpTabMiss explains WHY nothing happened, distinguishing the two reasons so the

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sachiniyer/agent-factory/log"
 )
 
 // lockedTarget is the ONE resolution a followed-lock body may touch: the file
@@ -53,6 +55,10 @@ type lockedTarget struct {
 	// that end in a refusal. The decision is never made on this string —
 	// see confirmDir.
 	dirResolved string
+	// retargeted is set when the path now resolves somewhere other than
+	// dirResolved while the lock was being opened; the acquisition is refused
+	// with it rather than re-pinned (#6130).
+	retargeted error
 	// dirFD is that same directory, held open for the length of the critical
 	// section. Every syscall that creates, renames or stats inside it goes
 	// through this fd rather than through dir, so a link ABOVE the file cannot
@@ -131,6 +137,127 @@ func (t lockedTarget) confirmDir() error {
 		t.link, t.dir, moved, t.dirResolved)
 }
 
+// confirmSiblingDir verifies the pinned directory holds the legacy config.json
+// readSibling is about to open — the premise the conversion's
+// readSibling/renameSibling pair depends on. The lock covers config.toml, and
+// the conversion reads and renames the legacy config.json BESIDE it through that
+// same pinned fd; that is correct only while the config.json readSibling reaches
+// is the user's legacy one.
+//
+// A config.toml installed as a symlink to another directory between LoadConfig
+// observing it missing and this lock pinning it leaves dirFD pointing at the
+// symlink target's directory rather than the home holding the legacy
+// config.json. readSibling would then open an unrelated file there (or, absent
+// one, return ENOENT and silently leave the real legacy configuration
+// unconverted) — the sibling race the pinned directory exists to close, reopened
+// at the file instead of the home. Refuse that one-shot race up front by
+// comparing the file the pinned name reaches with the file the legacy path
+// resolves to. A config.json that is ITSELF a symlink into the home from
+// elsewhere is a valid sibling — readSibling follows it to the same file the
+// path resolves to — so this confirms it rather than refusing. A config.json
+// that has already vanished is readSibling's to answer with defaults, not a
+// symlink race; a home link that moves mid-operation is confirm's, before the
+// write and the rename.
+func (t lockedTarget) confirmSiblingDir(siblingPath string) error {
+	var want unix.Stat_t
+	if err := unix.Stat(siblingPath, &want); err != nil {
+		if os.IsNotExist(err) {
+			// The vanished-sibling case is readSibling's to answer (defaults),
+			// not a freshly introduced symlink race — but only when the
+			// directory siblingPath reaches is the one the lock covers. A
+			// config.json removed after LoadConfig read it while another
+			// process installs config.toml as a symlink to a different
+			// directory leaves dirFD pointing at that target dir, where
+			// readSibling would open an unrelated config.json and the rename
+			// would move it aside. Confirm the parent identity the same way
+			// the present-sibling and pinned-ENOENT branches below do, and
+			// refuse the same one-shot symlink race up front when the
+			// directories differ; let the pinned read handle absence only
+			// when the legacy path's parent is the pinned directory.
+			same, dErr := t.reachesPinnedDir(siblingPath)
+			if dErr != nil {
+				return dErr
+			}
+			if !same {
+				return fmt.Errorf("cannot convert %s under the lock on %s: the legacy config.json is not in the directory the lock covers (%s) — a freshly introduced config.toml symlink points elsewhere than the home holding it; re-run once config.toml is not a symlink out of its home",
+					siblingPath, t.link, t.dirResolved)
+			}
+			return nil
+		}
+		return fmt.Errorf("failed to inspect the legacy %s: %w", siblingPath, err)
+	}
+	if confirmSiblingDirStatHookForTest != nil {
+		confirmSiblingDirStatHookForTest()
+	}
+	// Fstatat with flags=0 follows a symlink the way readSibling's openat does,
+	// so the ENOENT check confirms whether the legacy name is in the pinned
+	// directory at all. An ENOENT here can mean one of two things: the pinned
+	// directory is not the one siblingPath reaches (the TOML-symlink race),
+	// or the sibling was concurrently removed between the stat above and this
+	// lookup. The latter is readSibling's to answer with defaults, not a
+	// refusal that aborts startup, so classify by the parent-directory
+	// identity: refuse only when the directories differ; when they match, let
+	// the pinned read handle absence the way a vanished sibling already does.
+	var got unix.Stat_t
+	if err := unix.Fstatat(t.dirFD, filepath.Base(siblingPath), &got, 0); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			same, dErr := t.reachesPinnedDir(siblingPath)
+			if dErr != nil {
+				return dErr
+			}
+			if same {
+				// The sibling was removed in the same directory the lock covers
+				// between the stat above and this lookup; readSibling answers
+				// that with defaults rather than aborting startup.
+				return nil
+			}
+			return fmt.Errorf("cannot convert %s under the lock on %s: the legacy config.json is not in the directory the lock covers (%s) — a freshly introduced config.toml symlink points elsewhere than the home holding it; re-run once config.toml is not a symlink out of its home",
+				siblingPath, t.link, t.dirResolved)
+		}
+		return fmt.Errorf("failed to confirm the legacy %s sits beside %s: %w", siblingPath, t.link, err)
+	}
+	// The file is present in the pinned directory. Compare the directory
+	// siblingPath reaches with dirFD rather than the file's own inode, so an
+	// editor that atomically replaces config.json (same directory, different
+	// inode) is accepted rather than tripping a false out-of-home-symlink
+	// refusal. The file-level stat above only confirms the name exists in the
+	// pinned directory; the inode can change between that and the directory
+	// check below when an editor rewrites config.json in place.
+	same, dErr := t.reachesPinnedDir(siblingPath)
+	if dErr != nil {
+		return dErr
+	}
+	if same {
+		return nil
+	}
+	return fmt.Errorf("cannot convert %s under the lock on %s: the config.json in the directory the lock covers (%s) is not the legacy %s — a freshly introduced config.toml symlink points at a directory other than the one holding the legacy config.json; re-run once config.toml is not a symlink out of its home",
+		siblingPath, t.link, t.dirResolved, siblingPath)
+}
+
+// reachesPinnedDir reports whether the directory siblingPath reaches is the
+// one the lock covers. confirmSiblingDir uses it both to confirm a present
+// sibling sits beside the locked file and to classify an ENOENT from the
+// pinned lookup: a same-directory ENOENT is a concurrently removed sibling
+// (readSibling answers with defaults), while a different-directory ENOENT is
+// the freshly introduced TOML-symlink race.
+func (t lockedTarget) reachesPinnedDir(siblingPath string) (bool, error) {
+	var wantDir, gotDir unix.Stat_t
+	if err := unix.Stat(filepath.Dir(siblingPath), &wantDir); err != nil {
+		return false, fmt.Errorf("failed to inspect the directory holding the legacy %s: %w", siblingPath, err)
+	}
+	if err := unix.Fstat(t.dirFD, &gotDir); err != nil {
+		return false, fmt.Errorf("failed to confirm the directory the lock covers for %s: %w", t.link, err)
+	}
+	return sameInode(&wantDir, &gotDir), nil
+}
+
+// confirmSiblingDirStatHookForTest, when non-nil, runs between the
+// unix.Stat(siblingPath) lookup and the Fstatat/directory comparison below —
+// the check-then-act window an editor's atomic config.json rewrite (same
+// directory, different inode) slips into. Tests use it to replace config.json
+// in that window and pin the directory-level comparison's acceptance.
+var confirmSiblingDirStatHookForTest func()
+
 // followedWriteRaceHookForTest, when non-nil, runs after confirm has passed and
 // before the bytes move — the check-then-act window confirm cannot close. Tests
 // use it to drive a retarget INTO that window, where only the pinned directory
@@ -202,6 +329,32 @@ func (t lockedTarget) read() ([]byte, error) {
 	return data, nil
 }
 
+// readSibling reads a file BESIDE the locked one — the legacy config.json the
+// one-time json→toml conversion reads — opened through the pinned directory
+// rather than by name. It is the read half of the hazard writeSibling and
+// removeSibling close for the write and delete: a path opened by name re-resolves
+// the home link at open time, so a home that moved between the lock's confirm and
+// the body's read feeds the conversion bytes from a directory this lock does not
+// cover — the same sibling race migrate.go pins its own body against, left
+// path-based here when the conversion was first written and never converted
+// (#3688, #3697).
+//
+// Errors are wrapped as *os.PathError naming path so callers keep testing them
+// with os.IsNotExist, the way read does for the locked file itself.
+func (t lockedTarget) readSibling(path string) ([]byte, error) {
+	fd, err := unix.Openat(t.dirFD, filepath.Base(path), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, &os.PathError{Op: "read", Path: path, Err: err}
+	}
+	return data, nil
+}
+
 // perm reports the locked file's current mode bits, asked of the pinned
 // directory. Callers use it to carry an existing file's mode onto a rewrite
 // rather than widening it to a fresh default.
@@ -247,6 +400,25 @@ func (t lockedTarget) removeSibling(path string) error {
 	return nil
 }
 
+// renameSibling renames a sibling of the locked file — the conversion's
+// config.json → config.json.bak move — inside the pinned directory. A
+// path-based os.Rename resolves both ends of the move through the home link at
+// call time, so a home repointed between the locked config.toml write and this
+// move can land it in a directory the lock does not cover — silently renaming
+// another home's active config.json to a .bak slot there while the conversion
+// reports success. renameat(dirFD, …, dirFD, …) asks the directory this lock
+// holds open, the way writeSibling's write and removeSibling's unlink do
+// (#3688, #3697). The caller confirms the link still names the pinned
+// directory before calling, so a retarget is refused loudly rather than made in
+// the wrong place; the move itself does not confirm, mirroring the writers,
+// because the fd it uses cannot be redirected regardless.
+func (t lockedTarget) renameSibling(srcPath, dstPath string) error {
+	if err := unix.Renameat(t.dirFD, filepath.Base(srcPath), t.dirFD, filepath.Base(dstPath)); err != nil {
+		return &os.LinkError{Op: "rename", Old: srcPath, New: dstPath, Err: err}
+	}
+	return nil
+}
+
 // followedLockRaceHookForTest, when non-nil, runs after the target has been
 // pinned and before the wait for the lock begins — the window in which a peer's
 // stow or chezmoi run repoints the link while this process is queued behind
@@ -281,11 +453,13 @@ var followedLockRaceHookForTest func()
 // and resolving would drop a .lock file into whatever directory the link points
 // at, which for a dotfiles repository is somebody's tracked working tree.
 func withFollowedFileLock(path string, fn func(lockedTarget) error) error {
-	locked, release, err := pinFollowedTarget(path)
+	locked, _, err := pinFollowedTarget(path)
 	if err != nil {
 		return err
 	}
-	defer release()
+	// Close whatever fd the target holds when the body returns, not the one it was
+	// first pinned with: acquiring the lock may re-pin a replaced directory.
+	defer func() { _ = unix.Close(locked.dirFD) }()
 	if followedLockRaceHookForTest != nil {
 		followedLockRaceHookForTest()
 	}
@@ -390,14 +564,19 @@ func openPinnedDir(dir string) (int, error) {
 // The replaced-inode retry is WithFileLock's, for its reason: a peer that
 // removes the lock file between our open and our flock leaves us holding an
 // exclusive lock on an unlinked inode, which excludes nobody.
-func (t lockedTarget) withLock(fn func() error) error {
+func (t *lockedTarget) withLock(fn func() error) error {
 	name := t.name + ".lock"
 	// Named by path in messages, because that is what the user can go look at.
 	lockPath := t.file + ".lock"
 
 	for {
-		fd, err := unix.Openat(t.dirFD, name, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0644)
+		fd, err := openLockWithRetry(lockPath, func() (int, error) {
+			return unix.Openat(t.dirFD, name, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0644)
+		}, t.repinIfReplaced)
 		if err != nil {
+			if t.retargeted != nil {
+				return t.retargeted
+			}
 			return fmt.Errorf("failed to open lock file %s: %w", lockPath, err)
 		}
 		if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
@@ -453,7 +632,7 @@ func TryWithFileLock(path string, fn func() error) (acquired bool, err error) {
 		return false, fmt.Errorf("failed to create lock directory: %w", err)
 	}
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
+	f, err := openLockWithRetry(lockPath, func() (*os.File, error) { return os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644) }, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to open lock file %s: %w", lockPath, err)
 	}
@@ -511,7 +690,7 @@ func WithFileLockTimeout(path string, timeout time.Duration, fn func() error) er
 
 	deadline := time.Now().Add(timeout)
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
+		f, err := openLockWithRetry(lockPath, func() (*os.File, error) { return os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644) }, nil)
 		if err != nil {
 			return fmt.Errorf("failed to open lock file %s: %w", lockPath, err)
 		}
@@ -555,6 +734,104 @@ func WithFileLockTimeout(path string, timeout time.Duration, fn func() error) er
 	}
 }
 
+// lockOpenAttempts and lockOpenBackoff bound openLockWithRetry. Vars so tests
+// can shorten them; production never reassigns.
+var (
+	lockOpenAttempts = 50
+	lockOpenBackoff  = 2 * time.Millisecond
+)
+
+// openLockWithRetry opens a lock file with O_CREAT and rides out a transient
+// ENOENT or EINTR. The lock file is never unlinked by any config writer, and the
+// directory is created or pinned before the open, so an O_CREAT open that reports
+// "no such file or directory" under contention is either the filesystem losing a
+// lookup/create race (seen on macOS, run 40931667845) or a pinned directory that
+// was replaced under us, through which openat(O_CREAT) reports ENOENT forever.
+// Acquiring the lock must never fail because of another writer, so the open is
+// retried a bounded number of times; a directory that is genuinely gone still
+// fails, with the original error, after the budget.
+//
+// onENOENT, when non-nil, runs before each retried ENOENT and returns what it
+// observed (and did) as one line of evidence. One warning per retry episode
+// carries the last evidence and the attempt count, so a sighting is diagnosable
+// from the log alone.
+func openLockWithRetry[T any](lockPath string, open func() (T, error), onENOENT func() string) (T, error) {
+	var zero T
+	var err error
+	retries := 0
+	evidence := ""
+	report := func(outcome string) {
+		if retries > 0 {
+			log.WarningLog.Printf("lock open %s: %d retr%s after a transient error (%v), %s; %s",
+				lockPath, retries, map[bool]string{true: "y", false: "ies"}[retries == 1], err, outcome, evidence)
+		}
+	}
+	for attempt := 0; attempt < lockOpenAttempts; attempt++ {
+		var v T
+		v, err = open()
+		if err == nil {
+			report("recovered")
+			return v, nil
+		}
+		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.EINTR) {
+			report("gave up on a non-retryable error")
+			return zero, err
+		}
+		if errors.Is(err, syscall.ENOENT) && onENOENT != nil {
+			evidence = onENOENT()
+		}
+		retries++
+		time.Sleep(lockOpenBackoff)
+	}
+	report("budget exhausted")
+	return zero, err
+}
+
+// repinIfReplaced is openLockWithRetry's answer to an ENOENT through the pinned
+// directory fd. It compares the fd's (dev, inode) with stat(dir): equal means the
+// directory is the one we hold and the ENOENT is the filesystem's race, so the
+// caller just retries; different means the directory was replaced (a dotfiles
+// `stow -D && stow`, a restored home), and openat(O_CREAT) through the stale fd
+// would report ENOENT forever, so the target is re-pinned from the path and the
+// stale fd closed. Nothing has been read under the lock yet, and the caller's
+// confirm() still runs once the lock is held. The re-pin happens only when the
+// path still resolves to the destination pinned at the start; a link that now
+// resolves elsewhere is recorded in t.retargeted and the acquisition refused. The
+// returned string is the evidence for the retry-episode warning.
+func (t *lockedTarget) repinIfReplaced() string {
+	var pinned, now unix.Stat_t
+	fdErr := unix.Fstat(t.dirFD, &pinned)
+	pathErr := unix.Stat(t.dir, &now)
+	switch {
+	case fdErr != nil || pathErr != nil:
+		return fmt.Sprintf("fd identity unavailable (fstat: %v), path identity unavailable (stat %s: %v)", fdErr, t.dir, pathErr)
+	case sameInode(&pinned, &now):
+		return fmt.Sprintf("fd dev=%d ino=%d nlink=%d matches %s dev=%d ino=%d: the directory is the one pinned",
+			pinned.Dev, pinned.Ino, pinned.Nlink, t.dir, now.Dev, now.Ino)
+	}
+	// Re-pin only a directory replaced at the SAME resolved destination. A link
+	// that now resolves elsewhere is a retarget, not a replacement: adopting it
+	// would make confirmDir compare the new directory with itself (#6130).
+	resolved, evalErr := filepath.EvalSymlinks(t.dir)
+	if evalErr != nil || resolved != t.dirResolved {
+		t.retargeted = fmt.Errorf("the directory holding %s moved while af was working on it: %s now reaches %s, "+
+			"but af pinned %s — nothing was written; re-run the command (resolve error: %v)",
+			t.link, t.dir, resolved, t.dirResolved, evalErr)
+		return fmt.Sprintf("fd dev=%d ino=%d differs from %s dev=%d ino=%d: the path now resolves to %q, not the pinned %q; refusing to re-pin",
+			pinned.Dev, pinned.Ino, t.dir, now.Dev, now.Ino, resolved, t.dirResolved)
+	}
+	fresh, err := openPinnedDir(t.dir)
+	if err != nil {
+		return fmt.Sprintf("fd dev=%d ino=%d nlink=%d differs from %s dev=%d ino=%d: the directory was replaced, re-pin failed: %v",
+			pinned.Dev, pinned.Ino, pinned.Nlink, t.dir, now.Dev, now.Ino, err)
+	}
+	stale := t.dirFD
+	t.dirFD = fresh
+	_ = unix.Close(stale)
+	return fmt.Sprintf("fd dev=%d ino=%d nlink=%d differs from %s dev=%d ino=%d: the directory was replaced, re-pinned from the path",
+		pinned.Dev, pinned.Ino, pinned.Nlink, t.dir, now.Dev, now.Ino)
+}
+
 // lockPollInterval is how often WithFileLockTimeout re-attempts a contended
 // flock. A var so tests can shorten it; production never reassigns.
 var lockPollInterval = 20 * time.Millisecond
@@ -573,7 +850,7 @@ func WithFileLock(path string, fn func() error) error {
 	}
 
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
+		f, err := openLockWithRetry(lockPath, func() (*os.File, error) { return os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644) }, nil)
 		if err != nil {
 			return fmt.Errorf("failed to open lock file %s: %w", lockPath, err)
 		}

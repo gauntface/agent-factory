@@ -58,7 +58,7 @@ Working style:
   stays restorable. Use `af sessions kill` only when you explicitly mean to
   permanently destroy the session and prune its owned branch. Don't let sessions
   accumulate.
-- Never run `pkill tmux`/`pkill af` or bare `tmux kill-server` on a shared host; tmux teardown must name an isolated socket with `-L` or `-S`.
+- Never run `pkill tmux`/`pkill af` or bare `tmux kill-server` on a shared host; tmux teardown must name an isolated socket with `-L` or `-S`. `TMUX_TMPDIR` alone is not isolation: inside an af pane `$TMUX` is set and tmux addresses that server, so `TMUX_TMPDIR=… tmux kill-server` kills the production server (2026-10-29, #6180). Isolation is `env -u TMUX tmux -S <your own socket>`; print `#{pid}` and `#{socket_path}` before any `kill-server`.
 - Before opening a PR run the **cheap local checks** — `gofmt -l .`,
   `go build ./...`, `go vet ./...`, `golangci-lint run --timeout=3m --fast`,
   `scripts/lint-file-length.sh` — and, when the diff touches a generated-docs
@@ -98,11 +98,22 @@ Working style:
   To prove such a test fails without its fix, dispatch a probe run
   (`-f probe=true`, docs/dev/probe-runs.md), not a full PR Validation run.
 - Captain Claude is fully autonomous: ship without waiting for greenlight,
-  merge own PRs once CI passes, close issues that aren't worth
-  doing.
-  Whoever wrote the PR gates and merges it; that is not a root queue. The
-  audit trail is in PR descriptions and issue close-out comments, not
-  pre-approval.
+  close issues that aren't worth doing. **Throughput mode (owner decision
+  2026-10-27):** optimize for merge throughput and fix forward on master. A PR
+  lands on green `Build` + `Lint` for its current head — `.github/workflows/
+  auto-merge.yml` squash-merges it (see `.github/auto-merge.md`); nothing waits
+  on Codex, play-tests or a maintainer. P1 Codex findings must be fixed (reply
+  `RESOLVED in <sha>`); P2/P3 are advisory — fix if cheap, else reply
+  `ACCEPTED: <reason>`. Play-tests and the wider suites verify on master, not
+  before merge, except `Performance and visual baselines` and the `TUI driver
+  selftest`, which additionally gate PRs whose diffs touch their surface; a
+  regression they find is fixed forward on master as the highest-priority work.
+  The nightly stable release preflight (full `go vet`
+  plus the `-race` suite) remains the hard gate between master and users. To
+  keep a PR from merging, label it `no-auto-merge` (or `hold`). The audit trail
+  is in PR descriptions and issue close-out comments, not pre-approval. The old
+  Auto Gate and the hand procedure in `.claude/skills/gate-pr.md` apply only if
+  the gate is re-enabled.
 
 ## Build & Development
 
@@ -197,19 +208,36 @@ new files to dodge the limit — split them. See `docs/dev/file-length-lint.md`.
 - `commands/` — Cobra CLI commands (the `sessions`/`tasks`/`projects`/`api` trees live in `api/`)
 - `app/` — main TUI application (bubbletea)
 - `ui/` — terminal UI components (sidebar, overlays, panes)
+- `web/` — browser client source (TypeScript SPA, embedded in the daemon binary)
 - `keys/` — key binding definitions
 - `session/` — session management, backend, plugins
 - `session/git/` — git worktree operations, GitHub integration
 - `session/tmux/` — tmux PTY integration
+- `terminal/` — terminal modes shared by PTY producers and clients
 - `config/` — configuration and state management
+- `configagent/` — the spawned config-walkthrough agent (a daemon-owned bare tmux session, no worktree or session row)
 - `api/` — `af sessions`/`tasks`/`projects`/`api` command implementations (mixed transports: `apiclient` HTTP, the `daemon/` control client, and direct `config` access depending on the operation)
 - `apiproto/` — API envelope types and marker interfaces (leaf package, no daemon/client imports)
 - `apiclient/` — HTTP API client used by TUI/CLI to talk to daemon
 - `agentproto/` — WebSocket wire protocol for PTY stream and events
 - `task/` — task store, cron/watch validation/parsing, session-start helpers
+- `schedule/` — UI-agnostic schedule model behind the task pickers (preset shapes ↔ cron expressions)
+- `quota/` — usage-limit evidence and account selection for limited sessions
+- `handoff/` — the automatic account-handoff engine (#6776): a leaf `decide(Facts) → Decision` core plus its durable state and rails files and the edge-triggered shadow event log
+- `proposal/` — proposal store: per-project folders of markdown docs a user and agent sessions edit together, backed by a private git repo under the AF home
+- `move/` — moving a live local worktree session to a sandbox: worktree snapshot, the `move_cmd` contract, all-or-nothing orchestration
 - `daemon/` — always-on background daemon: task scheduler, watcher supervisor, session monitor, control-socket RPCs, autostart unit
+- `preflight/` — pre-launch checks (tmux presence, agent command executables)
+- `doctor/` — `af doctor` diagnostics and verified `--fix` remediations
+- `bugreport/` — `af bug-report` diagnostics bundle and its best-effort redactor
+- `parity/` — cross-surface (TUI/web/CLI) capability inventory and drift test
+- `integration/` — out-of-process integration suites (agent-server round-trip, backend capability matrix)
 - `cmd/` — `exec.Cmd` `Executor` seam (test injection; nothing to do with CLI commands)
 - `log/` — logging
+- `internal/` — implementation-only helper packages (af home, autoupdate, ssh relay, program privacy, redaction, test guards, …)
+- `design/` — design tokens and the style-guide template (generator inputs for web/ui/doc CSS)
+- `plugins/` — generated per-agent plugin packagings of the `agent-factory` skill (gen-docs output — do not hand-edit)
+- `scripts/` — dev/CI scripts (gen-docs.sh, lint-file-length.sh, container harnesses, tmux scenario drivers)
 - `docs/` — documentation (remote hooks, etc.)
 - `examples/` — example configurations
 
@@ -439,7 +467,7 @@ stack, revert the foreign paths out of your tree, and say so in the PR.
 - All Go files must be `gofmt`-formatted
 - PRs target `master` branch
 - Keep PRs focused and small
-- Run the full gate suite above before submitting
+- Run the local checks above before submitting
 - Version is stored in `main.go` (`version` var) and auto-bumped by CI
 - Treat exported Go identifiers as repository-internal implementation, not a
   supported import API; removing one is not a breaking change and does not
@@ -464,3 +492,8 @@ otherwise — see #1826.
   clause.
 - **No caps-shouting** for emphasis — write the emphasis into the sentence. CAPS
   are reserved for env vars (`AF_HOME`) and literal flag/command names.
+- **Animated indicators are allowed, not as decoration.** Each one (a working
+  spinner, an attention blink) must carry state. Under `prefers-reduced-motion:
+  reduce` each falls back to a static glyph that still carries that state (the
+  rail dot becomes a ring, the favicon holds still), and each is pinned by a
+  test under both settings. Otherwise state reads from a static glyph (#1766).

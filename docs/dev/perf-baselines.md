@@ -44,8 +44,7 @@ monitor scanout. The observer and driver add overhead; comparisons keep it fixed
 
 | Metric | Start → observable completion |
 | --- | --- |
-| raw/gzip bytes | Sum of every shipped JS and CSS file under `web/dist` except `web/dist/lazy/`; each file gzip level 9 independently, excluding maps and images; recomputed three times |
-| lazy raw/gzip bytes | The same sum for `web/dist/lazy/`: bundles the shell loads on demand (the Docs tab's editor), so they do not count against the shell's budget |
+| raw/gzip bytes | Sum of every shipped JS, CSS and HTML file under `web/dist`; each file gzip level 9 independently, excluding maps and images; recomputed three times |
 | first terminal | Navigation time origin → first nonblank PTY glyph painted; select `add-json-export` as soon as the 1,000-row rail is available |
 | keystroke echo | Browser keydown → that previously absent ASCII character appears in the terminal DOM and crosses a paint opportunity; actual PTY echo, no mocked socket |
 | rail render | First Snapshot JSON decoded → all 1,000 rail rows present and a paint opportunity; includes row construction, layout and scheduling, excludes HTTP transfer |
@@ -82,8 +81,10 @@ they never establish that a frame completed.
 The original P1 recording was measured on 2026-09-05; its layout-shift and TUI
 entries remain unchanged. The three web latency baselines were tightened on
 2026-09-06 for #3914 using the six after samples detailed below. Bundle baselines
-were refreshed on 2026-09-07 for #4050, on 2026-09-09 for #4018, and on
-2026-10-01 for #5028, each using three identical deterministic samples. Measurements use Linux amd64, Node/Chromium from the
+were refreshed on 2026-09-07 for #4050, on 2026-09-09 for #4018, on
+2026-10-01 for #5028, on 2026-10-01 for #5057, and on
+2026-11-02 for #6622, each using
+three identical deterministic samples. Measurements use Linux amd64, Node/Chromium from the
 pinned Playwright 1.56.1 Noble image, Go 1.25.0 and a 4GiB container memory limit.
 The original warm end-to-end run took about three minutes.
 
@@ -96,10 +97,14 @@ under the `perf-baselines` artifact.
 
 | Metric | Mean | Min–max | SD | Budget |
 | --- | ---: | ---: | ---: | ---: |
-| raw_bytes | 1020133.000 | 1020133.000–1020133.000 | 0.000 | 1071139.650 |
-| gzip_bytes | 227625.000 | 227625.000–227625.000 | 0.000 | 239006.250 |
-| lazy_raw_bytes | 337368.000 | 337368.000–337368.000 | 0.000 | 354236.400 |
-| lazy_gzip_bytes | 110175.000 | 110175.000–110175.000 | 0.000 | 115683.750 |
+| raw_bytes | 1212950.000 | 1212950.000–1212950.000 | 0.000 | 1281826.800 |
+| gzip_bytes | 275801.000 | 275801.000–275801.000 | 0.000 | 291585.800 |
+| lazy_raw_bytes | 397628.000 | 397628.000–397628.000 | 0.000 | 417509.400 |
+| lazy_gzip_bytes | 129634.000 | 129634.000–129634.000 | 0.000 | 136115.700 |
+| codeblocks_raw_bytes | 321641.000 | 321641.000–321641.000 | 0.000 | 337723.050 |
+| codeblocks_gzip_bytes | 125499.000 | 125499.000–125499.000 | 0.000 | 131773.950 |
+| mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
+| mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
 | echo_ms | 307.550 | 273.300–338.100 | 20.394 | 615.100 |
 | rail_ms | 726.383 | 711.500–749.500 | 12.348 | 1452.767 |
@@ -125,6 +130,120 @@ To deliberately rebaseline, run `AF_PERF_RECORD=1 make perf-container`, inspect
 reason in the PR. A slower result is evidence to investigate, not an automatic
 reason to move a budget.
 
+### Mermaid lazy chunk provenance (#6642)
+
+A ```mermaid fence in a proposal doc renders as a diagram in the Docs view's
+live preview. The renderer is mermaid 12.2.0, shipped as `web/dist/lazy/`
+mermaid-frame.html — the render frame's own DOCUMENT, the whole library and
+its postMessage bootstrap inlined into the page a sandboxed iframe navigates
+to (#6669; originally `mermaid.js` plus `mermaid-*` split chunks, one lazy
+file per diagram type). The Docs bundle navigates the frame to it only when a
+doc holds a ```mermaid block; af-web.js carries none of it, and the frame
+itself fetches nothing — the library is inline.
+
+The `mermaid_*` entries measure the whole committed `lazy/mermaid*` set —
+the payload the binary embeds — over `web/dist` with `bundleBytes` from
+`scripts/perf/check.mjs`, the function `report.mjs` calls; `lazy_*` keeps
+measuring only docs-editor.js and its shared chunk. `report.mjs`'s file
+filter gained `.html` when the payload became a document (#6669), which also
+brings `index.html` into the shell sums on every side of a comparison — the
+methodology, not the bytes, moved. Committed values are deterministic, three
+identical samples, margin baseline x 0.05, same as the other byte budgets.
+Not recorded with `make perf-container`; the figures are byte-exact.
+
+The same refresh moves `raw_bytes` to 1,377,536 (master's committed dist at
+`ea1b463514` was already 1,376,749 — the recorded 1,364,595 predated it — and
+the new `.cm-md-mermaid` CSS adds 787), `gzip_bytes` to 315,696 (master 315,607
++89), `lazy_raw_bytes` to 378,577 (master 371,254 +7,323 of widget, frame
+loader, sanitizer and theme code in the Docs bundle) and `lazy_gzip_bytes` to
+123,257 (120,175 +3,082). Every timing and layout-shift baseline is unchanged.
+
+#6669 re-frames the render iframe as a sandboxed opaque origin (sandbox
+without allow-same-origin) driven over a string-only postMessage protocol
+(`web/src/mermaid_wire.ts`) instead of a same-origin `contentWindow` call —
+and, after the security review, as a real navigated document rather than
+srcdoc: WebKit gives srcdoc the page's CSP, where 'self' matches nothing in
+an opaque origin. The whole library therefore ships INLINE in the frame's own
+`lazy/mermaid-frame.html` and the frame fetches nothing: no credential-less
+subrequest an authenticating proxy could refuse, no CSP URL-source an IPv6 or
+proxied origin would have to spell, and no `Access-Control-Allow-Origin`
+grant anywhere (the chunk CORS the first cut added is gone).
+
+Against master's committed dist measured with the same `.html`-inclusive
+filter: the `mermaid.js`/`mermaid-*` set (5,187,694 raw / 1,507,069 gzip) was
+replaced by the single frame document — first at 5,256,397 / 1,484,809, and
+after #6943 at **3,442,877 / 948,300** (−34.5% raw / −36.1% gzip from dropping
+the vendored ELK layout engine and the KaTeX package — see below). (The
+script is authorized by sha256 rather than a stamped nonce, so the served
+bytes are static and the document's ETag survives a daemon restart;
+`lazy/mermaid-frame.sha256`, the sidecar the CSP names, is 44 bytes and
+outside the `.js|.css|.html` filter.) `lazy_*` sits at 399,058 / 130,073 and
+the shell entries are byte-identical (+0 / +0 — `index.html` counts on both
+sides). The `mermaid_*` baselines moved to the new, smaller document so the
+budget still catches a regrowth; every other entry is unchanged, and every
+timing and layout-shift baseline is unchanged.
+
+**The wire cost AND the parse cost the byte table does not show (#6669
+re-review, corrected by #6943).** These entries measure embedded bytes, not
+fetches-per-open — and the two diverge. Under master's split chunks a first
+flowchart fetched ~29 files, 867 KB raw / 239 KB gzip. The frame document is
+one navigation with everything inline — the zero-subresource property, since
+any subresource the frame fetched would arrive at an authenticating proxy
+with no credentials to answer — so its transfer is paid once: `ETag` +
+`Cache-Control: no-cache` answer every later fetch with a 304 and an empty
+body in both engines.
+
+An earlier draft of this paragraph called the whole cost "a first-open cost,
+paid once". That is true of the BYTES and false of the PARSE: the frame lives
+at module level and survives Docs unmounts, but a fresh page load opens it
+again and pays the document's entire script parse + eval — which dominates.
+Measured on the real daemon headers (loopback, iframe `src` set → ready
+announce, this build):
+
+- first open: Chromium ~0.50–0.57 s (was ~0.74 s at 5.26 MB; the reviewer
+  measured ~1.07 s on a slower host and ~0.30 s on master), WebKit
+  ~1.1–1.7 s (was ~3.4 s at 5.26 MB; reviewer ~3.8 s; master ~0.36 s);
+- after a reload (304 revalidation, full re-parse): Chromium ~0.23–0.29 s
+  (was ~0.31 s), WebKit ~0.4–0.7 s (was ~1.2–2.5 s).
+
+Removing the ~34.5% of bytes that were parsed but never executed is what
+bought the WebKit number back. ELK was the cheap lever (#6943): af pins
+`layout: "dagre"` and the build resolves the elk loader's chunk import to
+dagre's, so a doc that still asks for elk — a `flowchart-elk` fence or an
+`%%{init:{"layout":"elk"}}%%` directive, both verified reachable — renders
+with dagre instead of erroring. KaTeX went for the same reason: `$$…$$` math
+labels (reachable in sequence-diagram actors/messages and any foreignObject
+label path; flowchart's SVG labels never typeset math even before) now show
+their TeX source — every diagram still renders.
+
+On a 400 kbps link the ~0.95 MB download is ~19 s — the open timeout stays
+60 s.
+
+### Code-fence grammar lazy chunk provenance (#6731)
+
+A ```lang fence in a proposal doc renders as a finished code block in the Docs
+view's live preview, syntax-highlighted when its language is known. The
+grammars — a curated set of CodeMirror 6 languages and legacy stream modes —
+ship as `web/dist/lazy/codeblocks.js`, fetched by the Docs bundle only when a
+previewed doc holds a fenced block whose info string names a language. The
+shell carries none of it, and a doc with no language-named fence never pays for
+it.
+
+`codeblocks.js` is not a standalone build: the Docs bundle and the grammar
+entry are built together with esbuild code splitting, so the CodeMirror core
+both need (`@codemirror/language` pulls in `view`/`state`) lands in a shared
+`lazy/chunk-*.js` instead of being duplicated into the grammar file. The
+`codeblocks_*` entries therefore measure `lazy/codeblocks.js` alone — the bytes
+a doc with a code fence newly pays, the shared core already having arrived with
+the Docs bundle — while `lazy_*` now measures `docs-editor.js` plus the shared
+chunk: 397,628 raw / 129,634 gzip, up from 378,577 / 122,689. The shell
+entries move within their existing budgets (+2,635 raw / +805 gzip of widget
+and token CSS), so they are not rebaselined. Committed values are
+deterministic, three identical samples, margin baseline x 0.05, same as the
+other byte budgets, computed with `bundleBytes` from `scripts/perf/check.mjs`
+over the PR's rebuilt `web/dist`. Not recorded with `make perf-container`; the
+figures are byte-exact.
+
 ### Lazy bundle provenance (proposal Docs tab)
 
 The Docs tab (proposal mode, step 2) ships its CodeMirror editor as
@@ -133,19 +252,77 @@ only when a Docs tab first opens. The shell metrics exclude `lazy/`, and the two
 `lazy_*` entries measure it on its own, with the same 5% margin. Both lazy values
 were computed with `bundleBytes` from `scripts/perf/check.mjs`, the function that
 `report.mjs` calls, over the committed `web/dist`. Bundle bytes are deterministic,
-so the three samples are identical. The shell entries are unchanged: the same PR
-adds 4,380 raw bytes of JavaScript and 7,548 of CSS to the shell, which then
-measures 1,058,851 raw and 236,671 gzip bytes, inside its existing budget.
+so the three samples are identical. The same PR adds the Docs tab's loader, shell wiring and CSS to the shell, which then measures 1,149,376 raw and 260,459 gzip bytes over `web/dist` without `lazy/`. Both are inside the existing shell budgets (raw 1,182,374; gzip 268,549), so those baselines are not moved. Lazy bundle: 371,003 raw / 120,125 gzip.
 
-The push chip (proposal mode, step 3b) adds 2,582 raw and 524 gzip bytes to the
-shell (1,061,433 raw, 237,195 gzip) and 4,973 raw and 1,415 gzip bytes to the
-lazy bundle (342,761 raw, 111,710 gzip), measured the same way. All four stay
-inside their budgets, so the baselines are unchanged.
+### Bundle refresh provenance (#6662)
 
-The phone Docs shortcut and the one-row Docs header add 1,815 raw and 357 gzip
-bytes to the shell (1,055,375 raw, 235,921 gzip) and 111 raw and 14 gzip bytes
-to the lazy bundle (342,872 raw, 111,724 gzip), measured the same way. All four
-stay inside their budgets, so the baselines are unchanged.
+Master's committed bundle at `8bba37762d` is 1,364,595 raw / 312,686 gzip over `web/dist/**.{js,css}` (gzip level 9). The Backlog view removal (Refs #6662, branch `siyer/remove-backlog-web`: the view's model, loader, pane, cards, panel, inbox, effort and usage modules plus their CSS, the item-session chip on rail rows, the Backlog tab and its needs-you badge, and the project-switcher needs-you badges) takes it to 1,211,915 raw / 276,119 gzip, −152,680 raw / −36,567 gzip. The lazy Docs editor is unchanged (371,254 / 120,175 on this tree). Comments do not ship (esbuild strips them), so the shrink is removed feature code. Both shell entries are moved down to the deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` (the function `report.mjs` calls) over the PR's rebuilt `web/dist`, three identical samples, margin baseline x 0.05. Every timing and layout-shift baseline is unchanged. Not recorded with `make perf-container`; the figure is byte-exact.
+
+### Bundle refresh provenance (#6622)
+
+Master's committed bundle at `d3e02d1f8c` is 1,339,655 raw / 307,228 gzip over `web/dist/**.{js,css}` (gzip level 9). The web sandbox-hosts management port (Refs #5571, branch `siyer/surface-parity-gap-68`: the Hosts Config section — list, add, remove, make-default, check — plus the connection-lifecycle fencing from its Codex review and their CSS) takes it to 1,364,595 raw / 312,686 gzip, +24,940 raw / +5,458 gzip. The lazy Docs editor is unchanged (371,254 raw on both trees; its gzip sum moves 2 bytes, 120,177 → 120,175, inside the existing budget, so those entries are not moved). Comments do not ship (esbuild strips them), so the growth is feature code. Both shell entries are moved. Each is the deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` (the function `report.mjs` calls) over the PR's rebuilt `web/dist`, three identical samples, margin baseline x 0.05. Every timing and layout-shift baseline is unchanged. Not recorded with `make perf-container`; the figure is byte-exact.
+
+### Bundle refresh provenance (#6582)
+
+Master's committed bundle at `250fd7d06d` is 1,323,696 raw / 303,520 gzip over `web/dist/**.{js,css}` (gzip level 9). That is already within 2,259 gzip bytes of the 305,778.9 budget the #6298 refresh set, after the Backlog slices merged since. The effort cards port (Refs #6284, fork `f733c567f0`: group cards, progress and meta lines, New group and Add item, and the sticky item panel, with their CSS, plus the one-pass card counts and the panel reveal from its review) takes it to 1,337,886 raw / 306,713 gzip, +14,190 raw / +3,193 gzip. The lazy Docs editor is unchanged (371,254 / 120,177 on both trees). Moving the Backlog view into the lazy chunk would not fit: that chunk has about 6 KB of gzip headroom, and the view is several times that. Comments do not ship (esbuild strips them), so the growth is feature code. Both shell entries are moved. Each is the deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` (the function `report.mjs` calls) over the PR's rebuilt `web/dist`, three identical samples, margin baseline x 0.05. Every timing and layout-shift baseline is unchanged. Not recorded with `make perf-container`; the figure is byte-exact.
+
+### Bundle refresh provenance (#6298)
+
+Master's committed bundle (measured at the last merge, after #6297 and #6462/#6464) is 1,245,090 raw / 284,004 gzip over `web/dist/**.{js,css}` (gzip level 9). The Backlog actions port (Refs #6284, fork `0bdb649b62`: runner bar, Start now, answer box, usage gates, settings) takes it to 1,275,573 raw / 291,218 gzip, +30,483 raw / +7,214 gzip; the lazy Docs editor is unchanged (371,003 / 120,125). Comments do not ship (esbuild strips them), so the growth is feature code. Both shell entries are moved; each is the deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` (the function `report.mjs` calls) over a clean `npm ci` build, three identical samples, margin baseline x 0.05, and every timing and layout-shift baseline is unchanged. Not recorded with `make perf-container`; the figure is byte-exact.
+
+### Bundle refresh provenance (#6297)
+
+Master's committed bundle is 1,126,071 raw / 255,761 gzip over `web/dist/**.{js,css}` (gzip level 9) at the last merge of master. The Backlog view port (Refs #6284, fork `d7a0be4427`) takes the bundle to 1,243,724 raw / 283,682 gzip over master's 1,126,071 / 255,761 (#6289), +117,653 raw / +27,921 gzip (the shell metrics; the lazy Docs editor is unchanged by this PR: 371,003 / 120,125). The growth is feature code (the view, its model, loader and panel, about 3,000 lines of TypeScript and 900 lines of CSS) plus the web changes carried in by merging the daemon stack branch (#6295) and master, which carry the attention-dot rail work (#5581). Comments do not ship (esbuild strips them). Both entries are moved; each is the deterministic byte sum, three identical samples, margin baseline x 0.05, and every timing and layout-shift baseline is unchanged. Computed from the committed tree rather than recorded with `make perf-container`; the figure is byte-exact.
+
+### Bundle refresh provenance (#6289)
+
+Master's committed bundle (1,123,102 raw / 254,923 gzip over `web/dist/**.{js,css}`, gzip level 9, after #6290) is where this branch started from; #6289 (the task switch pending state) takes it to 1,126,071 raw / 255,761 gzip, +2,969 raw / +838 gzip. Comments do not ship (esbuild strips them), so the growth is the flip state machine's code. Both entries are moved to the deterministic byte sums, three identical samples, margin baseline x 0.05; every timing and layout-shift baseline is unchanged. Computed from a clean `npm ci` build of the merged tree rather than recorded with `make perf-container`, which is not a routine local run; the figure is byte-exact.
+
+### Bundle refresh provenance (#6290)
+
+Master's committed bundle (1,120,104 raw / 254,141 gzip over `web/dist/**.{js,css}`, gzip level 9) sat 319 bytes under the 1,120,423.5 raw budget, so any web change tripped it. #6290 (terminal links without confirm() and project switcher rows as links) takes the bundle to 1,123,037 raw, +2,933 raw over master; comments do not ship (esbuild strips them), so the growth is feature code. Only the raw entry is moved (gzip is unchanged at 253,171 and its budget still holds); it is the deterministic byte sum, three identical samples, margin baseline x 0.05, and every timing and layout-shift baseline is unchanged. Computed from the committed tree rather than recorded with `make perf-container`, which is not a routine local run; the figure is byte-exact and matches what the Performance job reported.
+
+### Bundle refresh provenance (#6212)
+
+Master's committed bundle (1,113,611 raw / 252,020 gzip over `web/dist/**.{js,css}`, gzip level 9) sat 431 bytes under the 252,451.5 gzip budget, so #6212 (one fenced model for the loaded archive window, #6206-#6209) could not land without moving it. After merging master (including #6216's resize fix) and the review fixes, the bundle is 1,117,448 raw / 253,171 gzip, +3,837 raw / +1,151 gzip over master. Comments do not ship (esbuild strips them from the unminified bundle), so the growth is the feature's code: the archive-window reconcile (`archive_window.ts`), the fenced `adopt`, and the dirty-epoch wiring in `index.ts`. Only the gzip entry is moved; raw is left alone. The gzip entry is the deterministic sum, three identical samples, margin baseline x 0.05; every timing and layout-shift baseline is unchanged. This was computed from the committed tree rather than recorded with `make perf-container`, which is not a routine local run; the figure is byte-exact.
+
+### Bundle refresh provenance (#5681)
+
+Master's bundle crossed both budgets on 2026-10-27 (run 40604391077: raw 1,074,498 > 1,074,413.55, gzip 242,312 > 239,969.1). The #5057 baseline (1,023,251 / 228,542) was already 32,832 raw / 9,051 gzip bytes stale when it merged, because the committed bundle was 1,056,083 / 237,593 at that commit, so the budget left almost no headroom. Slim CI (#5615) made this job master-only, so no PR saw the crossing. Committed `web/dist` growth since then, summed per merge (gzip level 9 over `web/dist/**.{js,css}`):
+
+| Merge | Raw | Gzip |
+| --- | ---: | ---: |
+| #5562 config text-field focus | +545 | +84 |
+| #5590 per-write config warnings | +76 | +12 |
+| #4553 tab insert indicator off the bar | +259 | +99 |
+| #5535 shared-modal focus containment | +597 | +151 |
+| #4806 config provenance (TUI and web) | +8,224 | +1,981 |
+| #5577 missing callback degrades create | +836 | +193 |
+| #5058 split-pane close button Enter | +83 | +23 |
+| #5413 skipped repos on Snapshot | +6,446 | +1,955 |
+| #5576 unreachable state for remote sessions | +1,349 | +220 |
+| Total over #5057 | +18,415 | +4,719 |
+
+All of it is feature code (gzip ratio about 26%, in line with the bundle's ~22%, so no incompressible bloat). Both bundle entries were re-recorded with `AF_PERF_RECORD=1 make perf-container` (three identical samples) and copied alone; every timing and layout-shift baseline is unchanged: raw_bytes 1,023,251 → 1,074,498, gzip_bytes 228,542 → 242,312.
+
+### Bundle refresh provenance (#5057)
+
+PR #5057 adds `clearLoginDraft` (a one-line `ui.ts` helper plus a single gated
+call site in `disconnect`) so an auth-driven return to the login view does not
+pre-fill the paste form with a credential the daemon just rejected. The
+`clearLoginDraft` change grew the gzip sum 32 bytes over the post-#5028 tree
+(gzip_bytes 227,625 → 227,657). The PR was then merged with master, pulling in
+the tab-drag release guard (#5037/#5053), whose bundled changes raised the
+committed artifact to 1,023,251 raw / 228,542 gzip bytes — past the gzip value
+recorded by the gzip-only refresh. Both bundle entries were therefore
+re-recorded to the final committed tree using the same convention every entry
+follows (baseline = recorded mean, margin = baseline × 0.05). Bundle bytes are
+deterministic — `make web-build` reproduces `web/dist` byte-for-byte, which the
+Web job verifies on every push — and the raw and gzip sums recompute identically
+across three samples, so the recorded means equal the per-file `gzipSync(level: 9)`
+sum over `web/dist/**.{js,css}` (`scripts/perf/report.mjs`):
+raw_bytes 1,020,133 → 1,023,251, gzip_bytes 227,657 → 228,542. Every timing
+and layout-shift baseline is unchanged.
 
 ### Bundle refresh provenance (#5028)
 
@@ -248,11 +425,11 @@ and do not replace the three existing budgeted latency metrics.
 
 `playwright.visual.config.ts` drives the **same demo stills** as the
 recorder: the ten workflow scenes plus rail disclosures, phone layouts,
-terminal actions, tab types, keyboard ownership, split panes, form disclosures,
+terminal actions, keyboard ownership, split panes, form disclosures,
 confirmations, account registration and controlled recovery fixtures, all in light
 and dark. It omits video, conversion and video pacing. It waits for
 final stand-in output, a stable terminal and all retained seeded rows to report
-the idle state, even when the rail is hidden. Chrome and split captures require
+`Needs you`, even when the rail is hidden. Chrome and split captures require
 exactly four seeded rows; login/unavailable scenes have no application rail.
 Completed terminal output alone precedes the daemon's idle observation on fast
 runners, so #3941 checks these states before each application chrome capture. Goldens are committed under
@@ -269,6 +446,11 @@ cursor and task schedule/next-run metadata (which depends on the daemon's curren
 clock). The surrounding task rows, names, controls and layout remain checked.
 Metadata is hidden with screenshot-only CSS so it stays behind the task-form
 modal; a rectangle mask would paint over the new form stills' fields.
+The Config view's two manifest-size numbers (the header count and the folded
+advanced tier's "Show N advanced settings") are stated as a literal `N` for the
+instant of each capture, so adding a config key no longer invalidates every
+config golden. Their boxes and layout are still captured; the DOM text is
+restored after the shot (`withManifestSizeFrozen`, web-demo.spec.ts).
 The agent-tab still uses completed output in both themes, rather than racing an
 intermediate line as a video can. This gives intentional redesigns a stable oracle.
 

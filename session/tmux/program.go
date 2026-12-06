@@ -1,6 +1,10 @@
 package tmux
 
-import "github.com/sachiniyer/agent-factory/internal/sessionenv"
+import (
+	"path/filepath"
+
+	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+)
 
 // Program-command accessors for TmuxSession.
 //
@@ -39,11 +43,73 @@ func (t *TmuxSession) Program() string {
 	return t.programCmd()
 }
 
+// GeneratedArgs returns the af-authored argument words declared for this pane's
+// program (AccountLaunchProof.GeneratedArgs), recorded by SetLaunchProgram at
+// launch/restore and preserved across af's own program rewrites by
+// rewriteProgramCmdByAf. Callers that seed an account launch proof from the
+// pane's frozen program — rather than from a clean runtime/config base — pass
+// this as the trusted base args, so af's own injected words (e.g. the codex
+// startup-update-check flag) are declared instead of treated as undeclared
+// user arguments that fail the account boundary (#5433).
+func (t *TmuxSession) GeneratedArgs() []string {
+	t.programMu.RLock()
+	defer t.programMu.RUnlock()
+	return append([]string(nil), t.generatedArgs...)
+}
+
+// TrustedExecutable returns the exact path af's built-in program detection
+// recorded for this pane's program (AccountLaunchProof.TrustedExecutable), or
+// empty when the launch did not record one. A pane launched from an untrusted
+// absolute override records an empty TrustedExecutable deliberately, so the
+// account boundary rejects the path-qualified executable rather than trusting
+// a name the launcher did not pick. Callers that seed an account launch proof
+// from the pane's frozen program pass this alongside GeneratedArgs so the
+// proof carries the pane's recorded executable provenance instead of inferring
+// the base's first word — the same rule a fresh launch follows
+// (internal/sessionenv/account.go:47-54).
+func (t *TmuxSession) TrustedExecutable() string {
+	t.programMu.RLock()
+	defer t.programMu.RUnlock()
+	return t.trustedExecutable
+}
+
 // programCmd returns the pane's program command string under programMu.
 func (t *TmuxSession) programCmd() string {
 	t.programMu.RLock()
 	defer t.programMu.RUnlock()
 	return t.program
+}
+
+// agentProgramExe returns the basename of the session's resolved AGENT
+// executable — the identity the vanished-session tier-2 allowlist matches
+// on (#7435 R9). The launch's recorded trusted executable is the resolved
+// binary af actually picked; when no launch recorded one (an untrusted
+// absolute override records none) the program's own executable word is the
+// fallback.
+//
+// Only a supported AGENT identity answers at all (#7435 R15): a shell or
+// process tab's program — sh, bash, zsh, fish, python, node — is a
+// general-purpose runtime nothing about the agent's re-host is specific
+// to, and tier 2 on that identity is just "kill anything running the
+// runtime". The gate is the same AgentForCommand the launch's credential
+// boundary trusts, so the allowlist's identity can never diverge from the
+// agent af itself resolved at spawn. Empty means tier 2 must not run: the
+// tab gets kernel evidence only.
+func (t *TmuxSession) agentProgramExe() string {
+	t.programMu.RLock()
+	defer t.programMu.RUnlock()
+	if sessionenv.AgentForCommand(t.program) == "" {
+		return ""
+	}
+	if exe := filepath.Base(t.trustedExecutable); exe != "" && exe != "." && exe != "/" {
+		return exe
+	}
+	if located, err := sessionenv.LocateProgramExecutable(t.program); err == nil {
+		if exe := filepath.Base(located.Name); exe != "" && exe != "." && exe != "/" {
+			return exe
+		}
+	}
+	return ""
 }
 
 // rewriteProgramCmdByAf replaces the program with a rewrite AF ITSELF produced and
@@ -72,6 +138,15 @@ func (t *TmuxSession) rewriteProgramCmdByAf(rewrite func(string) string) {
 	t.program = after
 	added, ok := sessionenv.GeneratedArgsBetween(before, after)
 	if !ok {
+		// The resume rewrite can still be an INSERTION rather than an
+		// extension — a wrapper-anchored or oddly-shaped command the
+		// positional diff cannot describe. Re-derive the declaration as a
+		// splice before clearing it — a merge keeps the account proof across
+		// restore, a refusal still clears (#5238 review).
+		if merged, mergeOK := sessionenv.GeneratedArgsByInsertion(before, after, t.generatedArgs); mergeOK {
+			t.generatedArgs = merged
+			return
+		}
 		t.generatedArgs = nil
 		t.trustedExecutable = ""
 		return

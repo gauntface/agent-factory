@@ -85,7 +85,7 @@ function phoneRules(selector: string): string {
       i++;
     }
     const body = css.slice(start, i - 1);
-    const rule = body.match(new RegExp(`(?:^|\\})\\s*${selector.replace(/[.[\]():]/g, "\\$&")}\\s*\\{([^}]*)\\}`));
+    const rule = body.match(new RegExp(`(?:^|\\})\\s*${selector.replace(/[\\.[\]():]/g, "\\$&")}\\s*\\{([^}]*)\\}`));
     if (rule) return rule[1];
   }
   return "";
@@ -101,13 +101,12 @@ test("Docs shortcuts show only in the phone session header", () => {
 test("the Docs header stays on one row at split width and wraps only at phone width", () => {
   assert.match(rules(".af-docs-head").join(""), /flex-wrap:\s*nowrap/);
   assert.match(phoneRules(".af-docs-head"), /flex-wrap:\s*wrap/);
-  assert.doesNotMatch(rules(".af-docs-push").join(""), /flex-wrap:\s*wrap/);
-  for (const sel of [".af-docs-tools", ".af-docs-push", ".af-docs-chip"]) {
+  for (const sel of [".af-docs-tools"]) {
     const body = rules(sel).join("");
     assert.match(body, /flex:\s*0 1 auto/, `${sel} must shrink`);
     assert.match(body, /min-width:\s*0/, `${sel} must pass the shrink to its text`);
   }
-  for (const sel of [".af-docs-chip-text", ".af-docs-status"]) {
+  for (const sel of [".af-docs-status"]) {
     const body = rules(sel).join("");
     assert.match(body, /min-width:\s*0/, `${sel} must shrink below its text`);
     assert.match(body, /text-overflow:\s*ellipsis/, `${sel} must ellipsize`);
@@ -117,14 +116,4 @@ test("the Docs header stays on one row at split width and wraps only at phone wi
     "only a very narrow pane moves the tools to their own row");
   assert.match(rules(".af-docs-status-text").join(""), /text-overflow:\s*ellipsis/);
   assert.equal(rules(".af-docs-pushmode").length, 0, "the Docs header has no Auto / Manual switch");
-});
-
-test("the focused split pane draws its ring above the terminal and the Docs editor", () => {
-  const ring = rules(".af-kb-terminal .af-split-multi .af-pane-focused::after").join("");
-  assert.match(ring, /position:\s*absolute/);
-  assert.match(ring, /inset:\s*0/);
-  assert.match(ring, /pointer-events:\s*none/);
-  assert.match(ring, /border:[^;]*var\(--af-accent\)/);
-  assert.match(rules(".af-pane-host").join(""), /isolation:\s*isolate/, "pane content must not paint over the ring");
-  assert.equal(rules(".af-kb-terminal .af-split-multi .af-pane-focused").length, 0, "an outline is hidden by pane content");
 });

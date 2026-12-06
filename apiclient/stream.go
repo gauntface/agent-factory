@@ -1,8 +1,10 @@
 package apiclient
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,17 +38,33 @@ type StreamConn struct {
 // StartSeq + bytesReceived and reconnects with ?since=<that> to replay a drop.
 func (s *StreamConn) StartSeq() uint64 { return s.startSeq }
 
-// DialStream opens a WS subscription to a tab of the session (title, optional
-// repoID) starting at output cursor `since` (0 = the live tail). The tab is
+// StreamSession names the session a WS stream dials. ID, when non-empty, is
+// authoritative: the dial is sent as by=id with no repo scope, so the daemon
+// resolves the stable id and REFUSES a miss rather than falling back to a title
+// — a deleted session's id cannot reach a different session whose title spells
+// the same bytes (#4760 review). With no ID the legacy shape applies: Title in
+// the path, scoped by RepoID when set.
+type StreamSession struct {
+	ID     string
+	Title  string
+	RepoID string
+}
+
+// DialStream opens a WS subscription to a tab of the session s starting at
+// output cursor `since` (0 = the live tail). The tab is
 // addressed by its stable id (#1738) when tabID is non-empty — so a reorder/close
 // can't misroute the stream — and by the ordinal `tab` otherwise (legacy
 // positional path). The read/write framing is agentproto's; this only establishes
 // the connection and reports the server's starting cursor. The caller owns Conn
 // and must Close it.
-func (c *Client) DialStream(ctx context.Context, title, repoID, tabID string, tab int, since uint64) (*StreamConn, error) {
+func (c *Client) DialStream(ctx context.Context, s StreamSession, tabID string, tab int, since uint64) (*StreamConn, error) {
 	q := url.Values{}
-	if repoID != "" {
-		q.Set("repo_id", repoID)
+	segment := s.Title
+	if s.ID != "" {
+		segment = s.ID
+		q.Set(agentproto.StreamAddressQueryParam, agentproto.StreamAddressByID)
+	} else if s.RepoID != "" {
+		q.Set("repo_id", s.RepoID)
 	}
 	if tabID != "" {
 		q.Set("tab_id", tabID)
@@ -70,7 +88,7 @@ func (c *Client) DialStream(ctx context.Context, title, repoID, tabID string, ta
 	// wsBase is the placeholder ws://unix for the local socket (the http.Client's
 	// transport dials the socket regardless of host) or the real ws://host:port
 	// for a remote daemon; either way "ws://" selects the WebSocket handshake.
-	u := c.wsBase + "/v1/sessions/" + url.PathEscape(title) + "/stream"
+	u := c.wsBase + "/v1/sessions/" + url.PathEscape(segment) + "/stream"
 	if enc := q.Encode(); enc != "" {
 		u += "?" + enc
 	}
@@ -98,8 +116,7 @@ func (c *Client) DialStream(ctx context.Context, title, repoID, tabID string, ta
 	}
 	conn, resp, err := websocket.Dial(dialCtx, u, &opts)
 	if err != nil {
-		return nil, &TransportError{Err: fmt.Errorf("apiclient: dial pty stream: %w",
-			agentproto.RedactAccessTokenError(err, c.token))}
+		return nil, &TransportError{Err: dialStreamError(err, resp, c.token)}
 	}
 	// Raise the read limit off the 32 KiB default: a full-screen repaint of a wide
 	// pane, or a ?since replay of the whole ring, is a single large binary frame.
@@ -116,6 +133,54 @@ func (c *Client) DialStream(ctx context.Context, title, repoID, tabID string, ta
 // exported from daemon to keep the client's dependency on the daemon package to
 // the request/response structs it already shares.
 const streamSeqHeader = "X-Af-Stream-Seq"
+
+// streamDialErrorBodyLimit bounds the pre-upgrade body a malicious or buggy peer
+// could stream on a non-101 response. The daemon's failure envelope is tiny; this
+// only caps the read, not the message notServedDetail renders from it.
+const streamDialErrorBodyLimit = 1 << 20 // 1 MiB
+
+// dialStreamError wraps a failed WS handshake with the daemon's JSON error body
+// so the user sees the daemon's refusal instead of an opaque status mismatch.
+//
+// coder/websocket's dial error carries only the handshake status ("expected
+// response status code 101 Switching Protocols but got 500"), and the previous
+// handler dropped the accompanying response, so the daemon's actionable message
+// never reached the CLI: an attach to an Archived session printed a generic
+// transport fault with no hint that the session is archived or that
+// `af sessions restore` exists. The stream route refuses a non-live target BEFORE
+// websocket.Accept (agentServerForStreamTarget's liveness gate), so the refusal
+// is a plain non-101 HTTP response whose body is the envelope writeHTTPError
+// wrote; reading it here makes that message the one the user reads.
+//
+// The access-token redaction runs on the whole composed error: the dial URL
+// carries ?access_token= for a remote target, so the raw handshake error can
+// embed it, and any echoed body is covered by the same pass. Best-effort: a body
+// that is not the daemon's envelope falls back to a snippet (notServedDetail),
+// and an empty body adds nothing — the handshake status alone is the answer.
+func dialStreamError(dialErr error, resp *http.Response, token string) error {
+	if detail := streamDialErrorDetail(resp); detail != "" {
+		dialErr = fmt.Errorf("%w: %s", dialErr, detail)
+	}
+	return fmt.Errorf("apiclient: dial pty stream: %w",
+		agentproto.RedactAccessTokenError(dialErr, token))
+}
+
+// streamDialErrorDetail reads the failed handshake's response body and returns
+// the daemon's envelope message (or a snippet for a non-envelope intermediary
+// body), preserving resp.Body's Close contract. It returns "" when there is no
+// response to read (a transport-level failure before any HTTP answer) or the
+// body is empty, so the caller does not append noise to the handshake status.
+func streamDialErrorDetail(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, streamDialErrorBodyLimit))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	return notServedDetail(raw)
+}
 
 // PreviewSnapshot is the typed preview response used by terminal-aware clients.
 // Keeping modes beside content prevents a preview target from inheriting the

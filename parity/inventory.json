@@ -95,11 +95,11 @@
       "title": "Open the config agent (the default agent, briefed to help configure af)",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:319 (C) -> app/config_agent.go:97 handleConfigAgent"
+        "pointer": "keys/keys.go:319 (C) -> app/config_agent.go:98 handleConfigAgent"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/config.ts:447 'Configure with assistant' -> web/src/config_assistant.ts openConfigAssistant -> web/src/api.ts:1204 spawnConfigAssistant (af POST /v1/config-assistant) -> daemon/configassistant_hub.go -> Manager.SpawnConfigAgent"
+        "pointer": "web/src/config.ts:1118 'Configure with assistant' -> web/src/config_assistant.ts openConfigAssistant -> web/src/api.ts:1599 spawnConfigAssistant (af POST /v1/config-assistant) -> daemon/configassistant_hub.go -> Manager.SpawnConfigAgent"
       },
       "cli": {
         "status": "no",
@@ -112,20 +112,20 @@
       "id": "config.explain",
       "title": "Explain which config layers supplied an effective value",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "ui/config_pane.go 'e' -> ui/config_pane_explain.go renderExplainView -> ui/config_target.go ExplainConfigForEditor (in-process locally, the targeted daemon's ExplainConfig under --daemon-url/AF_DAEMON_URL)"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/config.ts renderExplainSection -> web/src/index.ts explainConfig -> web/src/api.ts explainConfig -> daemon POST /v1/ExplainConfig"
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/configexplain.go:53-127; commands/configcmd.go:181-190,233-241 --explain"
+        "pointer": "config/explain.go ExplainGlobalValue (the shared resolution) rendered by commands/configexplain.go; commands/configcmd.go --explain"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#4803",
-      "notes": "The CLI now exposes complete on-disk source candidates, per-leaf origins, and whether the running daemon was checked. TUI/web/config-agent introspection remains #2216 stage 7 so those surfaces consume the same resolver rather than growing a second precedence implementation. The #2216 epic has closed; the UI half is tracked live as #4803, with implementation in flight as PR #4806."
+      "notes": "The CLI's --explain resolution now lives in config/explain.go so every surface renders the SAME config.ResolvedValue rather than growing a second precedence implementation. The daemon serves it over POST /v1/ExplainConfig: the TUI explains in-process locally and through the targeted daemon under --daemon-url/AF_DAEMON_URL (never falling back to the local file), and the web renders the trace in a per-row Explain disclosure. The trace covers on-disk sources only (running_value_checked=false), matching the CLI's 'running daemon value not checked' contract. Since #7009 an optional repo_path explains a key in a project (scope \"project\"); both editors pass the scope their rows were actually read in, so a trace never contradicts the row it opened from."
     },
     {
       "id": "config.read",
@@ -161,26 +161,26 @@
         "pointer": "commands/configmigratecmd.go config migrate (config.MigrateGlobalConfig)"
       },
       "verdict": "deliberate",
-      "notes": "#3624: a one-shot rewrite of the deprecated spellings the loader warns about, so the warning that fired on every config load has a command that ends it. n/a on the TUI and web because neither can produce a deprecated key in the first place \u2014 their edits go through SetGlobalConfigValue, which writes the canonical grouped spelling \u2014 so the only files needing migration are hand-edited or inherited from an older af, and both surfaces already read either spelling transparently. It is also a whole-file rewrite with a backup and a diff to read, which is a terminal affordance rather than a form one."
+      "notes": "#3624: a one-shot rewrite of the deprecated spellings the loader warns about, so the warning that fired on every config load has a command that ends it. n/a on the TUI and web because neither can produce a deprecated key in the first place — their edits go through SetGlobalConfigValue, which writes the canonical grouped spelling — so the only files needing migration are hand-edited or inherited from an older af, and both surfaces already read either spelling transparently. It is also a whole-file rewrite with a backup and a diff to read, which is a terminal affordance rather than a form one."
     },
     {
       "id": "config.read-project",
       "title": "Read the effective config for a selected project",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "app/handle_overlay.go showConfigEditor (the active project) -> ui/config_target.go ReadConfigForEditor -> config/editor_entries.go EditorEntriesForRepo in-process, or the targeted daemon's GetConfig repo_path"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/index.ts configRefetcher (the selected project) -> web/src/api.ts getConfig repo_path -> daemon POST /v1/GetConfig -> web/src/config.ts scopeLine/scopeBanner"
       },
       "cli": {
         "status": "yes",
         "pointer": "commands/configcmd.go config get/list --repo (with deprecated --project alias)"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#5289",
-      "notes": "Stage 2 of #2216 added read-only CLI selection of an existing repository path; it neither registers a project nor writes identity state. #2607 aligned that read path with the shared project-context contract: get/list default to the cwd's repository, --repo selects another path, and the old --project spelling remains a compatibility alias. The #2216 epic has closed; TUI/web exposure is in flight as PR #4947, which is also the write half's (#5157) sequencing dependency."
+      "notes": "Stage 2 of #2216 added read-only CLI selection of an existing repository path; it neither registers a project nor writes identity state. #2607 aligned that read path with the shared project-context contract: get/list default to the cwd's repository, --repo selects another path, and the old --project spelling remains a compatibility alias. #7009 closed the UI half in the narrow shape approved after #4947's scope picker was declined: both editors read the ACTIVE project's effective values through config.EditorEntriesForRepo (the TUI's current project, the web's selected project), with a scope marker on every row a non-global layer supplies, and every edit still writes the global file. GetConfig gained an optional repo_path (empty is byte-identical to the global read) because the daemon cannot learn the web's or a remote TUI's project any other way; an unresolvable project degrades to global rows, with project_error naming only the requested path. There is no scope picker and no project-scope editing: the write half stays with config.write-project."
     },
     {
       "id": "appearance.select",
@@ -269,9 +269,9 @@
         "status": "yes",
         "pointer": "commands/configcmd.go config set/unset --project (config.SetProjectConfigValue/UnsetProjectConfigValue)"
       },
-      "verdict": "real-gap",
+      "verdict": "unclear",
       "issue": "#5157",
-      "notes": "Stage 5 of #2216 adds CLI per-project writes: `af config set <key> --project <id-or-path>` and `af config unset <key> --project`. The value lands in the project's machine-local ~/.agent-factory/.agent-factory-projects/<id>/config.toml, above the checked-in in-repo layer, and only for the preference keys the manifest admits per project; the CLI path is deliberately local-only (commands/configremote.go refuses --project under --daemon-url) because that file lives on the daemon's host. The durable project model and personal layers the #2216 stage-7 plan waited on now exist, so the UI half is tracked live as #5157: it needs a project-scoped admission-gated write route beside GetProjectConfig (the UIs cannot write in-process — #3231 routes every UI write through the daemon) and the editor scope selector the config.read-project fix (#4634, PR #4947) is already adding to both surfaces. Building a second selector would be the parallel-implementation failure the parity rules exist to prevent, so #5157 is sequenced behind that read surface and reuses its plumbing, adding the source badge and Clear-override the stage-7 plan describes."
+      "notes": "Stage 5 of #2216 adds CLI per-project writes: `af config set <key> --project <id-or-path>` and `af config unset <key> --project`. The value lands in the project's machine-local ~/.agent-factory/.agent-factory-projects/<id>/config.toml, above the checked-in in-repo layer, and only for the preference keys the manifest admits per project; the CLI path is deliberately local-only (commands/configremote.go refuses --project under --daemon-url) because that file lives on the daemon's host. A UI half would need a project-scoped admission-gated write beside the project-scoped GetConfig repo_path read (the UIs cannot write in-process — #3231 routes every UI write through the daemon) and an answer to which project the write targets: the scope-picker approach (#4947) was declined — closed unmerged 2026-11-09 — and the read half that landed instead (#7017, Fixes #7009) has both editors read only the ACTIVE project. AWAITING OWNER CALL: the tracker #5157 was closed by the maintainer on 2026-10-27 without comment. Whether a UI write should follow that same narrow active-project shape — or whether UI project-writes should exist at all — is his call, so the row is 'unclear' rather than 'real-gap'; the gap itself (tui=no, web=no) is unchanged."
     },
     {
       "id": "daemon.lifecycle",
@@ -328,6 +328,24 @@
       "notes": "A credential-bootstrap verb: the web must already HAVE the token to talk to the daemon, so it cannot be where you go to get it. Rotating from the web would sever the rotating client."
     },
     {
+      "id": "daemon.client-target",
+      "title": "Save, show and clear the remote daemon a client targets",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "commands/targetcmd.go"
+      },
+      "verdict": "deliberate",
+      "notes": "Client-side configuration of WHICH daemon to talk to (W9.6): flag, then env, then this saved target. The web is served by the daemon it talks to and has no 'point me elsewhere' knob; the TUI reads the same saved target through apiclient.NewTargeted, so it follows it with no control of its own."
+    },
+    {
       "id": "enum.agent-programs",
       "title": "Offer the full set of agent programs af supports",
       "tui": {
@@ -362,6 +380,44 @@
       },
       "verdict": "deliberate",
       "notes": "Collects host-side logs and redacted state; must work when af is too broken to render a UI."
+    },
+    {
+      "id": "host.manage",
+      "title": "Add, list, check and remove sandbox hosts in one command",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/config_pane_hosts.go (the `,` config overlay's Hosts section: add form, per-row enter/d/D verbs for check/remove/default) -> ui/config_target.go applyingHostsEdit + CheckHostForEditor (daemon.EditGlobalHosts / daemon.CheckHost locally, health-gated SetConfigValue hosts_edit / apiclient.CheckHost remote) -> app/host_check.go hostCheckCmd for the async probe; verdicts render daemon.HostCheckLines, the same arms `af hosts check` prints and the web mirrors"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/hosts.ts renderHostsSection (the config view's Hosts section) -> web/src/index.ts doHostAdd/doHostRemove -> api.ts editHosts (POST /v1/SetConfigValue hosts_edit -> config.EditGlobalHosts, the same atomic per-entry write `af hosts` rides, #5855) and doHostCheck -> POST /v1/CheckHost; add/remove are refused unless Ping's config_hosts_edit bit landed (GET /v1/health)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "commands/hostscmd.go af hosts add|list|check|remove: add writes the W6.1 entry through the admission-gated `config set hosts` path, then runs daemon.CheckHost and prints each missing tool with its fix"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W10.5 of the sandbox-parity epic, now landed on all three surfaces. Every surface manages the operator's host list through the same paths: add/remove ride the atomic per-entry hosts_edit write (config.EditGlobalHosts — never a second whole-table writer), with the daemon's ConfigHostsEdit bit re-read at send time so a daemon too old to apply hosts_edit atomically is refused rather than risk an empty-`hosts` write; check rides the daemon's CheckHost probe and renders the shared HostCheckLines arms. The TUI's section sits in the `,` config overlay, the same place the web's does; a remote --daemon-url target never falls back to the local machine for a write or a probe. Connectivity stays the operator's: af opens no tunnel and edits no ssh config."
+    },
+    {
+      "id": "host.check",
+      "title": "Probe a listed host for the tools a sandbox session needs and record its readiness",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/config_pane_hosts.go (enter on a host row, or the check-all row, records a probe) -> app/host_check.go hostCheckCmd -> ui/config_target.go CheckHostForEditor: daemon.CheckHost on the local control socket, apiclient.Client.CheckHost (POST /v1/CheckHost) under a remote target — never the local daemon for a remote target; verdicts render daemon.HostCheckLines under the row"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/hosts.ts renderHostsSection Check/Check all -> web/src/index.ts doHostCheck -> api.ts checkHost (POST /v1/CheckHost); hostCheckLines renders the same verdict arms as commands/hostscmd.go renderHostCheck"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "doctor/hosts.go checkListedHosts -> daemon/control_client.go CheckHost (POST /v1/CheckHost); the daemon's supervisor also refreshes every listed host on a timer (daemon/checkhost.go)"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W2.3 of the sandbox-parity epic. All three surfaces run the daemon's CheckHost probe: the CLI via `af hosts check`/`af doctor`, the web and the TUI inside their Hosts sections on demand and after add, each showing the verdict under its row. The create pickers also READ the cached readiness (HostOption.readiness) the daemon's ~10 minute jittered refresh keeps current. The TUI probe runs async (app/host_check.go) because an ssh probe is a dial, not a bounded socket call. The RPC refuses a name outside the global host list before anything is dialed, and stays out of the sandbox credential scope (sandboxAllowed is false)."
     },
     {
       "id": "install.doctor",
@@ -430,7 +486,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/root.go:173,201,210; api/apicmd.go:26"
+        "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
       "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web has neither, since a GUI's affordances are the help. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
@@ -451,7 +507,26 @@
         "pointer": "commands/docs_gen.go:29 (hidden); commands/docs_gen.go:61 (--plugin-root); commands/agentservercmd.go:34; commands/legacy_tmuxguardcmd.go"
       },
       "verdict": "deliberate",
-      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio\u2194TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes \u2014 running it by hand does nothing useful. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
+      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
+    },
+    {
+      "id": "task.path-validate",
+      "title": "Task project paths are checked on the daemon host (validate_path)",
+      "tui": {
+        "status": "yes",
+        "pointer": "apiclient AddTask/UpdateTask set validate_path for a remote target; a local TUI validates in ui/task_pane_edit.go"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/api.ts addTask/updateTask send validate_path:true; the daemon's refusal (daemon/task_path_validation.go) renders in the modal via setError"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "apiclient AddTask/UpdateTask set validate_path for a remote target (af tasks add/update --daemon-url); a local CLI validates on this machine"
+      },
+      "verdict": "parity",
+      "issue": "#5859",
+      "notes": "The daemon refuses a task whose project path is not a git repository on ITS host when the request sets validate_path (daemon/task_path_validation.go). Remote CLI and TUI clients set it through apiclient; a local TUI/CLI run the same check client-side (ui/task_pane_edit.go validateForm, which re-checks on EVERY save per #924). The web now sends validate_path:true on both AddTask and UpdateTask — the web has no filesystem to check against and its project select derives options from live state (sessions ∪ tasks ∪ registry), so a path gone stale since the read is refused at save with the daemon's actionable message instead of failing at fire. Because the edit modal's patch always carries project_path, an edit re-validates the submitted repo the same way the local TUI form does on every save; a patch without the field (the enable toggle) skips the check exactly as it does on the Go clients."
     },
     {
       "id": "project.add",
@@ -471,6 +546,25 @@
       "verdict": "parity",
       "issue": "#2456",
       "notes": "#2456 adds the daemon RegisterProject RPC (POST /v1/RegisterProject); all three surfaces route through it — `af projects add` (register is a deprecated alias) over the gob control socket, the TUI's picker '+ Add project' via apiclient (registerProjectThroughDaemon), and the web switcher's '+ Add project' via af() — so the checkout is resolved on the daemon's filesystem and the single writer (#960) owns the registry. The web add is the coherent zero-projects empty state (the switcher is always openable and hosts the action). Parity now that the TUI add writes the durable registry instead of the legacy in-process root_agents entry, and all three switchers union the registry into their project lists (project.list)."
+    },
+    {
+      "id": "project.add.url",
+      "title": "Register a project by git URL: the daemon clones it under projects_root",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/switch_project.go handleAddProject (a git URL) → registerProjectURLThroughDaemon (apiclient RegisterProjectURL)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/index.ts openAddProject routes a URL-shaped value (api.ts looksLikeGitURL, mirroring projectclone.LooksLikeURL) to api.ts registerProjectURL → {url}; modal releases for the clone and a daemon refusal remounts it with the message inline (web/src/add_project_flow.test.ts)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/projects.go newProjectsAddCmd (a git URL argument) → daemon.RegisterProjectRequest.URL"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W9.10. The daemon clones the URL on ITS host with ITS credentials under the global projects_root and registers the checkout; the URL is validated there (https/ssh/scp-like only; file://, paths, option-like values and embedded passwords refused). All three surfaces take one field and route on the same rule: LooksLikeURL on CLI (api/projects.go) and TUI (app/switch_project.go), its mirror looksLikeGitURL on web — routing only, Validate stays daemon-side so the surfaces cannot disagree on what counts. The web modal closes for the in-request clone (up to projectclone.Budget — minutes, like a remote create) and reports the outcome create-style: success lands via projects.changed, a definite refusal remounts the form with the daemon's message and the typed URL intact, an unknown outcome is surfaced as such. The web_rpcs field_coverage gap for RegisterProject.url is deleted with this flip — the web now sends both fields."
     },
     {
       "id": "project.browse",
@@ -551,19 +645,20 @@
       "id": "session.attention",
       "title": "Ask the user for attention",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "ui/tree/render.go attentionIcon/showAttention/attentionText — a static ! in the theme attention role replaces the status glyph on live rows, and 'needs attention: <reason>' leads the row detail; the row reads the same Instance.Attention projection the web rail reads"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/status.ts rowDot (attention arm) → web/src/ui.ts sessionRow (blinking yellow dot; the reason in the row title); web/src/components.ts terminalChrome (an Attention chip in the session header; its × clears it via SetAttention)"
+        "pointer": "web/src/status.ts rowDot (attention arm) → web/src/ui.ts sessionRow (blinking yellow dot; the reason in the row title); web/src/components.ts terminalChrome (an Attention chip in the session header; its × clears it via SetAttention, keyed to the request it showed)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/sessions_attention.go newSessionsAttentionCmd (af sessions attention) → daemon SetAttention RPC"
       },
-      "verdict": "deliberate",
-      "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. The web rail is the surface that shows it; the TUI is not maintained in this fork. session.Instance owns the clear rules: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding), the dismiss control in the web session header (web/src/components.ts terminalChrome), or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
+      "verdict": "parity",
+      "issue": "#5461",
+      "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies, and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), the dismiss control in the web session header (web/src/components.ts terminalChrome), or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
     },
     {
       "id": "project.color",
@@ -605,20 +700,39 @@
       "id": "quota.usage-report",
       "title": "Report usage-limit status per agent CLI",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "ui/config_pane_quota.go (Usage section of the config overlay); app/quota_load.go, app/quota_target.go (daemon QuotaReport fetch)"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/quota.ts renderQuotaSection (Usage section of the config view); web/src/api.ts quotaReport"
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/quotacmd.go:29"
+        "pointer": "commands/quotacmd.go; remote targets now run the same read via POST /v1/QuotaReport instead of refusing"
       },
-      "verdict": "real-gap",
-      "issue": "#4361",
-      "notes": "#2983 Part 1 ships the CLI only; the issue also asks for a TUI/web panel, so tui and web are a real GAP rather than n/a and are recorded as such. The report keeps provider ENTITLEMENT (always \"not reported\" — no supported agent exposes a quota surface af can read) apart from af's own OBSERVATION of sessions parked at a usage wall, so a surface that renders it must preserve that separation: a blank or zero quota cell reads as exhausted, which is the failure the command exists to avoid. #2983 has closed; the UI half is tracked live as #4361, with implementations in flight as PRs #4900 and #4409."
+      "verdict": "parity",
+      "issue": "#2983",
+      "notes": "Closed by serving the report from the daemon (POST /v1/QuotaReport, daemon/quota_report.go): all three surfaces render the SAME records->quota.Build read — internal/quotaobs Collect is the one projection, and the rows ship pre-rendered (quota.RenderedAgent) so no client re-derives the vocabulary. The panel sits in the config view/pane next to Accounts, per #3385's precedent for daemon-reported non-config sections. The report keeps provider ENTITLEMENT (always \"not reported\" — no supported agent exposes a quota surface af can read) apart from af's own OBSERVATION of sessions parked at a usage wall; a surface that renders it must preserve that separation: a blank or zero quota cell reads as exhausted, which is the failure the command exists to avoid. Not sandboxAllowed — it reports fleet-wide session health with no per-session owner to narrow to. Multiple accounts per agent (#2983 Part 2) is a separate capability, session.accounts."
+    },
+    {
+      "id": "handoff.mover-rails",
+      "title": "Inspect and reset the automatic account handoff's durable rails",
+      "tui": {
+        "status": "partial",
+        "pointer": "ui/config_pane_quota.go (the served mover line in the Usage section); app/quota_load.go (resp.Mover passthrough)"
+      },
+      "web": {
+        "status": "partial",
+        "pointer": "web/src/quota.ts renderQuotaSection (the served mover line in the Usage section); web/src/index.ts quotaRefetcher"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "commands/accountshandoffcmd.go (af accounts handoff status|reset) → daemon/handoff_status.go over the gob socket locally or POST /v1/HandoffStatus|HandoffReset on a remote target"
+      },
+      "verdict": "deliberate",
+      "issue": "#6776",
+      "notes": "The durable rails (#6776 slice 5): the mover halt record (on_failure), refusal backoffs, and the recent-move ledger the switch-loop rail and anti-pile-on credits count — keyed by stable session identity, never titles. `af accounts handoff status` serves the same HandoffStatus RPC answer on every transport; `af accounts handoff reset` clears exactly the one record the operator names (halt | backoff | moves, --session scoping the latter two), never silently clearing sibling rails. A halt is never silent (R16): it rides the served mover line on QuotaReport, so the TUI and web render it in their Usage sections alongside `af quota` — partial here because a dedicated sidebar badge lands with the live-mover slice, when the badge has a mover to report on; HandoffStatus already serves the field it will read. reset stays CLI-only by design: it is the operator's repair verb over fleet rails, and POST /v1/HandoffReset|HandoffStatus are deliberately not sandboxAllowed — like QuotaReport the records name the operator's session identities and account names with no session owner to narrow to."
     },
     {
       "id": "session.account-login",
@@ -655,7 +769,7 @@
       },
       "verdict": "parity",
       "issue": "#3844",
-      "notes": "An account is a credential DIRECTORY the agent CLI treats as its home; af never reads or stores the secret. The boundary is applied in the pane exec shim, which injects the account's config root and subtracts every other identity-bearing variable. #3385 gave the TUI config tab and the web an Accounts section that LISTS registered accounts with their logged-in state and REGISTERS new ones; #3844 closed the SELECT half on both. The TUI naming form has an account field (ctrl+o) and the web's new-session modal an Account picker, each built from the daemon's own ListAccounts registry, each narrowed to the agent that surface's program selection runs as, and each riding CreateSessionRequest.Account — the field `af sessions create --account` fills. All three surfaces also check the account that comes BACK on the created session against the one that was picked, so a daemon predating account support cannot leave a UI reporting an identity the session does not have. #3386 added the `default_accounts` config key \u2014 a per-agent map admitted globally and in the machine-local personal per-project layer, never in a checked-in repo file \u2014 which the DAEMON applies at CreateSession (daemon/accounts_default.go applyDefaultAccount, through agentaccount.Resolve), so explicit > project default > global default > ambient holds on every surface without any of them re-implementing it. A default af cannot honour refuses the create naming the key and its file rather than falling back to the ambient identity, and both pickers PRESELECT the default from ListAccountsResponse.Defaults and mark its row, so a scoped create is visible before it is made."
+      "notes": "An account is a credential DIRECTORY the agent CLI treats as its home; af never reads or stores the secret. The boundary is applied in the pane exec shim, which injects the account's config root and subtracts every other identity-bearing variable. #3385 gave the TUI config tab and the web an Accounts section that LISTS registered accounts with their logged-in state and REGISTERS new ones; #3844 closed the SELECT half on both. The TUI naming form has an account field (ctrl+o) and the web's new-session modal an Account picker, each built from the daemon's own ListAccounts registry, each narrowed to the agent that surface's program selection runs as, and each riding CreateSessionRequest.Account — the field `af sessions create --account` fills. All three surfaces also check the account that comes BACK on the created session against the one that was picked, so a daemon predating account support cannot leave a UI reporting an identity the session does not have. #3386 added the `default_accounts` config key — a per-agent map admitted globally and in the machine-local personal per-project layer, never in a checked-in repo file — which the DAEMON applies at CreateSession (daemon/accounts_default.go applyDefaultAccount, through agentaccount.Resolve), so explicit > project default > global default > ambient holds on every surface without any of them re-implementing it. A default af cannot honour refuses the create naming the key and its file rather than falling back to the ambient identity, and both pickers PRESELECT the default from ListAccountsResponse.Defaults and mark its row, so a scoped create is visible before it is made."
     },
     {
       "id": "session.archive",
@@ -713,22 +827,41 @@
     },
     {
       "id": "session.create.opt.backend",
-      "title": "Choose the session's backend (local/docker/ssh/hook) per session",
+      "title": "Choose the session's backend (local/docker/ssh/sandbox/hook) per session",
       "tui": {
         "status": "yes",
         "pointer": "keys/keys.go KeySetBackend (ctrl+r) -> app/backend_picker.go openBackendPicker + handleStateSelectBackend -> app/session_control.go sessionStartRequest.Backend"
       },
       "web": {
-        "status": "partial",
-        "pointer": "web/src/api.ts:265 createSession sends `backend` when picked (via ListBackends), built as a body variable"
+        "status": "yes",
+        "pointer": "web/src/api.ts:265 createSession sends `backend` when picked (via ListBackends), built as a body variable; the browser's exact wire path is proven end-to-end by integration/web_remote_hook_test.go TestWebCreateSessionOnHookBackend, and the modal-to-createSession seam by web/selftest/web-driver.spec.ts's create test — it submits the + New modal with hook selected against the real coder-launch.sh provisioner in scripts/container/web-selftest-entry.sh. Rendering the remote row needed session/instance_data.go ToInstanceData to keep Worktree.RepoPath for sandbox backends (the #1933 fix)"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:242,328 --backend local|docker|ssh|hook"
+        "pointer": "api/sessions.go:242,328 --backend local|docker|ssh|sandbox|hook"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#5290",
-      "notes": "The TUI half is CLOSED: the naming form has a backend field (ctrl+r) whose list is the daemon's ListBackends catalog — the same RPC the web picker reads, reached through apiclient.ListBackends — and the choice rides sessionStartRequest.Backend to CreateSessionRequest.Backend, the field `af sessions create --backend` fills. It is a control and not merely a reachable field: the picker offers exactly the backends the daemon named (no enum in app/), refuses an `unavailable`/`unknown` row with the daemon's own reason rather than promising it, and its 'repo default' row sends NO backend so the repo config still decides. The hint sheds below ~93 columns (ui/menu.go hintDropOrder); the help overlay names the field at every width. web stays `partial`, NOT `yes`: what is proven is that the web SENDS the field and the daemon offers an honest picker; what is NOT proven is that a user can create a WORKING remote session from the browser — #1968 observed provisioning (launch_cmd ran, an agent-server came up) but the session timed out waiting for its program, cause unresolved. That unproven end-to-end remote create is now the whole of what keeps this row off 'parity', and the proof is in flight as PR #5107. See docs/dev/surface-parity.md 'reachable != user-settable'."
+      "notes": "The TUI half is CLOSED: the naming form has a backend field (ctrl+r) whose list is the daemon's ListBackends catalog — the same RPC the web picker reads, reached through apiclient.ListBackends — and the choice rides sessionStartRequest.Backend to CreateSessionRequest.Backend, the field `af sessions create --backend` fills. It is a control and not merely a reachable field: the picker offers exactly the backends the daemon named (no enum in app/), refuses an `unavailable`/`unknown` row with the daemon's own reason rather than promising it, and its 'repo default' row sends NO backend so the repo config still decides. The hint sheds below ~93 columns (ui/menu.go hintDropOrder); the help overlay names the field at every width. The web cell was `partial` rather than `yes` for one reason: nobody had shown a WORKING remote session created over the browser's request path — #1968 watched provisioning succeed and the session then time out waiting for its program, cause unresolved. That evidence now exists and is executable: TestWebCreateSessionOnHookBackend (integration/web_remote_hook_test.go) POSTs the modal's verbatim body — title_base/repo_path/program/prompt/backend='hook' — to /v1/CreateSession against a repo carrying remote_hooks but NO backend key (so the field, not repo config, does the routing), watches launch_cmd's agent-server come up and the daemon's readiness wait complete over the remote pane, attaches /v1/sessions/{id}/stream and reads typed input echoed back, then observes KillSession -> MsgExit -> delete_cmd reaping. Green on a PR Validation probe. The browser-level run DID reproduce the class of failure #1968 saw, with two root causes found and handled: (1) a remote session whose program_overrides point at a non-agent binary can never satisfy readiness — resolvedAgentLocked has no remote tmux binding, falls back to the config name, and demands a glyph the override never prints; filed as #5108, worked around in the fixture by having the fake agent emit `❯` like every integration fixture; (2) the settled projection dropped Worktree.RepoPath for sandbox backends, so the web rail scoped the remote row out of every project and cleared its selection — invisible sessions, the actual #1933 symptom; fixed in session/instance_data.go. The web-driver selftest then covers the seams the wire-level test cannot see — the modal actually SENDING the picked backend and the row staying visible/attachable — by submitting + New with hook selected and attaching the remote session through the browser UI. See docs/dev/surface-parity.md 'reachable != user-settable'."
+    },
+    {
+      "id": "session.create.opt.host",
+      "title": "Choose which listed host (global `hosts`) the session runs on, per session",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/backend_picker.go backendChoicesFrom appends one row per ListBackends.hosts to the ctrl+r backend field; choosing one sets home.pendingHost -> sessionStartRequest.Host -> daemon.CreateSessionRequest.Host (app/handle_input.go, app/session_control.go)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/backends.ts backendChoices adds a `host:<name>` row per ListBackends.hosts to the New-session select; web/src/api.ts createSession sends it as `host` (never as a backend)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions.go createHostFlag --host <name> -> daemon.CreateSessionRequest.Host (registered in api/api.go); `af sessions backends` lists each host and its availability via ListBackends.hosts"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W6.3 of the sandbox-parity epic. Every create surface now picks from the daemon's ListBackends.hosts: the CLI flags (`sessions create --host`, `sessions send-prompt --create --host`), the TUI naming-form backend field and the web New-session select. Each lists an unusable host with the daemon's reason and refuses it, and the daemon refuses a name outside the global list with the same message (config.ValidateHostPick)."
     },
     {
       "id": "session.create.opt.inplace",
@@ -739,11 +872,11 @@
       },
       "web": {
         "status": "no",
-        "pointer": "web/src/api.ts:414-438 never sends in_place"
+        "pointer": "web/src/api.ts:536-566 never sends in_place"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:653-654 --here / --in-place"
+        "pointer": "api/api.go:784-785 --here / --in-place"
       },
       "verdict": "unclear",
       "notes": "CLI-only. Plausibly deliberate: --here is a scripting affordance for 'run an agent right here in my checkout', and the TUI/web are worktree-oriented session managers. Needs an owner call before filing."
@@ -793,16 +926,16 @@
         "pointer": "app/backend_picker.go: creation form backend field (ctrl+r); configured keys.new_remote opens the same field for compatibility (#4017)"
       },
       "web": {
-        "status": "partial",
-        "pointer": "web/src/api.ts createSession sends backend='hook' via the #1968 ListBackends picker — the SAME BackendHook force_remote selects (session/instance_factory.go resolveBackendKind)"
+        "status": "yes",
+        "pointer": "web/src/api.ts createSession sends backend='hook' via the #1968 ListBackends picker — the SAME BackendHook force_remote selects (session/instance_factory.go resolveBackendKind); proven end-to-end by integration/web_remote_hook_test.go TestWebCreateSessionOnHookBackend and by the web-driver selftest's hook-selected modal submit; session/instance_data.go ToInstanceData keeps Worktree.RepoPath on the settled projection so the remote row stays visible in the project-scoped rail"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/api.go:589 --backend hook"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#5291",
-      "notes": "The TUI uses explicit backend selection, including hook; the legacy New remote shortcut and force_remote emission are retired (#4017). Configured new_remote bindings open the creation form with its backend field focused. The wire force_remote field remains accepted for older clients; explicit backend wins over it. Web remains partial: its backend picker reaches hook, but working browser remote provisioning is still unproven (#1968); the proof is in flight as PR #5107."
+      "notes": "The TUI uses explicit backend selection, including hook; the legacy New remote shortcut and force_remote emission are retired (#4017). Configured new_remote bindings open the creation form with its backend field focused. The wire force_remote field remains accepted for older clients; explicit backend wins over it. The web reaches hook through that same explicit field — its picker never emits force_remote, which field_coverage now declares `ok` rather than a gap, because the stronger backend spelling already covers the capability (same reason the CLI's force_remote cell is `ok`). The web cell was `partial` on the strength of #1968's unproven remote provisioning; TestWebCreateSessionOnHookBackend closes that with an end-to-end pass over the browser's exact endpoints — create, events rail, stream attach + echo, kill, delete_cmd reap — green on a PR Validation probe. The browser-level proof then surfaced and pinned the real web defect: remote sessions carried an empty Worktree.RepoPath on the settled projection, so the rail's project scope hid them and cleared selection — #1933's symptom; fixed at session/instance_data.go. A second latent bug (remote readiness falls back to the program NAME when the override resolves to a non-agent command) is filed as #5108 — it hits all three surfaces alike, so it is a product bug rather than a parity gap."
     },
     {
       "id": "session.create.opt.title",
@@ -820,7 +953,7 @@
         "pointer": "api/api.go:649 --name (required)"
       },
       "verdict": "parity",
-      "notes": "TUI/web send title_base so the daemon auto-suffixes collisions; the CLI sends title and errors on collision instead."
+      "notes": "All three surfaces set the title but answer a collision differently: the web sends title_base so the daemon auto-suffixes and returns the resolved title; the TUI's naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and sends exact title, keeping the user editing; the CLI sends title and errors on collision. The earlier 'TUI/web send title_base' claim was wrong about the TUI — sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty; the dead forward was removed and the absence declared in field_coverage."
     },
     {
       "id": "session.get",
@@ -875,7 +1008,7 @@
         "pointer": "api/sessions_lifecycle.go:20 sessionsKillCmd"
       },
       "verdict": "parity",
-      "notes": ""
+      "notes": "The delete confirm of every surface names a branch af does not own that the worktree is on and says it is kept (#6233): TUI via assessKillLoss, web via the WorkspaceFacts read (web/src/api.ts fetchKeptBranch), CLI via kept_branch/note in the kill result."
     },
     {
       "id": "session.limit-retry",
@@ -914,6 +1047,25 @@
       "verdict": "parity",
       "issue": "#4429",
       "notes": "A handoff whose mission delivery reports sent-unverified or could-not-confirm may already have landed: resending can double-deliver, doing nothing leaves a durable obligation no verb used to retire. ConfirmHandoffDelivery is the attestation half of the exit — a separate verb rather than a ResumeFromLimit flag so a pre-verb daemon refuses loudly instead of silently resending. The daemon probes that a runtime answers at the binding, then settles the leftover replacement/startup-unknown state and clears the mission in one commit. Automatic recovery still owns only positive mission-scoped non-delivery (PromptNotDelivered); ambiguous verdicts stay operator-resolved. The TUI surfaces it inside the `c` resolve picker (no new binding — the same key now chooses between resend and mark-delivered when a confirmable verdict exists); the web grows a second head action with a confirmation modal; the CLI spells it as a flag on the same recovery command."
+    },
+    {
+      "id": "session.set-conversation",
+      "title": "Record a provider conversation id on a session's Agent tab",
+      "tui": {
+        "status": "no",
+        "pointer": "deliberately CLI-only: a rare operator repair, not a pane action (#6769)"
+      },
+      "web": {
+        "status": "no",
+        "pointer": "deliberately CLI-only: a rare operator repair, not a row action (#6769)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_set_conversation.go (af sessions set-conversation <title> <id>) -> daemon controlServer.SetConversation -> Manager.setConversation + session.ValidateSettableConversation"
+      },
+      "verdict": "deliberate",
+      "issue": "#6769",
+      "notes": "The repair for a conversation af never recorded or recorded stale. It is deliberately a CLI verb only: correcting durable state the capture loop missed is an occasional operator action, and the strict store-correlation refusals (wrong worktree, sub-agent thread, unclassifiable first record, mid-operation row) read better as a command error than as a greyed-out button. The daemon owns validation and the write; the TUI and web would only ever render the result the next Snapshot delivers. Served on the sandbox-scoped route so a sandbox credential can repair a sibling in its own project but nothing outside it."
     },
     {
       "id": "session.list",
@@ -968,7 +1120,7 @@
         "pointer": "api/sessions.go:582 sessionsPreviewCmd"
       },
       "verdict": "parity",
-      "notes": "The CLI uses the internal Preview RPC; the UIs get the same content off the live stream. POST /v1/PreviewSession (#51) is the public, read-only short form: the last 1-40 lines of the agent tab, ANSI stripped."
+      "notes": "The CLI uses the internal Preview RPC; the UIs get the same content off the live stream. POST /v1/PreviewSession is the public, read-only short form for scripts: the last 1-40 lines of the agent tab as plain text, by stable id (#6284)."
     },
     {
       "id": "session.preview-full",
@@ -1025,6 +1177,24 @@
       "notes": "Closed by #1948. PreviewRequest always carried Tab and TabID and the CLI sent neither, so `af sessions preview` could only ever see tab 0 — it could CREATE a tab and then had no way to read it. The CLI now sends all three selectors and gained --tab-name, the handle a person actually has; the id/name/ordinal precedence is session.ResolveTabIndex, shared with every other tab verb rather than restated per surface."
     },
     {
+      "id": "session.prune",
+      "title": "Reclaim disk from old archived sessions (manual, opt-in)",
+      "tui": {
+        "status": "no",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_prune.go sessionsPruneCmd -> daemon/control_client.go PruneSessions -> controlServer.PruneSessions (daemon/prune.go)"
+      },
+      "verdict": "deliberate",
+      "notes": "CLI-only by design (#5136): prune is a fleet SWEEP gated on an explicit --older-than duration and a repo scope, not a per-session action on the selected rail row — the shape every TUI/web session verb takes. The interactive surfaces deliberately keep per-session kill/archive/restore and leave the retention decision to an operator script; a mistaken bulk delete cannot hide behind a button. The dry run is a strictly read-only listing of reclaimable archives; --apply (#5189) deletes exactly what that same verdict lists, bound to the plan the operator confirmed, keeps each branch, and leaves a pruned tombstone row that every surface lists as archived and that restore refuses by naming the branch. The apply is CLI-only for the same reason as the sweep: a destructive bulk action stays behind an explicit flag and a confirmed plan, not a button. The daemon route POST /v1/PruneSessions is public so the same RPC (apply, only) is reachable for remote daemons and external tooling."
+    },
+    {
       "id": "session.restore",
       "title": "Restore an archived, Lost, or Dead session",
       "tui": {
@@ -1073,7 +1243,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:678-680 --all/--all-repos/--include-root"
+        "pointer": "api/api.go:811-813 --all/--all-repos/--include-root"
       },
       "verdict": "deliberate",
       "notes": "A fan-out scripting verb with no interactive analogue: broadcasting to every live session is a batch operation, and both UIs are single-selection by construction."
@@ -1123,11 +1293,11 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/api.ts:793,816 sets shell/kind but never command/name"
+        "pointer": "web/src/api.ts:1063,1086 sets shell/kind but never command/name"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:190 sends Command, Name, Kind, URL, Port"
+        "pointer": "api/sessions_tabs.go:217-225 sends Command, Name, Kind, URL, Port"
       },
       "verdict": "unclear",
       "notes": "#2077 added the no-input kind choice (Terminal / VS Code) to `t`. The TUI still cannot name a tab or supply a process command; those input-bearing options remain CLI/API surface. Distinct from session.tab.create.web, which is a deliberate omission."
@@ -1166,7 +1336,7 @@
         "pointer": "api/sessions_tabs.go:27 --kind vscode"
       },
       "verdict": "parity",
-      "notes": "Closed by #2077. The TUI creates Kind:vscode through the same daemon CreateTab RPC as `af sessions tab-create --kind vscode`; its pane shows the existing web-UI placeholder because a terminal cannot render the editor. The web exposes the choice from a labelled New tab menu."
+      "notes": "Closed by #2077. The TUI creates Kind:vscode through the same daemon CreateTab RPC as `af sessions tab-create --kind vscode`; its pane shows the existing web-UI placeholder because a terminal cannot render the editor. The web exposes it as a VS Code button in the session header and the Shift+T shortcut."
     },
     {
       "id": "session.tab.create.web",
@@ -1177,14 +1347,14 @@
       },
       "web": {
         "status": "no",
-        "pointer": "web/src/ui.ts:78-81 NewTabKind deliberately excludes 'web'"
+        "pointer": "web/src/ui.ts:145-148 NewTabKind deliberately excludes 'web'"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:27-29 --kind web --url/--port"
+        "pointer": "api/sessions_tabs.go:28-30 --kind web --url/--port"
       },
       "verdict": "deliberate",
-      "notes": "Documented in code: 'A web tab is deliberately absent: its target comes from whatever an agent is running, so it stays CLI/API-created' (web/src/ui.ts:78-81, docs/web.md). Both UIs RENDER existing web tabs; only creation is CLI/API-scoped."
+      "notes": "Documented in code: 'A web tab is deliberately absent: its target comes from whatever an agent is running, so it stays CLI/API-created' (web/src/ui.ts:145-148, docs/web.md). Both UIs RENDER existing web tabs; only creation is CLI/API-scoped."
     },
     {
       "id": "session.tab.rename",
@@ -1353,11 +1523,11 @@
       "title": "Inspect whether a task is actually firing on its schedule, and who last changed it",
       "tui": {
         "status": "yes",
-        "pointer": "ui/automations.go titleRow ([!] on an overdue, unschedulable or unarmed row, [?] on an unassessable one), attentionFragment (\"overdue \u00b7 missed N\", the unschedulable reason, or \"not armed\") and nextRunSummary (the armed entry's next fire, or a computed time marked \"(from cron)\"); the arming observation reaches the rail on the existing snapshot poll (app/sync.go -> liveTaskArmingFetcher -> task.ApplyLiveArming)"
+        "pointer": "ui/automations.go titleRow ([!] on an overdue, unschedulable or unarmed row, [?] on an unassessable one), attentionFragment (\"overdue · missed N\", the unschedulable reason, or \"not armed\") and runFragments (the armed entry's next fire, or a computed time marked \"(from cron)\"); the arming observation reaches the rail on the existing snapshot poll (app/sync.go -> liveTaskArmingFetcher -> task.ApplyLiveArming)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts taskHealthMark (the mark that replaces the enabled tick), taskHealthSummary (\"overdue \u00b7 missed N\", the unschedulable reason, or \"enabled but not armed\") and taskArmingSummary (the live entry's next run), rendered from the fields ListTasks already returns"
+        "pointer": "web/src/tasks.ts taskHealthMark (the mark that replaces the enabled tick), taskHealthSummary (\"overdue · missed N\", the unschedulable reason, or \"enabled but not armed\") and taskArmingSummary (the live entry's next run), rendered from the fields ListTasks already returns"
       },
       "cli": {
         "status": "yes",
@@ -1365,7 +1535,8 @@
       },
       "verdict": "parity",
       "issue": "#3626",
-      "notes": "Landed with #3623: overdue/missed_occurrences derived at read time, next_run_at and arming read off the live scheduler entry, and a bounded audit trail of who created, enabled, or disabled the task. #3626 closed both display gaps. The TUI one was structural rather than an oversight \u2014 the Automations rail reads tasks.json on its 750ms poll, and a disk read can never observe arming, which only the process holding the scheduler can see \u2014 so the poll that already reads the tasks now fetches the observation beside them and the rail keeps its single input. It still evaluates the expression when nothing has reported, but labels that number \"(from cron)\" so an inference cannot be read as an observation. Both surfaces mark an overdue, unschedulable or enabled-but-unarmed task, word the verdict from the daemon's own classifier rather than re-deriving it, and run the same precedence chain for the mark and the text. The audit trail stays CLI-only by design: it answers a forensic question (\"who turned this off, and when\") that belongs in `af tasks show`, not on a navigation rail or in a task list row."    },
+      "notes": "Landed with #3623: overdue/missed_occurrences derived at read time, next_run_at and arming read off the live scheduler entry, and a bounded audit trail of who created, enabled, or disabled the task. #3626 closed both display gaps. The TUI one was structural rather than an oversight — the Automations rail reads tasks.json on its 750ms poll, and a disk read can never observe arming, which only the process holding the scheduler can see — so the poll that already reads the tasks now fetches the observation beside them and the rail keeps its single input. It still evaluates the expression when nothing has reported, but labels that number \"(from cron)\" so an inference cannot be read as an observation. Both surfaces mark an overdue, unschedulable or enabled-but-unarmed task, word the verdict from the daemon's own classifier rather than re-deriving it, and run the same precedence chain for the mark and the text. The audit trail stays CLI-only by design: it answers a forensic question (\"who turned this off, and when\") that belongs in `af tasks show`, not on a navigation rail or in a task list row."
+    },
     {
       "id": "task.list",
       "title": "List tasks",
@@ -1388,19 +1559,19 @@
       "id": "task.max-concurrent-runs",
       "title": "Cap a watch task's in-flight session count",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "ui/task_pane_edit.go renderCapField — Max runs row, create and edit"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/tasks.ts taskFormModal cap input; edit sent inline at web/src/index.ts openEditTask"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:645 af tasks add/update --max-concurrent-runs"
+        "pointer": "api/api.go:862 af tasks add/update --max-concurrent-runs"
       },
-      "verdict": "unclear",
-      "notes": "A watch-task concurrency cap (task.Task/TaskUpdate.MaxConcurrentRuns) added on master. The CLI sets it via --max-concurrent-runs; the TUI task form and web do not expose it. Same class as the other task-edit gaps: the TUI can edit tasks (so this is a missing FIELD, #1935-adjacent) and the web cannot edit tasks at all (#1935). Niche enough that whether the UIs should surface it is an owner call. Not filed pending that."
+      "verdict": "parity",
+      "notes": "Surfaced on both UIs in #4180, following the on_complete gated-field pattern exactly: a text input on watch/no-target shapes, the daemon's own reason in place of it otherwise. Both UIs ask ONE predicate — task.CapUnavailableReason, with the web's twin pinned by task/testdata/cap_vectors.json — and parse input by the shared task.ParseCapInput rule (empty = 0 = unlimited; negatives, non-integers, and values above the safe-integer ceiling refused identically)."
     },
     {
       "id": "task.budget-gated",
@@ -1439,6 +1610,25 @@
       "notes": "Both halves shipped: #3960 added the TUI On done selector and #3961 added the web add/edit picker, closing #3959. All surfaces offer task.OnCompleteValues() in canonical order; the web receives values and shared task.OnCompleteHint consequences through ListOnComplete, and the TUI uses the same hint function. Create and update send the selected verb, with the task store canonicalizing keep to empty. Target-session tasks render the inapplicability reason instead of a live selector. The web preserves an existing policy on catalog failure and shows the failure beneath the field."
     },
     {
+      "id": "task.host",
+      "title": "Place the sessions a task creates on a listed host (global `hosts`)",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/task_pane.go taskFocusHost + editHost (the \"Host:\" row in ui/task_pane_edit.go); a create lands via app/home_tasks.go task.Task{Host: draft.Host}, an edit via task.DiffTask -> TaskUpdate.Host"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/tasks.ts the Host select in taskFormModal (fed by ListBackends.hosts through loadHosts) and buildTask; web/src/index.ts openEditTask sends a `host` patch only when it changed"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/api.go af tasks add/update --host -> task.Task.Host / TaskUpdate.Host; the daemon's task store refuses a name outside the global host list (task/host.go validateTaskHost) and daemon/taskrun.go sends it as CreateSessionRequest.Host / DeliverPromptRequest.Host"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W6.3 of the sandbox-parity epic. All three surfaces set the task host; the daemon's task store refuses a name outside the global host list (task/host.go validateTaskHost) with the shared config.ValidateHostPick message, so the free-text TUI field cannot save a typo. The web picks from the daemon's catalog and carries a seeded host the catalog no longer lists, so an unrelated edit never clears it."
+    },
+    {
       "id": "task.remove",
       "title": "Remove a task",
       "tui": {
@@ -1469,7 +1659,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:365 tasksRestartCmd"
+        "pointer": "api/tasks.go:386 tasksRestartCmd"
       },
       "verdict": "deliberate",
       "notes": "This is an operator workflow after editing an external script file, which neither UI owns. Both task UIs already expose the enabled toggle; its daemon update is synchronous and therefore remains a safe manual cycle. The dedicated one-command restart belongs in the scripting CLI."
@@ -1519,7 +1709,7 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/nav.ts:108-233 (its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w)"
+        "pointer": "web/src/nav.ts:110-238 (its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w)"
       },
       "cli": {
         "status": "n/a",
@@ -1547,30 +1737,48 @@
       "notes": "Both UIs have a pane workspace with surface-idiomatic gestures (the web adds mouse drag-and-drop the TUI cannot express; the TUI has keyboard splits the web reaches via Alt-chords). Layout is client-local and never hits the daemon."
     },
     {
-      "id": "wire.id-addressing",
-      "title": "Address a session by its stable id rather than by title",
+      "id": "web.terminal-font-size",
+      "title": "Adjust the terminal font size (stepped, persisted per device class)",
       "tui": {
-        "status": "partial",
-        "pointer": "app/session_action_target.go captures stable identity and constructs kill/archive/restore/limit/handoff/tab requests; retained handlers resolve completions by that identity"
+        "status": "n/a",
+        "pointer": "the TUI renders inside the host terminal emulator, which owns font size; af has no font control of its own. Its `,` editor can write the [web] leaf (config.write) but the leaf only feeds the web renderer."
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:281 et al send id"
+        "pointer": "web/src/components.ts:142,145 terminalChrome A-/A+ buttons -> web/src/terminal-font.ts:183 stepTerminalFontSize (0.5px phone / 1px desktop, clamp [4,32], debounced save through SetConfigValue) -> web/src/terminal.ts:1542-1546 re-applies xterm fontSize on change"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "commands/configcmd.go config set web.terminal_font_size_{phone,desktop} writes the leaf (config.write) but the CLI has no renderer to adjust — the same shape as appearance.select."
+      },
+      "verdict": "deliberate",
+      "notes": "#5500: web-only chrome over two manifest-admitted global config leaves (config/web.go, config/manifest.go:539). The VALUES are shared daemon-side so every browser that attaches inherits them, and the generic config write path can set them from any surface — but the capability itself (step the rendered pitch) exists only where a renderer honors it. The TUI cannot reach the host emulator's font size and the CLI has nothing to render, so both are n/a rather than gaps. Not derivable by the audit (no dedicated RPC/verb/binding), recorded here so it is never re-reported as a gap."
+    },
+    {
+      "id": "wire.id-addressing",
+      "title": "Address a session by its stable id rather than by title",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/session_action_target.go — captured sessionActionTarget builds every retained-intent session request {ID,Title,RepoID}; streamAddress (same file) id-addresses both WS stream paths — the live-pane dialer via liveBindCandidate (app/live_termpane.go) and deferred full-screen attach via attachStreamFn (app/handle_actions.go) — sending the instance's stable id with an empty repo scope so the daemon's id-first stream resolver applies"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/api.ts:614 et al send id"
       },
       "cli": {
         "status": "partial",
-        "pointer": "api/sessions.go et al send {Title, RepoID}; `sessions archive --self` sends the resolved row's stable id"
+        "pointer": "api/sessions.go et al send {Title, RepoID}; `sessions archive --self` sends the resolved row's stable id; `send-prompt --all` carries each enumerated row's id through dispatch (scopedInstance.ID -> daemon.SendPromptRequest.ID, api/sessions_sendprompt.go)"
       },
-      "verdict": "real-gap",
-      "issue": "#5292",
-      "notes": "#2322 disproved the old blanket 'repo-scoped title is enough' rationale for an action that survives a modal or async command: a killed/recreated row can reuse the title while the user's intent still names the prior stable session. Handoff, kill, archive, restore, usage-limit retry, and tab create/close now carry captured identity through retained boundaries and daemon dispatch; close also sends the stable tab ID when the projection has adopted one. Requests whose wire type still lacks a session ID remain for action-by-action audit. The CLI remains deliberately repo+title scoped wherever a command resolves one target from its own arguments, which carries no retained UI intent. `sessions archive --self` is the exception and now sends the stable id: it does not take a target, it resolves the CALLER's own row, and identity there cannot come from the arguments. Deriving it from the recorded workspace path was unsound for a worktree-less row, whose projected worktree is empty and whose path is mutable \u2014 and under #3358 that path is not even a spelling of the id the row is pinned under (see api/scope.go sessionRepoID). Kill and send-prompt keep the title contract. #2358 has closed; the residual retained-boundary holes (send-prompt --all and the TUI stream paths) are in flight as PR #4760."
+      "verdict": "deliberate",
+      "issue": "#2358",
+      "notes": "#2358 closed as delivered; the action-by-action audit this row reserved is now done and the two residual holes it missed are closed. TUI: every session-targeting request flows through sessionActionTarget — captured at intent (handle_actions.go, handle_handoff.go, handle_tabs.go, restore_confirm.go, live_termpane.go) and re-resolved by that identity at completion (resolveSessionActionTarget), never by title alone. The interactive WS stream joins the same contract: streamAddress sends the instance's stable id with an EMPTY repo scope — the daemon reads an unscoped /v1/sessions/{idOrTitle}/stream segment as an id first (authoritativeStreamTarget), while a non-empty repo_id would re-select the title namespace — for both the live-pane dialer (liveBindCandidate) and the deferred full-screen attach (handle_actions.go). Enumerating every Title+RepoID wire type: all 13 mutation types carry `id`; the only session-targeting type without one is PreviewRequest — a continuous READ bound to the visible row (its tab axis already carries tab_id), and no mutation can be mistargeted through it. DeliverPromptRequest is scheduler-internal (keyed by repo_path). CLI: one-shot commands remain deliberately {title,repo_id}-scoped — they resolve the target from their own arguments inside a single dispatch, so no retained boundary exists for an id to protect — and `sessions archive --self` sends the resolved row's id because the caller's identity cannot come from the arguments. `send-prompt --all` is NOT one-shot: it materializes the target list, then dispatches, so it now carries each enumerated row's id (scopedInstance.ID) or a killed-and-recreated same-title row could inherit the prompt. The five remaining cli `id` field declarations (CreateTab/CloseTab/KillSession/RenameTab/ReorderTab) stay `ok` on the one-shot grounds already accepted on RestoreSession/ResumeFromLimit/HandoffSession; SendPromptRequest's decl was removed outright once the broadcast reached `id`. A user-facing --id selector would be a new CLI contract, not this capability."
     },
     {
       "id": "worktree.hooks.edit",
       "title": "Edit a repo's post-worktree hooks",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:313 (e) -> app/handle_overlay.go:385"
+        "pointer": "keys/keys.go:318 (e) -> app/handle_actions.go:86 -> app/handle_overlay.go:504 showHooksOverlay"
       },
       "web": {
         "status": "no",
@@ -1581,83 +1789,64 @@
         "pointer": ""
       },
       "verdict": "unclear",
-      "notes": "TUI-only editor over in-repo config. Same question as config.write: is editing repo config a UI concern at all?"
+      "notes": "TUI-only: `e` opens a post-worktree hooks editor over the ACTIVE PROJECT's in-repo config — the checked-in repo layer config/inrepo.go resolves — read-only in registry mode (no active project) and remote mode (the in-repo file lives on the daemon's host, out of a local TUI's reach). The undecided calls are per missing surface: whether the web gains a hooks editor — which needs a daemon read/write route, since the in-repo file is not on the browser's host — and whether the CLI gains a verb; both are contract-shape decisions for the maintainer, not filed. The original note deferred to 'is editing repo config a UI concern' via config.write — that question is ANSWERED (global config editing is parity since #1960), so it cannot stand in as this row's blocker. The live analogue is config.write-project, the per-repo config write that is itself still an owner call (#5157)."
     },
     {
       "id": "proposal.agent-workflow",
       "title": "Start or attach a session to a proposal and sync its edits",
       "tui": {
-        "status": "no",
+        "status": "n/a",
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/ui.ts Proposal action → index.ts doProposal → web/src/proposal_modal.ts + web/src/proposal_api.ts listProposals/startProposal/attachProposal/detachProposal → POST /v1/{List,Start,Attach,Detach}Proposal (daemon/proposals.go)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/proposals.go proposalStartCmd/proposalAttachCmd/proposalDetachCmd/proposalChangesCmd/proposalCheckpointCmd → POST /v1/{Start,Attach,Detach}Proposal, PullProposalChanges, CheckpointProposal (daemon/proposals.go)"
       },
-      "verdict": "real-gap",
-      "issue": "TBD",
-      "notes": "Not yet: proposal mode step 2a (docs/dev/proposals/proposal-mode/api.md) puts these verbs on daemon routes, which the CLI calls and the web can call. Step 2b adds the web Docs tab, which start and attach open beside the agent; step 3 adds push from that tab. The TUI is not planned to edit proposals: goals.md lists a TUI editor as a non-goal, and future.md lists a read-only TUI view as later work."
+      "verdict": "deliberate",
+      "issue": "#6753",
+      "notes": "The web's Proposal modal (the session Actions menu) starts a proposal, attaches the session to an existing one over ListProposals, or detaches it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay unwebbed on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web addresses the project by session_id like every proposal route it calls (field_coverage.web_rpcs). The tui cell is n/a rather than a gap: goals.md's non-goals state 'The TUI does not get an editor. The Docs tab is web only.', so the TUI has no proposal-editing analogue by design; future.md's read-only TUI view is a different, later capability, not this one. The web's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
     },
     {
       "id": "proposal.docs",
       "title": "List, read and edit the docs of a proposal",
       "tui": {
-        "status": "no",
+        "status": "n/a",
         "pointer": ""
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/docs_pane.ts DocsPane (doc strip, + menu, doc context menu, editor) → web/src/proposal_api.ts GetProposal, ReadProposalDoc, SaveProposalDoc, AddProposalDoc, RemoveProposalDoc"
+        "pointer": "web/src/docs_pane.ts (doc strip, add and delete) and web/src/proposal_api.ts getProposal/getDoc/addDoc/removeDoc/putDoc → POST /v1/GetProposal, ReadProposalDoc, AddProposalDoc, RemoveProposalDoc, SaveProposalDoc"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/proposals.go proposalListCmd/proposalPathCmd/proposalAddDocCmd/proposalRemoveDocCmd/proposalCatCmd/proposalWriteCmd → POST /v1/{List,Get}Proposal(s), AddProposalDoc, RemoveProposalDoc, ReadProposalDoc, WriteProposalDoc (daemon/proposals.go)"
       },
-      "verdict": "real-gap",
-      "issue": "TBD",
-      "notes": "Not yet: proposal mode step 2a adds the daemon routes (docs/dev/proposals/proposal-mode/api.md) and moves this CLI onto them. SaveProposalDoc, the three-way human save, has no CLI verb: it is for the web editor. The web Docs tab (step 2b) has the doc strip, the live-preview editor and the add-doc menu over those routes, and saves with SaveProposalDoc. The TUI is not planned to edit proposals: goals.md lists a TUI editor as a non-goal, and future.md lists a read-only TUI view as later work."
+      "verdict": "deliberate",
+      "issue": "#5848",
+      "notes": "The web Docs tab (step 2b) now reads, adds, removes and saves docs over the same daemon routes the CLI uses, so no cell is missing: the one n/a is the TUI, and it is deliberate. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's analogue of an existing docs tab is the placeholder that hands the user `af proposal path <slug>`. The web addresses a proposal by session_id and the daemon resolves its repo, so it never sends repo_id or repo_path (see field_coverage.web_rpcs). SaveProposalDoc, the three-way human save, has no CLI verb: it is for the editor. It carries writer and seq (the per-writer fence, #6311), which only the web editor has a use for. Re-open if the read-only TUI view in future.md lands: that would flip the tui cell to partial for the read half."
     },
     {
       "id": "proposal.docs-tab",
       "title": "Open the Docs tab of a proposal beside the agent",
       "tui": {
-        "status": "no",
-        "pointer": "ui/tab_pane.go docsTabPlaceholder"
+        "status": "n/a",
+        "pointer": "ui/tab_pane.go:582 docsTabPlaceholder"
       },
       "web": {
-        "status": "partial",
-        "pointer": "web/src/split.ts reconcile → web/src/docs_tab.ts mountDocsTab (lazy web/dist/lazy/docs-editor.js)"
+        "status": "yes",
+        "pointer": "web/src/docs_pane.ts DocsPane (the Docs tab beside the agent)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/sessions_tabs.go --kind docs --proposal; api/proposals.go start/attach create it"
       },
-      "verdict": "real-gap",
-      "issue": "TBD",
-      "notes": "Proposal mode step 2a adds the docs tab kind (session.TabKindDocs) and creates it from af proposal start and attach. The web UI renders it as the proposal editor (step 2b). The web renders Docs tabs but cannot create one: CreateTab.proposal is a gap, and start and attach create the tab. The TUI shows a placeholder that says the tab is web only: goals.md lists a TUI editor as a non-goal."
-    },
-    {
-      "id": "proposal.push",
-      "title": "Send the user's proposal edits to the agent as a prompt",
-      "tui": {
-        "status": "no",
-        "pointer": ""
-      },
-      "web": {
-        "status": "yes",
-        "pointer": "web/src/docs_pane.ts DocsPane push chip (web/src/docs_push.ts PushChip) → web/src/proposal_api.ts HoldProposalPush, SendProposalChanges"
-      },
-      "cli": {
-        "status": "yes",
-        "pointer": "api/proposals_push.go proposalPushModeCmd/proposalSendCmd → POST /v1/SetProposalPushMode, SendProposalChanges (daemon/proposals_push.go)"
-      },
-      "verdict": "real-gap",
-      "issue": "TBD",
-      "notes": "Proposal mode step 3a (docs/dev/proposals/proposal-mode/api.md, Push) adds the daemon push: auto mode sends the unseen edits 10 s after the last human save when the agent is Ready. The CLI sets the mode and sends now. Step 3b adds the web push chip (countdown, Hold, Send now) over these routes. The web has no Auto / Manual switch: the tab always pushes in auto mode, and manual mode is CLI-only (af proposal push-mode); a tab whose session is in manual mode still shows Send now. HoldProposalPush has no CLI verb: a hold only means something to the Docs tab whose save started the countdown, and the next save releases it. The TUI is not planned to edit proposals: goals.md lists a TUI editor as a non-goal."
+      "verdict": "deliberate",
+      "issue": "#5848",
+      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view — the surface's designed analogue, not a missing editor."
     }
   ],
   "ledger": {
@@ -1670,6 +1859,9 @@
     "cli_verbs": {
       "af": "meta.discovery",
       "af accounts add": "session.accounts",
+      "af accounts handoff": "handoff.mover-rails",
+      "af accounts handoff reset": "handoff.mover-rails",
+      "af accounts handoff status": "handoff.mover-rails",
       "af accounts list": "session.accounts",
       "af accounts login": "session.account-login",
       "af agent-server": "meta.internal",
@@ -1701,7 +1893,6 @@
       "af projects delete": "project.delete",
       "af projects list": "project.list",
       "af projects rebind": "project.rebind",
-      "af projects color": "project.color",
       "af proposal start": "proposal.agent-workflow",
       "af proposal attach": "proposal.agent-workflow",
       "af proposal detach": "proposal.agent-workflow",
@@ -1713,8 +1904,7 @@
       "af proposal remove-doc": "proposal.docs",
       "af proposal cat": "proposal.docs",
       "af proposal write": "proposal.docs",
-      "af proposal push-mode": "proposal.push",
-      "af proposal send": "proposal.push",
+      "af projects color": "project.color",
       "af sessions attention": "session.attention",
       "af quota": "quota.usage-report",
       "af reset": "install.reset",
@@ -1727,9 +1917,11 @@
       "af sessions kill": "session.kill",
       "af sessions list": "session.list",
       "af sessions preview": "session.preview",
+      "af sessions prune": "session.prune",
       "af sessions restore": "session.restore",
       "af sessions retry-limit": "session.limit-retry",
       "af sessions send-prompt": "session.send-prompt",
+      "af sessions set-conversation": "session.set-conversation",
       "af sessions tab-create": "session.tab.create",
       "af sessions tab-delete": "session.tab.close",
       "af sessions tab-rename": "session.tab.rename",
@@ -1749,6 +1941,13 @@
       "af tasks show": "task.health",
       "af tasks trigger": "task.trigger",
       "af tasks update": "task.edit",
+      "af hosts add": "host.manage",
+      "af hosts check": "host.manage",
+      "af hosts list": "host.manage",
+      "af hosts remove": "host.manage",
+      "af target clear": "daemon.client-target",
+      "af target set": "daemon.client-target",
+      "af target show": "daemon.client-target",
       "af token rotate": "daemon.token",
       "af token show": "daemon.token",
       "af upgrade": "install.upgrade",
@@ -1768,9 +1967,6 @@
       "POST /v1/SaveProposalDoc": "proposal.docs",
       "POST /v1/StartProposal": "proposal.agent-workflow",
       "POST /v1/WriteProposalDoc": "proposal.docs",
-      "POST /v1/SetProposalPushMode": "proposal.push",
-      "POST /v1/HoldProposalPush": "proposal.push",
-      "POST /v1/SendProposalChanges": "proposal.push",
       "POST /v1/AddTask": "task.add",
       "POST /v1/AccountLogin": "session.account-login",
       "POST /v1/ArchiveSession": "session.archive",
@@ -1781,30 +1977,38 @@
       "POST /v1/DeleteProject": "project.delete",
       "POST /v1/DeliverPrompt": "-",
       "POST /v1/GetConfig": "config.read",
+      "POST /v1/ExplainConfig": "config.explain",
+      "POST /v1/HandoffReset": "handoff.mover-rails",
       "POST /v1/HandoffSession": "session.handoff",
+      "POST /v1/HandoffStatus": "handoff.mover-rails",
       "POST /v1/KillSession": "session.kill",
       "POST /v1/ListAccounts": "session.accounts",
+      "POST /v1/CheckHost": "host.check",
       "POST /v1/ListBackends": "backend.list",
       "POST /v1/ListDirectory": "project.browse",
       "POST /v1/ListProjects": "project.list",
       "POST /v1/ListOnComplete": "task.on-complete",
       "POST /v1/ListPrograms": "enum.agent-programs",
       "POST /v1/ListTasks": "task.list",
+      "POST /v1/PreviewSession": "session.preview",
+      "POST /v1/PruneSessions": "session.prune",
+      "POST /v1/QuotaReport": "quota.usage-report",
       "POST /v1/RegisterAccount": "session.accounts",
       "POST /v1/RegisterProject": "project.add",
       "POST /v1/RebindProject": "project.rebind",
       "POST /v1/SetProjectColor": "project.color",
       "POST /v1/SetAttention": "session.attention",
+      "POST /v1/RebindProjectGuarded": "project.rebind",
       "POST /v1/RemoveTask": "task.remove",
       "POST /v1/RestartTask": "task.restart",
       "POST /v1/RenameTab": "session.tab.rename",
       "POST /v1/ReorderTab": "session.tab.reorder",
       "POST /v1/RestoreArchived": "session.restore",
       "POST /v1/RestoreSession": "session.restore",
-      "POST /v1/PreviewSession": "session.preview",
       "POST /v1/SendPrompt": "session.send-prompt",
       "POST /v1/ResumeFromLimit": "session.limit-retry",
       "POST /v1/SetConfigValue": "config.write",
+      "POST /v1/SetConversation": "session.set-conversation",
       "POST /v1/Snapshot": "session.list",
       "POST /v1/SuggestSessionName": "-",
       "POST /v1/TriggerTask": "task.trigger",
@@ -1873,12 +2077,6 @@
       "ListAccounts": "session.accounts",
       "RegisterAccount": "session.accounts",
       "AddTask": "task.add",
-      "AddProposalDoc": "proposal.docs",
-      "RemoveProposalDoc": "proposal.docs",
-      "GetProposal": "proposal.docs",
-      "ReadProposalDoc": "proposal.docs",
-      "HoldProposalPush": "proposal.push",
-      "SendProposalChanges": "proposal.push",
       "ArchiveSession": "session.archive",
       "CloseTab": "session.tab.close",
       "ConfirmHandoffDelivery": "session.handoff-delivery-confirm",
@@ -1886,6 +2084,7 @@
       "CreateTab": "session.tab.create",
       "DeleteProject": "project.delete",
       "GetConfig": "config.read",
+      "ExplainConfig": "config.explain",
       "HandoffSessionV2": "session.handoff",
       "KillSession": "session.kill",
       "ListBackends": "backend.list",
@@ -1895,20 +2094,32 @@
       "ListProjects": "project.list",
       "ListTasks": "task.list",
       "PauseStatusPoll": "-",
+      "QuotaReport": "quota.usage-report",
       "RegisterProject": "project.add",
       "RebindProject": "project.rebind",
       "SetProjectColor": "project.color",
+      "RebindProjectGuarded": "project.rebind",
       "RemoveTask": "task.remove",
       "RenameTab": "session.tab.rename",
       "ReorderTab": "session.tab.reorder",
       "RestoreSession": "session.restore",
       "ResumeFromLimit": "session.limit-retry",
+      "CheckHost": "host.check",
       "SetConfigValue": "config.write",
       "Snapshot": "session.list",
       "SuggestSessionName": "-",
       "TriggerTask": "task.trigger",
       "UpdateTask": "task.edit",
-      "config-assistant": "config-agent"
+      "config-assistant": "config-agent",
+      "WorkspaceFacts": "session.kill",
+      "AddProposalDoc": "proposal.docs",
+      "GetProposal": "proposal.docs",
+      "ReadProposalDoc": "proposal.docs",
+      "RemoveProposalDoc": "proposal.docs",
+      "ListProposals": "proposal.docs",
+      "StartProposal": "proposal.agent-workflow",
+      "AttachProposal": "proposal.agent-workflow",
+      "DetachProposal": "proposal.agent-workflow"
     },
     "cli_flags": {
       "af --daemon": "meta.internal",
@@ -1921,17 +2132,28 @@
       "af accounts --help": "meta.discovery",
       "af accounts add --help": "meta.discovery",
       "af accounts add --json": "cli.json-envelope",
+      "af accounts handoff --help": "meta.discovery",
+      "af accounts handoff reset --help": "meta.discovery",
+      "af accounts handoff reset --json": "cli.json-envelope",
+      "af accounts handoff reset --session": "handoff.mover-rails",
+      "af accounts handoff status --help": "meta.discovery",
+      "af accounts handoff status --json": "cli.json-envelope",
       "af accounts list --help": "meta.discovery",
       "af accounts list --json": "cli.json-envelope",
       "af accounts login --help": "meta.discovery",
       "af accounts login --json": "cli.json-envelope",
       "af accounts login --no-attach": "session.account-login",
+      "af agent-server --adopt-worktree": "meta.internal",
+      "af agent-server --branch": "meta.internal",
       "af agent-server --help": "meta.discovery",
       "af agent-server --listen": "meta.internal",
+      "af agent-server --no-tmux-config": "meta.internal",
+      "af agent-server --policy-file": "meta.internal",
       "af agent-server --program": "meta.internal",
       "af agent-server --program-resolved": "meta.internal",
       "af agent-server --repo": "meta.internal",
       "af agent-server --session-env": "meta.internal",
+      "af agent-server --session-env-empty": "meta.internal",
       "af agent-server --title": "meta.internal",
       "af api --help": "meta.discovery",
       "af api --json": "cli.json-envelope",
@@ -1988,8 +2210,6 @@
       "af gen-docs --plugin-root": "meta.internal",
       "af help --help": "meta.discovery",
       "af hook-guard-tmux --help": "meta.internal",
-      "af internal --help": "meta.internal",
-      "af internal plan-tap --help": "meta.internal",
       "af keys --help": "meta.discovery",
       "af keys --json": "cli.json-envelope",
       "af projects --help": "meta.discovery",
@@ -2016,10 +2236,6 @@
       "af proposal cat --help": "meta.discovery",
       "af proposal write --help": "meta.discovery",
       "af proposal write --session": "proposal.docs",
-      "af proposal push-mode --help": "meta.discovery",
-      "af proposal push-mode --session": "proposal.push",
-      "af proposal send --help": "meta.discovery",
-      "af proposal send --session": "proposal.push",
       "af proposal start --docs": "proposal.agent-workflow",
       "af projects add --help": "meta.discovery",
       "af projects delete --help": "meta.discovery",
@@ -2035,6 +2251,7 @@
       "af sessions --json": "cli.json-envelope",
       "af sessions --repo": "project.switch",
       "af sessions archive --help": "meta.discovery",
+      "af sessions archive --push": "session.archive",
       "af sessions archive --self": "session.archive",
       "af sessions attention --clear": "session.attention",
       "af sessions attention --reason": "session.attention",
@@ -2045,6 +2262,7 @@
       "af sessions create --backend": "session.create.opt.backend",
       "af sessions create --help": "meta.discovery",
       "af sessions create --here": "session.create.opt.inplace",
+      "af sessions create --host": "session.create.opt.host",
       "af sessions create --in-place": "session.create.opt.inplace",
       "af sessions create --name": "session.create.opt.title",
       "af sessions create --program": "session.create.opt.program",
@@ -2068,6 +2286,11 @@
       "af sessions preview --tab": "session.preview-tab",
       "af sessions preview --tab-id": "session.preview-tab",
       "af sessions preview --tab-name": "session.preview-tab",
+      "af sessions prune --all": "session.prune",
+      "af sessions prune --apply": "session.prune",
+      "af sessions prune --yes": "session.prune",
+      "af sessions prune --help": "meta.discovery",
+      "af sessions prune --older-than": "session.prune",
       "af sessions restore --force-reap": "session.restore",
       "af sessions restore --help": "meta.discovery",
       "af sessions retry-limit --delivered": "session.handoff-delivery-confirm",
@@ -2075,10 +2298,12 @@
       "af sessions send-prompt --all": "session.send-prompt.broadcast",
       "af sessions send-prompt --all-repos": "session.send-prompt.broadcast",
       "af sessions send-prompt --create": "session.send-prompt",
+      "af sessions send-prompt --host": "session.create.opt.host",
       "af sessions send-prompt --help": "meta.discovery",
       "af sessions send-prompt --include-root": "session.send-prompt.broadcast",
       "af sessions send-prompt --program": "session.send-prompt",
       "af sessions send-prompt --prompt": "session.send-prompt",
+      "af sessions set-conversation --help": "meta.discovery",
       "af sessions tab-create --command": "session.tab.create.options",
       "af sessions tab-create --help": "meta.discovery",
       "af sessions tab-create --kind": "session.tab.create.options",
@@ -2123,6 +2348,7 @@
       "af tasks add --cron": "task.add",
       "af tasks add --help": "meta.discovery",
       "af tasks add --budget-gated": "task.budget-gated",
+      "af tasks add --host": "task.host",
       "af tasks add --max-concurrent-runs": "task.max-concurrent-runs",
       "af tasks add --name": "task.add",
       "af tasks add --on-complete": "task.on-complete",
@@ -2141,6 +2367,7 @@
       "af tasks update --enabled": "task.toggle",
       "af tasks update --help": "meta.discovery",
       "af tasks update --budget-gated": "task.budget-gated",
+      "af tasks update --host": "task.host",
       "af tasks update --max-concurrent-runs": "task.max-concurrent-runs",
       "af tasks update --name": "task.edit",
       "af tasks update --on-complete": "task.on-complete",
@@ -2150,6 +2377,23 @@
       "af tasks update --prompt-file": "task.edit.prompt-file",
       "af tasks update --target-session": "task.edit",
       "af tasks update --watch-cmd": "task.edit",
+      "af target --help": "meta.discovery",
+      "af target clear --help": "meta.discovery",
+      "af target set --help": "meta.discovery",
+      "af target set --token-stdin": "daemon.client-target",
+      "af hosts --help": "meta.discovery",
+      "af hosts --json": "cli.json-envelope",
+      "af hosts add --default": "host.manage",
+      "af hosts add --host-key-verification": "host.manage",
+      "af hosts add --identity-file": "host.manage",
+      "af hosts add --no-check": "host.manage",
+      "af hosts add --workspace-root": "host.manage",
+      "af hosts add --help": "meta.discovery",
+      "af hosts check --help": "meta.discovery",
+      "af hosts list --help": "meta.discovery",
+      "af hosts remove --clear-default": "host.manage",
+      "af hosts remove --help": "meta.discovery",
+      "af target show --help": "meta.discovery",
       "af token --help": "meta.discovery",
       "af token rotate --help": "meta.discovery",
       "af token rotate --json": "cli.json-envelope",
@@ -2160,7 +2404,9 @@
       "af upgrade --help": "meta.discovery",
       "af upgrade --ignore-active-upgrade": "install.upgrade",
       "af upgrade --no-restart": "install.upgrade",
-      "af version --help": "meta.discovery"
+      "af version --help": "meta.discovery",
+      "af internal --help": "meta.internal",
+      "af internal plan-tap --help": "meta.internal"
     }
   },
   "field_coverage": {
@@ -2183,18 +2429,72 @@
       "web_rpcs: keyed by RPC method -> json field."
     ],
     "requests": {
+      "SetAttentionRequest": {
+        "cli": {
+          "set_at": {
+            "ok": "The CLI clears whatever request is current: `af sessions attention --clear` is an explicit ask to remove it. Only the web, which clears on sight, names the request it saw."
+          }
+        }
+      },
+      "SetConfigValueRequest": {},
+      "RebindProjectRequest": {
+        "cli": {
+          "expected_root": {
+            "ok": "The compare-and-set precondition (#4822) protects a root a UI DISPLAYED from a rebind that landed after the user read it; the TUI and web send the root they showed. `af projects rebind <id> <path>` shows nothing first — reading the registry and echoing its root back in the same process would only narrow the window, not close any race the user could see — so it keeps the documented last-writer-wins behaviour, which is also the contract for any client that omits the field (docs/http-api.md)."
+          },
+          "expected_checkout_id": {
+            "ok": "The second half of the guarded pair (#4822 spec): the checkout marker the row carried, which is what a same-path reclone changes while the root spelling stays put. The TUI and web send the pair they displayed. `af projects rebind` observes nothing — a read it makes in the same process is not the user's observation — so it sends no precondition, the documented last-writer-wins contract for any client that omits the fields (docs/http-api.md)."
+          }
+        }
+      },
       "SnapshotRequest": {
         "cli": {
+          "before": {
+            "ok": "Not a list flag: archived paging is the web's lazy-archive read (#6178). `af sessions list` reads the whole filtered list."
+          },
+          "before.created_at": {
+            "ok": "Not a list flag: archived paging is the web's lazy-archive read (#6178)."
+          },
+          "before.id": {
+            "ok": "Not a list flag: archived paging is the web's lazy-archive read (#6178)."
+          },
           "created_after": {
             "ok": "Reached by sessionsListCmd after Cobra parses --max-age (api/sessions.go assigns req.CreatedAfter). The CLI AST derivation recognizes composite-literal fields but not this conditional field assignment, so it conservatively reports the field as absent."
           },
+          "ids": {
+            "ok": "Not a list flag: the web reads one deep-linked archived session by id; the CLI addresses sessions by title or id through get (#6178)."
+          },
+          "lazy_archive": {
+            "ok": "Web-only: leaves archived rows out and reports their count. The CLI list shows what it is asked for with --live/--status."
+          },
           "limit": {
             "ok": "Reached by sessionsListCmd after Cobra parses --limit (api/sessions.go assigns req.Limit). The CLI AST derivation recognizes composite-literal fields but not this conditional field assignment, so it conservatively reports the field as absent."
+          },
+          "newest_first": {
+            "ok": "Web-only ordering for archived paging (#6178)."
+          },
+          "project_path": {
+            "ok": "Web-only archived paging scope; the CLI scopes with --repo."
           }
         },
         "tui": {
+          "before": {
+            "ok": "Deliberate: archived paging is the web's lazy-archive read (#6178); the TUI loads the full snapshot at startup."
+          },
+          "before.created_at": {
+            "ok": "Deliberate: archived paging is the web's lazy-archive read (#6178)."
+          },
+          "before.id": {
+            "ok": "Deliberate: archived paging is the web's lazy-archive read (#6178)."
+          },
           "created_after": {
             "ok": "Deliberate: the TUI snapshot is the authoritative navigation rail. An age-filtered snapshot would make older sessions look deleted and remove their archive/restore/kill controls; bounded history is a CLI/public-API query, not rail state."
+          },
+          "ids": {
+            "ok": "Deliberate: a deep-linked row is a web concern (#6178)."
+          },
+          "lazy_archive": {
+            "ok": "Deliberate: the TUI loads the full snapshot at startup; making that lazy is a separate change (#6178)."
           },
           "limit": {
             "ok": "Deliberate: the TUI must reconcile every session in its authoritative rail. Truncating the snapshot would make the omitted tail look deleted and strand those sessions from interactive management."
@@ -2202,12 +2502,23 @@
           "live": {
             "ok": "Deliberate: archived sessions remain visible in the TUI so users can restore or permanently remove them. The TUI cannot request only live rows without removing those lifecycle controls."
           },
+          "newest_first": {
+            "ok": "Deliberate: archived paging is the web's lazy-archive read (#6178)."
+          },
+          "project_path": {
+            "ok": "Deliberate: archived paging is the web's lazy-archive read (#6178)."
+          },
           "statuses": {
             "ok": "Deliberate: the TUI rail is an authoritative all-state projection, not a query result. Server-side status filtering would make sessions disappear from management when their lifecycle changes."
           }
         }
       },
       "PreviewRequest": {
+        "cli": {
+          "rows": {
+            "ok": "Rows is a TUI-only rendering option (#7406): the TUI draws the capture, and a capture that joins soft-wrapped rows glued an exact-width readline row onto the output printed below it. `af sessions preview` and every detector (readiness, trust, limit, delivery observation) keep the joined capture because their text is searched, and joined logical lines keep a match from breaking at a wrap; changing the CLI's output would be a separate contract decision. Remote and sandbox previews also stay joined, but for a different reason: they are not searched, and the TUI draws them, yet #7406's option 1 left the agent-server wire unchanged, so the fusion still shows in the TUI for hook and sandbox sessions. Carrying rows over that wire is option 2 on #7406, a follow-up if wanted. Nothing is missing from the CLI."
+          }
+        },
         "tui": {
           "tab_name": {
             "ok": "The TUI holds the live tab object and addresses it by TabID, which is the stronger handle: a name is freed by a close and handed to the next tab that asks for it, a stable id never is. TabName exists for the CLI, where a person types the handle they actually have on hand (#1948)."
@@ -2227,15 +2538,42 @@
           "force_remote": {
             "ok": "Compatibility-only wire selector; the TUI uses the creation form backend field instead (#4017)."
           },
+          "validate_first": {
+            "ok": "Opt-in for clients that cannot run the host-owned create checks themselves (the remote CLI). The TUI validates account and preflight client-side on the daemon's own host, so it does not ask the daemon to repeat them (#5744)."
+          },
           "in_place": {
             "gap": "session.create.opt.inplace"
+          },
+          "title_base": {
+            "ok": "The naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and keeps the user editing — an interactive surface surfaces the conflict rather than silently creating '<title>-2', so it sends exact `title` like the CLI. sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty and the audit read the forward as a reach; the dead field was removed so this absence is a real non-send. See session.create.opt.title."
+          }
+        }
+      },
+      "ArchiveSessionRequest": {
+        "tui": {
+          "push": {
+            "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+          }
+        }
+      },
+      "AttachProposalRequest": {
+        "cli": {
+          "deliver_rules": {
+            "ok": "Web-only (#6755). `af proposal attach` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's attach never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
+          }
+        }
+      },
+      "StartProposalRequest": {
+        "cli": {
+          "deliver_rules": {
+            "ok": "Web-only (#6755). `af proposal start` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's start never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
           }
         }
       },
       "CreateTabRequest": {
         "cli": {
           "id": {
-            "gap": "wire.id-addressing"
+            "ok": "The CLI resolves the session by title under --repo scoping inside the same dispatch — a one-shot command has no retained intent boundary for a stable id to protect, the same contract the sibling session-level `id` declarations (RestoreSession/ResumeFromLimit/HandoffSession) record as `ok`."
           }
         },
         "tui": {
@@ -2259,7 +2597,7 @@
       "CloseTabRequest": {
         "cli": {
           "id": {
-            "gap": "wire.id-addressing"
+            "ok": "The CLI resolves the session by title under --repo scoping inside the same dispatch — a one-shot command has no retained intent boundary for a stable id to protect, the same contract the sibling session-level `id` declarations (RestoreSession/ResumeFromLimit/HandoffSession) record as `ok`."
           },
           "tab_index": {
             "ok": "The CLI addresses the tab by --name; tab_index is the ordinal fallback the daemon only consults when TabName is empty (daemon/control_types.go:248)."
@@ -2277,7 +2615,7 @@
       "KillSessionRequest": {
         "cli": {
           "id": {
-            "gap": "wire.id-addressing"
+            "ok": "The CLI resolves one session by title under --repo scoping and dispatches it in the same call — a one-shot command has no retained intent boundary for a stable id to protect, the same contract RestoreSession/ResumeFromLimit/HandoffSession already declare `ok`. `sessions archive --self` is the exception that does send the resolved row's id: the caller's own identity cannot come from the arguments."
           }
         }
       },
@@ -2299,13 +2637,7 @@
           }
         }
       },
-      "SendPromptRequest": {
-        "cli": {
-          "id": {
-            "gap": "wire.id-addressing"
-          }
-        }
-      },
+      "SendPromptRequest": {},
       "DeliverPromptRequest": {
         "cli": {
           "defer_while_attached": {
@@ -2315,6 +2647,9 @@
       },
       "AddTaskRequest": {
         "cli": {
+          "validate_path": {
+            "ok": "The local socket is the same host as the CLI, which validates the path itself; a remote target goes through apiclient, whose AddTask sets validate_path for every remote client."
+          },
           "task.store_generation": {
             "ok": "Derived at READ time and never a client input (#3684): it is a digest of the tasks.json bytes the load decoded, stamped beside the ordinal by the same helper and stripped by saveTasks with it. It says WHICH VERSION of the store a row number refers to, so two reads can tell whether they saw the same file; a surface that sent one would be naming a generation it did not read, and the next load would overwrite it."
           },
@@ -2357,8 +2692,20 @@
           "task.last_run_status": {
             "ok": "Scheduler-owned, never a client input: the daemon stamps it after a run (task.Task last_run_at/last_run_status). A surface setting it would be lying about history."
           },
+          "task.last_run_target": {
+            "ok": "Delivery-owned, never a client input: the daemon stamps the session title a delivery targeted with the verdict (task.UpdateTaskStatusForTarget) so a restarted daemon re-arms re-verification on the send's real session, not the task's possibly-retargeted config (#6590). A surface setting it would be lying about history."
+          },
+          "task.last_run_id": {
+            "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+          },
+          "task.last_run_started_at": {
+            "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+          },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
+          },
+          "task.sandbox_owner": {
+            "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
           },
           "task.repo_id": {
             "ok": "Daemon-resolved at bind time (#1893): task.RepoID is sha256 of the main repo root, computed by the daemon when the task binds to a project, never a client input — like created_at/last_run_at."
@@ -2407,17 +2754,26 @@
           "task.last_run_status": {
             "ok": "Scheduler-owned, never a client input: the daemon stamps it after a run (task.Task last_run_at/last_run_status). A surface setting it would be lying about history."
           },
+          "task.last_run_target": {
+            "ok": "Delivery-owned, never a client input: the daemon stamps the session title a delivery targeted with the verdict (task.UpdateTaskStatusForTarget) so a restarted daemon re-arms re-verification on the send's real session, not the task's possibly-retargeted config (#6590). A surface setting it would be lying about history."
+          },
+          "task.last_run_id": {
+            "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+          },
+          "task.last_run_started_at": {
+            "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+          },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
           },
-          "task.budget_gated": {
-            "gap": "task.budget-gated"
-          },
-          "task.max_concurrent_runs": {
-            "gap": "task.max-concurrent-runs"
+          "task.sandbox_owner": {
+            "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
           },
           "task.repo_id": {
             "ok": "Daemon-resolved at bind time (#1893): task.RepoID is sha256 of the main repo root, computed by the daemon when the task binds to a project, never a client input — like created_at/last_run_at."
+          },
+          "task.budget_gated": {
+            "gap": "task.budget-gated"
           }
         }
       },
@@ -2447,11 +2803,11 @@
           "update.watch_cmd": {
             "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass."
           },
+          "update.max_concurrent_runs": {
+            "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's Max runs row (ui/task_pane_edit.go renderCapField) writes task.Task.MaxConcurrentRuns and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
+          },
           "update.budget_gated": {
             "gap": "task.budget-gated"
-          },
-          "update.max_concurrent_runs": {
-            "gap": "task.max-concurrent-runs"
           },
           "expect.enforce": {
             "ok": "Reached via task.ExpectProject over the record the pane displayed (#3230): ui/task_pane_state.go ConsumeDirty pins the loaded baseline, and app/content_persistence.go / app/home_tasks.go pin the record they act on. The constructor lives in task/, so the tui AST walk cannot prove the nested fields statically. Derivation reports them unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The top-level expect is derived from the apiclient request literals."
@@ -2459,11 +2815,17 @@
           "expect.project_path": {
             "ok": "Reached via task.ExpectProject over the record the pane displayed (#3230): ui/task_pane_state.go ConsumeDirty pins the loaded baseline, and app/content_persistence.go / app/home_tasks.go pin the record they act on. The constructor lives in task/, so the tui AST walk cannot prove the nested fields statically. Derivation reports them unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The top-level expect is derived from the apiclient request literals."
           },
+          "update.host": {
+            "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's Host row (ui/task_pane_edit.go, editHost) writes task.Task.Host and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
+          },
           "update.on_complete": {
             "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's On-done row (ui/task_pane_edit.go renderOnCompleteSelector) writes task.Task.OnComplete and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
           }
         },
         "cli": {
+          "validate_path": {
+            "ok": "Same as AddTaskRequest: validated locally on the local socket, and set by apiclient for a remote target."
+          },
           "expect.enforce": {
             "ok": "Reached via task.ExpectProject (task/task.go), returned by api/tasks_resolve.go resolveTaskArg and threaded to every mutating task RPC (#1891, #3230): the constructor lives outside the cli scan surface, so the AST cannot prove the nested fields statically. Derivation reports them unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The top-level expect is derived from the control_client.go request literals."
           },
@@ -2511,7 +2873,7 @@
       "RenameTabRequest": {
         "cli": {
           "id": {
-            "gap": "wire.id-addressing"
+            "ok": "The CLI resolves the session by title under --repo scoping inside the same dispatch — a one-shot command has no retained intent boundary for a stable id to protect, the same contract the sibling session-level `id` declarations (RestoreSession/ResumeFromLimit/HandoffSession) record as `ok`."
           },
           "tab_id": {
             "ok": "The TAB's stable id (#1971): the web addresses tabs by it so a reorder can't misroute another client's ordinal; the CLI/TUI address by --name/index and the daemon resolves (session.TabMatches also accepts the displayed label, #1984). A CLI-side tab_id would be a niche convenience, not a gap."
@@ -2529,7 +2891,7 @@
       "ReorderTabRequest": {
         "cli": {
           "id": {
-            "gap": "wire.id-addressing"
+            "ok": "The CLI resolves the session by title under --repo scoping inside the same dispatch — a one-shot command has no retained intent boundary for a stable id to protect, the same contract the sibling session-level `id` declarations (RestoreSession/ResumeFromLimit/HandoffSession) record as `ok`."
           },
           "tab_id": {
             "ok": "The TAB's stable id (#1971): the web and TUI address tabs by it from their live projections so a reorder can't misroute another client's ordinal; the CLI addresses by --name and the daemon resolves (session.TabMatches also accepts the displayed label, #1984). A CLI-side tab_id would be a niche convenience, not a gap."
@@ -2548,6 +2910,13 @@
         "cli": {
           "id": {
             "ok": "The CLI resolves sessions by title under --repo scoping, exactly as kill/archive/send-prompt do; the stable id is the all-project web client's collision-proof key."
+          }
+        }
+      },
+      "SetConversationRequest": {
+        "cli": {
+          "id": {
+            "ok": "The CLI resolves sessions by title under --repo scoping, exactly as retry-limit/kill/archive/send-prompt do; the stable id is for clients that already hold one."
           }
         }
       },
@@ -2587,7 +2956,8 @@
             "ok": "Reached via task.ExpectProject (task/task.go), returned by api/tasks_resolve.go resolveTaskArg and threaded to every mutating task RPC (#1891, #3230): the constructor lives outside the cli scan surface, so the AST cannot prove the nested fields statically. Derivation reports them unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The top-level expect is derived from the control_client.go request literals."
           }
         }
-      }
+      },
+      "PruneSessionsRequest": {}
     },
     "web_rpcs": {
       "SetAttention": {
@@ -2601,34 +2971,71 @@
           "ok": "The web addresses the session by its stable id, which wins over {title, repo_id} in SetAttentionRequest."
         }
       },
+      "SetConfigValue": {
+        "hosts_edit.host.host": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.user": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.port": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.identity_file": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.workspace_root": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.host_key_verification": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.use_ssh_config": {
+          "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        }
+      },
       "ListAccounts": {
         "agent": {
           "ok": "The web section lists EVERY agent's accounts at once — it renders one group per agent and a register form under each — so it never narrows the read. The filter exists for `af accounts list <agent>`, where a caller asked for one agent; a UI that sent it would have to decide which agent the operator meant before showing them the list they came for."
         }
       },
       "Snapshot": {
+        "before": {
+          "ok": "Passed whole from a previous page's next_before (below): the archive is read a page at a time, newest first (#6178)."
+        },
+        "before.created_at": {
+          "ok": "Part of the cursor the daemon issued; the web passes next_before back untouched, never builds one."
+        },
+        "before.id": {
+          "ok": "Part of the cursor the daemon issued; the web passes next_before back untouched, never builds one."
+        },
         "created_after": {
           "ok": "Deliberate: the web snapshot is the authoritative navigation rail. An age-filtered snapshot would make older sessions look deleted and remove their interactive lifecycle controls."
         },
-        "limit": {
-          "ok": "Deliberate: the web must reconcile every session in its authoritative rail. Truncating the snapshot would make the omitted tail look deleted and strand those sessions from interactive management."
-        },
         "live": {
-          "ok": "Deliberate: archived sessions stay in the web rail so users can restore or permanently remove them; requesting only live rows would remove those controls."
+          "ok": "Deliberate: the web asks for lazy_archive, which leaves the archived rows out AND reports how many it left (archived_total), so it can never mistake a live-only list for the whole one. Plain live carries no such count."
         },
-        "statuses": {
-          "ok": "Deliberate: the web rail is an authoritative all-state projection, not a query result. Server-side status filtering would make sessions disappear from management when their lifecycle changes."
+        "project_path": {
+          "ok": "Sent on archived pages only when a project is selected (fetchArchivedPage); the derivation does not see the conditional."
         }
       },
       "CreateSession": {
         "title": {
-          "ok": "The web sends title_base so the daemon auto-suffixes a collision and returns the resolved title (web/src/api.ts:236-238) — the TUI's friendly behavior. See session.create.opt.title."
+          "ok": "The web sends title_base so the daemon auto-suffixes a collision and returns the resolved title (web/src/api.ts:236-238) — the browser modal has no pre-submit collision check, so it takes the resolved name back from the daemon. See session.create.opt.title."
         },
         "in_place": {
           "gap": "session.create.opt.inplace"
         },
         "force_remote": {
-          "gap": "session.create.opt.remote"
+          "ok": "The web reaches the hook backend explicitly via backend='hook' — its picker never emits force_remote, and the explicit backend wins over the legacy selector (session/instance_factory.go). Same reason the CLI's force_remote cell is `ok`."
+        },
+        "validate_first": {
+          "ok": "Opt-in used by the remote CLI, which cannot run the host-owned account and preflight checks itself; the web's pickers offer only accounts and backends the daemon already reported, so it does not need the daemon to repeat them (#5744)."
+        }
+      },
+      "ArchiveSession": {
+        "push": {
+          "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
         }
       },
       "CreateTab": {
@@ -2639,7 +3046,7 @@
           "gap": "session.tab.create.web"
         },
         "proposal": {
-          "gap": "proposal.docs-tab"
+          "ok": "A docs tab is created by StartProposal and AttachProposal, which open it beside the agent; the web renders the tab but never creates one through CreateTab. Whether the web should start or attach a proposal is the web cell of proposal.agent-workflow, a recorded gap there."
         }
       },
       "HandoffSessionV2": {
@@ -2650,9 +3057,11 @@
       "UpdateTask": {
         "actor": {
           "ok": "The web client IS the API surface, and the daemon resolves an undeclared actor from the transport (daemon/task_health.go taskActor), so an HTTP caller that sends nothing is already recorded as \"api\". The TUI declares \"tui\" because it reaches the daemon over these same HTTP routes and the transport alone cannot tell the two apart."
-        },
-        "update.max_concurrent_runs": {
-          "gap": "task.max-concurrent-runs"
+        }
+      },
+      "TriggerTask": {
+        "actor": {
+          "ok": "Same deliberate omission as UpdateTask/AddTask: the web client IS the API surface, and taskActor (daemon/task_health.go) resolves an undeclared actor from the transport, so a web run-now that sends nothing is already recorded as \"api\" (#6318). The TUI declares \"tui\" because it reaches the daemon over these same HTTP routes and the transport alone cannot tell the two apart."
         }
       },
       "AddTask": {
@@ -2701,11 +3110,20 @@
         "task.last_run_status": {
           "ok": "Scheduler-owned, never a client input: the daemon stamps it after a run. A surface setting it would be lying about history."
         },
+        "task.last_run_target": {
+          "ok": "Delivery-owned, never a client input: the daemon stamps the session title a delivery targeted with the verdict so a restarted daemon re-arms re-verification on the send's real session, not the task's possibly-retargeted config (#6590). A surface setting it would be lying about history."
+        },
+        "task.last_run_id": {
+          "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+        },
+        "task.last_run_started_at": {
+          "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+        },
         "task.dropped_events": {
           "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
         },
-        "task.max_concurrent_runs": {
-          "gap": "task.max-concurrent-runs"
+        "task.sandbox_owner": {
+          "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
         },
         "task.repo_id": {
           "ok": "Daemon-resolved at bind time (#1893): task.RepoID is sha256 of the main repo root, computed by the daemon when the task binds to a project, never a client input — like created_at/last_run_at."
@@ -2728,34 +3146,47 @@
       },
       "AddProposalDoc": {
         "repo_id": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
         },
         "repo_path": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
-        }
-      },
-      "RemoveProposalDoc": {
-        "repo_id": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
-        },
-        "repo_path": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
         }
       },
       "GetProposal": {
         "repo_id": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
         },
         "repo_path": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
         }
       },
       "ReadProposalDoc": {
         "repo_id": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
         },
         "repo_path": {
-          "ok": "The Docs tab is a tab of one session, so it addresses the proposal by session_id, which api.md says the Docs tab sends. The daemon finds the project from the session, so repo_id and repo_path would only repeat it."
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        }
+      },
+      "RemoveProposalDoc": {
+        "repo_id": {
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        },
+        "repo_path": {
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        }
+      },
+      "ListProposals": {
+        "repo_id": {
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        },
+        "repo_path": {
+          "ok": "The web names a proposal by session_id and the daemon resolves its repo from that session; repo_id and repo_path address a repo for a caller with no session (the CLI's `af proposal` verbs run from a checkout), which the Docs tab never is."
+        }
+      },
+      "StartProposal": {
+        "docs": {
+          "ok": "The web start form takes only the slug: the daemon's empty docs IS the CLI's no-flag default (the full built-in template set), and no route serves the template enum for a picker to offer subsets — hardcoding a doc list in the client is exactly the drift the enum derivations exist to prevent."
         }
       }
     }

@@ -13,6 +13,7 @@ import (
 	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/stretchr/testify/require"
@@ -175,7 +176,7 @@ func TestValidateAccountSwapCommittedRetryUsesRecordedNamespace(t *testing.T) {
 	require.NoError(t, err)
 	drifted.SetTmuxSession(tmux.NewTmuxSession(drifted.Title, tmux.ProgramGemini))
 	err = drifted.ValidateAccountSwap("work")
-	require.ErrorContains(t, err, "is a codex account",
+	require.ErrorContains(t, err, "belongs to the codex agent",
 		"the retry must consult the recorded codex registry, not the flipped resolution's gemini")
 	require.ErrorContains(t, err, "runs gemini",
 		"the drift refusal names the launch the pane evidence now produces")
@@ -591,6 +592,71 @@ func TestRespawnForAccountSwapUsesThePreflightedProgramSnapshot(t *testing.T) {
 		"the stopped runtime must be replaced with the exact command admitted by preflight")
 }
 
+// RuntimeProgram records the clean base the swap actually launched, frozen at
+// preflight and carried in the launch plan. A program_overrides edit between
+// preflight and RespawnForAccountSwap must not leak into it: recording the
+// re-resolved command would claim a command that never ran, and the next
+// same-agent swap would trust that false evidence (#6049 review).
+func TestRespawnForAccountSwapRecordsThePreflightedBaseNotTheReresolvedOne(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramClaude: "claude"}
+	require.NoError(t, config.SaveConfig(cfg))
+	_, err := agentaccount.Register(home, tmux.ProgramClaude, "work")
+	require.NoError(t, err)
+
+	const agentName = "af_swap_runtime_base"
+	var newSessions int
+	var spawns []string
+	inst := lostInstanceForRecover(t, agentName, agentName+tmuxTabSeparator+shellTabName,
+		recordingExec(map[string]bool{}, &newSessions, &spawns))
+	inst.mu.Lock()
+	inst.Tabs[1].Kind = TabKindProcess
+	inst.Tabs[1].Command = "git status --short"
+	inst.Tabs[1].tmux.SetProgram("git status --short")
+	inst.mu.Unlock()
+	inst.Path = initTempGitRepo(t)
+	inst.SetLimitReached(time.Time{})
+	require.NoError(t, inst.BeginLimitResume())
+	require.NoError(t, inst.ValidateAccountSwap("work"))
+
+	cfg.ProgramOverrides[tmux.ProgramClaude] = "claude --model changed-after-preflight"
+	require.NoError(t, config.SaveConfig(cfg))
+	_, err = inst.SelectAccountAutomatically("", "work")
+	require.NoError(t, err)
+	require.NoError(t, inst.RespawnForAccountSwap())
+	require.NotEmpty(t, spawns)
+
+	recorded := inst.RuntimeProgram()
+	require.NotEmpty(t, recorded, "the launched base must be recorded")
+	require.NotContains(t, recorded, "changed-after-preflight",
+		"RuntimeProgram must not be re-resolved from configuration at the respawn boundary")
+	require.Equal(t, "claude", recorded, "RuntimeProgram records the base frozen at preflight, which is what launched")
+	require.NotContains(t, spawns[0], "changed-after-preflight")
+}
+
+// In the pane-fallback state the launch base is the pane's frozen, flagged
+// command. A current override that differs from it (changed BEFORE preflight)
+// is not that command, so the recorded base must be DERIVED from the launched
+// command — the frozen program minus af's declared flags — and never taken from
+// the fresh resolution, which would leave false RuntimeProgram evidence the next
+// same-agent swap refuses as an undeclared argument (#6049 review).
+func TestValidateAccountSwapDerivesTheRuntimeBaseFromTheLaunchedPaneCommand(t *testing.T) {
+	inst, _ := flaggedPaneSwapInstance(t)
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: "codex --model other"}
+	require.NoError(t, config.SaveConfig(cfg))
+
+	require.NoError(t, inst.ValidateAccountSwap("work"))
+	plan := cloneAccountSwapLaunchPlan(inst.accountSwapLaunch)
+	require.NotNil(t, plan)
+	require.Equal(t, "codex -c check_for_update_on_startup=false", plan.base,
+		"the launch base is the frozen pane command, not the current override")
+	require.Equal(t, "codex", plan.runtimeBase,
+		"the recorded base is the launched command minus af's declared flag, not the re-resolved override")
+}
+
 func TestStopForAccountSwapStopsEveryCredentialBearingPane(t *testing.T) {
 	var mu sync.Mutex
 	var killed []string
@@ -750,16 +816,137 @@ func TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry(t *testing.T) {
 	stale.Account = "ambient"
 	require.ErrorContains(t, stale.ValidateHandoffRuntimeAction("", "work"), "account swap")
 
-	// The exemption clears only the pending-swap axis: a pending swap on a lost
-	// session still refuses on liveness, and an in-flight operation still
-	// refuses on the op fence.
+	// The exemption clears only the pending-swap axis, and it also owns the
+	// liveness axis for a committed retry: a swap whose runtime provably died
+	// under the pending record converges through this same retry (#8022) —
+	// the recorded death is normalized into the handoff admission shape so
+	// the committed transaction's own recovery can re-spawn under the
+	// committed account. A NON-committed pending marker on a lost row keeps
+	// the liveness refusal, and an in-flight operation still refuses on the
+	// op fence.
 	lost := newPending()
 	lost.liveness = LiveLost
-	require.ErrorContains(t, lost.ValidateHandoffRuntimeAction("", "work"), "restore it first")
+	require.NoError(t, lost.ValidateHandoffRuntimeAction("", "work"),
+		"the committed swap's retry is the recorded-death recovery path (#8022)")
+
+	lostUncommitted := newPending()
+	lostUncommitted.liveness = LiveLost
+	lostUncommitted.Account = "ambient"
+	require.ErrorContains(t, lostUncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap",
+		"an uncommitted record still cannot decide which side owns the row")
 
 	busy := newPending()
 	busy.inFlightOp = OpReplacing
 	require.ErrorContains(t, busy.ValidateHandoffRuntimeAction("", "work"), "busy")
+}
+
+// TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime is the
+// #8022 convergence: a session recorded Lost/Dead under a committed pending
+// swap is no longer verb-less — the lifecycle projection offers Restore, and
+// the transaction's own recovery enters through the same begins the healthy
+// wedge uses: the --account retry's handoff admission, BeginManualAccountSwap
+// (the manual committed retry), and BeginLimitResume (the resume-limit-axis
+// retry). Each normalizes the recorded death into the admission shape its
+// action requires rather than refusing on a liveness the recovery's own probe
+// is about to re-decide.
+func TestPendingAccountSwapRecoveryAdmitsTheCommittedRetryOnAGoneRuntime(t *testing.T) {
+	newPending := func() *Instance {
+		inst := accountSwapTestInstance("claude")
+		_, err := inst.SelectAccountForHandoff("ambient", "work", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+		require.NoError(t, err)
+		inst.inFlightOp = OpNone
+		return inst
+	}
+
+	for _, dead := range []Liveness{LiveLost, LiveDead} {
+		lost := newPending()
+		lost.liveness = dead
+		// The verb a recorded-dead pending row projects is Restore — routing
+		// to the committed swap's recovery — on BOTH halves of the shared
+		// predicate (the domain read and the serialized projection).
+		require.Equal(t, LifecycleActionRestore, lost.LifecycleAction())
+		require.Equal(t, LifecycleActionRestore, lost.ToInstanceData().LifecycleAction)
+
+		require.NoError(t, lost.ValidateHandoffRuntimeAction("", "work"))
+		require.NoError(t, lost.BeginManualAccountSwap())
+		lost.inFlightOp = OpNone
+		require.NoError(t, lost.BeginLimitResume())
+		lost.inFlightOp = OpNone
+	}
+
+	// Live rows behave exactly as before the fix: the pending fence still
+	// hides every lifecycle verb while the committed retry alone is admitted.
+	live := newPending()
+	require.Equal(t, LifecycleActionNone, live.LifecycleAction())
+	require.Equal(t, LifecycleActionNone, live.ToInstanceData().LifecycleAction)
+
+	// An UNCOMMITTED pending marker on a dead row projects no restore verb at
+	// all — the restore fork always refuses on a record that cannot prove
+	// commitment, so projecting Restore would offer a door that cannot open —
+	// and the begins keep their ordinary refusals.
+	uncommitted := newPending()
+	uncommitted.liveness = LiveLost
+	uncommitted.Account = "ambient"
+	require.Equal(t, LifecycleActionNone, uncommitted.LifecycleAction(),
+		"restore always refuses an uncommitted record — the verb must not be projected")
+	require.Equal(t, LifecycleActionNone, uncommitted.ToInstanceData().LifecycleAction)
+	require.ErrorContains(t, uncommitted.ValidateHandoffRuntimeAction("", "work"), "account swap")
+	require.ErrorContains(t, uncommitted.BeginManualAccountSwap(), "account swap")
+	require.ErrorContains(t, uncommitted.BeginLimitResume(), "not blocked on a usage limit")
+}
+
+// TestPendingAccountSwapRefusalsNameAccountsAndRetry is the #6773 property for
+// the committed-swap fence: every refusal on the same condition must say why
+// AND what to do next. The next step is the one request the fence admits — a
+// handoff naming the swap's committed account
+// (TestPendingAccountSwapHandoffAdmitsOnlySameTargetRetry) — so each refusal
+// names that retry with the accounts it commits between, instead of "retry
+// that account swap" with neither spelled out.
+func TestPendingAccountSwapRefusalsNameAccountsAndRetry(t *testing.T) {
+	newPending := func() *Instance {
+		inst := accountSwapTestInstance("claude")
+		_, err := inst.SelectAccountForHandoff("work", "personal", "claude", "claude", false, HandoffReasonManual, "", "continue the mission")
+		require.NoError(t, err)
+		inst.inFlightOp = OpNone
+		return inst
+	}
+
+	for _, tc := range []struct {
+		name   string
+		refuse func(*Instance) error
+	}{
+		{"archive", func(i *Instance) error { return i.Transition(BeginArchive()) }},
+		{"lifecycle action", func(i *Instance) error { return i.ValidateRuntimeAction(RuntimeActionHandoff) }},
+		{"tab spawn", func(i *Instance) error { return i.TabSpawnBlocked() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.refuse(newPending())
+			require.Error(t, err)
+			require.Contains(t, err.Error(), `"work"`,
+				"the refusal must name the committed swap's outgoing account")
+			require.Contains(t, err.Error(), `"personal"`,
+				"the refusal must name the committed swap's target account")
+			require.Contains(t, err.Error(), "af sessions handoff --account personal -- swap",
+				"the refusal must name the one request that discharges the committed swap")
+		})
+	}
+}
+
+// TestPendingAccountSwapRefusalNamesAmbientSource covers the same refusal when
+// the committed swap leaves the ambient identity: From is empty there, and the
+// message must still say where the identity is coming FROM rather than quoting
+// an empty string.
+func TestPendingAccountSwapRefusalNamesAmbientSource(t *testing.T) {
+	inst := accountSwapTestInstance("claude")
+	_, err := inst.SelectAccountAutomatically("", "work")
+	require.NoError(t, err)
+	inst.inFlightOp = OpNone
+
+	err = inst.ValidateRuntimeAction(RuntimeActionHandoff)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ambient",
+		"a swap out of the ambient identity must still name its source")
+	require.Contains(t, err.Error(), "af sessions handoff --account work -- swap")
 }
 
 type captureAccountSwapEnvironmentPty struct {
@@ -809,4 +996,271 @@ func TestSynchronizeAccountSwapRuntimeMetadataRestoresSessionEnvPassthrough(t *t
 	require.NotNil(t, pty.cmd, "the recovered pane never reached its launch environment")
 	require.Contains(t, pty.cmd.Env, passthrough+"=recovered-value",
 		"retiring the recovery marker must not make later tabs forget configured passthrough variables")
+}
+
+// #7087 review, P3: a row restored with a pending swap never runs Provision, so
+// the environment the swap's settle applies is the only resolution its agent
+// handle and worktree get. It is recorded as one: the first tab after the swap
+// settles builds from it and reads no config, rather than being refused while
+// the box is loaded.
+func TestSettledSwapMarksTheEnvironmentItRestoredAsResolved(t *testing.T) {
+	const passthrough = "AF_TEST_SETTLED_SWAP_RESOLVED"
+	inst := registeredAccountSwapTestInstance(t, tmux.ProgramClaude, "claude")
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	cfg.SessionEnvPassthrough = []string{passthrough}
+	require.NoError(t, config.SaveConfig(cfg))
+	require.NoError(t, inst.ValidateAccountSwap("work"))
+	_, err = inst.SelectAccountAutomatically("", "work")
+	require.NoError(t, err)
+	inst.EndLimitResume()
+	stored := inst.ToInstanceData().ForStorage()
+	stored.Worktree = GitWorktreeData{
+		RepoPath: inst.Path, WorktreePath: inst.Path,
+		SessionName: inst.Title, BranchName: "main", ExternalWorktree: true,
+	}
+	restored, err := FromInstanceData(stored)
+	require.NoError(t, err)
+	agentTmux := tmux.NewTmuxSessionWithDeps("settled-account-swap", "claude", &captureAccountSwapEnvironmentPty{},
+		cmd_test.MockCmdExec{RunFunc: func(*exec.Cmd) error { return fmt.Errorf("session not found") }})
+	restored.mu.Lock()
+	restored.Tabs[0].tmux = agentTmux
+	gw := restored.gitWorktree
+	restored.mu.Unlock()
+	require.NotNil(t, gw, "precondition: the row carries its worktree")
+
+	require.NoError(t, restored.SynchronizeAccountSwapRuntimeMetadata())
+
+	require.Same(t, agentTmux, restored.envResolvedTmux.Load(), "the settled agent handle is resolved")
+	require.Same(t, gw, restored.envResolvedWorktree.Load(), "the worktree is resolved")
+	require.Contains(t, gw.HookEnvironment(), passthrough, "with the list the settle applied")
+}
+
+// flaggedPaneSwapInstance is a limit-blocked, automatic-swap session whose agent
+// pane already carries af's own injected codex startup-update-check flag — the
+// post-#5433 shape — recorded with its generatedArgs declaration, and whose
+// durable runtime-program evidence is empty (the pane-fallback state after an
+// unverified reattach, a launch whose pane query failed, or a record predating
+// runtime-program evidence). Returns the instance and the registered "work"
+// account directory.
+func flaggedPaneSwapInstance(t *testing.T) (*Instance, string) {
+	t.Helper()
+	return flaggedPaneSwapOsInstance(t, false)
+}
+
+func flaggedPaneSwapOsInstance(t *testing.T, ambientProviderHome bool) (*Instance, string) {
+	t.Helper()
+	if ambientProviderHome {
+		carryAmbientProviderHomes(t)
+	} else {
+		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	}
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: tmux.ProgramCodex}
+	require.NoError(t, config.SaveConfig(cfg))
+	target := registerAccount(t, tmux.ProgramCodex, "work")
+	inst := accountSwapTestInstanceWithProgram(tmux.ProgramCodex)
+	inst.Path = initTempGitRepo(t)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
+
+	const flagged = "codex -c check_for_update_on_startup=false"
+	ts := tmux.NewTmuxSession(inst.Title, flagged)
+	setLaunchProgram(ts, flagged, sessionenv.AccountLaunchProof{
+		GeneratedArgs: []string{"-c", "check_for_update_on_startup=false"},
+	})
+	inst.mu.Lock()
+	inst.Tabs = []*Tab{newAgentTab(ts)}
+	inst.runtimeProgram = ""
+	if inst.runtimePID != 0 || inst.runtimeStartID != 0 {
+		inst.runtimeEvidenceGeneration.Add(1)
+		inst.runtimePID = 0
+		inst.runtimeStartID = 0
+	}
+	inst.mu.Unlock()
+	require.Empty(t, inst.RuntimeProgram(), "the pane-fallback state has no runtime-program evidence")
+	require.Equal(t, flagged, inst.ResolvedPaneProgram(),
+		"the pane's frozen command carries af's injected flag")
+	require.Equal(t, []string{"-c", "check_for_update_on_startup=false"}, inst.ResolvedPaneGeneratedArgs(),
+		"the pane still records the declaration af authored for the injected flag")
+	return inst, target
+}
+
+// accountSwapTestInstanceWithProgram returns an accountSwapTestInstance for
+// the given agent program, isolating the session's agent tab from any sessions
+// already pinned in shared test state.
+func accountSwapTestInstanceWithProgram(program string) *Instance {
+	inst := accountSwapTestInstance(program)
+	inst.Tabs = []*Tab{newAgentTab(tmux.NewTmuxSession("swap", program))}
+	return inst
+}
+
+// TestValidateAccountSwapAdmitsCodexPaneFallbackFreshPan is the #5433
+// regression: when the swap base falls back to the pane's frozen program
+// (RuntimeProgram evidence empty) and that program already carries af's own
+// injected update-check flag, the fresh plan leaves base == final and a
+// recomputed proof declares nothing — so ApplyAccount named af's flag as an
+// undeclared user argument and the swap was refused. Seeding the proof from the
+// pane's recorded declaration vouches for af's own word and admits the swap.
+func TestValidateAccountSwapAdmitsCodexPaneFallbackFreshPlan(t *testing.T) {
+	inst, _ := flaggedPaneSwapInstance(t)
+
+	require.NoError(t, inst.ValidateAccountSwap("work"),
+		"a fresh swap whose base is af's flagged pane program proceeds after declaring af's flag")
+	plan := cloneAccountSwapLaunchPlan(inst.accountSwapLaunch)
+	require.NotNil(t, plan)
+	require.Equal(t, "codex -c check_for_update_on_startup=false", plan.base,
+		"the swap base is the flagged pane program the fallback selected")
+	require.Equal(t, "codex -c check_for_update_on_startup=false", plan.program,
+		"a fresh plan with the flag already present re-injects nothing")
+	require.Equal(t, []string{"-c", "check_for_update_on_startup=false"}, plan.proof.GeneratedArgs,
+		"the proof declares af's flag from the pane's recording the extension case cannot produce itself")
+}
+
+// TestValidateAccountSwapAdmitsCodexPaneFallbackCarryPlan is the carry variant
+// of the #5433 regression: the same pane-fallback base, but the swap resumes the
+// outgoing codex conversation — ResumeProgramWithConversationID splices
+// `resume <id>` after the global -c option (the position codex's grammar
+// requires), so the splice is a positional extension of the flagged base. The
+// proof must still seed the pane's recorded flag declaration, because the
+// recompute alone describes only the appended resume words and leaves af's own
+// flag undeclared.
+func TestValidateAccountSwapAdmitsCodexPaneFallbackCarryPlan(t *testing.T) {
+	inst, target := flaggedPaneSwapOsInstance(t, true)
+	source := registerAccount(t, tmux.ProgramCodex, "old")
+	inst.Account, inst.accountAutoSelected = "old", true
+	recordOutgoingConversation(t, inst, tmux.ProgramCodex, carryTestID)
+	rel := codexRolloutRel(carryTestID)
+	writeCarryFile(t, source, rel, codexRollout(inst.GetWorktreePath()))
+
+	require.NoError(t, inst.ValidateAccountSwap("work"),
+		"a carried swap that resumes the outgoing codex conversation must still be provable")
+	plan := cloneAccountSwapLaunchPlan(inst.accountSwapLaunch)
+	require.NotNil(t, plan)
+	require.NotNil(t, plan.carry, "a same-agent swap with a recorded codex conversation must carry it")
+	// ResumeProgramWithConversationID skips the global -c option and splices
+	// `resume <id>` after it — `codex -c k=v resume <id>` — so the flag stays
+	// before the subcommand (the placement codex's grammar requires) and the
+	// resume words append after it. injectSystemPrompt leaves the flag in place
+	// because it is already present.
+	require.Equal(t, "codex -c check_for_update_on_startup=false resume "+carryTestID, plan.program,
+		"the resume splice lands after the global option, keeping the flag before the subcommand")
+	require.Equal(t,
+		[]string{"-c", "check_for_update_on_startup=false", "resume", carryTestID},
+		plan.proof.GeneratedArgs,
+		"the proof declares the recorded flag and the appended resume words")
+	// The recorded runtime base is the launched BASE minus af's declared flag —
+	// never the carry's `resume <id>`, which is added on top at launch. Recording
+	// the resumed command would make the next same-agent swap refuse it as pinning
+	// an existing conversation, and recording nothing would leave that fallback
+	// (#6049 review).
+	require.Equal(t, tmux.ProgramCodex, plan.runtimeBase,
+		"a carried pane-fallback swap still records a reusable, selector-free base")
+	require.Empty(t, tmux.ConversationSelectorArgs(plan.runtimeBase))
+
+	// The proof must satisfy the account boundary, the same check the
+	// ApplyAccount step inside validateAccountSwapPlan just passed.
+	scope := sessionenv.Account{Agent: tmux.ProgramCodex, Name: "work", Dir: target, GeneratedArgs: plan.proof.GeneratedArgs}
+	_, err := sessionenv.ApplyAccount(nil, plan.program, scope)
+	require.NoError(t, err, "the declared flag and resume words must satisfy the account boundary")
+
+	// Without the seeding the swap is still refused — proving the fix is what
+	// admits it, not a coincidental accept. GeneratedArgsBetween describes only
+	// the appended resume words, leaving the pane's recorded flag undeclared,
+	// so ApplyAccount refuses the flag as a user argument the proof did not
+	// vouch for.
+	unproof := sessionenv.AccountLaunchProof{}
+	if p, ok := sessionenv.GenerateAccountLaunchProof(plan.base, plan.program, nil); ok {
+		unproof = p
+	}
+	require.Equal(t, []string{"resume", carryTestID}, unproof.GeneratedArgs,
+		"a recompute with no trusted base args describes the appended resume words but not af's flag")
+	unscoped := sessionenv.Account{Agent: tmux.ProgramCodex, Name: "work", Dir: target, GeneratedArgs: unproof.GeneratedArgs}
+	_, err = sessionenv.ApplyAccount(nil, plan.program, unscoped)
+	require.Error(t, err, "the recompute omits the flag, so the account boundary refuses it as undeclared")
+}
+
+// TestValidateAccountSwapAdmitsCodexPaneFallbackControlRuntimeBase confirms the
+// pane-fallback fix does not regress the contrasting case the bug report names
+// as the control: identical flagged pane program, but runtime-program evidence
+// points at the clean base. The swap must keep succeeding exactly as before,
+// the fresh and carry shapes alike — the fix is scoped to the pane-fallback
+// base and must not seed the recorded decl when RuntimeProgram evidence is set.
+func TestValidateAccountSwapAdmitsCodexPaneFallbackControlRuntimeBase(t *testing.T) {
+	carryAmbientProviderHomes(t)
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: tmux.ProgramCodex}
+	require.NoError(t, config.SaveConfig(cfg))
+	target := registerAccount(t, tmux.ProgramCodex, "work")
+	inst := accountSwapTestInstanceWithProgram(tmux.ProgramCodex)
+	inst.Path = initTempGitRepo(t)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
+
+	const flagged = "codex -c check_for_update_on_startup=false"
+	ts := tmux.NewTmuxSession(inst.Title, flagged)
+	setLaunchProgram(ts, flagged, sessionenv.AccountLaunchProof{
+		GeneratedArgs: []string{"-c", "check_for_update_on_startup=false"},
+	})
+	inst.mu.Lock()
+	inst.Tabs = []*Tab{newAgentTab(ts)}
+	inst.setRuntimeEvidenceLocked(tmux.ProgramCodex, 0, 0)
+	inst.mu.Unlock()
+	require.Equal(t, tmux.ProgramCodex, inst.RuntimeProgram(),
+		"the control base is the clean runtime program, evidence present")
+
+	require.NoError(t, inst.ValidateAccountSwap("work"),
+		"runtime evidence routes the proof off the flagged pane and the swap proceeds exactly as before")
+	plan := cloneAccountSwapLaunchPlan(inst.accountSwapLaunch)
+	require.NotNil(t, plan)
+	require.Equal(t, tmux.ProgramCodex, plan.base,
+		"the swap base is the clean runtime program, not the flagged pane")
+	require.Equal(t, []string{"-c", "check_for_update_on_startup=false"}, plan.proof.GeneratedArgs,
+		"a clean base describes the injected flag as an ordinary trailing extension")
+	_ = target
+}
+
+// TestAccountLaunchProofSeedsRecordedTrustedExecutableNotInferred is the
+// #5479 review's executable-provenance finding: an untrusted absolute override
+// (e.g. a repository-controlled /worktree/tools/codex) records an empty
+// TrustedExecutable deliberately, because the path is not af's built-in
+// detection. Generating the launch proof from the pane's recorded declaration
+// must carry that empty provenance, not infer the base's first word as trusted
+// — otherwise the account boundary accepts the repository-controlled
+// executable and exposes the selected credential directory to it. The recorded
+// detected path is kept the same way.
+func TestAccountLaunchProofSeedsRecordedTrustedExecutableNotInferred(t *testing.T) {
+	declared := []string{"-c", "check_for_update_on_startup=false"}
+
+	// An untrusted absolute override: the pane recorded the injected flag but
+	// deliberately left TrustedExecutable empty. The proof must carry that
+	// empty provenance so the account boundary refuses the path-qualified
+	// executable, exactly as a fresh launch would.
+	untrustedBase := "/worktree/tools/codex -c check_for_update_on_startup=false"
+	untrustedProof := accountLaunchProof(untrustedBase, untrustedBase, false, declared, "")
+	require.Empty(t, untrustedProof.TrustedExecutable,
+		"an untrusted absolute override records an empty TrustedExecutable; the proof must not infer the base's first word")
+	require.Equal(t, declared, untrustedProof.GeneratedArgs,
+		"the recorded declaration is the proof regardless of executable provenance")
+	err := sessionenv.ValidateAccountCommand(untrustedBase, sessionenv.Account{
+		Agent: tmux.ProgramCodex, Name: "work", Dir: "/afhome/accounts/codex/work",
+		TrustedExecutable: untrustedProof.TrustedExecutable, GeneratedArgs: untrustedProof.GeneratedArgs,
+	})
+	require.Error(t, err,
+		"the account boundary refuses a path-qualified executable whose exact path did not come from af's built-in detection")
+
+	// A built-in detected absolute path records that path as the TrustedExecutable;
+	// the proof carries it so the boundary trusts exactly what af detected.
+	const detected = "/opt/af-detected/codex"
+	trustedBase := detected + " -c check_for_update_on_startup=false"
+	trustedProof := accountLaunchProof(trustedBase, trustedBase, false, declared, detected)
+	require.Equal(t, detected, trustedProof.TrustedExecutable,
+		"a built-in detected path is the provenance the proof carries, not a re-derivation from the base string")
+	require.Equal(t, declared, trustedProof.GeneratedArgs)
+	require.NoError(t, sessionenv.ValidateAccountCommand(trustedBase, sessionenv.Account{
+		Agent: tmux.ProgramCodex, Name: "work", Dir: "/afhome/accounts/codex/work",
+		TrustedExecutable: trustedProof.TrustedExecutable, GeneratedArgs: trustedProof.GeneratedArgs,
+	}), "the detected path is exactly what the boundary trusts")
 }

@@ -29,6 +29,14 @@ import (
 // microseconds AFTER the control socket EnsureDaemon waits for. The values
 // mirror the net/rpc callDaemon admission retry (daemonReadyTimeout / a 100ms
 // cadence), preserving transport parity.
+//
+// daemonHTTPRetryWait also bounds the EnsureDaemon phase for a TUI HTTP caller
+// that has no deadline of its own, mirroring callDaemon's
+// daemonAdmissionRetryWait: a wedged control socket (accepts the dial, never
+// services the RPC) cannot park the ensure's ping on an unanswered read or hold
+// ensureDaemonMu against every later daemon operation in the process. A caller
+// that fronts its own deadline (the conflict refresh) passes it through
+// withDaemonHTTPCtx so its deadline bounds the ensure too.
 const (
 	daemonHTTPRetryWait = 5 * time.Second
 	daemonHTTPRetryPoll = 100 * time.Millisecond
@@ -99,12 +107,76 @@ func callDaemonHTTP(fn func(*apiclient.Client) error, retryable func(error) bool
 // daemonHTTPClient ensures a daemon and returns a Client targeting it. A package
 // var so a test can point the production retry policy at a socket it owns,
 // without EnsureDaemon; tests that swap it must not run in parallel.
+//
+// The ensure phase is bounded at daemonHTTPRetryWait so a wedged control socket
+// (accepts the dial, never services the RPC) cannot park the ping on an
+// unanswered read forever or hold ensureDaemonMu against every later daemon
+// operation in the process — the same bound callDaemon applies to its admission
+// phase. Callers that front a deadline of their own route through
+// withDaemonHTTPCtx so that deadline, not this default floor, bounds the ensure.
 var daemonHTTPClient = func() (*apiclient.Client, error) {
 	// A remote target's daemon runs on another machine — EnsureDaemon would spawn
 	// a superfluous LOCAL daemon we never talk to, so skip it and dial the remote
 	// directly (#1592 Phase 3 PR4). The local default is unchanged: ensure + dial.
 	if !apiclient.IsRemoteTarget() {
-		if err := daemon.EnsureDaemon(); err != nil {
+		if err := daemon.EnsureDaemonUntil(time.Now().Add(daemonHTTPRetryWait)); err != nil {
+			return nil, err
+		}
+	}
+	return apiclient.NewTargeted()
+}
+
+// withDaemonHTTPCtx is withDaemonHTTP for a caller whose context bounds the
+// WHOLE chain — the ensure phase as well as the HTTP read. The rebind conflict
+// refresh uses it: rebindConflictRefreshTimeout is the bound the doc comment
+// promises re-arms the form, and that promise must hold for the entire fetch,
+// not only the HTTP read that sits downstream of daemonHTTPClient's
+// EnsureDaemonUntil call. The deadline is forwarded to EnsureDaemonUntil, so a
+// wedged control socket cannot leave the ensure parked on the ping past the
+// caller's deadline; a ctx with no deadline falls back to daemonHTTPRetryWait
+// so this seam never hands EnsureDaemon a zero deadline (the unbounded RPC-read
+// hazard the runtime-files probe floors its deadline for the same reason). A
+// package var, like withDaemonHTTP, so a test can stand in a fetcher without a
+// real daemon; tests that swap it must not run in parallel.
+var withDaemonHTTPCtx = func(ctx context.Context, fn func(*apiclient.Client) error) error {
+	return callDaemonHTTPCtx(ctx, fn, httpCallRetryable)
+}
+
+// callDaemonHTTPCtx is callDaemonHTTP with a caller deadline that bounds the
+// ensure phase too. The retry window keeps daemonHTTPRetryWait: the deadline
+// rules only the ensure and the per-attempt HTTP read, not the transient-failure
+// retry budget, so a fast-refusing socket still gets the same admission retry a
+// ctx-free caller does.
+func callDaemonHTTPCtx(ctx context.Context, fn func(*apiclient.Client) error, retryable func(error) bool) error {
+	c, err := daemonHTTPClientCtx(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.CloseIdleConnections()
+	err = fn(c)
+	deadline := time.Now().Add(daemonHTTPRetryWait)
+	for retryable(err) && time.Now().Before(deadline) {
+		time.Sleep(daemonHTTPRetryPoll)
+		err = fn(c)
+	}
+	return err
+}
+
+// daemonHTTPClientCtx is daemonHTTPClient with the ensure phase bounded by the
+// caller's context deadline (falling back to daemonHTTPRetryWait when none). A
+// package var for the same reason as daemonHTTPClient; tests that swap it must
+// not run in parallel.
+var daemonHTTPClientCtx = func(ctx context.Context) (*apiclient.Client, error) {
+	// A remote target's daemon runs on another machine — EnsureDaemon would
+	// spawn a superfluous LOCAL daemon we never talk to, so skip it and dial the
+	// remote directly (#1592 Phase 3 PR4). The local default is unchanged:
+	// ensure + dial, with the ensure bounded by the caller's deadline.
+	if !apiclient.IsRemoteTarget() {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(daemonHTTPRetryWait)
+		}
+		if err := daemon.EnsureDaemonUntil(deadline); err != nil {
 			return nil, err
 		}
 	}
@@ -141,36 +213,78 @@ func mutationCallRetryable(err error) bool {
 }
 
 type sessionStartRequest struct {
-	Title     string
-	TitleBase string
-	RepoPath  string
-	Program   string
-	Prompt    string
+	Title    string
+	RepoPath string
+	Program  string
+	Prompt   string
 	// Backend is the runtime picked in the naming form's backend field (#1933),
 	// or "" to let the repo's `backend` config key decide — the same defaulting
 	// `af sessions create` applies when --backend is absent.
 	Backend string
+	// Host is the listed host picked in the same field (#5571 W6.3), or "".
+	Host string
 	// Account is the credential account picked in the naming form's account field
 	// (#3844), or "" for the ambient identity — the same default `af sessions
 	// create` applies with no --account. It is a directory name in the DAEMON's
 	// account registry and never carries credential material.
 	Account string
+	// ProgramChosen records whether Program was a user CHOICE — a picker pick
+	// or launch --program — rather than a wire value the account-pairing or
+	// implicit-resolution rules produced. A failed-create draft needs the
+	// distinction the wire string alone cannot carry: a non-empty Program may
+	// only be the account-pinned echo of the displayed default, which must
+	// restore config-following rather than chosen (#4889 review).
+	ProgramChosen bool
+	// AccountChosen is the same distinction for Account: an explicit "Ambient
+	// identity" pick and an untouched field both serialize as "", but only
+	// the untouched one may be re-preselected with the daemon's default on
+	// restore — overwriting a deliberate ambient pick would lose the user's
+	// input (#4889 review).
+	AccountChosen bool
+}
+
+// daemonHealth is the Ping the host-pick gate reads — the daemon's capability
+// bits and version. A package var so a test can stand in for an older daemon.
+var daemonHealth = func(c *apiclient.Client) (daemon.PingResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return c.Health(ctx)
+}
+
+// gateHostPick runs send only when the daemon affirmed it honors the host field
+// on this surface (#5571 W6.3). An older daemon drops the field silently, so a
+// session or task the user pinned to a host would run on the repo's default
+// backend instead, with the TUI reporting success. Refusing here, before anything
+// is sent, leaves the user's input retained and tells them to upgrade the daemon.
+// An empty host is no pick and is never gated, so every non-host write is
+// byte-for-byte what it was.
+func gateHostPick(c *apiclient.Client, surface daemon.HostPickSurface, host string, send func() error) error {
+	if host == "" {
+		return send()
+	}
+	resp, err := daemonHealth(c)
+	if err := surface.Require("the host pick", resp, err, host); err != nil {
+		return err
+	}
+	return send()
 }
 
 var startSessionThroughDaemon = func(_ *session.Instance, req sessionStartRequest) (*session.Instance, error) {
 	var data *session.InstanceData
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
-		var e error
-		data, e = c.CreateSession(daemon.CreateSessionRequest{
-			Title:     req.Title,
-			TitleBase: req.TitleBase,
-			RepoPath:  req.RepoPath,
-			Program:   req.Program,
-			Prompt:    req.Prompt,
-			Backend:   req.Backend,
-			Account:   req.Account,
+		return gateHostPick(c, daemon.HostPickOnCreate, req.Host, func() error {
+			var e error
+			data, e = c.CreateSession(daemon.CreateSessionRequest{
+				Title:    req.Title,
+				RepoPath: req.RepoPath,
+				Program:  req.Program,
+				Prompt:   req.Prompt,
+				Backend:  req.Backend,
+				Host:     req.Host,
+				Account:  req.Account,
+			})
+			return e
 		})
-		return e
 	})
 	if err != nil {
 		return nil, err
@@ -208,6 +322,22 @@ var killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		return c.KillSession(ctx, request)
 	})
+	// The ensure phase (daemonHTTPClient → daemon.EnsureDaemonUntil) fails BEFORE
+	// KillSession is ever sent: its admission-deadline error wraps both
+	// daemon.ErrAdmissionDeadline and context.DeadlineExceeded. Recognize it
+	// FIRST — the request was never dispatched, so there is no in-flight
+	// teardown to "still finish in the background", no 60s bound in force, and
+	// the daemon did not "take the request and go quiet". The handler routes
+	// this to "the session is retained" (showSessionRecovery) rather than the
+	// errDaemonUnresponsive restart offer, which is built on the post-send
+	// timeout premise and would invite restarting a daemon that may merely be
+	// blocked (and drop live sessions doing so). Preserving the underlying error
+	// in the chain via %w (the rewrap below drops it) is also what lets
+	// mutationOutcomeUnknown recognize a never-sent kill as NOT uncertain — a
+	// request that never left the process is definitive, not unknown.
+	if errors.Is(err, daemon.ErrAdmissionDeadline) {
+		return fmt.Errorf("the daemon was not reachable for the kill request — no teardown was started: %w", err)
+	}
 	// A deadline here means the daemon took the request and went quiet, so this
 	// client genuinely does not know whether the teardown happened — say exactly
 	// that instead of implying the kill failed. The row reverts to its real
@@ -224,14 +354,15 @@ var killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
 // archiveSessionThroughDaemon / restoreSessionThroughDaemon route archive and
 // restore verbs through the daemon (the single writer). Package vars so the app
 // test suite can stub them without dialing a real daemon.
-var archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (string, error) {
+var archiveSessionThroughDaemon = func(request daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
 	var path string
+	var workspace *session.ArchivedWorkspaceData
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		var e error
-		path, e = c.ArchiveSession(request)
+		path, workspace, e = c.ArchiveSession(request)
 		return e
 	})
-	return path, err
+	return path, workspace, err
 }
 
 var restoreSessionThroughDaemon = func(request daemon.RestoreSessionRequest) (string, error) {
@@ -271,16 +402,28 @@ var registerProjectThroughDaemon = func(path string) error {
 	})
 }
 
+// registerProjectURLThroughDaemon is the add-project verb for a git URL (W9.10):
+// the daemon clones it on its own host and registers the checkout. A package var
+// for the same reason as registerProjectThroughDaemon.
+var registerProjectURLThroughDaemon = func(url string) error {
+	return withDaemonHTTPMutation(func(c *apiclient.Client) error {
+		_, e := c.RegisterProjectURL(url)
+		return e
+	})
+}
+
 // rebindProjectThroughDaemon routes the TUI's rebind-project verb — the picker's
 // `b` — through the daemon (the single writer): config.RebindProject moves the
 // registration's stable id to the replacement checkout, refusing a path another
-// project owns, and publishes projects.changed. A package var so the app test
-// suite can stub it without dialing a real daemon.
-var rebindProjectThroughDaemon = func(projectID, path string) (config.Project, error) {
+// project owns, and publishes projects.changed. expectedRoot/expectedCheckoutID
+// are the (root, checkout) pair the picker showed; the daemon refuses the
+// rebind if the registry has moved on since (#4822). A package var so the app
+// test suite can stub it without dialing a real daemon.
+var rebindProjectThroughDaemon = func(projectID, expectedRoot, expectedCheckoutID, path string) (config.Project, error) {
 	var project config.Project
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		var e error
-		project, e = c.RebindProject(projectID, path)
+		project, e = c.RebindProject(projectID, expectedRoot, expectedCheckoutID, path)
 		return e
 	})
 	return project, err
@@ -289,12 +432,18 @@ var rebindProjectThroughDaemon = func(projectID, path string) (config.Project, e
 // resumeFromLimitThroughDaemon routes the TUI's `c` (retry usage-limit session)
 // verb (#1146) through the daemon — the single writer (#960) — which re-spawns
 // the agent if it exited, re-delivers the pending prompt, and clears the limit
-// state. A package var so the app test suite can stub it without dialing a real
-// daemon.
-var resumeFromLimitThroughDaemon = func(request daemon.ResumeFromLimitRequest) error {
-	return withDaemonHTTPMutation(func(c *apiclient.Client) error {
-		return c.ResumeFromLimit(request)
+// state. The response rides back so a committed-but-not-a-resume outcome — a
+// pending handoff mission queued into the scheduled limit retry — can surface
+// its own note instead of reading as a failure (#6928 review). A package var
+// so the app test suite can stub it without dialing a real daemon.
+var resumeFromLimitThroughDaemon = func(request daemon.ResumeFromLimitRequest) (daemon.ResumeFromLimitResponse, error) {
+	var response daemon.ResumeFromLimitResponse
+	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
+		resp, e := c.ResumeFromLimit(request)
+		response = resp
+		return e
 	})
+	return response, err
 }
 
 // confirmHandoffDeliveryThroughDaemon routes the "mark delivered" half of the
@@ -303,7 +452,8 @@ var resumeFromLimitThroughDaemon = func(request daemon.ResumeFromLimitRequest) e
 // app test suite can stub it without dialing a real daemon.
 var confirmHandoffDeliveryThroughDaemon = func(request daemon.ConfirmHandoffDeliveryRequest) error {
 	return withDaemonHTTPMutation(func(c *apiclient.Client) error {
-		return c.ConfirmHandoffDelivery(request)
+		_, err := c.ConfirmHandoffDelivery(request)
+		return err
 	})
 }
 
@@ -346,7 +496,7 @@ func SetHandoffRunnerForTest(fn func(daemon.HandoffSessionRequest) (daemon.Hando
 // daemon.
 var triggerTaskThroughDaemon = func(taskID string, expect task.ProjectExpectation) error {
 	return withDaemonHTTPMutation(func(c *apiclient.Client) error {
-		return c.TriggerTask(taskID, expect)
+		return c.TriggerTask(taskID, expect, task.ActorTUI)
 	})
 }
 
@@ -374,12 +524,29 @@ var triggerTaskThroughDaemon = func(taskID string, expect task.ProjectExpectatio
 // the snapshot fetcher / poll-pause seams).
 var (
 	addTaskThroughDaemon = func(t task.Task) error {
-		return withDaemonHTTPMutation(func(c *apiclient.Client) error { return c.AddTask(t, task.ActorTUI) })
+		taskAck = taskMutationAck{}
+		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
+			return gateHostPick(c, daemon.HostPickOnTask, t.Host, func() error {
+				rec, err := c.AddTaskResult(t, task.ActorTUI)
+				taskAck.record = rec
+				return err
+			})
+		})
 	}
 	updateTaskThroughDaemon = func(id string, update task.TaskUpdate, expect task.ProjectExpectation) error {
+		taskAck = taskMutationAck{}
+		host := ""
+		if update.Host != nil {
+			host = *update.Host
+		}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
-			_, err := c.UpdateTask(id, update, expect, task.ActorTUI)
-			return err
+			return gateHostPick(c, daemon.HostPickOnTask, host, func() error {
+				rec, err := c.UpdateTask(id, update, expect, task.ActorTUI)
+				if err == nil {
+					taskAck.record = &rec
+				}
+				return err
+			})
 		})
 	}
 	removeTaskThroughDaemon = func(id string, expect task.ProjectExpectation) error {
@@ -484,13 +651,39 @@ var renameTabThroughDaemon = func(request daemon.RenameTabRequest) (string, erro
 // goroutine, so a mutable global would race a test seam swap under
 // `go test -parallel`; the fetcher lives per-home instead, and tests assign a
 // fake to home.snapshotFetcher directly (#960 PR 4 race fix).
-func snapshotThroughDaemon(repoID string) (daemon.SnapshotResponse, error) {
+//
+// ctx bounds the WHOLE chain — the ensure phase as well as the HTTP read — exactly
+// like allReposSnapshotFetcher does. The LOCAL unix-socket transport bounds only
+// the dial, and the http.Client sets no Timeout, so once the daemon accepts the
+// connection a wedged handler (blocked acquiring a session's op lock, deadlocked
+// under restore) would park the read forever (#6045). A project switch runs this
+// fetch in a tea.Cmd (#7377), so an unbounded read would leave its "Loading…"
+// up until the daemon answered, which may be never. The deadline rides the
+// transport read via SnapshotWithAlarmsCtx, and its expiry surfaces as a fetch
+// failure the switch aborts on, leaving the current project intact (#1788). A ctx with no deadline (the off-loop poll,
+// which passes context.Background) preserves the unbounded read the background
+// poll has always relied on.
+//
+// A daemon that answered "starting" is warming, not silent, even when ctx expires
+// before the admission retry sees it answer: a slow ensure can use up most of the
+// deadline, and the retry it cuts short ends in ctx's error, not the daemon's
+// reply. Classify by the reply (#7381) — return the daemon's last "starting"
+// answer, so the switch keeps waiting out the warm-up instead of reporting "no
+// answer from the daemon".
+func snapshotThroughDaemon(ctx context.Context, repoID string) (daemon.SnapshotResponse, error) {
 	var resp daemon.SnapshotResponse
-	err := withDaemonHTTP(func(c *apiclient.Client) error {
+	var warming error
+	err := withDaemonHTTPCtx(ctx, func(c *apiclient.Client) error {
 		var e error
-		resp, e = c.SnapshotWithAlarms(daemon.SnapshotRequest{RepoID: repoID})
+		resp, e = c.SnapshotWithAlarmsCtx(ctx, daemon.SnapshotRequest{RepoID: repoID})
+		if daemon.IsDaemonStartingErr(e) {
+			warming = e
+		}
 		return e
 	})
+	if err != nil && warming != nil && ctx.Err() != nil {
+		return resp, warming
+	}
 	return resp, err
 }
 
@@ -597,26 +790,42 @@ func SetLiveTaskArmingFetcherForTest(f func() ([]task.Task, error)) func() {
 }
 
 // allReposSnapshotFetcher returns the daemon's session list across EVERY repo
-// (RepoID:"" = all repos), used only to build the project-picker's list with a
-// per-project session count (#1461). A package var so the project-switch tests
-// can inject a fake multi-repo snapshot. It is a plain read — the switch itself
-// still re-scopes through home.snapshotFetcher(m.repoID).
-var allReposSnapshotFetcher = func() ([]session.InstanceData, error) {
+// (RepoID:"" = all repos) plus that reply's skipped-repo set (#6986), used to
+// build the project-picker's list with a per-project session count (#1461) and
+// to keep the retained skipped set honest on the poll. A package var so the
+// project-switch tests can inject a fake multi-repo snapshot. It is a plain
+// read — the switch itself still re-scopes through
+// home.snapshotFetcher(m.repoID).
+var allReposSnapshotFetcher = func(ctx context.Context) ([]session.InstanceData, []daemon.SkippedRepo, error) {
 	var resp daemon.SnapshotResponse
-	err := withDaemonHTTP(func(c *apiclient.Client) error {
+	err := withDaemonHTTPCtx(ctx, func(c *apiclient.Client) error {
 		var e error
-		resp, e = c.SnapshotWithAlarms(daemon.SnapshotRequest{RepoID: ""})
+		resp, e = c.SnapshotWithAlarmsCtx(ctx, daemon.SnapshotRequest{RepoID: ""})
 		return e
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return resp.Instances, nil
+	// Rows and the skipped set return from the ONE response (#6986): callers
+	// keep them paired, so the TUI never renders rows from one snapshot against
+	// the completeness verdict of another.
+	return resp.Instances, resp.SkippedRepos, nil
 }
 
 // SetAllReposSnapshotFetcherForTest swaps the all-repos discovery fetcher and
-// returns a restore func. Test-only.
-func SetAllReposSnapshotFetcherForTest(f func() ([]session.InstanceData, error)) func() {
+// returns a restore func. Test-only. A stub that fakes only rows reports a
+// complete (empty) skipped set on a successful fetch — a test exercising the
+// skipped-repo path uses SetAllReposSkippedFetcherForTest to inject it.
+func SetAllReposSnapshotFetcherForTest(f func(context.Context) ([]session.InstanceData, error)) func() {
+	return SetAllReposSkippedFetcherForTest(func(ctx context.Context) ([]session.InstanceData, []daemon.SkippedRepo, error) {
+		data, err := f(ctx)
+		return data, nil, err
+	})
+}
+
+// SetAllReposSkippedFetcherForTest is SetAllReposSnapshotFetcherForTest with
+// the reply's skipped set too (#6986), and returns a restore func. Test-only.
+func SetAllReposSkippedFetcherForTest(f func(context.Context) ([]session.InstanceData, []daemon.SkippedRepo, error)) func() {
 	prev := allReposSnapshotFetcher
 	allReposSnapshotFetcher = f
 	return func() { allReposSnapshotFetcher = prev }
@@ -627,7 +836,10 @@ func SetAllReposSnapshotFetcherForTest(f func() ([]session.InstanceData, error))
 // every tab to its persisted tmux session by name so a snapshot-discovered session
 // is immediately attachable. A package-level var so reconcile tests can inject a
 // fake builder and stay tmux-reattach-free (the #961 flake lesson).
-var buildInstanceFromSnapshot = session.FromInstanceData
+//
+// The *RestoreContext is the batch-shared repo/config resolution (#6446): a batch
+// passes one to every build, a single-row build passes nil.
+var buildInstanceFromSnapshot = session.FromInstanceDataWithContext
 
 func SetSessionStarterForTest(f func(*session.Instance, sessionStartRequest) (*session.Instance, error)) func() {
 	prev := startSessionThroughDaemon
@@ -668,7 +880,7 @@ func SetTaskRemoverForTest(f func(id string, expect task.ProjectExpectation) err
 
 // SetLimitResumerForTest swaps the usage-limit resume seam (#1146) so a test can
 // assert the TUI routes `c` through the daemon — without dialing a real one.
-func SetLimitResumerForTest(f func(daemon.ResumeFromLimitRequest) error) func() {
+func SetLimitResumerForTest(f func(daemon.ResumeFromLimitRequest) (daemon.ResumeFromLimitResponse, error)) func() {
 	prev := resumeFromLimitThroughDaemon
 	resumeFromLimitThroughDaemon = f
 	return func() { resumeFromLimitThroughDaemon = prev }
@@ -709,6 +921,16 @@ func SetTabRenamerForTest(f func(daemon.RenameTabRequest) (string, error)) func(
 }
 
 func SetInstanceBuilderForTest(f func(session.InstanceData) (*session.Instance, error)) func() {
+	prev := buildInstanceFromSnapshot
+	buildInstanceFromSnapshot = func(d session.InstanceData, _ *session.RestoreContext) (*session.Instance, error) {
+		return f(d)
+	}
+	return func() { buildInstanceFromSnapshot = prev }
+}
+
+// SetInstanceBuilderWithContextForTest is SetInstanceBuilderForTest for a test
+// that observes the RestoreContext a batch hands to each build.
+func SetInstanceBuilderWithContextForTest(f func(session.InstanceData, *session.RestoreContext) (*session.Instance, error)) func() {
 	prev := buildInstanceFromSnapshot
 	buildInstanceFromSnapshot = f
 	return func() { buildInstanceFromSnapshot = prev }

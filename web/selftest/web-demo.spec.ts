@@ -137,6 +137,39 @@ interface Pass {
   seededRows: number;
 }
 
+// The Config view prints the config manifest's size twice: the header count
+// ("Config 40") and the folded advanced tier's button ("Show 39 advanced
+// settings"). Every PR that adds a key therefore changed pixels in every config
+// golden — #5849, #5836, #5802, #5580 and #4536 all went red on it at once, and
+// each refresh was invalidated by the next key-adding merge. Visual captures
+// state both numbers as a fixed "N" instead. The header, the button, their boxes
+// and the layout around them are still captured; only the number — data, not
+// layout — is normalised, and only for the instant of the screenshot: the DOM
+// text is put back, so the app's own copy stays under test elsewhere.
+async function withManifestSizeFrozen<T>(page: Page, capture: () => Promise<T>): Promise<T> {
+  const swap = (freeze: boolean) => page.evaluate((freeze) => {
+    const targets: Array<[string, RegExp, (m: RegExpExecArray) => string]> = [
+      [".af-config-head .af-view-count", /^(\d+|N)$/, () => "N"],
+      [".af-config-toggle", /^Show (\d+|N) advanced settings$/, () => "Show N advanced settings"],
+    ];
+    for (const [selector, pattern, frozen] of targets) {
+      for (const el of document.querySelectorAll<HTMLElement>(selector)) {
+        if (freeze) {
+          const m = pattern.exec(el.textContent ?? "");
+          if (!m) continue;
+          el.dataset.afRealText = el.textContent ?? "";
+          el.textContent = frozen(m);
+        } else if (el.dataset.afRealText !== undefined) {
+          el.textContent = el.dataset.afRealText;
+          delete el.dataset.afRealText;
+        }
+      }
+    }
+  }, freeze);
+  await swap(true);
+  try { return await capture(); } finally { await swap(false).catch(() => {}); }
+}
+
 function screenshotFor(page: Page, suffix: string, seededRows?: number): (name: string) => Promise<void> {
   return async (name: string) => {
     if (visual) {
@@ -180,10 +213,10 @@ function screenshotFor(page: Page, suffix: string, seededRows?: number): (name: 
           // Validate both sides so update mode cannot bless a transient Working row.
           const ready = await observe();
           expect(ready.states.every(state => state === "needs-you")).toBe(true);
-          const pixels = await page.screenshot({
+          const pixels = await withManifestSizeFrozen(page, () => page.screenshot({
             animations: "disabled", caret: "hide", style: visualStyle,
             timeout: remaining(5_000),
-          });
+          }));
           expect(await observe()).toEqual(ready);
           expect(pixels).toMatchSnapshot(`${name}${suffix}.png`, { maxDiffPixels: 0, threshold: 0.2 });
         }).toPass({ timeout: remaining(30_000) });
@@ -735,6 +768,28 @@ async function recordControls(page: Page, shot: (name: string) => Promise<unknow
   await configInput.fill(savedValue);
   await expect(save).toBeDisabled();
   await expect(save).toHaveCSS("border-width", "1px");
+  // One row's provenance trace open (#4803): the same key the dirty beat just
+  // edited, expanded through its key-name trigger — the closed affordance adds
+  // no row height, so only the open trace takes space in the frame. Assert that
+  // directly: the trigger's own box must be exactly one text line — a button
+  // keeps control metrics (the shared touch-target min-height) unless the CSS
+  // resets them, and the row it sits in then grows ~22px even while closed.
+  const closedRow = page.locator('.af-config-row[data-key="vscode_server_binary"]');
+  const explainTrigger = closedRow.locator(".af-config-explain-trigger");
+  const triggerBox = await explainTrigger.boundingBox();
+  const triggerLineHeight = await explainTrigger.evaluate(
+    (el) => Number.parseFloat(getComputedStyle(el).lineHeight));
+  expect(triggerBox!.height).toBeLessThanOrEqual(triggerLineHeight + 1);
+  const closedBox = await closedRow.boundingBox();
+  expect(closedBox!.height).toBeGreaterThanOrEqual(50);
+  expect(closedBox!.height).toBeLessThanOrEqual(84);
+  await explainTrigger.click();
+  const explainPanel = page.locator(".af-config-explain");
+  await expect(explainPanel.locator(".af-config-explain-cand").first()).toBeVisible();
+  await explainPanel.scrollIntoViewIfNeeded();
+  await shot("config-explain");
+  await explainTrigger.click();
+  await expect(page.locator(".af-config-explain")).toHaveCount(0);
   await page.locator(".af-account-disclosure summary").click();
   await page.getByLabel("Account agent", { exact: true }).selectOption("claude");
   await page.getByLabel("New claude account name", { exact: true }).fill("team");
@@ -841,8 +896,20 @@ test("task completion catalog failure is visible and preserves the seed", async 
   await page.unrouteAll({ behavior: "wait" });
 });
 
-for (const scoped of [true, false]) {
-  test(scoped ? "account handoff requires a target account across agents" : "ambient handoff survives an unavailable account registry", async ({ page }) => {
+// The handoff dialog asks ListPrograms and ListAccounts at once, and either may
+// answer first. A registry failure must stay on screen whichever reply lands
+// last (#7102), so each failing case pins one order: "fails first" holds the
+// agent list until the registry error has rendered, "fails last" holds the
+// registry until the agent list has been served.
+const HANDOFF_CASES = [
+  { title: "account handoff requires a target account across agents", scoped: true, registry: "ok" },
+  { title: "ambient handoff survives an unavailable account registry · registry fails first", scoped: false, registry: "fails first" },
+  { title: "ambient handoff survives an unavailable account registry · registry fails last", scoped: false, registry: "fails last" },
+  { title: "scoped handoff names an unavailable account registry · registry fails first", scoped: true, registry: "fails first" },
+] as const;
+
+for (const { title, scoped, registry } of HANDOFF_CASES) {
+  test(title, async ({ page }) => {
     // This pin exists only in the mocked Snapshot. Real session.updated events
     // carry the fixture's ambient identity and must not overwrite the test case.
     await page.routeWebSocket((url) => url.pathname === "/v1/events", () => {});
@@ -856,14 +923,28 @@ for (const scoped of [true, false]) {
       }
       await route.fulfill({ response, json: body });
     });
-    await page.route("**/v1/ListPrograms", route => route.fulfill({ json: {
-      data: { programs: [{ name: "claude" }, { name: "codex" }] }, error: null,
-    } }));
-    await page.route("**/v1/ListAccounts", route => scoped
-      ? route.fulfill({ json: { data: { agents: ["claude", "codex"], entries: [
-        { agent: "codex", name: "personal", dir: "", logged_in: true, registration_only: false },
-      ] }, error: null } })
-      : route.fulfill({ status: 500, json: { data: null, error: { message: "registry unreadable" } } }));
+    // The gates apply only to the dialog's own loads, not to page boot.
+    let dialogOpen = false;
+    let releaseCatalog = (): void => {};
+    const catalogReleased = new Promise<void>(resolve => { releaseCatalog = resolve; });
+    let catalogServed = (): void => {};
+    const catalogLanded = new Promise<void>(resolve => { catalogServed = resolve; });
+    await page.route("**/v1/ListPrograms", async route => {
+      const gated = dialogOpen;
+      if (gated && registry === "fails first") await catalogReleased;
+      await route.fulfill({ json: { data: { programs: [{ name: "claude" }, { name: "codex" }] }, error: null } });
+      if (gated) catalogServed();
+    });
+    await page.route("**/v1/ListAccounts", async route => {
+      if (registry === "ok") {
+        await route.fulfill({ json: { data: { agents: ["claude", "codex"], entries: [
+          { agent: "codex", name: "personal", dir: "", logged_in: true, registration_only: false },
+        ] }, error: null } });
+        return;
+      }
+      if (dialogOpen && registry === "fails last") await catalogLanded;
+      await route.fulfill({ status: 500, json: { data: null, error: { message: "registry unreadable" } } });
+    });
     await page.route("**/v1/HandoffSessionV2", route => route.fulfill({ json: { data: {
       ok: true,
       from: "claude",
@@ -873,21 +954,36 @@ for (const scoped of [true, false]) {
     await openAfterInitialResync(page, async () => { await page.goto("/"); });
     await row(page, SESSION_JSON).click();
     await page.getByRole("button", { name: "More session actions", exact: true }).click();
+    dialogOpen = true;
     await page.getByRole("button", { name: "Handoff", exact: true }).click();
     const dialog = page.getByRole("dialog");
+    const error = dialog.locator(".af-modal-error");
     const agent = dialog.getByRole("combobox", { name: "New agent", exact: true });
+    const account = dialog.getByRole("combobox", { name: "New account", exact: true });
+    const confirm = dialog.getByRole("button", { name: "Hand off", exact: true });
+    if (registry === "fails first") {
+      await expect(error).toContainText("Could not load accounts");
+      releaseCatalog();
+    }
+    if (scoped && registry !== "ok") {
+      // No target can carry the scope without a readable registry. The account
+      // picker's placeholder appears only once both loads have settled.
+      await expect(account.locator("option")).toHaveText(["Choose an account"]);
+      await expect(error).toContainText("Could not load accounts. Try again to choose a registered target account.");
+      await expect(confirm).toBeDisabled();
+      await page.unrouteAll({ behavior: "wait" });
+      return;
+    }
     await expect(agent.locator('option[value="codex"]')).toHaveCount(1);
     await agent.selectOption("codex");
-    const account = dialog.getByRole("combobox", { name: "New account", exact: true });
     if (scoped) {
       await expect(account.locator('option[value="personal"]')).toHaveCount(1);
       await expect(account.locator('option[value=""]')).toHaveCount(0);
       await expect(account).toHaveValue("personal");
     } else {
-      await expect(dialog.locator(".af-modal-error")).toContainText("Could not load accounts");
+      await expect(error).toContainText("Could not load accounts");
       await expect(agent.locator('option[value="claude"]')).toHaveCount(0);
     }
-    const confirm = dialog.getByRole("button", { name: "Hand off", exact: true });
     await expect(confirm).toBeEnabled();
     const request = page.waitForRequest(req => req.url().endsWith("/v1/HandoffSessionV2"));
     await confirm.click();

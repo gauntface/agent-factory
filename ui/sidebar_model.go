@@ -135,6 +135,11 @@ type Sidebar struct {
 	sections     []SidebarSection
 	visibleItems []SidebarItem
 	selectedIdx  int
+	// rowInstances is the instance list visibleItems was built from, copied at
+	// that rebuild: every item's ItemIndex indexes it. The projection's own list
+	// can change before the next rebuild, so this is what names the row the
+	// cursor was on when syncFromStore decides where it goes next (#7229).
+	rowInstances []*session.Instance
 
 	// seenSig is the structure signature (structureSig) visibleItems was last
 	// derived from. The store is written directly by event-loop handlers
@@ -150,19 +155,25 @@ type Sidebar struct {
 	seenSig    string
 	seenSelSeq uint64
 
-	// treeCollapsed is the title of the display-selected instance whose tab
-	// children the user explicitly collapsed (h/←). Cleared when the selection
-	// moves to a different instance, so every newly selected instance starts
-	// auto-expanded (collapse-by-default applies to non-selected instances).
-	treeCollapsed string
+	// treeCollapsed is the display-selected instance whose tab children the
+	// user explicitly collapsed (h/←). Matched by SESSION identity (sameSession:
+	// the stable ID, pointer for a legacy id-less row) so a #765 same-title
+	// kill+recreate swap — which mints a new instance and ID carrying the old
+	// title — is detected and the override cleared, while a same-session pointer
+	// replacement (instanceStartedMsg swapping a disk-built copy, #5651) keeps
+	// the user's fold. Every newly selected instance starts auto-expanded
+	// (collapse-by-default applies to non-selected instances).
+	treeCollapsed *session.Instance
 
 	// lastCursor* remember the identity of the last instance-section row the
 	// cursor rested on (tab -1 = the instance row itself). The reconcile's #969
 	// re-pin asserts only the instance; this memo restores the tab sub-selection
-	// too. Stable IDs carry same-session reorders; names cover the same-title
+	// too. lastCursorInst is matched by row identity (store.SameRow), which
+	// follows a same-title replacement but never the naming row's draft title
+	// (#7060). Stable IDs carry same-session reorders; names cover the same-title
 	// replacement domain plus agent/legacy ID-less tabs. Slot is only the final
 	// fallback when the older memo has no usable identity.
-	lastCursorTitle      string
+	lastCursorInst       *session.Instance
 	lastCursorInstanceID string
 	lastCursorTabID      string
 	lastCursorTabName    string
@@ -240,6 +251,15 @@ func (s *Sidebar) SetSize(width, height int) {
 // empty title, its row shows text as muted placeholder. (nil, "") clears it.
 func (s *Sidebar) SetNamingPlaceholder(inst *session.Instance, text string) {
 	s.renderer.SetNamePlaceholder(inst, text)
+}
+
+// SetNamingTitleRejectedCheck threads the create form's armed predicate
+// (#8026) down to the row renderer: each paint asks whether the row is the
+// naming row with its refused title still armed for replace-on-type, and
+// marks it if so. The predicate reads the app's flag under its own guard, so
+// a render off the event loop stays race-free.
+func (s *Sidebar) SetNamingTitleRejectedCheck(f func(*session.Instance) bool) {
+	s.renderer.SetNamingTitleRejectedCheck(f)
 }
 
 // SetNowForTest replaces the session row renderer's wall clock. Production
@@ -321,18 +341,45 @@ func (s *Sidebar) structureSig() string {
 	// a same-count swap.
 	_, archived := partitionByArchived(s.proj.GetInstances())
 	return fmt.Sprintf("%d|%s|%d|%t|%s|%v",
-		s.proj.Version(), selTitle, slots, expandable, s.treeCollapsed, archived)
+		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived)
 }
 
 // instanceExpanded reports whether inst's tab children are currently shown:
-// the display-selected instance auto-expands (matched by title so a #765
-// same-title swap keeps the subtree open) unless it is transient or the user
-// explicitly collapsed it. Everything else is collapsed — the keep-row-count-
-// manageable default for non-selected instances.
+// the display-selected instance auto-expands (matched by row identity,
+// store.SameRow, so a #765 same-title swap keeps the subtree open while a
+// session whose title the naming row merely spells does not, #7060) unless it
+// is transient or the user explicitly collapsed it. The collapse override is
+// keyed by session identity so a same-title kill+recreate swap (new ID) drops
+// it — the old session's fold cannot pass through to the replacement — while a
+// pointer swap of the same session keeps it. Everything else is collapsed — the
+// keep-row-count-manageable default for non-selected instances.
 func (s *Sidebar) instanceExpanded(inst *session.Instance) bool {
-	sel := s.proj.GetSelectedInstance()
-	if sel == nil || inst == nil || sel.Title != inst.Title {
+	if !s.proj.SameRow(s.proj.GetSelectedInstance(), inst) {
 		return false
 	}
-	return tree.Expandable(inst) && s.treeCollapsed != inst.Title
+	return tree.Expandable(inst) && !sameSession(s.treeCollapsed, inst)
+}
+
+// sameSession reports whether a and b are the same logical session: the same
+// pointer, or the same non-empty stable ID. A legacy pre-#1195 row carries ID ""
+// and is only ever its own pointer, so two id-less instances never match.
+func sameSession(a, b *session.Instance) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a == b || (a.ID != "" && a.ID == b.ID)
+}
+
+// collapsedKey is the structure-signature form of the collapse override: the
+// session identity, so a same-session pointer replacement does not look like a
+// structural change.
+func collapsedKey(inst *session.Instance) string {
+	switch {
+	case inst == nil:
+		return ""
+	case inst.ID != "":
+		return "id:" + inst.ID
+	default:
+		return fmt.Sprintf("%p", inst)
+	}
 }

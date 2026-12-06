@@ -8,8 +8,8 @@ import (
 )
 
 // Moving a project between identities, and finishing the durable write that
-// records the one it has (#3530). The heal pass in rootagent_heal.go decides
-// WHEN a transition is warranted; this file is what a transition does — which
+// records the one it has (#3530). The heal pass in rootagent_reattribution_pass.go
+// decides WHEN a transition is warranted; this file is what a transition does — which
 // state travels with it, which fences defer it, and what a retry may skip.
 
 // retryReconcileOwed re-attempts the durable identity writes a snapshot build
@@ -266,6 +266,10 @@ func promoteRecordedIdentity(m *Manager, healed *rootAgentSnapshot, recordedID, 
 		}
 		delete(m.deletedRootRepos, recordedID)
 	}
+	// Its historical stand-in (#7181) ends here too: this proof settles which
+	// identity the deleted project has, and the record carrying the stand-in's
+	// release evidence leaves unresolvedRoots with this promotion.
+	m.retireHistoricalStandInsLocked(recordedID, realID)
 	m.mu.Unlock()
 	return true
 }

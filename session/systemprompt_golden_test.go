@@ -145,19 +145,24 @@ func TestAfUsageReferenceJoints(t *testing.T) {
 			want: "no one can help.\n\nCommands print JSON on stdout;",
 		},
 		{
-			// body + "\n\n" + attention: a blank line, a new paragraph.
-			name: "body to attention",
-			want: "no code changes\".\n\nAsking for the user:",
+			// body + "\n\n" + proposals: a blank line, a new paragraph.
+			name: "body to proposals",
+			want: "no code changes\".\n\nProposals: when the user asks",
 		},
 		{
-			// attention + "\n\n" + proposals: a blank line, a new paragraph.
-			name: "attention to proposals",
-			want: "if you no longer need them.\n\nProposals: when the user asks",
+			// tasks + "\n\n" + root agent, inside the body.
+			name: "tasks to root agent",
+			want: "manage its login autostart.\n\nRoot-agent configuration",
 		},
 		{
-			// proposals + "\n\n" + outro: a blank line, a new paragraph.
-			name: "proposals to inside outro",
-			want: "af keeps them outside the worktree.\n\nFinishing up: when the user confirms",
+			// proposals + "\n\n" + attention: a blank line, a new paragraph.
+			name: "proposals to attention",
+			want: "af keeps them outside the worktree.\n\nAsking for the user:",
+		},
+		{
+			// attention + "\n\n" + outro: a blank line, a new paragraph.
+			name: "attention to inside outro",
+			want: "if you no longer need them.\n\nFinishing up: when the user confirms",
 		},
 		{
 			// outro + "\n\n" + tail.

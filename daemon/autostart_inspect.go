@@ -9,8 +9,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 )
 
 // AutostartUnitInfo describes the autostart unit installed on this machine:
@@ -244,7 +245,9 @@ func AutostartSupervision() SupervisionInfo {
 			info.Detail += fmt.Sprintf(" main-pid=%d", info.MainPID)
 		}
 	case "darwin":
-		info.Domain = launchdDomainTarget()
+		// The service target, so doctor reports the same gui/<uid>/<label>
+		// the restart path actually kickstarts.
+		info.Domain = launchdServiceTarget()
 		info.Enabled = launchdEnabled()
 
 		print := autostartProbeCommand("launchctl", "print", info.Domain)
@@ -313,13 +316,13 @@ func AutostartSupervision() SupervisionInfo {
 // whether af's own restarts and logins reach the agent. Asking a third domain
 // would answer about nothing.
 func launchdEnabled() ProbeAnswer {
-	res := autostartProbeCommand("launchctl", "print-disabled", launchdUserDomain())
+	res := autostartProbeCommand("launchctl", "print-disabled", launchdGUIDomain())
 	out, ok := res.Output()
 	if !ok {
-		return Undetermined(launchdProbeErr("print-disabled "+launchdUserDomain(), res))
+		return Undetermined(launchdProbeErr("print-disabled "+launchdGUIDomain(), res))
 	}
 	if !res.Succeeded() {
-		return Undetermined(launchdProbeErr("print-disabled "+launchdUserDomain(), res))
+		return Undetermined(launchdProbeErr("print-disabled "+launchdGUIDomain(), res))
 	}
 	disabled, listed := launchdDisabledFor(out, autostartLaunchdLabel)
 	switch {
@@ -359,12 +362,6 @@ func launchdDisabledFor(out, label string) (disabled, listed bool) {
 		}
 	}
 	return false, false
-}
-
-// launchdUserDomain is the gui/<uid> domain target — the same domain
-// launchdDomainTarget's service target lives in, and the one af's restarts use.
-func launchdUserDomain() string {
-	return fmt.Sprintf("gui/%d", os.Getuid())
 }
 
 // launchdListElsewhere asks the domain-agnostic `launchctl list` whether the job
@@ -647,22 +644,11 @@ func runAutostartProbeCommand(name string, args ...string) probeResult {
 	// Its own process group, so the deadline tears down the whole tree rather
 	// than SIGKILLing the client and orphaning a child still holding the pipe
 	// (the #610/#769/#856 precedent).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 	cmd.WaitDelay = autostartProbeWaitDelay
 
 	out, err := cmd.CombinedOutput()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap stragglers
-	}
+	execgroup.Reap(cmd) // reap stragglers
 
 	var exitErr *exec.ExitError
 	switch {
@@ -688,12 +674,6 @@ func runAutostartProbeCommand(name string, args ...string) probeResult {
 		return probeResult{cause: fmt.Errorf("could not run %s %s: %w",
 			name, strings.Join(args, " "), err)}
 	}
-}
-
-// launchdDomainTarget is the gui/<uid>/<label> target the restart path uses.
-// Kept here so doctor reports the same domain the restart actually kickstarts.
-func launchdDomainTarget() string {
-	return fmt.Sprintf("gui/%d/%s", os.Getuid(), autostartLaunchdLabel)
 }
 
 // launchdJobRunning reports whether a `launchctl print` block describes a job

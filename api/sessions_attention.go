@@ -10,7 +10,7 @@ import (
 )
 
 // setAttentionViaDaemon is the daemon seam, overridable in tests.
-var setAttentionViaDaemon = daemon.SetAttention
+var setAttentionViaDaemon = routedSetAttention
 
 func newSessionsAttentionCmd() *cobra.Command {
 	var self, clear bool
@@ -21,8 +21,9 @@ func newSessionsAttentionCmd() *cobra.Command {
 		Long: `Mark a session as needing the user. The web rail shows a blinking yellow
 dot on the row, and the reason in the row tooltip.
 
-Agents run this with --self when they need a decision or input they cannot
-get any other way, as the last step before they stop and wait.
+Agents run this with --self only when they are blocked on a decision or
+question that only the user can answer, as the last step before they stop.
+They do not run it when a task has simply finished.
 
 The request clears when the user submits a line in the agent pane, dismisses
 it from the session header in the web UI, or when the agent starts work again
@@ -40,6 +41,9 @@ after it went idle.
 				return jsonError(fmt.Errorf("cannot combine --clear with --reason"))
 			}
 			var id, title, repoID string
+			// scope stays zero for --self: the session's own record chose the
+			// repo, so a miss there is not a statement about a lookup scope.
+			var scope lookupScope
 			if self {
 				if len(args) == 1 {
 					return jsonError(fmt.Errorf("cannot combine --self with a <title> argument; --self targets the current session"))
@@ -54,18 +58,21 @@ after it went idle.
 					return jsonError(fmt.Errorf("a session <title> is required (or pass --self to target the current session)"))
 				}
 				var err error
-				repoID, err = resolveRepoID()
+				// The request goes to the TARGETED daemon (routedSetAttention), so the
+				// scope is the one every other routed session verb uses: against a
+				// remote daemon the client's cwd names a repo that exists here, not there.
+				scope, err = resolveLookupScope()
 				if err != nil {
 					return jsonError(err)
 				}
-				title = args[0]
+				repoID, title = scope.RepoID, args[0]
 			}
 
 			resp, err := setAttentionViaDaemon(daemon.SetAttentionRequest{
 				ID: id, Title: title, RepoID: repoID, Reason: reason, Clear: clear,
 			})
 			if err != nil {
-				return jsonError(err)
+				return jsonError(scope.nameMiss(title, err))
 			}
 			return jsonOut(map[string]any{"ok": true, "id": resp.ID, "title": resp.Title, "attention": !clear})
 		},

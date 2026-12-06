@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/preflight"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -19,8 +21,12 @@ func (e *accountTabScopeUnknownError) Error() string {
 	return fmt.Sprintf("restore account-scoped tab %q for %q: tmux session state is unknown", e.tab, e.title)
 }
 
+// probeRestoredTabSession is the existence read of a restore pass. It carries
+// restore-kind semantics: an unlinked socket under a possibly-live server is
+// unknown, so a tab behind it is never marked inert or absent while the same
+// pass's RestoreWithResult would refuse it (#6254).
 var probeRestoredTabSession = func(session *tmux.TmuxSession) (bool, bool) {
-	return session.ProbeSession()
+	return session.ProbeSessionForRestore()
 }
 
 // The typed recover/respawn failure shapes LocalBackend hands the daemon, split
@@ -96,13 +102,42 @@ func retainsInertInstance(err error) bool {
 	return errors.As(err, &unknownScope) || errors.Is(err, tmux.ErrAccountEnvironmentRefresh)
 }
 
+// ErrReplacementNotDurable is a re-spawn refused because the replacement for a
+// refused conversation could not be recorded durably before it started (#7209
+// review R2-1). Nothing was spawned.
+var ErrReplacementNotDurable = errors.New("the replacement for a refused conversation could not be recorded durably before its spawn")
+
+// restoreDeferred reports a restore that was refused so the row can be kept
+// exactly as it was and retried later: a spawn-dir refusal (#5172), a
+// possibly-live server behind an unverified socket (#4135), or a replacement
+// that could not be made durable before its spawn (ErrReplacementNotDurable).
+// Nothing was spawned or torn down under any of them, so the persisted binding
+// must survive intact, and the row loads Lost for Recover, which writes the
+// replacement through its own persist hook.
+func restoreDeferred(err error) bool {
+	return errors.Is(err, tmux.ErrSpawnDirMissing) || errors.Is(err, tmux.ErrSessionSocketUnverified) ||
+		errors.Is(err, ErrReplacementNotDurable)
+}
+
 func finishLaunchTabFailure(firstTime bool, tmuxSession *tmux.TmuxSession, err error) error {
 	// A retained failure is not a teardown. The agent here was REATTACHED, not
 	// spawned by this load, and the inconclusive report was about a sibling —
 	// closing it destroys a running agent and its scrollback to report a problem
 	// with a different tab. finishRecoverTabFailure draws the same line by only
 	// closing what it respawned.
-	if firstTime || tmuxSession == nil || retainsInertInstance(err) {
+	//
+	// A sibling spawn-dir refusal is the same shape: the binding (live or
+	// never-spawned) is what Recover reattaches or re-spawns, and the loader
+	// routes the row Lost rather than dropping it (#5172). Closing the agent
+	// here would kill the live session behind the preserved handle that launch
+	// just decided to keep — the contradiction retainsInertInstance's own
+	// comment calls out. Mirror the two preserveAgentHandle sites in launch by
+	// sparing the agent from this error too.
+	//
+	// An unreadable project config is never a reason to tear anything down
+	// (#7077 review): it says nothing about the agent this load reattached, and
+	// the row's next load reads the config again. Spare the agent for it too.
+	if firstTime || tmuxSession == nil || retainsInertInstance(err) || restoreDeferred(err) || isProjectConfigUnknown(err) {
 		return err
 	}
 	if _, cleanupErr := tmuxSession.CloseAndWaitForPaneExit(); cleanupErr != nil {
@@ -117,8 +152,45 @@ func cleanupRespawnedAccountTabs(setupErr error, sessions []*tmux.TmuxSession) e
 	}
 	for _, session := range sessions {
 		if _, err := session.CloseAndWaitForPaneExit(); err != nil {
-			setupErr = fmt.Errorf("%w (cleanup respawned account tab: %v)", setupErr, err)
+			setupErr = fmt.Errorf("%w (cleanup respawned account tab: %w)", setupErr, err)
 		}
 	}
 	return setupErr
+}
+
+// worktreeStalledError is the agent-swap and account-swap paths' answer to a
+// look at the worktree that did not answer within its bound (fsprobe, #7279):
+// a WorktreeUnavailableError that says what to do, raised before anything is
+// torn down. nil when err is not that non-answer.
+func worktreeStalledError(title, workDir string, err error) error {
+	if !errors.Is(err, fsprobe.ErrProbeTimedOut) {
+		return nil
+	}
+	return &WorktreeUnavailableError{Title: title, WorktreePath: workDir, Err: fmt.Errorf(
+		"the filesystem holding %s did not answer, so af left the running agent alone; "+
+			"check that its mount (NFS, FUSE, sshfs) is responding, then retry the swap: %w", workDir, err)}
+}
+
+// worktreeLookupError is the swap paths' answer to a lookup of the worktree
+// that did not answer or failed (#7292): the actionable
+// WorktreeUnavailableError, raised before anything is torn down. A timeout
+// reads as worktreeStalledError does.
+func worktreeLookupError(title, workDir string, err error) error {
+	if stalled := worktreeStalledError(title, workDir, err); stalled != nil {
+		return stalled
+	}
+	return &WorktreeUnavailableError{Title: title, WorktreePath: workDir, Err: fmt.Errorf(
+		"a lookup on the filesystem holding %s failed, so af left the running agent alone; "+
+			"check that it is readable and its mount (NFS, FUSE, sshfs) is healthy, then retry the swap: %w", workDir, err)}
+}
+
+// swapPreflightCause is why a swap's replacement failed its launch preflight in
+// workDir: the worktree that did not answer (worktreeStalledError), raised
+// before anything is torn down, or preflight's own explanation of the program
+// (preflight.ProgramError) for any other failure.
+func swapPreflightCause(title, workDir, agent, command string, err error) error {
+	if stalled := worktreeStalledError(title, workDir, err); stalled != nil {
+		return stalled
+	}
+	return preflight.ProgramError(agent, command, err)
 }

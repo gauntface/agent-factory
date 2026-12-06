@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/internal/linger"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/task"
 
@@ -53,10 +55,13 @@ per-workspace backend a daemon drives on a remote machine.
 Clients reach the daemon over a local Unix socket by default. To drive one from
 another machine, either ssh to that host and run 'af' there, or give network.listen_addr
 a routable address and point a client at it with the persistent --daemon-url and
---token flags. A routable listener is allowed with the token off, but af warns
-once at daemon start: with network.require_token = false anyone who can reach the
-address drives your agents, so set network.require_token = true unless you trust the
-network. That listener speaks plain HTTP either way, so put it behind a reverse
+--token flags. A routable listener with the token off is REFUSED: with
+network.require_token = false anyone who can reach the address drives your agents,
+so af declines to bind it unless you opt in with
+network.allow_unauthenticated_network = true. Set network.require_token = true
+instead unless you trust the network (turn it on BEFORE moving the address — the
+write guard refuses the tokenless-network posture). That listener speaks plain
+HTTP either way, so put it behind a reverse
 proxy or a private network (Tailscale/VPN) if you need TLS.
 Full guide: https://sachiniyer.github.io/agent-factory/remote-http-auth/
 
@@ -74,12 +79,21 @@ var daemonInstallCmd = &cobra.Command{
 		log.Initialize(false)
 		defer log.Close()
 
+		// Without lingering a systemd user unit stops at logout and is not
+		// started at boot, so enable it or refuse before touching anything (W9.8).
+		if err := linger.Ensure(); err != nil {
+			return err
+		}
 		unitPath, err := daemon.InstallAutostart()
 		if err != nil {
 			return err
 		}
 		fmt.Printf("daemon autostart installed: %s\n", unitPath)
-		fmt.Println("the daemon now starts at login and keeps task schedules running across reboots")
+		if linger.Applies() {
+			fmt.Println("systemd lingering is on: the daemon survives logout and starts at boot, keeping task schedules running across reboots")
+		} else {
+			fmt.Println("the daemon now starts at login and keeps task schedules running across reboots")
+		}
 		return nil
 	},
 }
@@ -142,15 +156,18 @@ type daemonStatusInfo struct {
 	ConfigMatches     string                   `json:"config_matches_running_daemon,omitempty"`
 	ConfigDetail      string                   `json:"config_detail,omitempty"`
 	BinaryStale       bool                     `json:"binary_stale"`
-	// ExposureWarning is non-empty when the config on disk serves the control API
-	// unauthenticated on a network address (#2090) — an ALLOWED posture since
-	// #2168 Phase 0, so this reports it rather than predicting a failure.
+	// ExposureWarning is non-empty when the config on disk describes the #2090
+	// exposure shape — a non-loopback listen_addr with the token off. Since
+	// #5137 the text it carries is the REFUSAL reason (ListenerBindRefusal)
+	// unless network.allow_unauthenticated_network opted in, in which case it is
+	// the serving-exposure notice (ListenerExposureNotice).
 	//
 	// It replaces cannot_start_reason, which named a dead end that no longer
-	// exists: the daemon starts and serves in this configuration now, so a field
-	// meaning "it cannot start" could only ever have been wrong. omitempty keeps
-	// the JSON byte-identical for every consumer whose posture is safe, which is
-	// every consumer on the default config.
+	// exists: the daemon starts under either posture now — what is refused is
+	// the TCP listener, not the process — so a field meaning "it cannot start"
+	// could only ever have been wrong. omitempty keeps the JSON byte-identical
+	// for every consumer whose posture is safe, which is every consumer on the
+	// default config.
 	ExposureWarning string `json:"exposure_warning,omitempty"`
 }
 
@@ -210,7 +227,7 @@ func collectDaemonStatus() daemonStatusInfo {
 	var current *config.Config
 	if load, err := config.LoadConfigReadOnly(); err == nil {
 		current = load.Config
-		info.ExposureWarning = config.ListenerExposureNotice(current)
+		info.ExposureWarning = listenerStatusWarning(current)
 	}
 	if info.Running {
 		supervised := daemon.AnswerNo()
@@ -234,6 +251,19 @@ func collectDaemonStatus() daemonStatusInfo {
 	return info
 }
 
+// listenerStatusWarning composes the exposure/refusal line for `af daemon
+// status` from the config on disk: the #5137 refusal reason when the posture
+// would be refused, else the #2090 exposure notice when the operator opted in.
+// What a RUNNING daemon serves under its last-applied config — including a
+// socket still bound under a now-refused file — is reported by the live
+// listener rows; reconciling the two against each other is follow-up (#5185).
+func listenerStatusWarning(current *config.Config) string {
+	if refusal := config.ListenerBindRefusal(current); refusal != "" {
+		return refusal
+	}
+	return config.ListenerExposureNotice(current)
+}
+
 // printDaemonStatusHuman renders the snapshot as a short human report mirroring
 // the wording `af doctor` uses for the daemon check.
 func printDaemonStatusHuman(cmd *cobra.Command, info daemonStatusInfo) {
@@ -241,9 +271,9 @@ func printDaemonStatusHuman(cmd *cobra.Command, info daemonStatusInfo) {
 	if info.Running {
 		fmt.Fprintln(w, "daemon: running")
 	} else {
-		// The on-demand promise is unconditional again: since #2168 Phase 0 there
-		// is no config the daemon refuses to start under, so there is no posture
-		// that makes this line a lie.
+		// The on-demand promise is unconditional: since #2168 Phase 0 there is no
+		// config the daemon refuses to START under — #5137 kept that, scoping its
+		// refusal to the TCP listener alone, so this line is never a lie.
 		fmt.Fprintln(w, "daemon: not running (starts on demand when you run af with an enabled task)")
 	}
 	if info.Phase != "" {
@@ -269,8 +299,20 @@ func printDaemonStatusHuman(cmd *cobra.Command, info daemonStatusInfo) {
 			fmt.Fprintln(w, "  tcp listener:   disabled")
 		case info.Listeners.TCPBound:
 			fmt.Fprintf(w, "  tcp listener:   %s (bound)\n", info.Listeners.TCPBoundAddr)
+		case info.Listeners.TCPRefusalReason != "":
+			// Configured, unbound, and refused is a DECISION (#5137), not a bind
+			// failure — "(not bound)" would send the operator debugging a port
+			// that was never attempted, so the reason is printed with the three
+			// fixes it carries.
+			fmt.Fprintf(w, "  tcp listener:   %s (refused)\n", info.Listeners.TCPListenAddr)
+			fmt.Fprintf(w, "    refused:      %s\n", info.Listeners.TCPRefusalReason)
 		default:
-			fmt.Fprintf(w, "  tcp listener:   %s (not bound)\n", info.Listeners.TCPListenAddr)
+			fmt.Fprintf(w, "  tcp listener:   %s (%s)\n", info.Listeners.TCPListenAddr, notBoundNote(info.Listeners.TCPBindError, info.Listeners.BindRetrying))
+			if info.Listeners.WebListenerUnbound() {
+				// The README sends a first-run user to this address; say it is not
+				// served and what to do (#6386).
+				fmt.Fprintf(w, "    web UI:       not served at http://%s — %s\n", info.Listeners.TCPListenAddr, daemon.WebListenerRemedy)
+			}
 		}
 		// The web-tab preview listener (#1856). Only printed when configured, so an
 		// operator who never set network.preview_listen_addr sees no extra line.
@@ -280,7 +322,7 @@ func printDaemonStatusHuman(cmd *cobra.Command, info daemonStatusInfo) {
 		case info.Listeners.PreviewBound:
 			fmt.Fprintf(w, "  preview listen: %s (bound)\n", info.Listeners.PreviewBoundAddr)
 		default:
-			fmt.Fprintf(w, "  preview listen: %s (not bound)\n", info.Listeners.PreviewListenAddr)
+			fmt.Fprintf(w, "  preview listen: %s (%s)\n", info.Listeners.PreviewListenAddr, notBoundNote(info.Listeners.PreviewBindError, info.Listeners.BindRetrying))
 		}
 	}
 	fmt.Fprintf(w, "  control socket: %s (%s)\n", info.ControlSocket, presence(info.ControlSocketFile))
@@ -371,7 +413,11 @@ func presence(exists bool) string {
 var daemonStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Report daemon liveness, config freshness, and supervision",
-	Long: `Print a read-only snapshot of the background daemon: whether it is responding
+	Long: `With --daemon-url (or AF_DAEMON_URL, or a saved target) this reads the TARGET's
+health route and reports whether it responds, its version, phase and boot
+identity — never this machine's sockets or autostart unit.
+
+Print a read-only snapshot of the background daemon: whether it is responding
 on the control socket, the control and HTTP socket paths (and whether their
 files are present), the recorded and responding pids, whether the installed
 autostart unit owns that responding process, whether the config on disk matches
@@ -385,6 +431,11 @@ machine-readable form wrapped in the shared {data,error} envelope.`,
 		log.Initialize(false)
 		defer log.Close()
 
+		// A remote target's status is the target's, read from its health route;
+		// this machine's sockets, pid and autostart unit say nothing about it.
+		if apiclient.IsRemoteTarget() {
+			return runRemoteDaemonStatus(cmd)
+		}
 		info := collectDaemonStatus()
 		if daemonStatusJSON {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(info))
@@ -442,7 +493,7 @@ func runDaemonRestart(w, errOut io.Writer) error {
 	if unproven {
 		// daemon.pid names a live af daemon whose home cannot be verified.
 		// Restart is powerless here either way: this home's socket is dead
-		// (RequestShutdown would no-op) and the pid may belong to another
+		// (RequestRestartShutdown would no-op) and the pid may belong to another
 		// home's daemon, so mutating the unit on its behalf is not
 		// authorized. This is an inconclusive refusal, not the documented
 		// no-daemon no-op — it must exit nonzero: install.sh and
@@ -551,7 +602,7 @@ var errRestartPresenceUnproven = errors.New("daemon.pid names a live af daemon w
 
 // probeDaemonRestartPresence gives the explicit restart command a three-value
 // read-only answer before it mutates an installed unit. A responding daemon or
-// a verified daemon PID is positive evidence. Only RequestShutdown's own
+// a verified daemon PID is positive evidence. Only RequestRestartShutdown's own
 // kernel-level absent answers are negative; every other failure to look remains
 // Undetermined, so it cannot silently authorize the no-op.
 func probeDaemonRestartPresence() daemon.ProbeAnswer {
@@ -563,7 +614,7 @@ func probeDaemonRestartPresence() daemon.ProbeAnswer {
 		// A live af daemon exists but its home is unproven — possibly
 		// another home's daemon under this home's pid file. The sentinel is
 		// earned ONLY when the ping proved the socket absent — ENOENT or
-		// ECONNREFUSED, the same kernel answers RequestShutdown treats as
+		// ECONNREFUSED, the same kernel answers RequestRestartShutdown treats as
 		// daemon-absent, so the gate goes through ClassifyShutdownTarget
 		// rather than ClassifyPingFailure (which reads every non-timeout
 		// failure as No). A timeout, EACCES, or reset is indeterminate (a
@@ -698,7 +749,7 @@ type restartOutcome struct {
 	// FailedPhase is restartPhaseNone unless the accompanying error is
 	// non-nil, and names which half of the sequence broke.
 	FailedPhase restartPhase
-	// OldPID is the stopped daemon's PID as RequestShutdown reported it, 0 when
+	// OldPID is the stopped daemon's PID as RequestRestartShutdown reported it, 0 when
 	// unknown. Carried so the report can name the process a user may need to
 	// inspect when its shutdown did not finish.
 	OldPID int
@@ -720,7 +771,7 @@ func restartDaemonFromPathDetailed(execPath string) (restartOutcome, error) {
 	outcome := restartOutcome{Shutdown: result, OldPID: target.PID}
 	if shutdownErr != nil {
 		// ShutdownNoDaemon alongside an ERROR is not "no daemon" and not "a daemon
-		// refused to stop" — it is RequestShutdown saying it could not determine
+		// refused to stop" — it is RequestRestartShutdown saying it could not determine
 		// which (a socket it could not stat, for instance). Reporting it as a failed
 		// stop asserts a running daemon that was never observed (#3097).
 		if result == daemon.ShutdownNoDaemon {
@@ -894,4 +945,18 @@ func ensureDaemonForTasks() {
 			return
 		}
 	}
+}
+
+// notBoundNote words a listener that is configured but not accepting: the last
+// bind failure and, when the daemon is still retrying it in the background
+// (#5571 W9.9), that it will keep trying.
+func notBoundNote(bindErr string, retrying bool) string {
+	note := "not bound"
+	if retrying {
+		note += ", retrying"
+	}
+	if bindErr != "" {
+		note += ": " + bindErr
+	}
+	return note
 }

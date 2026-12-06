@@ -19,7 +19,7 @@ func TestClaudeLaunchRunsThePlanTapAsItsStatusLine(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	pinTapBinary(t, "/opt/it's af/af")
 
-	command := injectSystemPrompt("claude", skillTarget{})
+	command := injectSystemPrompt("claude", skillTarget{}, fullGuidanceCaps)
 	_, ok := sessionenv.GeneratedArgsBetween("claude", command)
 	require.True(t, ok, "the account boundary must be able to declare the generated words")
 	// The shell, not a Go parser, says what claude receives.
@@ -40,10 +40,10 @@ func TestClaudeLaunchRunsThePlanTapAsItsStatusLine(t *testing.T) {
 	require.Equal(t, 60, settings.StatusLine.RefreshInterval)
 
 	afExecutable = func() (string, error) { return "", errors.New("no binary") }
-	command = injectSystemPrompt("claude", skillTarget{})
+	command = injectSystemPrompt("claude", skillTarget{}, fullGuidanceCaps)
 	require.Contains(t, command, "--plugin-dir ")
 	require.False(t, strings.Contains(command, "--settings"), command)
-	require.NotContains(t, injectSystemPrompt("codex", skillTarget{}), "--settings")
+	require.NotContains(t, injectSystemPrompt("codex", skillTarget{}, fullGuidanceCaps), "--settings")
 }
 
 func pinTapBinary(t *testing.T, exe string) {
@@ -73,11 +73,11 @@ func TestClaudeLaunchKeepsTheUsersOwnSettingsFlag(t *testing.T) {
 		`claude --settings '{"model":"x"}'`,
 		"claude --model x --settings",
 	} {
-		command := injectSystemPrompt(resolved, skillTarget{})
+		command := injectSystemPrompt(resolved, skillTarget{}, fullGuidanceCaps)
 		require.Equal(t, 1, strings.Count(command, "--settings"), command)
 		require.Contains(t, command, "--plugin-dir ")
 	}
-	require.Contains(t, injectSystemPrompt("claude --setting-sources user", skillTarget{}), " --settings ")
+	require.Contains(t, injectSystemPrompt("claude --setting-sources user", skillTarget{}, fullGuidanceCaps), " --settings ")
 }
 
 func TestPlanTapSettingsKeepsTheUsersRefreshAndPadding(t *testing.T) {

@@ -29,7 +29,7 @@ serves.
 
 ## Transport & socket path
 
-The API is served over a dedicated Unix socket, **not** a TCP port:
+The API is served over a dedicated Unix socket:
 
 ```
 $AGENT_FACTORY_HOME/daemon-http.sock
@@ -51,7 +51,7 @@ is not running.
 
 ## Authentication
 
-There is **no token and no TCP port**. Authentication is the filesystem:
+On this socket there is **no token**. Authentication is the filesystem:
 
 - The socket is a **Unix domain socket**, reachable only from the local host —
   never the network.
@@ -72,6 +72,16 @@ anything. Do not proxy this socket to a network interface.
     default on loopback; point `network.listen_addr` at a routable host:port). The
     listener is plain HTTP — front it with a TLS-terminating proxy or a private
     network. Both are covered in [Remote daemon access](remote-http-auth.md).
+    The TCP listener answers only requests whose `Host` names this daemon
+    (`localhost`, loopback IPs, its own address, or a `network.allowed_hosts` entry) and
+    refuses any other with `421 Misdirected Request` before routing — see
+    [Host names the daemon answers to](remote-http-auth.md#host-names-the-daemon-answers-to).
+    It also refuses any cross-site browser request, and any POST, PUT, PATCH or
+    DELETE that does not send `Content-Type: application/json` (even with no
+    body) — see [Cross-site browser
+    requests](remote-http-auth.md#cross-site-browser-requests-are-refused).
+    The Unix socket has neither check: a browser cannot reach it, and the
+    `curl --unix-socket … -d` examples below keep working.
 
 ## Response envelope
 
@@ -127,16 +137,31 @@ retrying the completed mutation. The daemon omits `daemon_rejected` from these
 committed-outcome envelopes. CLI `--json` ordinary errors retain their existing
 shape without the HTTP provenance marker.
 
+`error.code: "project_rebound"` (status `409`, with `daemon_rejected: true`) is
+the refusal both rebind routes give a compare-and-set rebind — see
+[Rebinding a project](#rebinding-a-project). Nothing was written, so it is a
+definitive refusal, not an uncertain outcome.
+
+`error.code: "daemon_restarting"` (status `503`, with `daemon_rejected: true`)
+says the daemon refused the request without running it because it is
+restarting: whoever stopped it starts its successor (`af upgrade`, `af daemon
+restart`, `af daemon adopt`, the CLI auto-update, or a `systemctl --user
+restart` of its unit).
+Retry the request, and it reaches the successor. Classify the refusal by its
+code, never by `error.message`, whose wording may change.
+
 ## Status codes
 
 | Status | Meaning |
 |--------|---------|
 | `200 OK` | Success. `data` holds the response payload; `error` is `null`. |
 | `400 Bad Request` | The request body was not valid JSON, or it carried a field this daemon does not recognize (see [Unknown fields](#unknown-fields)). |
-| `404 Not Found` | Unknown route (e.g. `POST /v1/Nope`). |
+| `404 Not Found` | Unknown route (e.g. `POST /v1/Nope`), or an id-keyed tab RPC (`CloseTab`/`RenameTab`/`ReorderTab`) whose `tab_id` was resolved against the roster but vanished before the mutation committed (a concurrent close won the race); `error.code` is `tab_gone`. A `tab_id` that was never in the roster is a `500` — `resolveTabTarget` refuses to fall back to the name or index and returns a descriptive `error.message` instead. |
 | `405 Method Not Allowed` | Wrong verb — RPC routes are POST-only; `/v1/health` is GET-only. |
-| `409 Conflict` | Only `SaveProposalDoc`: the save conflicts with a newer edit and nothing was committed. `error.code` is `proposal_conflict`, and `data` is not `null` — it holds `{ours, theirs, base, head}` (see `docs/dev/proposals/proposal-mode/api.md`). |
+| `409 Conflict` | `POST /v1/RebindProject` and `POST /v1/RebindProjectGuarded`: part of the request's expected pair no longer matches the project's record — `expected_root` against the recorded root, `expected_checkout_id` against the recorded checkout marker (which a same-path reclone or repair rotates) — because another rebind or re-clone landed first. `error.code` is `project_rebound`. See [Rebinding a project](#rebinding-a-project). |
+| `409 Conflict` | `SaveProposalDoc`: the save conflicts with a newer edit and nothing was committed. `error.code` is `proposal_conflict`, and `data` is not `null` — it holds `{ours, theirs, base, head}` (see `docs/dev/proposals/proposal-mode/api.md`). |
 | `413 Request Entity Too Large` | The body exceeded the 16 MiB cap. The request is **rejected, never truncated-then-processed** — the daemon is never reached. |
+| `503 Service Unavailable` | The daemon refused the request without running it, because of where it is in its lifecycle. A daemon that is starting, validating an upgrade, handing off to one, or restarting (`error.code` is `daemon_restarting`) refuses only for a moment, so retry. A daemon shutting down for good answers "agent-factory daemon is shutting down; retry after it restarts": retry once a daemon is running again. |
 | `500 Internal Server Error` | The handler ran but returned an error (validation failure, not-found session, a disabled task refused by `TriggerTask`, etc.). `error.message` carries the detail. |
 
 The status maps the *transport* outcome; a business-logic failure (e.g. "session
@@ -167,9 +192,8 @@ legitimately sends fields the daemon has never heard of. Fields are additive and
 never renamed, so ignoring an unknown one is always safe, whereas rejecting it
 would turn every version skew into a hard failure.
 
-The bundled web UI does not send the header and is decoded strictly. Its service
-worker and an already-open tab can outlive a daemon restart, so request fields that
-need legacy support are emitted conditionally. In particular,
+The bundled web UI sends the header too and is decoded leniently. Its service
+worker and an already-open tab can outlive a daemon restart, so
 `RestoreSession.expected_daemon_boot_id` is sent only after a Snapshot supplies a
 `boot_id`; a current daemon refuses a mismatch before restore admission, while a
 legacy Snapshot keeps the older request shape.
@@ -212,6 +236,50 @@ fields accepts an empty body (`-d '{}'` or no `-d` at all).
 internal `Ping` RPC) that answers even while the daemon is restoring sessions,
 with response `data` of `{ "ok": true }`.
 
+### Rebinding a project
+
+`POST /v1/RebindProject` moves a registered project's stable `id` to the
+checkout at `path`. It accepts an optional observed pair — `expected_root`,
+the root the caller last saw the project bound to, and `expected_checkout_id`,
+the checkout marker behind it (the `root` and `checkout_id` from
+`POST /v1/ListProjects`):
+
+```bash
+curl --unix-socket ~/.agent-factory/daemon-http.sock \
+    -X POST http://af/v1/RebindProject -d '{"id":"prj_…","path":"/home/me/src/repo","expected_root":"/home/me/old/repo","expected_checkout_id":"chk_…"}'
+```
+
+With either expected field set, the rebind is a compare-and-set on the pair.
+The daemon applies it only if the registry still records that root *and* that
+checkout id when the registry lock is taken — the checkout half is what sees a
+reclone or repair at the same path, which keeps the root spelling but mints a
+new marker — so of two rebinds made from the same observed pair, exactly one
+applies. The other gets `409` with `error.code: "project_rebound"`, and its
+message names the root and checkout the project is bound to now. Re-read the
+registry, show the user the current pair, and retry with it if they still want
+the move. A request whose `path` is already the recorded root and whose
+checkout still matches also succeeds, so a retried request that already landed
+is not refused.
+
+`expected_root` and `expected_checkout_id` are optional. A request that omits
+both is applied whatever the project is bound to, so the last writer wins —
+what clients written before the fields existed send, never refused for the
+omission. The TUI and web client send the pair they displayed. `af projects
+rebind` does not; it rebinds unconditionally, as before.
+
+A daemon that predates the fields treats them like any unknown fields (see
+[Unknown fields](#unknown-fields)). It rejects a hand-authored request with
+`400`. For a request with `X-AF-Client-Version`, such as the TUI's, it ignores
+them and applies the rebind without the check — which is why a guarded client
+sends the pair to `POST /v1/RebindProjectGuarded` instead: that route exists
+only on daemons that implement the precondition, so a daemon that predates it
+answers its marked 404 and the client surfaces an upgrade refusal rather than
+silently downgrading to last writer wins. The route is the capability check —
+atomic with the mutation, where a `GET /v1/health` probe answered by one
+daemon could never vouch for the sibling a proxy might route the mutation to.
+`RebindProjectGuarded` refuses a request that omits both expected fields;
+last-writer-wins stays on `POST /v1/RebindProject`.
+
 **Not in the catalog.** The generated table is `af api`'s discovery surface — the
 client-facing session and task RPCs — so the daemon serves several routes it does
 not list. They fall into three groups:
@@ -219,15 +287,17 @@ not list. They fall into three groups:
 - **Internal JSON-envelope RPCs**, same shape as the cataloged ones but deliberately
   unadvertised as public API: `POST /v1/Preview` (the TUI's render path),
   `POST /v1/PauseStatusPoll` and `POST /v1/ResumeStatusPoll` (attach coordination),
-  and `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff
-  transport).
+  `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff transport),
+  and `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
+  confirmations: the off-box TUI's remote measurement of what a kill destroys,
+  and the web client's local kept-branch lookup).
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
   account-login stream `GET /v1/account-login/stream` (bare-session PTY WebSockets
   that serve no Instance); `GET /v1/auth-info`, the tokenless probe that reports
   whether this peer must present a token (see
-  [remote daemon access](remote-http-auth.md)); `GET /v1/preview-auth`; and the
+  [remote daemon access](remote-http-auth.md)); `GET /v1/preview-auth`; `POST /v1/editor-origin`, which mints a session's editor-origin bootstrap URL for a remote viewer (see [Web UI](web.md#per-session-editor-origins-for-remote-viewers)); and the
   web-tab reverse proxy under `/v1/webtab/`.
 - **The profiling endpoint**, `GET /v1/debug/pprof/{profile}`, when it is switched
   on. It is **off by default**, is served on **this socket only** and never on
@@ -235,6 +305,17 @@ not list. They fall into three groups:
   it is off. Its handlers are `net/http/pprof`'s, mounted with the same `GET`-only
   method qualification the stdlib uses. See
   [Profiling the daemon](dev/daemon-memory.md#profiling-the-daemon).
+
+**Reading a session's screen.** `PreviewSession` takes
+`{ "id": "<session-id>", "lines": <1-40> }` and returns `{ "text": "…" }`: the last
+`lines` lines (default 40) of the session's agent tab as plain text. Escape sequences
+and control characters other than newline and tab are removed, and trailing blank
+rows are dropped. It is read only and sits behind the same authentication as every
+other route; it does not accept the scoped sandbox credential. `id` is the session's
+stable id (`id` in a `Snapshot` row); a title does not resolve. An unknown id, an
+archived session, a session that is not running, and one being deleted are errors,
+never empty text. For other tabs, scrollback, or raw escapes, use
+`af sessions preview`.
 
 **Response shapes.** These are not part of the generated request-field catalog,
 so they are documented here. `CreateSession` returns `{ "instance": <session> }`;
@@ -245,22 +326,57 @@ so they are documented here. `CreateSession` returns `{ "instance": <session> }`
 `sent-unverified` means the paste and Enter were accepted while a readable pane
 did not render exact prompt content; `could-not-confirm` means the pane observer
 itself was unavailable. Neither status claims delivery.
-`PreviewSession` takes `{ "id": "<session-id>", "lines": <1-40> }` and returns
-`{ "text": "…" }`: the last `lines` lines (default 40) of the session's agent tab
-as plain text: escape sequences and control characters other than newline and
-tab are removed, and trailing blank rows are dropped. It is read only and uses
-the same auth as the other session routes. `id` is the session's stable id; a
-title does not resolve. An unknown id, an archived session, and a session with
-no running agent are errors, never empty text. For other tabs, scrollback, or
-raw escapes, use `af sessions preview`.
+`PruneSessions` returns
+`{ "ok": true, "older_than": "<duration>", "archived_before": "<rfc3339>", "candidates": [<entry>…], "skipped"?: [<entry>…], "reclaimable_bytes": <int>, "warnings"?: [<string>…] }`:
+without `"apply"` it is the read-only dry run for the archived-session
+reclaim — it lists in `candidates` each archived session a reclaim would
+remove — `{ "id"?, "title", "repo_id", "branch", "archived_at",
+"reclaimable_bytes" }` — while af writes nothing: no deletion, no record
+update, no git write. With `"apply": true` it deletes exactly the
+worktrees that same verdict lists — the branch is always kept and each
+deleted row stays as a tombstone marked pruned — and the response gains
+`"applied": true`, `"pruned": [<entry>…]` (the rows whose worktree was
+deleted), `"incomplete": [<entry>…]` (deletion started but the record is
+not final; a re-run finishes them), `"reclaimed_estimate_bytes"` (an
+"up to" sum of the pruned rows' allocated-size estimates, never measured
+free space), and `"free_bytes_before"`/`"free_bytes_after"`/
+`"free_bytes_known"` (the measured free space on the archive
+filesystem(s) around the run, so reflinks and shared extents surface as a
+visible gap rather than silent credit). `"only": [<session id>…]` binds an
+apply to the plan a caller already saw and confirmed — the CLI sends it
+after the operator approves the dry-run listing — and is refused on a dry
+run. `skipped` entries (`{ "id"?, "title", "repo_id", "reason" }`) were
+evaluated and refused; one marked `"interrupted": true` had an earlier
+apply not finish and belongs in a re-run's plan. An archived
+worktree still holding uncommitted or ignored files is **refused**, not
+counted: the kept branch does not contain them and they are the only copy —
+restore the session or clean the tree first. `older_than` is required and
+must be a positive duration measured from each session's archive time;
+the request needs a scope — `repo_id` or `all: true`, which are mutually
+exclusive. `reclaimable_bytes` counts **allocated** disk
+blocks (`st_blocks` × 512, like `du`): sparse holes are not counted, and a
+hard-linked file is credited only when deleting the tree removes its last
+link. It is an upper bound on what a deletion frees, not apparent file size:
+extents shared with a copy-on-write reflink clone outside the tree are still
+counted, so on Btrfs/XFS the free space recovered can be less than the total. A
+session whose recorded origin repository
+is gone is refused — with the repo deleted there is no kept branch, so the
+archived worktree may be the last copy of the work;
 `DeliverPrompt` returns `{ "status": "started" | "sent" }`; `CreateTab`
 returns `{ "id"?: "<stable-tab-id>", "name": "<resolved-tab-name>", "tmux_name"?: "<tmux-session>" }`
 (`id` is the stable tab id minted by the daemon, which an older daemon may omit; `tmux_name` is the tmux session the tab was spawned under, omitted for a
 web/vscode tab that owns no PTY; it normally tracks the name but diverges
 after a rename, so read it from the response rather than re-deriving it);
 `CloseTab` returns `{ "name": "<resolved-tab-name>" }`; `RenameTab` returns `{ "name": "<resolved-tab-name>" }`; `ReorderTab` returns `{ "name": "<resolved-tab-name>", "index": <int> }`; `ListTasks` returns
-`{ "tasks": [<task>…] }`; `UpdateTask` returns `{ "ok": true, "task": <task> }`
-(the merged record); the rest return `{ "ok": true }`. The `task` field of
+`{ "tasks": [<task>…] }`; `AddTask` and `UpdateTask` return
+`{ "ok": true, "task": <task> }` (the stored record; an older daemon omits
+`AddTask`'s); the rest return `{ "ok": true }`. `AddTask`'s `task` is the bare
+stored record — the daemon sets it before reloading schedules and, unlike
+`UpdateTask`'s live-enriched record, never attaches the live schedule-health
+fields (`arming`, `next_run_at`) that the next sentence attributes to every
+returned task; and a sandbox-credential `AddTask` receives a narrowed
+projection (`sandboxSafeTask`) that withholds persisted fields such as
+`project_path`, `repo_id`, `host`, and `program`. The request `task` field of
 `AddTask` is a full task object — the CLI/TUI build and validate it, and the
 daemon re-validates and owns the write. `UpdateTask` instead takes a target `id`
 and a FIELD-LEVEL `update` patch carrying only the fields to change (e.g.
@@ -270,7 +386,10 @@ unspecified field — and the scheduler-owned fields — as-stored, so a single-
 edit cannot clobber a concurrent edit another client made (#1700). Both mutating
 calls take an optional `actor` naming the calling surface (`cli`, `tui`, `api`,
 `daemon-upgrade`) for the task's audit trail; a client that sends none is
-recorded from the transport, so an HTTP caller is `api` (#3623). Every task the
+recorded from the transport, so an HTTP caller is `api` (#3623). `TriggerTask`
+takes the same optional `actor`, recorded as a `triggered` entry when the
+manual fire lands — scheduled cron and watch fires write no entry (#6318).
+Every task the
 daemon returns carries its schedule health — `overdue`, `missed_occurrences`,
 and, from the live scheduler entry, `next_run_at` and `arming` — derived at read
 time and never stored. See [tasks.md](tasks.md) for the task shape and
@@ -283,6 +402,7 @@ RFC 3339 timestamps:
 | --- | --- |
 | `created_at` | When the session was created. |
 | `updated_at` | When the session state last mutated: lifecycle, identity, prompt delivery, tab roster, or pane activity. Reads, serialization, and cache refreshes do not advance it. |
+| `archived_at` | When the session's archive move committed; `--older-than` for `PruneSessions` is measured from it. Omitted on live sessions; records archived before the field existed report nothing and prune falls back to `updated_at`. |
 
 `updated_at` survives saves and restarts. Older records retain their last save
 time; a missing or zero stored value falls back to `created_at` when loaded.
@@ -293,7 +413,7 @@ excludes archived sessions; `statuses` is an array of lifecycle names
 OR alternatives; `created_after` is an RFC 3339 creation-time lower bound; and
 `limit` is a positive maximum row count. These filters compose, run after
 `repo_id` scoping, and are applied by the daemon before the response is encoded.
-Omitting all four preserves the complete response and its existing stable order.
+Omitting every filter preserves the complete response and its existing stable order.
 
 `UpdateTask`, `RemoveTask`, and `TriggerTask` also accept an optional `expect`
 object — `{ "enforce": true, "project_path": "/repos/alpha" }` — asserting the
@@ -375,20 +495,51 @@ work. The vocabulary is closed:
 |-------|---------------------|
 | `usage-limit` | The session is parked at a [usage-limit wall](usage-limits.md). |
 | `process-exited` | The agent process is gone — the row's liveness is Lost or Dead. |
-| `restore-gave-up` | The process is gone and automatic Lost-session recovery exhausted its attempt budget. See `lost_restore_failure` below. |
-| `restore-waiting-on-environment` | The process is gone and automatic Lost-session recovery is parked on an environmental failure — a machine-level resource condition such as a full disk, not a session defect — and retries on a capped backoff without spending the structural attempt budget. See `lost_restore_wait` below. |
+| `restore-gave-up` | The process is gone and automatic Lost-session recovery has stopped — it exhausted its failed-attempt budget, it confirmed enough restore-and-die cycles to conclude the agent cannot stay up, or a requested archive left the row fenced because the user asked for the session to stop. See `lost_restore_failure` below for the verdicts. |
+| `restore-waiting-on-environment` | The process is gone and automatic Lost-session recovery is parked on an environmental failure — a condition outside the session itself, such as a full disk, not a session defect — and retries on a capped backoff without spending the structural attempt budget. See `lost_restore_wait` below. |
 | `recreate-pending` | A recognized recreate notice is waiting, unacknowledged, on the root session. |
 | `prompt-not-delivered` | The last prompt send observed that the prompt did not arrive. |
 | `delivery-unconfirmed` | The last send ended `sent-unverified` or `could-not-confirm` (uncertainty, not failure — see `SendPrompt` above), and no pane change has been observed since. |
 | `no-pane-change-since-delivery` | The last prompt was delivered, and the pane has not changed since. |
 | `settled-after-pane-change` | The row settled back to Ready, and the pane changed *after* the last prompt attempt. When later churn resolves an unconfirmed send, this is all af reports — it never retroactively claims delivery (#3162). |
 
-**`lost_restore_failure`** (object, omitted unless automatic recovery gave up) —
-the durable terminal restore result: `{ "attempts": 6, "error": "..." }`. The
-session remains Lost, and the daemon does not automatically retry it again. An
-explicit restore remains available; a successful runtime replacement clears the
-field. Because it is stored on the session record, daemon restarts and the TUI,
-web, and HTTP clients retain the same last error.
+**`lost_restore_failure`** (object, omitted unless the row is fenced) —
+the durable terminal result: `{ "attempts": 6, "error": "...", "kind": "..." }`.
+The session remains Lost, and the daemon does not automatically retry it again.
+An explicit restore remains available; a successful runtime replacement clears
+the field. Because it is stored on the session record, daemon restarts and the
+TUI, web, and HTTP clients retain the same last error.
+
+`kind` is the verdict discriminator (omitted — never `""` — on rows written
+before it existed):
+
+- **Failed-attempt exhaustion** (`kind` absent) — `attempts` counts consecutive
+  FAILED restore attempts that spent the structural budget (6 by default), and
+  `error` is the last attempt's failure: the spawn died before it could be
+  confirmed alive, the preserve push failed, and so on.
+- **Confirmed-flap give-up** (`kind` absent) — `attempts` counts CONFIRMED
+  SUCCESSFUL restores (4 inside a 30-minute window) that each went lost again
+  anyway, and `error` begins `the session was confirmed restored N times in
+  30m0s and went lost again each time`. Four successes are not four failures:
+  a consumer that renders this as "4 attempts failed" inverts the evidence —
+  every one of those spawns worked, and the agent exited after it was
+  confirmed up.
+- **`archive-did-not-finish`** — a REQUESTED archive did not finish: its
+  teardown refused, or the committed archive was rolled back after a later
+  step failed. `attempts` is 1 (no restore ever ran), and `error` begins
+  `archive did not finish — retry the archive, or restore the session to
+  resume it`. The session stays down until the archive is retried or the
+  session is restored; the automatic loop never restarts it.
+
+The confirmed-flap count is in-memory evidence only: it does not survive a
+daemon restart the way this record does, and a restart re-opens the count at
+zero while the durable verdict stands.
+
+Clients that render a row detail should prefer the verdict-aware form: for
+`kind: "archive-did-not-finish"` show `error` as written; for absent or
+unknown `kind` show `restore gave up after N attempt(s): error`. Rows with an
+unrecognized `kind` are still terminal fences — the verdict vocabulary is
+open, the fence semantics are not.
 
 **`lost_restore_wait`** (object, omitted unless automatic recovery is waiting on
 the environment) — the non-terminal counterpart of `lost_restore_failure`:
@@ -419,6 +570,176 @@ or there is no delivery evidence yet), not "all clear".
 The vocabulary can grow. Treat an unknown value as no reason — the TUI and web
 rows render no idle-reason label for values they don't know, so an older client
 never mislabels a newer daemon's observation.
+
+### Session operation state
+
+Other `<session>` fields describe an operation in flight rather than an idle
+verdict. They are **diagnostic**: they report what the daemon is doing to the
+row, not a state to filter or branch lifecycle decisions on.
+
+**`in_flight_op`** (integer, omitted when `0`) — the client/executor operation
+overlaid on the row's liveness right now: `1` creating, `2` killing,
+`3` archiving, `4` restoring, `5` a handoff between its outgoing and incoming
+runtime, `6` a limit resume re-spawning the runtime. It is process-local by
+design — disk writers scrub it before persistence, so a record read off disk or
+a row after a daemon restart reports none even when a recovery is genuinely
+mid-flight — and it can legitimately disagree with a request the client just
+sent, since the op may have been raised after the snapshot was taken. Read it
+to explain why a row is ignoring a gesture; never read its absence as proof
+that nothing is in flight.
+
+**`pending_account_swap`** (object, omitted when absent) — an account swap
+whose replacement runtime still owes the session its notice and stored task.
+The record is committed only once the incoming identity's checkpoint landed
+(`to` equals the session's `account`); an uncommitted record holds the intended
+target rather than a live identity, so the object's presence alone does not
+prove the active account changed. Unlike `in_flight_op` it is durable: it
+survives a daemon restart because the obligation does. While it is present,
+competing lifecycle actions and tab spawns on the row are refused, and the
+refusal names the one admitted retry — `af sessions handoff --account <to> -- <title>`,
+which the pending-swap fence recognizes as the recorded transaction's retry
+rather than a new one. `af sessions retry-limit <title> --delivered` is a
+second admitted exit on any row whose delivery verdict is still confirmable
+(ambiguous, or a recorded delivery whose settle a crash interrupted) — Running,
+Ready, LimitReached, and startup-unknown rows as well as a recorded Lost/Dead
+row — once the replacement panes have started, there is no kill tombstone, and
+the operation state is eligible: it retires the obligation on the attestation
+that the notice already landed, probing the pane for the runtime proof a live
+row still needs while a recorded-dead row needs none. A recorded Lost/Dead row
+is otherwise the exception to the one-retry claim: there `af sessions restore
+<title>` is admitted as the committed retry when the swap committed on a
+backend that supports account-swap recovery and the recorded transaction still
+matches the session's account selection. A committed dead row on an unsupported
+backend or with selection drift, like an uncommitted dead row whose `to` never
+landed, instead reaches the restore refusal, which names `--delivered` (while
+still confirmable) and `kill`, never `handoff --account`. `--delivered` excludes
+`PromptNotDelivered`, and on a recorded-dead row that verdict does not belong
+to automatic recovery — status refresh skips recorded-gone pending swaps and
+the limit scheduler never auto-resumes a recorded-dead row — so a committed
+dead row needs an explicit `restore` and an uncommitted one's refusal leaves
+only `kill`.
+The object's `to` names the intended target account and `from` the outgoing one
+(omitted for the ambient identity); `to` equal to the session's `account` is
+the proof the identity checkpoint landed. The rest is recovery bookkeeping —
+conversation carry and delivery evidence — that consumers should treat as
+opaque rather than a vocabulary.
+
+**`off_box_swap_in_flight`** (object, omitted when absent) — the durable
+record of an off-box account swap prepared for sending but with no reconciled
+verdict yet (#7793). The record is written before the request crosses to the
+host, so a daemon restart after the write but before the send still finds the
+field present and reconciles a "never ran" verdict; treat its presence as
+evidence of a durably prepared swap, not proof the request crossed. Like
+`pending_account_swap` it is durable: it survives a daemon restart because the
+unresolved swap does, and its presence is the admission fence — a further
+swap, relaunch, reprovision, recovery, and archive are refused while it
+stays. The fence clears only on a definite verdict from the agent-server (a
+daemon restart re-runs the reconcile before anything binds) or `af sessions
+kill`; no operator verb lifts it yet (#7797). The object's `to` names the
+target account and `from` the outgoing one (omitted for the ambient
+identity); the rest is recovery bookkeeping that consumers should treat as
+opaque rather than a vocabulary.
+
+### Session warnings
+
+Session objects also carry daemon-projected warnings as additive,
+omitted-when-empty fields. Three are single strings — `archive_warning` (an
+incomplete archive's bounded notice), `callback_unavailable` (why the session
+has no af callback), and `setup_hook_failed` (why a session's non-blocking
+daemon-side setup did not fully run) — and one is a list:
+
+**`agent_config_skipped`** (array of strings, omitted when empty) — one
+`agent:file: <reason>` entry per declared [`sandbox_agent_config`](backends.md#ssh-backend)
+file the session's account-scope placement refused: missing, unreadable, not a
+regular file, unparsable, or pushing the placement archive over its 64 MiB
+bound. On an account swap to a scope-discovered agent (Codex or Gemini),
+af's own `agent-factory` skill rides the same list when the policy
+snapshot that decides whether to stage it cannot be read or parsed.
+Recorded at provision and
+refreshed by every reprovision and account swap that stages a scope, so a clean
+placement clears it and the row never warns about a file the live scope now
+holds. Every surface renders the joined entries under the `af agent config
+skipped:` prefix.
+
+**`setup_hook_failed`** (string, omitted when empty) — an opaque note on why
+a session's non-blocking daemon-side setup did not fully run: a
+`setup_commands` hook failure, or `post_worktree_commands` that did not run
+because the project config could not be resolved (a read that timed out
+(#7079) or a config the repo answered as invalid (#7084)), or because the
+durable run list for the post-worktree hooks could not be persisted before
+starting. For the `setup_commands` case, the note is produced once the setup
+pipeline is running: when the staging root is unusable, when a staging
+directory cannot be created, when a Docker payload transfer or
+worktree-overlay step fails, or when an entry fails, times out, cannot
+start, or cannot open its output log. (An in-repo `setup_commands` document
+cannot be loaded is logged rather than reported here — the session proceeds
+without running its setup and the field stays empty.) The pre-entry and
+transfer forms carry a plain reason string. An entry failure always carries
+the entry index; it adds the retained output log once a log could be opened,
+and the exit status or timeout once the command actually started. None of
+these block the session; the note persists on the row (in the same
+durability class as `callback_unavailable`)
+so every surface can render `af setup hook failed: …` rather than leaving the
+operator to wonder why the workspace is missing its setup. See
+[backends.md](backends.md#session-setup-hook-setup_commands) for the hook
+contract.
+
+### Config reads
+
+`POST /v1/GetConfig` returns every user-facing config key as a `ConfigEntry`
+row — `key`, `type`, `default`, `purpose`, `value`, and the rest — plus `path`,
+the global `config.toml`. `POST /v1/ExplainConfig` explains one `key`: every
+source candidate and why it won, was shadowed, was absent, or is disallowed.
+Both read on-disk config fresh on every call.
+
+Both accept an optional **`repo_path`**: a project on the **daemon's host**,
+absolute or starting with `~/` (expanded against the daemon host's home). A
+relative path is refused, because the daemon has no access to your working
+directory. A linked worktree resolves to its main checkout, the same project
+`af config get --repo <path>` reads.
+
+Without `repo_path`, both routes answer exactly as they always have; the
+response does not carry any of the fields below. With it:
+
+- **`GetConfig` returns the project's effective values** — what af uses for
+  sessions in that project, the same values `af config get --repo` prints.
+  Each row a non-global layer supplies carries two more fields:
+  - **`scope`** (string, omitted on global rows) names that layer: `project` (the
+    checked-in `.agent-factory/config.toml` or the legacy per-repo file, or a
+    `root_agent` the project resolves itself), `personal` (the machine-local
+    per-project layer `af config set --project` writes), `project+personal` (a
+    table whose entries came from both), or `personal-ignored` (a personal value
+    is stored but not applied, so `value` is still the global value — today only
+    `branch_prefix`). **This is an open set.** Treat any value you do not
+    recognize as "the effective value comes from a non-global layer" rather
+    than rejecting it, so a layer af adds later does not break your client.
+  - **`global_value`** (string) is the global file's value in the same form —
+    the value `POST /v1/SetConfigValue` writes. It is omitted when the global
+    value is empty, so read a missing `global_value` on a scoped row as `""`.
+
+  A row without `scope` is the global row, exactly as a read without
+  `repo_path` returns it. The response also carries **`project_root`**, the
+  repository root the daemon resolved: the scope the rows were actually read
+  in.
+- **If the project cannot be resolved**, `GetConfig` still succeeds: the rows
+  are the global ones, `project_root` is absent, and **`project_error`** says
+  why — for example `not a git repository: /srv/app`. The message names only
+  the path you sent, never other paths on the daemon's host. If you sent
+  `repo_path` and get neither `project_root` nor `project_error`, the daemon
+  predates the field and the rows are global.
+- **`ExplainConfig` explains the key in that project** and sets the response's
+  `scope` to `project` (it is `global` otherwise). An explain that cannot
+  resolve the project is refused with the same requested-path-only message
+  rather than answering with a global trace.
+
+Writes stay global. `SetConfigValue` and `UnsetConfigValue` always edit the
+global file, so an edit on a scoped row changes `global_value`. It changes
+`value` only where the project still inherits from the global file — another
+entry of a merged table such as `program_overrides`, or a `personal-ignored`
+row — so read `GetConfig` with the same `repo_path` again after a write rather
+than assuming either way. Seed an edit field from `global_value` on a scoped
+row, and say on screen that the edit is global. The TUI's `,` editor and the
+web Config view both do this.
 
 ## Examples
 

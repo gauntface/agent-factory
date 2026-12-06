@@ -10,7 +10,9 @@ minutes.
 - **tmux** and **git** on your `PATH`.
 - At least one AI coding agent installed — e.g.
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code), Codex, Aider,
-  Gemini, Amp, opencode, or Devin.
+  Gemini, Amp, opencode, or Devin. Claude Code must be 2.0.25 or newer: `af`
+  launches it with `--plugin-dir` to load its skill, and older releases exit on
+  that flag.
 - Linux or macOS. On Windows, run it inside WSL2.
 
 No Go toolchain is required to install `af` — releases ship prebuilt binaries.
@@ -123,8 +125,9 @@ or `[::1]` instead of `[::]`, when browsing on this machine; keep the reported
 port. An empty global `network.listen_addr` disables the web listener; see
 [Web client](web.md) for configuration.
 
-The header switches between **Sessions**, **Tasks** and **Config**. Choose
-**Light · Dark · System** there for browser appearance; System follows your OS.
+The header switches between **Sessions**, **Tasks** and **Config**. Browser
+**Theme** (Light · Dark · System) is in **Config**'s **This browser** section;
+System follows your OS.
 The TUI has its own **appearance** setting in Config (`,`), applied at the next
 launch; its System choice follows the terminal background.
 

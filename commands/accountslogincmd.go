@@ -15,6 +15,7 @@ import (
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // `af accounts login` (#3384) — af drives the agent's own login flow instead of
@@ -116,9 +117,9 @@ terminal.`,
 		if apiclient.IsRemoteTarget() {
 			return jsonWrapError(cmd, accountsJSONFlag, fmt.Errorf(
 				"af accounts login runs the agent's login flow on the machine whose agent-factory home holds "+
-					"the account, and hands you that pane's terminal; it cannot do that against a remote daemon. "+
+					"the account, and hands you that pane's terminal; it cannot do that against %s. "+
 					"Unset --daemon-url/AF_DAEMON_URL to act on this host, or run af accounts login on the "+
-					"daemon's host"))
+					"daemon's host", targetLabel()))
 		}
 
 		agent, name := args[0], args[1]
@@ -240,11 +241,19 @@ func reportAccountLoginOutcome(cmd *cobra.Command, agent, name string) error {
 // socket is not something either side may assume (#2019). Empty means the daemon
 // could not resolve it, and the default socket is then the best available answer.
 func accountLoginAttachCommand(sessionName, socketPath string) string {
+	// Exact-match target (`=name`): tmux resolves a bare `-t name` by exact
+	// match first and then PREFIX match, so once this login's session has died
+	// a bare target silently resolves to a surviving sibling whose name shares
+	// the prefix (e.g. `…-work` → `…-work2`). The `=` spelling disables the
+	// fallback and makes an ended session fail cleanly instead of landing the
+	// operator in a different account's login pane. Same helper the liveness
+	// probe below uses; shell-quoted because the line is meant to be pasted.
+	target := tmux.ExactSessionTarget(sessionName)
 	if socketPath == "" {
-		return fmt.Sprintf("tmux attach-session -t %s", config.ShellQuotePath(sessionName))
+		return fmt.Sprintf("tmux attach-session -t %s", config.ShellQuotePath(target))
 	}
 	return fmt.Sprintf("tmux -S %s attach-session -t %s",
-		config.ShellQuotePath(socketPath), config.ShellQuotePath(sessionName))
+		config.ShellQuotePath(socketPath), config.ShellQuotePath(target))
 }
 
 // attachAccountLogin hands this terminal to the login pane and takes it back
@@ -263,7 +272,11 @@ var attachAccountLogin = func(sessionName, socketPath string) error {
 	if socketPath != "" {
 		args = append(args, "-S", socketPath)
 	}
-	args = append(args, "attach-session", "-t", sessionName)
+	// ExactSessionTarget (`=name`) disables tmux's prefix-fallback resolution:
+	// a bare `-t name` would attach to a surviving sibling whose name shares
+	// the prefix once this login's session has died, landing the operator in a
+	// different account's pane. Same spelling the liveness probe below uses.
+	args = append(args, "attach-session", "-t", tmux.ExactSessionTarget(sessionName))
 	attach := exec.Command("tmux", args...)
 	attach.Stdin, attach.Stdout, attach.Stderr = os.Stdin, os.Stdout, os.Stderr
 	attach.Env = accountLoginAttachEnv()
@@ -284,10 +297,10 @@ var accountLoginPaneAlive = func(sessionName, socketPath string) bool {
 	if socketPath != "" {
 		args = append(args, "-S", socketPath)
 	}
-	// The `=` prefix is tmux's exact-match syntax: without it a session name is a
-	// PREFIX pattern, so `af_af-login-codex-work` would match a hypothetical
+	// ExactSessionTarget is tmux's exact-match syntax: without it a session name
+	// is a PREFIX pattern, so `af_af-login-codex-work` would match a hypothetical
 	// `…-work-2` and report the wrong pane alive.
-	args = append(args, "has-session", "-t", "="+sessionName)
+	args = append(args, "has-session", "-t", tmux.ExactSessionTarget(sessionName))
 	return exec.Command("tmux", args...).Run() == nil
 }
 
