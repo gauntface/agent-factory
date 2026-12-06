@@ -7,10 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/internal/hooklog"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/systemdunit"
@@ -58,6 +58,16 @@ type onArchiveHookContext struct {
 	repoRoot    string
 	worktree    string
 	archivePath string
+	// worktreeGone marks the archive of a session whose worktree was deleted
+	// outside af (#5102). worktree still names the recorded, now-absent path
+	// (AF_WORKTREE_PATH) and archivePath is empty, because nothing lands in the
+	// archive. The command cannot run with a deleted directory as its cwd, and
+	// it must not inherit the repo root instead: a hook is written to act on
+	// the session's own checkout — the documented node_modules prune would then
+	// sweep the user's main checkout. It runs in an empty scratch directory, so
+	// any hook that does external cleanup by AF_SESSION_ID still runs, and any
+	// that prunes "." finds nothing.
+	worktreeGone bool
 }
 
 // runOnArchiveHook resolves the command at operation time and runs it at the
@@ -92,8 +102,9 @@ func runOnArchiveHook(hookCtx onArchiveHookContext) error {
 		scopePrefix = systemdunit.HookScopeUnitPrefix(hookCtx.sessionID)
 		if err := systemdunit.StopHookScopes(scopePrefix); err != nil {
 			return fmt.Errorf(
-				"%w: refusing to run the on-archive hook for %s because a previous run's hook scopes (%s-*) could not be stopped: %w",
-				session.ErrHookTeardownUnconfirmed, hookCtx.sessionID, scopePrefix, err)
+				"%w: refusing to run the on-archive hook for %s because %s: %w",
+				session.ErrHookTeardownUnconfirmed, hookCtx.sessionID,
+				systemdunit.DescribeHookSweepRefusal(err, fmt.Sprintf("a previous run's hook scopes (%s-*)", scopePrefix)), err)
 		}
 	}
 
@@ -126,6 +137,20 @@ func runOnArchiveHook(hookCtx onArchiveHookContext) error {
 	}
 	defer cancel()
 
+	// The scratch working directory for a session whose worktree is gone is
+	// created BEFORE the hook log is opened: the log is closed and read back only
+	// at the end of the run, so a failure between the two would leak its
+	// descriptor and leave an empty log behind on every archive.
+	scratch := ""
+	if hookCtx.worktreeGone {
+		dir, err := os.MkdirTemp("", "af-on-archive-")
+		if err != nil {
+			return fmt.Errorf("create a working directory for the on-archive hook of a session whose worktree is gone: %w", err)
+		}
+		defer os.RemoveAll(dir)
+		scratch = dir
+	}
+
 	outputFile, err := hooklog.Open(hooklog.OnArchive)
 	if err != nil {
 		return fmt.Errorf("create daemon-independent on-archive hook output log: %w", err)
@@ -144,6 +169,9 @@ func runOnArchiveHook(hookCtx onArchiveHookContext) error {
 	program, argv := systemdunit.UnboundScopeArgv(scopeUnit, "sh", "-c", command)
 	cmd := exec.CommandContext(ctx, program, argv...)
 	cmd.Dir = hookCtx.worktree
+	if scratch != "" {
+		cmd.Dir = scratch
+	}
 	cmd.Env = append(
 		sessionenv.Filter(os.Environ(), "", resolved.SessionEnvPassthrough),
 		"AF_SESSION_ID="+hookCtx.sessionID,
@@ -154,23 +182,11 @@ func runOnArchiveHook(hookCtx onArchiveHookContext) error {
 	)
 	cmd.Stdout = outputFile
 	cmd.Stderr = outputFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The file descriptors above need no pipe drain. Keep a post-cancellation
 	// bound for the immediate process itself in case a platform fails to deliver
 	// the group kill below as expected.
 	cmd.WaitDelay = onArchiveHookWaitDelay
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 
 	if onArchiveHookBeforeStart != nil {
 		onArchiveHookBeforeStart(cmd)
@@ -181,14 +197,12 @@ func runOnArchiveHook(hookCtx onArchiveHookContext) error {
 		}
 		err = cmd.Wait()
 	}
-	if cmd.Process != nil {
-		// A hook may background a descendant and exit. Kill the process group on
-		// every path so no cleanup process survives the archive operation with a
-		// cwd or inherited output descriptor in the worktree. systemd-run --scope
-		// execs rather than forks, so cmd.Process.Pid is still the hook shell and
-		// this signals exactly the group it always did.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// A hook may background a descendant and exit. Kill the process group on
+	// every path so no cleanup process survives the archive operation with a
+	// cwd or inherited output descriptor in the worktree. systemd-run --scope
+	// execs rather than forks, so cmd.Process.Pid is still the hook shell and
+	// this signals exactly the group it always did.
+	execgroup.Reap(cmd)
 	// The scope is the wider net over the same tree: a descendant that left the
 	// process group (setsid) is still in the control group, where the SIGKILL
 	// above cannot reach it. `systemctl stop` waits for the job — StopScopeUnits

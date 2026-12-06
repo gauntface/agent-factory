@@ -70,7 +70,7 @@ text-greppable selection signal the driver asserts on:
 
 ```
   ▾ alpha          ●      ← selected (expanded); ● = ready
-       └ 1 ◆ Agent *
+       └ 1 Agent · open
   ▸ beta           ●      ← not selected (collapsed)
 ```
 
@@ -79,12 +79,15 @@ On a cold boot the cursor sits on the **section header** (no instance selected
 `j` moves the cursor down onto the first instance. `af_select` is robust to
 any starting position: it anchors at the top (`k` is idempotent there), then
 steps down with `j` until the target row shows `▾` **and** the tree cursor is
-actually on it.
+actually on it. It judges no key by a fixed poll (#7197). It presses `k` in
+bursts of 30 until `▾` is on the first session, then waits for each `j` to
+show. A TUI running behind its keys could otherwise skip the target, or let
+`af_select` return on a stale frame with a `j` still on its way.
 
 > **Display-selected ≠ cursor-on-row (#1174 / #1199).** The sticky `▾` is only
 > a *display* signal. A **single** auto-selected instance renders `▾` while the
 > cursor still sits on the section header — there `GetSelectedInstance()` is
-> `nil`, so `o`/`D`/attach silently no-op even though the row *looks* selected
+> `nil`, so `o`/`D`/attach no-op even though the row *looks* selected
 > (a false pass waiting to happen). `af_select` therefore also requires the
 > menu to advertise a **row-scoped verb (`D delete session`, or the legacy
 > `D kill` the driver still accepts)** — present only when a real instance is
@@ -103,11 +106,11 @@ actually on it.
 | `Tab` | cycle focus ring | | `1`–`9` | jump to tab |
 | `j`/`k`,`↓`/`↑` | move tree cursor | | `m` | tasks overlay |
 | `←`/`→` | switch focused pane | | `[`/`]` | previous/next section |
-| `D` | kill instance | | `/` | search |
+| `D` | delete session | | `/` | search |
 | `a` | archive | | `r` | restore |
 | `q` | quit |
 | `e` | hooks editor |
-| `Ctrl-P` | switch project | | `Ctrl-U`/`Ctrl-D` | preview scroll |
+| `Ctrl-P` | switch project | | `Ctrl-U`/`Ctrl-D` | scroll pane |
 | `Ctrl-W` | detach (full-screen) |
 
 While naming a new instance the form owns the keyboard and its keys are fixed:
@@ -179,7 +182,7 @@ compose across `docker exec` invocations.
 |----------|------|-------------------|
 | `af_reset_sandbox` | — | wipes instances/branches for a deterministic rerun (sandbox-scoped, fails closed) |
 | `af_boot` | launch `af` | `Agent Factory` frame + the session rail painted — `Sessions (` **or** the scrolled `▲ N more` the rail shows in its place (#2148) |
-| `af_new_instance <name>` | `n`,text,`Enter` | the row shows `<name> … ●` (ready) |
+| `af_new_instance <name>` | `n`,text,`Enter` | the row shows the rendered title (the name itself, or its truncated prefix + `…` when it overflows the rail's title cell, #7485) then ` ●` (ready) |
 | `af_select <name>` | `k`×,`j`× | `<name>`'s row shows `▾` |
 | `af_open_pane` | `s` | pane-focus menu (`x hide pane`) |
 | `af_hide_pane` | `x` | visible-pane set changes (pane header row) |
@@ -191,7 +194,7 @@ compose across `docker exec` invocations.
 | `af_detach [raw_seq]` | `Ctrl-W` (once) | TUI chrome back **and** the attach client is reaped (guards #1157) |
 | `af_new_tab` | `t` | tab-child count rises |
 | `af_close_tab` | `w` → wait for “Delete tab” → `y` | dialog must appear before consent; then tab-child count falls |
-| `af_open_tasks` / `af_close_tasks` | `m` / `Esc` | rounded dialog frame containing the task manager's pinned footer appears / gone |
+| `af_open_tasks` / `af_close_tasks` | `m` / `Esc` | rounded dialog frame containing the task manager's pinned footer (or the edit form's `Edit task <id>` title, or the `│ Tasks │` list title) appears / gone |
 | `af_click <x> <y>` / `af_click_instance <name>` | SGR mouse | injects a left click at a cell / on an instance row |
 | `af_scroll <up\|down> [x] [y]` | SGR wheel | injects a wheel event |
 | `af_set_config <toml>` + `af_relaunch` | — | rewrites `config.toml` (canonical since #1030) and reboots the TUI |
@@ -215,6 +218,8 @@ compose across `docker exec` invocations.
 `AGENT_FACTORY_AUTO_UPDATE` (driver sets to `false` to prevent mid-test
 self-updates that would timeout instance creation),
 `AF_DRIVER_TIMEOUT` (`25`s), `AF_DRIVER_POLL` (`0.25`s),
+`AF_DRIVER_KEY_SETTLE_POLLS` (`8` polls a navigation key gets to show before
+it counts as a key that changed nothing),
 `AF_DRIVER_DETACH_KEY` (`C-w`), `AF_DRIVER_BIN` (auto-resolved),
 `AF_DRIVER_HELP_SEEN` (`15`).
 
@@ -271,19 +276,28 @@ and the offending screen.
 The `TUI driver selftest` workflow
 (`.github/workflows/tui-driver-selftest.yml`) runs the same
 `scripts/testbox.sh selftest` entry point on pushes to `master` that touch the
-TUI, its tmux session layer, or the container/driver harness. Auto Gate merges
-with `GITHUB_TOKEN`, which suppresses those push events, so its master-side
-workflow list re-dispatches the selftest after every later merge. Manual and
-gate-raised dispatches always run regardless of changed paths. The roughly
-ten-minute run on each merge is intentional while the signal is measured; the
+TUI, its tmux session layer, or the container/driver harness. The auto-merger
+(`.github/auto-merge.md`) merges a whole batch of PRs before re-dispatching the
+master-side workflow list once for the new head — not after each individual
+merge — and `tui-driver-selftest.yml` is on that list. With the default
+`GITHUB_TOKEN` a merge fires no push event, so the merger dispatches the
+selftest itself; with `AUTO_MERGE_TOKEN` (a PAT that can touch workflows) the
+merge push already fires the workflow, so the merger skips the dispatch.
+Manual and merger-raised dispatches always run regardless of changed paths. The
+roughly ten-minute run on each merge is intentional while the signal is
+measured; the
 runner is free for this public repository. The daemon, TUI, stand-in sessions,
 and private tmux server remain inside the ephemeral testbox container.
 
-This is the signal-only first step from #4000: it deliberately has no
-`pull_request` trigger and does not gate merges. Its purpose is to identify the
-exact master commit that makes the scenario red while runtime is measured.
-Failed or cancelled runs upload the full console stream, including the driver's
-last-screen dump, as the `tui-driver-selftest-transcript` artifact.
+Step 1 from #4000 was signal-only — this workflow named the offending master
+commit and gated nothing. It now also gates PRs that touch the TUI surface:
+`pr.yml` calls it as a reusable workflow, gated by its `web-selftest-scope` job
+from the changed-file list, and Build lists the call in `needs`, so a red run
+blocks the merge. The master `push` trigger still does the original job of
+identifying the exact commit that makes the scenario red while runtime is
+measured. Failed or cancelled runs upload the full console stream, including
+the driver's last-screen dump, as the `tui-driver-selftest-transcript`
+artifact.
 
 ### One scenario script (a per-fix real-TUI gate)
 
@@ -460,8 +474,10 @@ file it is set in.
 
 `scripts/tui-3386-scenario.sh` automates all of the above, with the same stand-in
 caveat as #3844's: the create is refused by the account boundary, and the refusal
-naming the account is the evidence that a value nobody typed was resolved from the
-project's config and carried across the wire.
+naming the account — plus the provenance clause the daemon appends only to a
+default it resolved itself (`this session's account was not requested — it comes
+from default_accounts…`) — is the evidence that a value nobody typed was resolved
+from the project's config by the daemon, not sent explicitly by the TUI (#6695).
 
 `enter newline` is the overlay's own hint row, used as the marker rather than
 its `Initial prompt` title: the status-bar hint underneath says `initial
@@ -519,18 +535,19 @@ invocation".
 
 **A successful swap is a TRANSIENT state.** Park, decide, tear down and replace
 takes about four seconds, so polling for `liveness_name=limit-reached` on the
-path that MOVES is a race the scenario loses. Assert the durable facts instead —
-`account`, `account_auto_selected`, and the daemon's own
-`auto-resumed limit-blocked session … on claude account "…"` line — and keep the
-limit-state assertion for the paths where af must NOT move, where the wall is
-where the session stays. The stand-in walls every identity except the swap
-target for exactly that reason.
+path that MOVES is a race the scenario loses. Wait for the durable facts
+instead — `account`, `account_auto_selected`, and the daemon's own
+`auto-resumed limit-blocked session … on claude account "…"` line, which lands
+a few seconds after the fields — and keep the limit-state assertion for the
+paths where af must NOT move, where the wall is where the session stays. The
+stand-in walls every identity except the swap target for exactly that reason.
 
 For "the replacement really runs as the account", ask the LIVE process rather
-than matching its startup line: enter the pane and echo `$CLAUDE_CONFIG_DIR`. A
-startup line proves what the process was told at exec; the echo proves what it
-still has — and the in-session switch notice is long enough to push that startup
-line out of the visible pane anyway.
+than matching its startup line: enter the pane, send `Ctrl-C` (the swap notice
+can leave bash mid-quote), then echo `$CLAUDE_CONFIG_DIR`. A startup line
+proves what the process was told at exec; the echo proves what it still has —
+and the in-session switch notice is long enough to push that startup line out
+of the visible pane anyway.
 
 ### Tree / selection / focus changes (the #1156, #1084 class)
 

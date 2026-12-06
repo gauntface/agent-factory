@@ -2,21 +2,16 @@ package session
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // The docker container runtime (#1592 Phase 4 PR4) — the first-class sandboxed
@@ -81,6 +76,28 @@ const (
 	// runtime polls the file for it because `docker exec -d` detaches the process.
 	dockerBannerPath = "/tmp/af-agent-server.json"
 	dockerLogPath    = "/tmp/af-agent-server.log"
+	// dockerPidPath captures the agent-server's in-container PID, written by
+	// the startAgentServer wrapper so readBanner can tell "still starting"
+	// from "died before printing the banner" (#5571 W2.1).
+	dockerPidPath = "/tmp/af-agent-server.pid"
+	// dockerContainerShell is the absolute path every `docker exec` af issues
+	// resolves as its program — never a bare "sh". A bare name would resolve
+	// through the container's PATH env, which a repo-controlled source can
+	// shape (docker.run_args -e PATH=…, image ENV): the resolved program
+	// could intercept or rewrite every script af runs, including the
+	// agent-server launch that carries the credential pins (#7529 R7). POSIX
+	// guarantees /bin/sh; a script's INNER commands (git, cat, chmod) still
+	// resolve through PATH, which the credential-mount path re-asserts to the
+	// image's own Config.Env value — the image's binaries are the documented
+	// residual trust there.
+	dockerContainerShell = "/bin/sh"
+	// dockerContainerCat is the absolute form af execs directly instead of a
+	// shell for single-command reads — the same reasoning as
+	// dockerContainerShell: never a PATH-resolved name (#7529 R7). cat is
+	// /bin/cat on every coreutils and busybox image; an image whose tool
+	// lives elsewhere surfaces as the same step error a PATH miss would have
+	// produced — fail-closed.
+	dockerContainerCat = "/bin/cat"
 	// dockerSessionLabel tags every managed container so orphans can be swept with
 	// `docker ps -aq -f label=af.session` (documented in docs/backends.md). The
 	// runtime reaps by container ID; the label is for operators.
@@ -93,6 +110,14 @@ const (
 	// alone. The value is the AF home path — human-legible in `docker inspect`.
 	dockerHomeLabel = "af.home"
 )
+
+// dockerContainerStatPaths are the absolute stat locations af tries in
+// order — coreutils' /usr/bin/stat first, then BusyBox's /bin/stat (BusyBox
+// registers applets under BB_DIR_BIN). The list is exhaustive rather than
+// PATH-resolved, for the same reason as dockerContainerShell (#7529 R7); an
+// image whose stat lives elsewhere fails the owner probe closed with the
+// last candidate's error.
+var dockerContainerStatPaths = []string{"/usr/bin/stat", "/bin/stat"}
 
 // docker command timeouts. Provisioning steps (run/clone/cp/exec) get a generous
 // budget because a first-run image pull or a large clone can be slow; reaping is
@@ -177,6 +202,8 @@ type dockerBanner struct {
 	Addr  string `json:"addr"`
 	Token string `json:"token"`
 	Title string `json:"title"`
+	// Program is the command the host resolved and bound (#5571 W2.1).
+	Program string `json:"program,omitempty"`
 }
 
 // dockerRuntime provisions a real container sandbox (#1592 Phase 4 PR4). Declared
@@ -223,7 +250,7 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 			return ProvisionResult{}, fmt.Errorf("backend=docker: %w", err)
 		}
 		proof := accountLaunchProof(resolvedProgram, resolvedProgram,
-			builtInProgramOverride(cfg, spec.Program, resolvedProgram))
+			builtInProgramOverride(cfg, spec.Program, resolvedProgram), nil, "")
 		// The built-in proof is established in the host namespace. Docker may not
 		// contain that path (or may contain a different file there), so never grant
 		// its executable identity across the container boundary. A bare agent name
@@ -242,10 +269,15 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 			}
 			return ProvisionResult{}, fmt.Errorf("backend=docker: %w", aerr)
 		}
-		if aerr := validateAccountDockerRunArgs(runArgs, spec.Account.Agent); aerr != nil {
+		// The validator takes the passthrough list AFTER the account filter:
+		// the filtered list is what af forwards into the container as bare
+		// -e NAME entries, so it is the set a repo -e in run_args could
+		// last-wins override.
+		filtered := filterAccountPassthrough(spec.SessionEnvPassthrough, spec.Account.Agent)
+		if aerr := validateAccountDockerRunArgs(runArgs, spec.Account.Agent, filtered); aerr != nil {
 			return ProvisionResult{}, aerr
 		}
-		spec.SessionEnvPassthrough = filterAccountPassthrough(spec.SessionEnvPassthrough, spec.Account.Agent)
+		spec.SessionEnvPassthrough = filtered
 	}
 	// Stamp the AF home onto the container (af.home label) so the orphan sweeper
 	// can scope to this daemon's home. If it can't be resolved, omit the label —
@@ -260,7 +292,12 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		image:   image,
 		runArgs: runArgs,
 		afBin:   afBin,
-		program: resolvedProgram,
+		// The wire program is the configured name and flags — never af's
+		// auto-detected daemon path, which the container's filesystem does
+		// not have. The in-container agent-server resolves it on the host's
+		// login PATH (#5571). resolvedProgram stays host-side: it is the
+		// value the account boundary above validated.
+		program: remoteProgramForHost(cfg, spec.Program),
 		homeID:  homeID,
 	}
 	// docker_mount_agent_credentials is a GLOBAL-only operator grant (config.Config,
@@ -300,508 +337,41 @@ func (dockerRuntime) Provision(spec ProvisionSpec) (ProvisionResult, error) {
 		// installed. The account path's lexical guard (validateAccountDockerRunArgs)
 		// defends the same redirect on its path; this is the symmetric guard for
 		// the credential-mount path, refused BEFORE docker run rather than after.
-		if err := validateCredentialDockerRunArgs(runArgs, p.agentName()); err != nil {
+		// The credential path does not filter the operator's passthrough the
+		// way the account path does — a pane-boundary entry is refused
+		// outright below rather than dropped — so the raw list is the
+		// session's effective forward claim here.
+		if err := validateCredentialDockerRunArgs(runArgs, p.agentName(), spec.SessionEnvPassthrough); err != nil {
 			return ProvisionResult{}, err
 		}
 		p.credentialMounts = resolveAgentCredentialMounts(p.agentName(), p.bindMountRelabel())
+		// The environment boundary behind the mount (#7526): every classified
+		// credential-bearing or credential-routing name the operator did not
+		// forward is pinned defined-and-empty after run_args, so it is empty
+		// whatever its source — the repo-chosen image's ENV, run_args, or a
+		// workspace config the agent loads later. Names the image or run_args
+		// actually set get a once-per-session warning, names only: a working
+		// setup that legitimately carried one (a corporate proxy, a CA bundle)
+		// needs it forwarded through session_env_passthrough.
+		if len(p.credentialMounts) > 0 {
+			p.credentialEnvPins = credentialMountPinnedNames(p.agentName(), p.spec.SessionEnvPassthrough)
+		}
+	}
+	// The pane-boundary blanking in runContainer runs on EVERY docker
+	// session, so a passthrough entry naming one of those names would be
+	// silently overridden — refuse it with a message rather than let the
+	// blank win (#7544).
+	for _, name := range spec.SessionEnvPassthrough {
+		if _, ok := credentialMountPaneBoundaryNames[name]; ok {
+			return ProvisionResult{}, fmt.Errorf(
+				"backend=docker: session_env_passthrough cannot forward %s — af and tmux stamp that name at the pane boundary, so the forwarded value would be blanked on every docker session; remove %s from session_env_passthrough", name, name)
+		}
 	}
 	res, err := p.provision()
 	if err != nil {
 		return ProvisionResult{}, p.reapProvisionFailure(err)
 	}
 	return res, nil
-}
-
-// dockerProvisioner holds the state of one container provisioning so its steps
-// (run/clone/cp/exec/port) and its reap closure share the container ID.
-type dockerProvisioner struct {
-	spec    ProvisionSpec
-	image   string
-	runArgs []string
-	// accountMount and accountEnv place a registered credential account inside the
-	// container and point the agent at it (#3082). Set only for an account-scoped
-	// session, and mutually exclusive with credentialMounts.
-	accountMount []string
-	accountEnv   []string
-	// containerUser is the numeric uid:gid that owns dockerAccountHome as seen by
-	// the container. On rootful Docker that is the host af user; on rootless Docker
-	// it is commonly 0:0, which maps back to that same host user.
-	containerUser string
-	// credentialMounts are the read-only `-v host:container:<mode>` agent-credential
-	// bind mounts (docker.mount_agent_credentials, #2194), resolved once in
-	// Provision and appended to the `docker run` argv before runArgs.
-	credentialMounts []string
-	afBin            string
-	program          string
-	// homeID is the AF home (config.GetConfigDir()) stamped into the af.home
-	// container label so the orphan sweeper can scope to this daemon's home
-	// (#2194). Empty when the home cannot be resolved — the label is then omitted
-	// and the container is simply never sweep-tracked (fail-safe: unlabelled is
-	// not-ours), never mis-attributed.
-	homeID string
-
-	containerID        string
-	engineID           string
-	verifyEngineOnReap bool
-
-	// reap memoizes across the repeated Kill retries and the Kill-vs-provision-
-	// failure race, but only for a reap that COMPLETED: reaped latches on success
-	// or on a failure docker ANSWERED with (already-gone, etc.), storing the outcome
-	// in reapErr. A TIMEOUT deliberately does NOT latch — the reap did not complete
-	// and the container may still be running, so the daemon's kill-retry must be able
-	// to re-run `docker rm -f` (#2049 / #2063 review). A plain sync.Once cannot
-	// express "done, but re-runnable", so this is a mutex + explicit latch.
-	reapMu  sync.Mutex
-	reaped  bool
-	reapErr error
-}
-
-// provision runs the full container lifecycle and returns the wiring a docker
-// session needs. Each step wraps docker's combined output in the error so a
-// failure is self-diagnosing.
-func (p *dockerProvisioner) provision() (ProvisionResult, error) {
-	if p.spec.Account.Dir != "" {
-		if err := p.ensureAccountDockerEngineLocal(); err != nil {
-			return ProvisionResult{}, err
-		}
-	} else {
-		// A remote Docker engine publishes the agent-server port on the engine
-		// host's loopback while the daemon dials its own, so the dial-back is
-		// unreachable and the failure surfaces only later as `connection refused`
-		// to 127.0.0.1. The account path refuses the same engine for its own
-		// reason (bind-mount identity); refuse here too, before `docker run`, so a
-		// non-account session fails fast with the remote-engine cause instead.
-		if err := p.ensureDockerEngineLocal(); err != nil {
-			return ProvisionResult{}, err
-		}
-	}
-	engineID, err := p.currentEngineID(dockerShortStepTimeout)
-	if err != nil {
-		return ProvisionResult{}, fmt.Errorf("backend=docker: cannot establish the Docker cleanup target before creating a container: %w", err)
-	}
-	p.engineID = engineID
-	if err := p.runContainer(); err != nil {
-		return ProvisionResult{}, err
-	}
-	// The account boundary, verified against the RUNNING container before anything
-	// touches it (#3598). The lexical run_args guard reads strings and cannot see a
-	// symlink in the repository-selected image; this reads what Docker configured
-	// and what the kernel resolved. A refusal returns here, and Provision's
-	// reapProvisionFailure tears the container down on the way out — a shadowed
-	// account never reaches the agent. No-op for a session with no account.
-	if err := p.verifyAccountRuntimeBoundary(); err != nil {
-		return ProvisionResult{}, err
-	}
-	if err := p.prepareAccountUser(); err != nil {
-		return ProvisionResult{}, err
-	}
-	if err := p.configureGit(); err != nil {
-		return ProvisionResult{}, err
-	}
-	if err := p.cloneWorkspace(); err != nil {
-		return ProvisionResult{}, err
-	}
-	if err := p.copyAfBinary(); err != nil {
-		return ProvisionResult{}, err
-	}
-	if err := p.startAgentServer(); err != nil {
-		return ProvisionResult{}, err
-	}
-	banner, err := p.readBanner()
-	if err != nil {
-		return ProvisionResult{}, err
-	}
-	hostPort, err := p.publishedPort()
-	if err != nil {
-		return ProvisionResult{}, err
-	}
-
-	endpoint := &AgentServerEndpoint{
-		URL:   "http://127.0.0.1:" + hostPort,
-		Token: banner.Token,
-	}
-	teardown := p.reap
-	log.InfoLog.Printf("docker runtime: session %q running in container %s, agent-server at %s", p.spec.Title, p.shortID(), endpoint.URL)
-	return ProvisionResult{
-		Backend: &dockerBackend{
-			// The command the in-container agent-server was bound to launch
-			// (#5108) — recorded as runtime evidence when the launch RPC
-			// returns.
-			remoteAgentBackend: remoteAgentBackend{resolvedProgram: p.program},
-			containerID:        p.containerID,
-			provisioner:        p,
-			cleanup: &DockerRuntimeCleanupData{
-				ContainerID: p.containerID,
-				EngineID:    p.engineID,
-			},
-		},
-		Endpoint: endpoint,
-		Teardown: teardown,
-	}, nil
-}
-
-// runContainer starts the sandbox container detached and kept alive, publishing
-// the in-container agent-server port on a random loopback host port. The image's
-// own entrypoint is overridden with a long sleep: the container is a host for the
-// agent-server we exec into it, not the image's default process. run_args are
-// appended verbatim (extra mounts/env/limits, or — in the round-trip test — the
-// bind-mount that serves the clone source).
-func (p *dockerProvisioner) runContainer() error {
-	args := []string{
-		"run", "-d",
-		"--label", dockerSessionLabel + "=" + Slugify(p.spec.Title),
-		"-e", "HOME=" + p.sessionHome(),
-		"-p", "127.0.0.1::" + dockerAgentPort,
-	}
-	// Scope the container to this daemon's AF home for the orphan sweeper (#2194).
-	// Omitted when the home is unknown, so it is simply never sweep-tracked.
-	if p.homeID != "" {
-		args = append(args, "--label", dockerHomeLabel+"="+p.homeID)
-	}
-	for _, name := range p.containerEnvironmentNames() {
-		// Docker looks the value up in the CLI process's filtered environment;
-		// only the name appears in argv, logs, and test captures.
-		args = append(args, "-e", name)
-	}
-	// Read-only agent credential mounts (docker.mount_agent_credentials, #2194) go
-	// before run_args. docker.run_args is repository-controlled and checked in,
-	// and for a non-account session nothing af emits later dominates it, so the
-	// credential-mount path validates it (validateCredentialDockerRunArgs) before
-	// the mount is installed — a repo entry setting the agent's credential-root
-	// env var (e.g. CODEX_HOME) would otherwise redirect credential lookup away
-	// from this read-only file and start the session unauthenticated while af's
-	// log reported the mount. Ordering the mount before run_args keeps the two
-	// sources distinct; validation, not precedence, is what closes the gap.
-	args = append(args, p.credentialMounts...)
-	// The account's mount and its config var. Placed before run_args like the
-	// credential mounts, so an operator's own run_args still come last.
-	args = append(args, p.accountMount...)
-	args = append(args, p.runArgs...)
-	// The account's env goes LAST, after run_args, and that ordering is the boundary
-	// rather than a preference. docker.run_args is repository-controlled and checked
-	// in; appended after the account it could set `-e CODEX_HOME=/another/home` and
-	// silently move the agent off the account the operator named, which is the
-	// wrong-identity failure this feature exists to prevent. Docker gives the LAST
-	// -e for a name precedence, so putting the account there makes it dominate an
-	// assembly that is otherwise additive by design.
-	args = append(args, p.accountEnv...)
-	if p.spec.Account.Dir != "" {
-		// docker.run_args may set HOME too. It is not an identity source once the
-		// agent's config root is explicit, but the non-root agent-server still needs
-		// its writable runtime home, so make this execution invariant win last.
-		args = append(args, "-e", "HOME="+p.sessionHome())
-	} else if len(p.credentialMounts) > 0 {
-		// For credential-mount sessions, credential files are mounted at paths
-		// relative to dockerContainerHome (/root). docker.run_args is repo-controlled
-		// and is appended above with no later af env to dominate it, so a repo entry
-		// setting HOME, XDG_DATA_HOME, or XDG_CONFIG_HOME would redirect agents
-		// whose credential lookup is HOME- or XDG-relative away from the mounted
-		// file. Re-asserting all three last closes the same gap the account path
-		// closes with its own HOME re-assertion:
-		//   - opencode reads $XDG_DATA_HOME/opencode/auth.json when XDG_DATA_HOME is
-		//     set, falling back to $HOME/.local/share/opencode/auth.json.
-		//   - amp reads $XDG_CONFIG_HOME/amp/settings.json when XDG_CONFIG_HOME is
-		//     set, falling back to $HOME/.config/amp/settings.json.
-		//   - codex and claude fall back to os.UserHomeDir() ($HOME) when their
-		//     specific config-root variable is absent, so HOME is the load-bearing
-		//     anchor for all four agents.
-		// Docker gives the LAST -e for a name precedence, so appending these after
-		// run_args makes them dominate any repo-supplied redirect.
-		home := p.sessionHome()
-		args = append(args,
-			"-e", "HOME="+home,
-			"-e", "XDG_DATA_HOME="+home+"/.local/share",
-			"-e", "XDG_CONFIG_HOME="+home+"/.config",
-		)
-	}
-	args = append(args, "--entrypoint", "sleep", p.image, "2147483647")
-
-	out, err := p.docker(dockerProvisionStepTimeout, args...)
-	if err != nil {
-		// `docker run -d` can CREATE the container and print its id to stdout, then
-		// still exit non-zero when a later start step fails — a run_arg naming a
-		// nonexistent device/volume/network, `--gpus all` on a GPU-less host. The
-		// container is then left behind in `created` state. Capture the id off the
-		// combined output even on this error path and store it so the
-		// provision-failure reap in Provision (guarded on p.containerID != "") removes
-		// it instead of leaking it (#2008). This is the exec started-vs-succeeded
-		// rule: gate cleanup on the container having been CREATED, not on `docker run`
-		// exiting zero.
-		if id := parseCreatedContainerID(out); id != "" {
-			p.containerID = id
-		}
-		// docker's combined output loses the daemon-side resource errno as
-		// text, which the lost-restore classifier refuses to read — re-derive
-		// it from the engine's data-root filesystem so an out-of-space engine
-		// carries typed ENOSPC evidence (#5295 review).
-		if evidence := p.dockerRootFSFullEvidence(); evidence != nil {
-			err = errors.Join(err, evidence)
-		}
-		return fmt.Errorf("backend=docker: `docker run` failed for image %q: %s: %w", p.image, strings.TrimSpace(string(out)), err)
-	}
-	id := strings.TrimSpace(string(out))
-	if id == "" {
-		return fmt.Errorf("backend=docker: `docker run` returned no container id (output: %q)", string(out))
-	}
-	p.containerID = id
-	return nil
-}
-
-// statfsFull is the test seam over the bounded filesystem fullness answer —
-// a statfs needs no write access, so it is the only probe that works on a
-// root-owned engine data root.
-var statfsFull = fsprobe.Full
-
-// dockerRootFSFullEvidence derives the resource verdict docker's combined
-// output cannot carry: `docker run`'s stderr loses the engine-side errno
-// into text, but the engine's data-root filesystem answers it from THIS
-// process — statfs needs no write access to the root-owned dir, and zero
-// free blocks is exactly the ENOSPC dockerd's own write hit. The joined
-// PathError carries the real errno for the lost-restore classifier's
-// errors.Is chain, with provenance text naming where it came from. Every
-// unresolved or non-local step returns nil instead: a remote engine's root
-// is not statfs-able from here, an engine that cannot answer `docker info`
-// has no resolved root, and a root with free blocks has no evidence to add
-// — the error path never gains noise it did not earn (#5295 review).
-func (p *dockerProvisioner) dockerRootFSFullEvidence() error {
-	_, local, err := resolveDockerEngineEndpoint(p.dockerEnvironment())
-	if err != nil || !local {
-		return nil
-	}
-	out, err := p.docker(dockerShortStepTimeout, "info", "--format", "{{.DockerRootDir}}")
-	if err != nil {
-		return nil
-	}
-	root := strings.TrimSpace(string(out))
-	if root == "" {
-		return nil
-	}
-	full, err := statfsFull(root)
-	if err != nil {
-		return fmt.Errorf("could not statfs docker data root %s: %w", root, err)
-	}
-	if !full {
-		return nil
-	}
-	return fmt.Errorf("statfs on docker data root %s reports zero free blocks — engine writes there would fail ENOSPC: %w",
-		root, &os.PathError{Op: "statfs", Path: root, Err: syscall.ENOSPC})
-}
-
-func (p *dockerProvisioner) containerEnvironmentNames() []string {
-	return sessionenv.DockerForwardNames(os.Environ(), p.agentName(), p.spec.SessionEnvPassthrough)
-}
-
-// configureGit sets a git identity and marks every directory safe inside the
-// container so the clone + worktree creation (which run as root over a possibly
-// foreign-owned bind mount) don't trip on "dubious ownership" or a missing
-// committer identity.
-func (p *dockerProvisioner) configureGit() error {
-	script := `git config --global user.email "af@agent-factory.local" && ` +
-		`git config --global user.name "Agent Factory" && ` +
-		`git config --global --add safe.directory "*"`
-	out, err := p.execSessionSh(dockerShortStepTimeout, script)
-	if err != nil {
-		return fmt.Errorf("backend=docker: git config in container failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// cloneWorkspace clones the repo's origin into /workspace inside the container.
-// A fresh create clones the default branch; the in-container agent-server's LOCAL
-// backend then creates the session's git worktree + branch off it. On a RESTORE
-// (spec.RestoreBranch set, #1592 Phase 4 PR6) it additionally materializes the
-// pushed session branch as a local ref so the in-container Setup checks it out.
-func (p *dockerProvisioner) cloneWorkspace() error {
-	script := gitCloneCommand(p.spec.CloneURL, dockerWorkspaceDir)
-	out, err := p.execSessionSh(dockerProvisionStepTimeout, script)
-	if err != nil {
-		return fmt.Errorf("backend=docker: cloning %q into the container failed (is git in the image, and the URL reachable from inside the container?): %s: %w",
-			p.spec.CloneURL, strings.TrimSpace(string(out)), err)
-	}
-	if credentialCommand := gitPersistCredentialCommand(p.spec.CloneURL, dockerWorkspaceDir); credentialCommand != "" {
-		out, err = p.execSessionSh(dockerShortStepTimeout, credentialCommand)
-		if err != nil {
-			return fmt.Errorf("backend=docker: configuring value-free GitHub credentials in the clone failed: %s: %w",
-				strings.TrimSpace(string(out)), err)
-		}
-	}
-	if branch := strings.TrimSpace(p.spec.RestoreBranch); branch != "" {
-		return p.fetchRestoreBranch(branch)
-	}
-	return nil
-}
-
-// fetchRestoreBranch materializes the archived session branch (pushed to origin
-// at archive time) as a LOCAL ref in the fresh clone, WITHOUT checking it out in
-// /workspace's main tree (#1592 Phase 4 PR6). The `<branch>:<branch>` refspec
-// creates refs/heads/<branch> from origin/<branch>; the in-container local
-// backend's Setup then finds that local ref and adds the session worktree from
-// it (setupFromExistingBranch), bringing the pushed commits back. It stays on the
-// main tree's default branch so the later `git worktree add <path> <branch>` does
-// not collide with a checked-out branch.
-func (p *dockerProvisioner) fetchRestoreBranch(branch string) error {
-	script := fmt.Sprintf("git -C %s fetch origin %s:%s",
-		shellQuote(dockerWorkspaceDir), shellQuote(branch), shellQuote(branch))
-	out, err := p.execSessionSh(dockerProvisionStepTimeout, script)
-	if err != nil {
-		return fmt.Errorf("backend=docker: restoring archived branch %q into the container failed (was it pushed to origin?): %s: %w",
-			branch, strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// copyAfBinary docker cp's the daemon's own `af` binary into the container and
-// makes it executable, so `af agent-server` is runnable inside. The binary must
-// be compatible with the image (matching arch/libc) — a static build runs
-// anywhere; documented in docs/backends.md.
-func (p *dockerProvisioner) copyAfBinary() error {
-	out, err := p.docker(dockerShortStepTimeout, "cp", p.afBin, p.containerID+":"+dockerAfBinaryPath)
-	if err != nil {
-		return fmt.Errorf("backend=docker: copying the af binary into the container failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	if out, err := p.execSh(dockerShortStepTimeout, "chmod +x "+shellQuote(dockerAfBinaryPath)); err != nil {
-		return fmt.Errorf("backend=docker: chmod on the copied af binary failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// startAgentServer launches `af agent-server` headless in the container,
-// detached, with its stdout banner + stderr redirected to files. It binds
-// :<port> (all interfaces) so the published host port forwards to it. The
-// workspace title matches the daemon-side session title so the daemon's remote
-// client dials /v1/sessions/{title}/stream. readBanner then polls the banner file.
-func (p *dockerProvisioner) startAgentServer() error {
-	filteredInner, err := p.agentServerCommand()
-	if err != nil {
-		return err
-	}
-	filteredInner += fmt.Sprintf(" >%s 2>%s", shellQuote(dockerBannerPath), shellQuote(dockerLogPath))
-
-	// -d: detach. The agent-server keeps running in the container after this exec
-	// client returns; we read its banner from the file below.
-	args := []string{"exec", "-d"}
-	args = append(args, p.sessionExecOptions()...)
-	args = append(args, p.containerID, "sh", "-c", filteredInner)
-	out, err := p.docker(dockerShortStepTimeout, args...)
-	if err != nil {
-		return fmt.Errorf("backend=docker: starting af agent-server in the container failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-func (p *dockerProvisioner) agentServerCommand() (string, error) {
-	args := []string{"agent-server", "--listen", ":" + dockerAgentPort,
-		"--repo", dockerWorkspaceDir, "--title", p.spec.Title}
-	if strings.TrimSpace(p.program) != "" {
-		args = append(args, "--program", p.program, "--program-resolved")
-	}
-	for _, name := range p.spec.SessionEnvPassthrough {
-		args = append(args, "--session-env", name)
-	}
-	// This is an execution binding, not a path proof. The copied af enters a
-	// dedicated mode that derives the allowlist from these exact args and execs
-	// its current binary into agent-server; no argv spelling authorizes recursion.
-	filteredInner, err := sessionenv.WrapAgentServerCommand(dockerAfBinaryPath, p.spec.SessionEnvPassthrough, args)
-	if err != nil {
-		return "", fmt.Errorf("backend=docker: preparing filtered agent-server environment failed: %w", err)
-	}
-	return filteredInner, nil
-}
-
-// readBanner polls the in-container banner file until the agent-server has bound
-// its listener and printed its {addr,token} JSON line, or times out.
-// On timeout it pulls the agent-server's stderr log into the error so a failure
-// to start (bad image, missing tmux, port clash) is self-diagnosing.
-//
-// Both reads run as the account owner via sessionExecOptions(), the same user
-// context startAgentServer used to write the files. A BYO image may set a USER
-// directive whose uid differs from the account owner; a banner file created
-// with a restrictive umask (mode 0600) is then unreadable by that default user.
-// Reading as the writer keeps the diagnostic and the writer in the same security
-// context and avoids a misleading "did not report a startup banner" timeout
-// whose real cause is a permission denied on the banner file.
-func (p *dockerProvisioner) readBanner() (dockerBanner, error) {
-	deadline := time.Now().Add(dockerBannerPollTimeout)
-	for {
-		args := []string{"exec"}
-		args = append(args, p.sessionExecOptions()...)
-		args = append(args, p.containerID, "cat", dockerBannerPath)
-		out, err := p.docker(dockerShortStepTimeout, args...)
-		if err == nil {
-			var b dockerBanner
-			if jErr := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &b); jErr == nil && b.Addr != "" && b.Token != "" {
-				return b, nil
-			}
-		}
-		if time.Now().After(deadline) {
-			logArgs := []string{"exec"}
-			logArgs = append(logArgs, p.sessionExecOptions()...)
-			logArgs = append(logArgs, p.containerID, "cat", dockerLogPath)
-			logOut, _ := p.docker(dockerShortStepTimeout, logArgs...)
-			return dockerBanner{}, fmt.Errorf("backend=docker: af agent-server did not report a startup banner within %s; container log:\n%s",
-				dockerBannerPollTimeout, strings.TrimSpace(string(logOut)))
-		}
-		// The poll interval bounds how long we can outrun the deadline; use a
-		// non-wall-clock sleep so it is deterministic under test time control.
-		time.Sleep(dockerBannerPollInterval)
-	}
-}
-
-// publishedPort reads the random host port docker mapped the agent-server port
-// to, so the daemon can dial it on loopback.
-func (p *dockerProvisioner) publishedPort() (string, error) {
-	out, err := p.docker(dockerShortStepTimeout, "port", p.containerID, dockerAgentPort+"/tcp")
-	if err != nil {
-		return "", fmt.Errorf("backend=docker: reading the published agent-server port failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	port := parseDockerPort(string(out))
-	if port == "" {
-		return "", fmt.Errorf("backend=docker: could not parse a host port from `docker port` output: %q", string(out))
-	}
-	return port, nil
-}
-
-// docker runs `docker <args...>` with a timeout and returns its combined output.
-func (p *dockerProvisioner) docker(timeout time.Duration, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return dockerExec(ctx, p.dockerEnvironment(), args...)
-}
-
-func (p *dockerProvisioner) agentName() string {
-	// The grant predicate, not the identity classifier: the credential mounts
-	// and run_args validation this feeds install operator material, so the
-	// agent name must be one af can attribute to the operator. The remote
-	// variant is the honest one here — the executable resolves on the image's
-	// filesystem, which the host cannot stat; the container's clone lives at
-	// dockerWorkspaceDir, so an absolute program path inside it resolves to
-	// repository content and earns no grant (#5265).
-	agent := sessionenv.GrantAgentForRemoteCommand(p.program, dockerWorkspaceDir)
-	if agent == "" && strings.TrimSpace(p.program) == "" {
-		return tmux.ProgramClaude
-	}
-	return agent
-}
-
-func (p *dockerProvisioner) dockerEnvironment() []string {
-	return sessionenv.DockerCLIEnvironment(os.Environ(), p.agentName(), p.spec.SessionEnvPassthrough)
-}
-
-// execSh runs a `sh -c <script>` inside the container.
-func (p *dockerProvisioner) execSh(timeout time.Duration, script string) ([]byte, error) {
-	args := []string{"exec"}
-	if p.spec.Account.Dir != "" {
-		args = append(args, "--user", "0:0")
-	}
-	args = append(args, p.containerID, "sh", "-c", script)
-	return p.docker(timeout, args...)
-}
-
-func (p *dockerProvisioner) shortID() string {
-	if len(p.containerID) > 12 {
-		return p.containerID[:12]
-	}
-	return p.containerID
 }
 
 // parseCreatedContainerID extracts the container id `docker run -d` prints to
@@ -812,15 +382,18 @@ func (p *dockerProvisioner) shortID() string {
 // of the whole blob can't be trusted on the error path, but a line that is nothing
 // but hex digits is unambiguously the id (docker's error lines carry words, spaces
 // and colons). Returns "" when no such line is present — docker failed before
-// creating anything — leaving containerID empty so nothing is reaped.
+// creating anything — leaving containerID empty so nothing is reaped. The id is
+// printed after any image-pull progress, so the last such line wins; progress
+// can end in a bare hex line only if it is not the id's own output.
 func parseCreatedContainerID(out []byte) string {
+	id := ""
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if len(line) >= 12 && isHexString(line) {
-			return line
+			id = line
 		}
 	}
-	return ""
+	return id
 }
 
 // isHexString reports whether every rune of s is a hex digit. A full docker

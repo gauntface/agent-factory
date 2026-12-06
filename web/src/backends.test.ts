@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { REPO_DEFAULT, type BackendCatalog, backendChoices, backendNotice, backendSelectable } from "./backends.js";
+import { REPO_DEFAULT, type BackendCatalog, HOST_VALUE_PREFIX, backendChoices, backendNotice, backendSelectable, hostFromChoiceValue } from "./backends.js";
 
 /** A catalog in the daemon's own shape: canonical order, availability per backend. */
 function catalog(over: Partial<BackendCatalog> = {}): BackendCatalog {
@@ -69,6 +69,53 @@ test("an unconfigured backend is offered, explained, and blocked from submitting
   // user with a greyed-out "docker" and no idea that one config key unlocks it.
   assert.equal(backendSelectable(choices, "docker"), false, "the submit is what gets blocked, not the choice");
   assert.match(backendNotice(choices, "docker"), /docker\.image/, "and picking it explains exactly why");
+});
+
+// The callback advisory (#5571 W3.1): a backend the daemon says will create
+// WITHOUT an af callback is still a working choice — the advisory rides the
+// same `reason` channel as a refusal but never blocks selection.
+test("a callbackless backend stays selectable and carries the advisory", () => {
+  const refusal = "refusing to give this sandbox a callback credential: require_token is false";
+  const choices = backendChoices(
+    catalog({
+      backends: [
+        { name: "local", label: "local", status: "available" },
+        { name: "ssh", label: "ssh", status: "available", callback_unavailable_reason: refusal },
+        { name: "docker", label: "docker", status: "unavailable", reason: "requires docker.image", callback_unavailable_reason: refusal },
+      ],
+    }),
+  );
+
+  const ssh = choices.find((c) => c.value === "ssh");
+  assert.ok(ssh);
+  assert.equal(ssh.status, "available", "an advisory is not a precondition — the backend stays usable");
+  assert.equal(ssh.reason, `af callback unavailable: ${refusal}`,
+    "the advisory renders under the same prefix every other surface uses");
+  assert.equal(backendSelectable(choices, "ssh"), true,
+    "selecting it must still submit — a callback-less session beats no session");
+  assert.equal(backendNotice(choices, "ssh"), `af callback unavailable: ${refusal}`);
+
+  // An unavailable backend keeps its OWN reason — the advisory must not clobber
+  // the precondition the user has to fix first.
+  const docker = choices.find((c) => c.value === "docker");
+  assert.ok(docker);
+  assert.match(docker.reason, /docker\.image/, "the refusal names what to fix, not the callback it would also lack");
+  assert.equal(backendSelectable(choices, "docker"), false);
+});
+
+test("the repo default carries the resolved backend's advisory", () => {
+  const refusal = "no control-plane listener is accepting";
+  const choices = backendChoices(
+    catalog({
+      default: "ssh",
+      default_status: "available",
+      backends: [{ name: "ssh", label: "ssh", status: "available", callback_unavailable_reason: refusal }],
+    }),
+  );
+
+  assert.equal(choices[0].reason, `af callback unavailable: ${refusal}`,
+    "choosing the default that resolves to a callbackless backend says so before submitting");
+  assert.equal(backendSelectable(choices, REPO_DEFAULT), true);
 });
 
 test("a configured backend is selectable with nothing to explain", () => {
@@ -185,4 +232,44 @@ test("an unavailable catalog degrades to the repo default alone", () => {
   assert.deepEqual(choices.map((c) => c.value), [REPO_DEFAULT]);
   assert.equal(choices[0].label, "Repo default");
   assert.equal(backendSelectable(choices, REPO_DEFAULT), true, "a create must still be possible when the catalog is unknown");
+});
+
+test("a stale or unprobed host note rides beside an available backend without blocking it", () => {
+  const choices = backendChoices({
+    backends: [{ name: "sandbox", label: "sandbox", status: "available", readiness: "unprobed", note: "not probed yet — the host is checked when a session is created" }],
+    default: "",
+    default_status: "available",
+  });
+  const sandbox = choices.find((c) => c.value === "sandbox");
+  assert.match(sandbox?.reason ?? "", /not probed yet/);
+  assert.equal(backendSelectable(choices, "sandbox"), true);
+});
+
+test("listed hosts are rows after the backends, with the daemon's availability verbatim", () => {
+  const choices = backendChoices(catalog({
+    hosts: [
+      { name: "box1", address: "box1.example", status: "available" },
+      { name: "box2", address: "box2.example", status: "unavailable", reason: "host \"box2\": ssh identity file is missing" },
+    ],
+    default_host: "box1",
+  }));
+  const box1 = choices.find((c) => c.value === HOST_VALUE_PREFIX + "box1");
+  const box2 = choices.find((c) => c.value === HOST_VALUE_PREFIX + "box2");
+  assert.equal(box1?.label, "host: box1 (box1.example) · default");
+  assert.equal(backendSelectable(choices, HOST_VALUE_PREFIX + "box1"), true);
+  assert.equal(backendSelectable(choices, HOST_VALUE_PREFIX + "box2"), false, "an unusable host is blocked, not offered");
+  assert.match(backendNotice(choices, HOST_VALUE_PREFIX + "box2"), /identity file is missing/);
+  assert.equal(box2?.status, "unavailable");
+  assert.equal(choices.findIndex((c) => c.value === HOST_VALUE_PREFIX + "box1") > choices.findIndex((c) => c.value === "ssh"), true, "hosts follow the backends");
+});
+
+test("a host choice value maps to the listed-host name and nothing else does", () => {
+  assert.equal(hostFromChoiceValue("host:box1"), "box1");
+  assert.equal(hostFromChoiceValue("ssh"), "");
+  assert.equal(hostFromChoiceValue(REPO_DEFAULT), "");
+});
+
+test("no hosts configured adds no rows", () => {
+  const base = backendChoices(catalog());
+  assert.equal(base.some((c) => c.value.startsWith(HOST_VALUE_PREFIX)), false);
 });

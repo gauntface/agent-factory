@@ -229,6 +229,21 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// An editor's WebSocket only from its own origin (webtab_isolation.go, rule 4),
+	// and never a relayed editor on the control origin's mirror (rule 2). Both are
+	// refused before the target resolves, because resolving it would start the
+	// editor (on the workspace's host, for a relayed one) only to turn it away.
+	allowedHosts := cs.webTabAllowedHosts(r)
+	if editor, relayed := cs.manager.trackedEditorTab(route.sessionID, route.tabID); editor {
+		if d := editorRouteRefusal(r, route, allowedHosts); d != nil {
+			refuseCrossSite(w, r, d)
+			return
+		}
+		if relayed && !route.previewOrigin {
+			writeVSCodeNoticePage(w, relayedEditorNeedsOwnOrigin)
+			return
+		}
+	}
 	// Addressed by the tab's STABLE id: a stale id (its tab was closed) is a clean
 	// 404 here, never a silent bind to whatever tab took its old ordinal (#1810).
 	target, err := cs.manager.WebTabTarget(route.sessionID, route.tabID)
@@ -238,6 +253,13 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 		// a failure: render the install hint INTO the pane (the iframe shows this
 		// document) rather than an error page, and log nothing — this resolves on
 		// every request, so an error log here would spam once per asset fetch.
+		// A relayed editor missing on the session's HOST names that host and its
+		// install step: the local hint below would send the user to the wrong machine.
+		var remoteMissing *remoteEditorMissingError
+		if errors.As(err, &remoteMissing) {
+			writeVSCodeNoticePage(w, remoteMissing.Error())
+			return
+		}
 		if errors.Is(err, errVSCodeBinaryMissing) {
 			writeVSCodeNoticePage(w, vscodeInstallHint)
 			return
@@ -279,6 +301,20 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 		writeHTTPError(w, r, http.StatusNotFound, err)
 		return
 	}
+	// Rules 4 and 2 again on the resolved target, which is authoritative: a session
+	// the manager was not tracking yet resolved only just now (webtab_isolation.go).
+	// After the target resolved, so the install and starting notices above still
+	// reach the pane.
+	if target.Kind == session.TabKindVSCode {
+		if d := editorRouteRefusal(r, route, allowedHosts); d != nil {
+			refuseCrossSite(w, r, d)
+			return
+		}
+		if target.RelayedEditor && !route.previewOrigin {
+			writeVSCodeNoticePage(w, relayedEditorNeedsOwnOrigin)
+			return
+		}
+	}
 	// Only loopback targets are proxied. An external target must never be fetched
 	// by the daemon (open-proxy / SSRF) — the web UI iframes those directly.
 	//
@@ -290,7 +326,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 	// stronger guarantee than the string check the TCP path settles for — under
 	// which the old editor target passed precisely because it WAS loopback, the
 	// confused-deputy hole this transport closes.
-	if !target.isUnixSocket() && !session.IsLoopbackWebTarget(target.URL) {
+	if !target.isServerOwnedEditor() && !session.IsLoopbackWebTarget(target.URL) {
 		writeHTTPError(w, r, http.StatusBadRequest,
 			fmt.Errorf("web tab target %q is not loopback; external URLs are iframed directly, not proxied",
 				agentproto.RedactAccessTokenURL(target.URL)))
@@ -455,7 +491,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// would learn only a label authorizing its own tab. Found on #2743's review;
 			// applied here too, since this PR extends the same rewrite to two more
 			// headers and would otherwise reintroduce it through them.
-			if route.previewOrigin && !target.isUnixSocket() {
+			if route.previewOrigin && !target.isServerOwnedEditor() {
 				pr.Out.Header.Set("X-Forwarded-Host", targetURL.Host)
 				// X-Forwarded-Host was one INSTANCE of a class, not the whole of it.
 				// ReverseProxy clones the inbound headers, so every header that carries
@@ -484,6 +520,17 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// daemon.
 			resp.Header.Del("X-Frame-Options")
 			stripFrameAncestors(resp.Header)
+			// Workspace documents run sandboxed — opaque origin, the same flags as the
+			// client's frame — whether framed or opened top-level: a web tab's on the
+			// control origin's mirror, and an editor's workspace-content routes
+			// everywhere (webtab_isolation.go, rules 1 and 3). Added after the strip,
+			// beside any policy the app sent: CSPs intersect, so this only narrows.
+			if policy := workspaceSandboxPolicy(route, tabKind); policy != "" {
+				resp.Header.Add("Content-Security-Policy", policy)
+			}
+			// No response acts on a whole origin it shares (rule 5): Clear-Site-Data
+			// stripped, Service-Worker-Allowed kept inside the tab's prefix.
+			confineOriginHeaders(resp.Header, route, tabKind)
 			// Cross-tab read isolation is the whole point of the per-tab origin, and it
 			// holds only while NO Access-Control-Allow-Origin comes back. Forcing the
 			// daemon's own allow-list empty (livePosture.previewOrigin) is not enough:

@@ -57,7 +57,7 @@ func TestPreviewSession_RejectsBadRequest(t *testing.T) {
 	cs := &controlServer{}
 	for _, req := range []PreviewSessionRequest{
 		{ID: ""},
-		{ID: "x", Lines: 41},
+		{ID: "x", Lines: maxPreviewSessionLines + 1},
 		{ID: "x", Lines: -1},
 	} {
 		var resp PreviewSessionResponse
@@ -80,7 +80,7 @@ func TestPreviewSession_UnknownIDIsAnError(t *testing.T) {
 	}
 }
 
-func previewSessionInstance(t *testing.T) (*controlServer, *session.Instance) {
+func previewSessionInstance(t *testing.T) (*controlServer, *session.Instance, string) {
 	t.Helper()
 	cs, title, repoID := previewTestSession(t)
 	cs.manager.mu.Lock()
@@ -89,11 +89,35 @@ func previewSessionInstance(t *testing.T) (*controlServer, *session.Instance) {
 	if inst == nil || inst.ID == "" {
 		t.Fatalf("premise: want a tracked instance with a stable id, got %+v", inst)
 	}
-	return cs, inst
+	return cs, inst, repoID
+}
+
+// The route reads the agent tab the internal Preview route already serves to
+// the same callers, through plainText and lastLines and nothing else.
+func TestPreviewSession_ReadsTheAgentTab(t *testing.T) {
+	cs, inst, repoID := previewSessionInstance(t)
+	var full PreviewResponse
+	if err := cs.Preview(PreviewRequest{Title: inst.Title, RepoID: repoID, Tab: 0}, &full); err != nil {
+		t.Fatalf("Preview of the agent tab: %v", err)
+	}
+	var resp PreviewSessionResponse
+	if err := cs.PreviewSession(PreviewSessionRequest{ID: inst.ID}, &resp); err != nil {
+		t.Fatalf("PreviewSession: %v", err)
+	}
+	if want := lastLines(plainText(full.Content), maxPreviewSessionLines); resp.Text != want {
+		t.Fatalf("PreviewSession text %q, want the agent tab's capture %q", resp.Text, want)
+	}
+	var one PreviewSessionResponse
+	if err := cs.PreviewSession(PreviewSessionRequest{ID: inst.ID, Lines: 1}, &one); err != nil {
+		t.Fatalf("PreviewSession lines=1: %v", err)
+	}
+	if strings.Count(one.Text, "\n") > 0 {
+		t.Fatalf("lines=1 returned %q", one.Text)
+	}
 }
 
 func TestPreviewSession_TitleIsNotAnID(t *testing.T) {
-	cs, inst := previewSessionInstance(t)
+	cs, inst, _ := previewSessionInstance(t)
 	var resp PreviewSessionResponse
 	if err := cs.PreviewSession(PreviewSessionRequest{ID: inst.Title}, &resp); err == nil {
 		t.Fatalf("a title must not resolve; got text %q", resp.Text)
@@ -101,12 +125,34 @@ func TestPreviewSession_TitleIsNotAnID(t *testing.T) {
 }
 
 func TestPreviewSession_NotStartedIsAnError(t *testing.T) {
-	cs, inst := previewSessionInstance(t)
+	cs, inst, _ := previewSessionInstance(t)
 	inst.SetStartedForTest(false)
 	var resp PreviewSessionResponse
 	err := cs.PreviewSession(PreviewSessionRequest{ID: inst.ID}, &resp)
 	if err == nil || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("err = %v, text = %q; a session that is not started must be an actionable error, not empty text", err, resp.Text)
+	}
+}
+
+func TestPreviewSession_ArchivedIsAnError(t *testing.T) {
+	cs, inst, _ := previewSessionInstance(t)
+	inst.SetStatusForTest(session.Archived)
+	var resp PreviewSessionResponse
+	err := cs.PreviewSession(PreviewSessionRequest{ID: inst.ID}, &resp)
+	if err == nil || !strings.Contains(err.Error(), "archived") {
+		t.Fatalf("err = %v, text = %q; an archived session must say so, not return empty text", err, resp.Text)
+	}
+}
+
+func TestPreviewSession_RefusesWhileAKillIsInFlight(t *testing.T) {
+	cs, inst, repoID := previewSessionInstance(t)
+	cs.manager.mu.Lock()
+	cs.manager.killsInFlight[daemonInstanceKey(repoID, inst.Title)] = struct{}{}
+	cs.manager.mu.Unlock()
+	var resp PreviewSessionResponse
+	err := cs.PreviewSession(PreviewSessionRequest{ID: inst.ID}, &resp)
+	if err == nil || !strings.Contains(err.Error(), "being deleted") {
+		t.Fatalf("err = %v, text = %q; a session being deleted must not be read", err, resp.Text)
 	}
 }
 
@@ -125,6 +171,8 @@ func TestPreviewSessionErr(t *testing.T) {
 	}
 }
 
+// PreviewSession is in the public catalogue and, like Preview, out of the
+// sandbox scope: a sandbox must not read another session's screen.
 func TestPreviewSession_IsPublicAndNotSandboxed(t *testing.T) {
 	for _, r := range HTTPRoutes() {
 		if r.Path == "/v1/PreviewSession" {

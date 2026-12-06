@@ -101,9 +101,18 @@ func (s *SearchOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 			s.selectedIdx++
 		}
 	default:
-		if query, ok := ui.EditLine(s.query, msg); ok && query != s.query {
-			s.query = query
-			s.updateResults()
+		if query, ok := ui.EditLine(s.query, msg); ok {
+			// The '/' that opens the dialog is a prompt affordance, not query
+			// text: the buffer must start empty (vim/fzf convention, #6710).
+			// The open action consumes the opener at dispatch, but a stray
+			// leading '/' can still arrive here — a re-pressed opener, or a
+			// vim-style "/pattern" typed/pasted into the already-open field.
+			// No session title or branch begins with '/', so a leading one is
+			// never intended query text; a '/' inside the query stays valid.
+			if query = strings.TrimLeft(query, "/"); query != s.query {
+				s.query = query
+				s.updateResults()
+			}
 		}
 	}
 	return false
@@ -155,12 +164,11 @@ const (
 	tierNone
 )
 
-// searchTierOf classifies the match between pattern and str, using the same
-// NFC normalization and per-rune case folding as fuzzyMatch so ranking never
-// disagrees with the match test. An empty pattern returns one tier for every
-// candidate — including the empty string — so an empty query can never
-// reorder the list: uniform tiers plus the stable sort preserve the old
-// "empty query lists everything in sidebar order" behaviour.
+// searchTierOf classifies the match between pattern and str, using NFC
+// normalization and per-rune case folding. An empty pattern returns one
+// tier for every candidate — including the empty string — so an empty query
+// can never reorder the list: uniform tiers plus the stable sort preserve
+// the old "empty query lists everything in sidebar order" behaviour.
 func searchTierOf(pattern, str string) searchTier {
 	patternRunes := []rune(norm.NFC.String(pattern))
 	if len(patternRunes) == 0 {
@@ -228,14 +236,6 @@ func subsequenceMatch(pattern, str []rune) bool {
 		}
 	}
 	return false
-}
-
-// fuzzyMatch returns true if all runes in pattern appear in str in order,
-// ignoring case. Both strings are NFC-normalized first so canonically
-// equivalent input (e.g. a decomposed "é" typed on macOS vs a composed one
-// from copy-paste) still matches.
-func fuzzyMatch(pattern, str string) bool {
-	return subsequenceMatch([]rune(norm.NFC.String(pattern)), []rune(norm.NFC.String(str)))
 }
 
 // runeEqualFold reports whether two runes are equal under Unicode simple

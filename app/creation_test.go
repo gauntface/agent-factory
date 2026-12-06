@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
@@ -99,7 +100,7 @@ func newTestHome(t *testing.T) *home {
 	// default reaches EnsureDaemon, so close this seam even when polling is
 	// incidental. An error preserves rows a test preloaded; an empty success
 	// would reconcile them away. Tests needing fresh rows override this seam.
-	t.Cleanup(SetAllReposSnapshotFetcherForTest(func() ([]session.InstanceData, error) {
+	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, errTestFetcherUnstubbed
 	}))
 
@@ -108,7 +109,7 @@ func newTestHome(t *testing.T) *home {
 	// (mock-backed instances answer has-session) binds harmlessly instead of
 	// dialing the daemon. Tests exercising the live path swap in a recording fake.
 	origLiveTerm := newLiveTermPaneFn
-	newLiveTermPaneFn = func(title, repoID, tabID string, tab, width, height int) liveTermAttachment {
+	newLiveTermPaneFn = func(apiclient.StreamSession, string, int, int, int) liveTermAttachment {
 		return newFakeLiveTerm()
 	}
 	t.Cleanup(func() { newLiveTermPaneFn = origLiveTerm })
@@ -132,7 +133,10 @@ func newTestHome(t *testing.T) *home {
 		// regress this.) Tests exercising the fetch path assign their own fake to
 		// h.snapshotFetcher. The fetcher is a per-home field, not a shared global, so
 		// parallel tests can't race each other's swaps.
-		snapshotFetcher: func(string) (daemon.SnapshotResponse, error) {
+		// Same reason for the web-listener poll (#6386): Init arms it, so the
+		// harness must never reach the real fetcher, which dials the daemon.
+		webListenerFetcher: func() webListenerNoticeMsg { return webListenerNoticeMsg{} },
+		snapshotFetcher: func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 			return daemon.SnapshotResponse{}, fmt.Errorf("snapshot fetcher not stubbed in test")
 		},
 		// Default the #1160 poll-pause seams to no-ops so a test that incidentally
@@ -144,6 +148,10 @@ func newTestHome(t *testing.T) *home {
 		resumeStatusPoll: func(daemon.ResumeStatusPollRequest) error { return nil },
 		store:            proj,
 		repoID:           repoID,
+		// Many tests mint instances inside a fake snapshot builder and rely on
+		// their creation order (the store sorts by CreatedAt), so build serially
+		// by default; the #6423 tests opt into concurrency explicitly.
+		snapshotBuildWorkers: 1,
 	}
 	// Content capture routes through the daemon Preview RPC since #1592 PR6.
 	// Resolve the title back to the in-store instance and read it directly, so the
@@ -153,6 +161,11 @@ func newTestHome(t *testing.T) *home {
 	h.previewFetcher = testPreviewFetcher(h)
 
 	h.sidebar = ui.NewSidebar(proj)
+	// The same refused-name mark newHome wires (#8026): each render asks whether
+	// the row is the naming row with its title still armed for replace-on-type.
+	h.sidebar.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst != nil && inst == proj.Naming() && h.namingTitleRejected.Load()
+	})
 	wireTestPanes(h, proj)
 	return h
 }
@@ -287,7 +300,7 @@ func TestInstanceStarted_Success_UserStillWatching(t *testing.T) {
 	h.store.AddInstance(inst)
 	h.sidebar.SetSelectedInstance(0)
 
-	_, _ = h.Update(instanceStartedMsg{instance: inst, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, err: nil})
 
 	assert.Equal(t, session.Running, inst.GetStatus(), "status must flip to Running")
 	assert.Equal(t, stateHelp, h.state, "user on the new instance should see the attach-help modal")
@@ -307,7 +320,7 @@ func TestInstanceStarted_Success_UserMovedToAnotherInstance(t *testing.T) {
 	// User navigated to `other` while `creating` was still starting.
 	h.sidebar.SetSelectedInstance(1)
 
-	_, _ = h.Update(instanceStartedMsg{instance: creating, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: creating, err: nil})
 
 	assert.Equal(t, session.Running, creating.GetStatus(), "status must flip to Running")
 	assert.Equal(t, stateDefault, h.state, "user state must not flip to stateHelp")
@@ -331,7 +344,7 @@ func TestInstanceStarted_Success_UserCreatingAnotherInstance(t *testing.T) {
 	h.namingInstance = second
 	h.state = stateNew
 
-	_, _ = h.Update(instanceStartedMsg{instance: first, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: first, err: nil})
 
 	assert.Equal(t, session.Running, first.GetStatus(), "first instance should flip to Running")
 	assert.Equal(t, stateNew, h.state, "naming state must be preserved")
@@ -353,7 +366,7 @@ func TestInstanceStarted_Failure_RemovesByTitleNotBySelection(t *testing.T) {
 	// User moved to `innocent` while `failing` was still starting.
 	h.sidebar.SetSelectedInstance(1)
 
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: errors.New("boom")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: errors.New("boom")})
 
 	titles := collectTitles(h.store.GetInstances())
 	assert.NotContains(t, titles, "failing", "failed instance must be removed")
@@ -370,7 +383,7 @@ func TestInstanceStarted_Failure_OnFailedInstance(t *testing.T) {
 	h.store.AddInstance(failing)
 	h.sidebar.SetSelectedInstance(0)
 
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: errors.New("boom")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: errors.New("boom")})
 
 	assert.Empty(t, h.store.GetInstances(), "failed instance must be removed")
 	assert.Nil(t, h.sidebar.GetSelectedInstance(), "no instance should remain selected")
@@ -421,7 +434,7 @@ func TestInstanceStartedRegistersRepoAfterStart(t *testing.T) {
 	h.sidebar.SetSelectedInstance(0)
 	require.Equal(t, 0, h.store.NumRepos())
 
-	_, _ = h.Update(instanceStartedMsg{instance: inst, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, err: nil})
 
 	assert.Equal(t, 1, h.store.NumRepos())
 }
@@ -446,7 +459,7 @@ func TestInstanceStarted_TimeoutError_SurfacesPaneSnippet(t *testing.T) {
 	h.errBox.SetSize(500, 1)
 
 	daemonErr := errors.New("failed to start instance: timed out waiting for program to start (1m0s)\nlast pane content:\n  Loading config...\n  Connecting to MCP server...")
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: daemonErr})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: daemonErr})
 
 	rendered := h.errBox.String()
 	assert.Contains(t, rendered, "timed out waiting for program to start")
@@ -466,7 +479,7 @@ func TestInstanceStarted_TimeoutError_EmptyContentOmitsHeader(t *testing.T) {
 	h.errBox.SetSize(500, 1)
 
 	daemonErr := errors.New("failed to start instance: timed out waiting for program to start (1m0s)")
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: daemonErr})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: daemonErr})
 
 	rendered := h.errBox.String()
 	assert.Contains(t, rendered, "timed out waiting for program to start")
@@ -497,7 +510,7 @@ func TestInstanceStarted_ReplacesSwappedSameTitleRow(t *testing.T) {
 	started := newLoadingInstance(t, "scripts")
 	started.SetStartedForTest(true)
 
-	_, _ = h.Update(instanceStartedMsg{instance: placeholder, started: started})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
 
 	instances := h.store.GetInstances()
 	require.Len(t, instances, 1, "one logical session must occupy exactly one sidebar row (#808)")

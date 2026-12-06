@@ -185,6 +185,44 @@ func (g *GitWorktree) SetRepoGoneFinalizationCheckpoint(checkpoint func() error)
 	}
 }
 
+// SetBranchOwnershipNotify installs the durable row-persist callback the fresh
+// rebuild/create fires the instant af's own `git branch` succeeds — before the
+// unbounded `worktree add` opens the crash window. It is the branch-ownership
+// twin of SetRebuildTeardownPending's pre-rebuild arm: branchCreatedByUs is the
+// one rebuild side effect with no durable arm before the add, so a SIGKILL/OOM
+// in that window leaves a durable ref beside a persisted `false` and strands the
+// branch through every later cleanup (#8066 crash window). The daemon installs
+// this at each recover/respawn entry point that persists a session row — the
+// lost-restore loop, the manual restore RPC, limit resume and archive restore —
+// alongside SetRebuildTeardownNotify. The headless agent-server carries an
+// explicit nil waiver (it owns no session row for a whole-row persist to
+// write), no create path installs one, and the git-package tests install their
+// own: nil means fire nothing, preserving the in-memory-only behaviour.
+// Process-local: a restart reloads the durable record directly.
+func (g *GitWorktree) SetBranchOwnershipNotify(notify func() error) {
+	g.relocationMu.Lock()
+	g.branchOwnershipNotify = notify
+	g.relocationMu.Unlock()
+}
+
+// branchOwnershipNotifySnapshot captures the durable row-persist callback before
+// the rebuild fires it, mirroring repoGoneFinalizationCheckpointSnapshot. The
+// callback runs without the relocation lock because persistence takes its own
+// snapshots; a nil return means no durable writer is installed and the rebuild
+// proceeds with the in-memory flag flip alone (the historical behaviour).
+func (g *GitWorktree) branchOwnershipNotifySnapshot() func() error {
+	g.relocationMu.Lock()
+	defer g.relocationMu.Unlock()
+	return g.branchOwnershipNotify
+}
+
+// HasBranchOwnershipNotify reports whether a durable branch-ownership writer is
+// installed, so a daemon recover test can prove an entry point armed it before
+// the rebuild that can strand a branch.
+func (g *GitWorktree) HasBranchOwnershipNotify() bool {
+	return g.branchOwnershipNotifySnapshot() != nil
+}
+
 // RestoreRelocationRecovery reinstates a persisted lifecycle record without
 // touching either candidate. Legacy records without State remain readable as an
 // ambiguous move.
@@ -289,12 +327,23 @@ func (g *GitWorktree) recordStall(state RelocationRecoveryState, claim *Relocati
 	}
 	recovery := RelocationRecovery{State: state}
 	if claim != nil && claim.Path == g.worktreePath {
-		recovery.IdentityKnown = true
-		recovery.Device = claim.identity.device
-		recovery.Inode = claim.identity.inode
-		recovery.FileType = claim.identity.fileType
-		recovery.AlternatePath = claim.AlternatePath
-		recovery.CleanupGeneration = claim.cleanupGeneration
+		if claim.cleanupFinalizing {
+			// A deadline on a finalizing claim must not demote the durable
+			// finalizing evidence to a bare stall: a restart restores
+			// cleanup_stalled as cleanup_ready, and an absent empty root then
+			// refuses every claim as an unresolvable stalled path, leaving the
+			// session undeletable. The claim already carries everything the
+			// checkpointed record did — re-materialize cleanup_finalizing so
+			// the root's later absence still settles.
+			recovery = recoveryFromClaim(*claim)
+		} else {
+			recovery.IdentityKnown = true
+			recovery.Device = claim.identity.device
+			recovery.Inode = claim.identity.inode
+			recovery.FileType = claim.identity.fileType
+			recovery.AlternatePath = claim.AlternatePath
+			recovery.CleanupGeneration = claim.cleanupGeneration
+		}
 	}
 	g.relocationRecovery = &recovery
 	g.releaseRelocationClaimLocked(claim)
@@ -334,8 +383,16 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 	if primary == "" {
 		return RelocationClaim{}, fmt.Errorf("cannot claim an empty worktree path")
 	}
+	// An identity-unknown stall over a path that is now conclusively absent
+	// guards nothing; discharge it so this claim gives the plain record-free
+	// ENOENT every caller already routes, instead of the same unknown forever.
+	g.settleAbsentIdentityUnknownStallLocked()
 	recovery := g.relocationRecovery
 	if recovery == nil {
+		// A record-free claim owns no durable fence; a failed settle of it has
+		// no pre-claim shape to restore, so clear any stale origin from a prior
+		// claim rather than leave it dangling for a later restore.
+		g.relocationRecoveryOrigin = nil
 		identity, err := boundedRelocationPathIdentity(primary)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -346,11 +403,31 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 			}
 			return RelocationClaim{}, fmt.Errorf("cannot claim worktree path %s: %w", primary, err)
 		}
+		if repoGoneCleanupRootFenced(identity) {
+			return RelocationClaim{}, errors.Join(
+				repoGoneCleanupRootFencedError(primary), ErrRelocateStateUnknown)
+		}
 		return RelocationClaim{Path: primary, identity: identity}, nil
 	}
 
 	normalized := normalizeRecovery(*recovery)
 	g.relocationRecovery = &normalized
+	// Retain the pre-claim fence shape so a failed settle restores it rather
+	// than the identity the claim's retry probe may have freshly observed. The
+	// durable record is the only authority on whether the original stall was
+	// identity-unknown; the claim_stale fence a failed settle leaves behind can
+	// carry a newly resolved identity the durable record never had (#5555).
+	originSnapshot := normalized
+	g.relocationRecoveryOrigin = &originSnapshot
+	// A repo-gone cleanup worker abandoned at its deadline holds the root's
+	// process fence until it returns — on either side of the finalization
+	// checkpoint. Every claim that would resolve that same root identity
+	// refuses while the worker is outstanding, or a second worker could start
+	// on the half-renamed tree the first still owns (#7997 review).
+	if normalized.IdentityKnown && repoGoneCleanupRootFenced(normalized.identity()) {
+		return RelocationClaim{}, errors.Join(
+			repoGoneCleanupRootFencedError(primary), ErrRelocateStateUnknown)
+	}
 	switch normalized.State {
 	case RelocationRecoveryCleanupFinalizing:
 		expected := normalized.identity()
@@ -423,6 +500,10 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 			return RelocationClaim{}, errors.Join(fmt.Errorf(
 				"cannot resolve stalled worktree path %s: %w", primary, err,
 			), ErrRelocateStateUnknown)
+		}
+		if repoGoneCleanupRootFenced(identity) {
+			return RelocationClaim{}, errors.Join(
+				repoGoneCleanupRootFencedError(primary), ErrRelocateStateUnknown)
 		}
 		if normalized.IdentityKnown && !normalized.identity().same(identity) {
 			g.relocationRecovery.State = RelocationRecoveryClaimStale
@@ -754,113 +835,6 @@ func (g *GitWorktree) PrepareRelocationClaimForCleanup(claim RelocationClaim) er
 	return nil
 }
 
-func finalizingCleanupCandidateAdmission(path string, recovery *RelocationRecovery) (bool, error) {
-	identity, err := boundedRelocationPathIdentity(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspect finalizing cleanup candidate %s: %w", path, err)
-	}
-	if !recovery.identity().same(identity) {
-		return false, nil
-	}
-	inspection, err := boundedFinalizingCleanupIdentity(path)
-	if err != nil {
-		return true, fmt.Errorf("inspect exact finalizing cleanup root %s: %w", path, err)
-	}
-	if !recovery.identity().same(inspection.identity) || inspection.generation != recovery.CleanupGeneration {
-		return true, fmt.Errorf("exact finalizing cleanup root %s changed during admission", path)
-	}
-	if !inspection.empty {
-		return true, fmt.Errorf("finalizing cleanup root %s was repopulated before the kill commit", path)
-	}
-	return true, nil
-}
-
-// ValidateRelocationCleanupAdmission rechecks a cleanup-ready record without
-// consuming it. Kill calls this before its tombstone and pane teardown; the
-// cleanup itself consumes a fresh claim and validates once more immediately
-// before deleting the directory.
-func (g *GitWorktree) ValidateRelocationCleanupAdmission() error {
-	g.relocationMu.Lock()
-	defer g.relocationMu.Unlock()
-	if g.relocationRecovery == nil ||
-		(g.relocationRecovery.State != RelocationRecoveryCleanupReady &&
-			g.relocationRecovery.State != RelocationRecoveryCleanupFinalizing) {
-		return errors.Join(fmt.Errorf("worktree has no cleanup-ready relocation identity"), ErrRelocateStateUnknown)
-	}
-	recovery := g.relocationRecovery
-	if recovery.State == RelocationRecoveryCleanupFinalizing {
-		primaryMatches, primaryErr := finalizingCleanupCandidateAdmission(g.worktreePath, recovery)
-		if primaryMatches {
-			if primaryErr != nil {
-				return errors.Join(primaryErr, ErrRelocateStateUnknown)
-			}
-			return nil
-		}
-		if recovery.AlternatePath != "" {
-			alternateMatches, alternateErr := finalizingCleanupCandidateAdmission(recovery.AlternatePath, recovery)
-			if alternateMatches {
-				if alternateErr != nil {
-					return errors.Join(alternateErr, ErrRelocateStateUnknown)
-				}
-				return nil
-			}
-			if alternateErr != nil {
-				return errors.Join(alternateErr, ErrRelocateStateUnknown)
-			}
-		}
-		if primaryErr != nil {
-			return errors.Join(primaryErr, ErrRelocateStateUnknown)
-		}
-		return nil
-	}
-	identity, err := boundedRelocationPathIdentity(g.worktreePath)
-	if err != nil {
-		// A failed read is not evidence of a changed identity. Keep the exact
-		// cleanup authorization retryable unless the path is conclusively absent.
-		if errors.Is(err, os.ErrNotExist) {
-			recovery.State = RelocationRecoveryClaimStale
-		}
-		return errors.Join(fmt.Errorf(
-			"cannot validate worktree path %s for cleanup: %w",
-			g.worktreePath, err,
-		), ErrRelocateStateUnknown)
-	}
-	if !recovery.identity().same(identity) {
-		recovery.State = RelocationRecoveryClaimStale
-		return errors.Join(fmt.Errorf(
-			"worktree path %s no longer identifies the directory authorized for cleanup",
-			g.worktreePath,
-		), ErrRelocateStateUnknown)
-	}
-	if generationErr := requireCleanupPathIdentity(
-		g.worktreePath, recovery.identity(), recovery.CleanupGeneration,
-	); generationErr != nil {
-		recovery.State = RelocationRecoveryClaimStale
-		return errors.Join(fmt.Errorf(
-			"worktree path %s no longer carries its durable cleanup generation: %w",
-			g.worktreePath, generationErr,
-		), ErrRelocateStateUnknown)
-	}
-	if g.repoPath == "" {
-		return errors.Join(fmt.Errorf("origin repo path is empty"), ErrRelocateStateUnknown)
-	}
-	if err := boundedRepoGoneOriginProbe(g); err == nil {
-		return fmt.Errorf(
-			"origin repo %s exists again; restore the archived session before retrying kill",
-			g.repoPath,
-		)
-	} else if !errors.Is(err, ErrRepoGone) && !os.IsNotExist(err) {
-		return errors.Join(fmt.Errorf(
-			"cannot establish that origin repo %s is still gone: %w",
-			g.repoPath, err,
-		), ErrRelocateStateUnknown)
-	}
-	return nil
-}
-
 func (g *GitWorktree) revalidateRelocationClaimLocked(claim RelocationClaim, settle bool) error {
 	if g.relocationRecovery != nil {
 		return errors.Join(fmt.Errorf(
@@ -978,4 +952,7 @@ func (g *GitWorktree) checkpointRelocationPublication(
 func (g *GitWorktree) setWorktreeLocationLocked(dest string) {
 	g.worktreePath = dest
 	g.worktreeDir = filepath.Dir(dest)
+	// A proof about the previous location says nothing about this one.
+	g.adoptedWorktree = nil
+	g.absentStallSettled = false
 }

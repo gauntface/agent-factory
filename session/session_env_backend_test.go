@@ -9,8 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDockerEnvironmentDoesNotTrustRepoSelectedImageWithResolvedCredentials(t *testing.T) {
@@ -319,6 +322,7 @@ func TestSandboxAgentServerUsesResolvedCommandForFilteringAndLaunch(t *testing.T
 	spec := ProvisionSpec{Title: "override", Program: tmux.ProgramClaude}
 	tests := map[string]struct {
 		executable    string
+		extras        []string
 		args          []string
 		commandResult func() (string, error)
 	}{
@@ -332,6 +336,12 @@ func TestSandboxAgentServerUsesResolvedCommandForFilteringAndLaunch(t *testing.T
 		},
 		"ssh": {
 			executable: "/srv/af-session/af",
+			// The ssh handoff carries two names in extras so they land in this
+			// one process's exec-time environment: the runtime-identity ref
+			// (#5571 W1.1) and the colon-free pane-PATH dir (#7770). Docker's
+			// in-container launch has no remote /proc identity probe and no
+			// remote pane PATH to pin, so it carries neither.
+			extras: []string{runtimetoken.RefEnvName, SessionPathDirEnv},
 			args: []string{"agent-server", "--listen", "127.0.0.1:0", "--repo", "/srv/af-session/workspace",
 				"--title", spec.Title, "--program", tmux.ProgramCodex, "--program-resolved"},
 			commandResult: func() (string, error) {
@@ -344,7 +354,7 @@ func TestSandboxAgentServerUsesResolvedCommandForFilteringAndLaunch(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, err := sessionenv.WrapAgentServerCommand(test.executable, nil, test.args)
+		want, err := sessionenv.WrapAgentServerCommand(test.executable, test.extras, test.args)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -424,7 +434,11 @@ func TestSSHAgentServerCommandExecsAtRecordedPID(t *testing.T) {
 	}
 	args := []string{"agent-server", "--listen", "127.0.0.1:0", "--repo", w.WorkspacePath(),
 		"--title", spec.Title, "--program", spec.Program, "--program-resolved"}
-	want, err := sessionenv.WrapAgentServerCommand(w.AfPath(), nil, args)
+	// Extras carries exactly two names: the token-ref NAME (#5571 W1.1) and
+	// the pane-PATH dir NAME (#7770) — the channel that reaches this process's
+	// exec-time environment — while their values live only in the sourced
+	// af-identity.env and the launch's own PATH prefix, never in argv.
+	want, err := sessionenv.WrapAgentServerCommand(w.AfPath(), []string{runtimetoken.RefEnvName, SessionPathDirEnv}, args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,4 +511,38 @@ func environmentHasName(environ []string, name string) bool {
 		}
 	}
 	return false
+}
+
+// #5971: an Instance records the branch the runtime reports it ran on, never
+// the daemon's derived name on a runtime's behalf. A hook launch_cmd is not
+// handed the name, so the Instance must not claim it.
+func TestNewInstanceRecordsOnlyTheBranchTheRuntimeUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reported string
+		want     string
+	}{
+		{"runtime that ignores the daemon's name (hook)", "", ""},
+		{"runtime that ran on the daemon's name (docker, ssh)", "frozen/branch-case", "frozen/branch-case"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repoRoot := initTempGitRepo(t)
+			runtime := &specCapturingRuntime{res: ProvisionResult{Backend: NewFakeBackend(), Branch: tc.reported}}
+			t.Cleanup(SetRuntimeForTest(BackendHook, func() Runtime { return runtime }))
+
+			prefix := "frozen/"
+			instance, err := NewInstance(InstanceOptions{
+				Title:        "branch-case",
+				Path:         repoRoot,
+				Backend:      BackendHook,
+				BranchPrefix: &prefix,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "frozen/branch-case", runtime.spec.Branch, "the daemon still names a branch for runtimes that take it")
+			instance.mu.RLock()
+			defer instance.mu.RUnlock()
+			assert.Equal(t, tc.want, instance.Branch)
+			assert.Equal(t, tc.want != "", instance.branchUnpushed, "a name af chose at create is not yet a pushed checkpoint")
+		})
+	}
 }

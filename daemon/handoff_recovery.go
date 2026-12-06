@@ -131,18 +131,35 @@ func (m *Manager) settleDeliveredPendingHandoff(entry pendingHandoffEntry, missi
 	m.info().Printf("handoff %q: retired delivered pending mission", entry.instance.Title)
 }
 
+// pendingHandoffRetryOutcome is the result of the single submission
+// transaction for a pending handoff mission. NotPerformed means nothing
+// committed — the row is untouched. Performed means the mission was
+// submitted or its obligation settled. Transferred means the mission was
+// moved into the stored Prompt — a committed mutation — because the row is
+// parked at its usage-limit wall and the scheduled limit retry now owns the
+// send; no prompt was delivered and no agent restarted (#6928 review MED:
+// reporting the committed transfer as not-performed read as a failure to
+// every RPC client and stranded the queued mission).
+type pendingHandoffRetryOutcome uint8
+
+const (
+	handoffRetryNotPerformed pendingHandoffRetryOutcome = iota
+	handoffRetryPerformed
+	handoffRetryTransferred
+)
+
 // retryPendingHandoff is the single submission transaction for agent-only
 // takeover missions. Automatic callers require positive mission-scoped
 // non-delivery evidence and observe the retry delay. An explicit caller may
 // override an ambiguous verdict after inspecting a known pane, but still uses
 // the same pre-submission fence and settlement rules.
-func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string, explicit bool) (bool, error) {
+func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string, explicit bool) (pendingHandoffRetryOutcome, error) {
 	unlock := m.lockTarget(entry.repoID, entry.instance.Title)
 	defer unlock()
 
 	opLock := m.opLockFor(entry.key)
 	if !opLock.TryLock() {
-		return false, nil
+		return handoffRetryNotPerformed, nil
 	}
 	defer opLock.Unlock()
 
@@ -163,7 +180,7 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 		// operator inspection behind it. The explicit retry is the supported
 		// exit for the unknown wedge (#4429), once the probe below has answered.
 		(!explicit && entry.instance.StartupStateUnknown()) {
-		return false, nil
+		return handoffRetryNotPerformed, nil
 	}
 
 	// A startup-unknown row has `started` down, and the local backend refuses
@@ -179,7 +196,7 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 	wasUnknown := entry.instance.StartupStateUnknown()
 	if wasUnknown {
 		if probe := probeLivenessForOperator(entry.instance, entry.instance.AgentServer()); probe != probeAlive {
-			return false, fmt.Errorf(
+			return handoffRetryNotPerformed, fmt.Errorf(
 				"session %q's runtime could not be confirmed live (%s), so its pending mission was not resent; "+
 					"if the pane is gone, restore or kill owns this row",
 				entry.instance.Title, probe.notAliveReason())
@@ -195,16 +212,17 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 		entry.instance.SetPrompt(mission)
 		if op == session.OpReplacing {
 			resetAt, _ := entry.instance.LimitResetAt()
-			if err := m.parkHandoffAtLimit(entry.instance, resetAt); err != nil {
-				return false, err
+			if err := m.parkHandoffAtLimit(entry.instance, resetAt, entry.instance.LimitResetEvidence(),
+				entry.instance.LimitBannerAnchor(), false); err != nil {
+				return handoffRetryNotPerformed, err
 			}
 		}
 		if !entry.instance.ClearPendingHandoffMission(mission) {
-			return false, fmt.Errorf("pending mission changed while transferring it to limit retry")
+			return handoffRetryNotPerformed, fmt.Errorf("pending mission changed while transferring it to limit retry")
 		}
 		perr := m.persistSettlement(entry.repoID, entry.key, entry.instance)
 		m.clearPendingHandoffRetry(entry.repoID, entry.instance)
-		return false, perr
+		return handoffRetryTransferred, perr
 	case session.LiveReady:
 		// Positive readiness is the authorization to paste. LiveRunning is not:
 		// startup output and an already-delivered mission both look Running, so
@@ -217,49 +235,64 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 		// is what marks the obligation now — including on a startup-unknown row
 		// whose probe answered above.
 		if op == session.OpReplacing || explicit {
+			// That gate is real only when a runtime is bound to poll. A
+			// reloaded remote row the startup reattach (#5571 W1.5) has not yet
+			// re-bound has no client: AgentServer() returns the stateless
+			// deadRemoteAgentServer, whose Preview error the readiness wait
+			// treats as transient — so the wait would burn the full readiness
+			// budget polling a sentinel and then latch the terminal
+			// MarkStartupStateUnknown marker (#5634), wedging a runtime reattach
+			// was about to bind moments later. Refuse instead: keep the fence
+			// and the pending mission so the reattach (or restore) that owns the
+			// row can still reach it. The explicit arm cannot land here today
+			// (its admission refuses a Lost row), but the same burn would be
+			// nonsensical against an unbound runtime, so it is gated too.
+			if entry.instance.RemoteRuntimeUnbound() {
+				return handoffRetryNotPerformed, nil
+			}
 			break
 		}
-		return false, nil
+		return handoffRetryNotPerformed, nil
 	}
 
 	if !explicit && !m.pendingHandoffRetryAllowed(entry.repoID, entry.instance) {
-		return false, nil
+		return handoffRetryNotPerformed, nil
 	}
 	delivery := handoffDelivery{
 		repoID: entry.repoID, key: entry.key, title: entry.instance.Title,
 		mission: mission, instance: entry.instance,
 	}
-	status, err, beginErr := m.waitAndSubmitHandoffMission(delivery)
+	status, err, beginErr := m.waitAndSubmitHandoffMission(delivery, false)
 	if beginErr != nil {
 		if wasUnknown {
 			// Nothing was sent; the row goes back to what it was before the probe.
 			entry.instance.MarkStartupStateUnknown()
 		}
-		return false, beginErr
+		return handoffRetryNotPerformed, beginErr
 	}
 	if evidenceErr := entry.instance.RecordPendingHandoffMissionDelivery(mission, status); evidenceErr != nil {
-		return false, errors.Join(err, evidenceErr)
+		return handoffRetryNotPerformed, errors.Join(err, evidenceErr)
 	}
 	if err = handoffDeliveryResultError(status, err); err != nil {
 		var limitErr *task.LimitReachedError
 		if errors.As(err, &limitErr) {
 			entry.instance.SetPrompt(mission)
 			if op == session.OpReplacing {
-				if terr := m.parkHandoffAtLimit(entry.instance, limitErr.ResetAt); terr != nil {
-					return false, errors.Join(err, terr)
+				if terr := m.parkHandoffAtLimit(entry.instance, limitErr.ResetAt, limitErr.Evidence, limitBannerOf(limitErr), false); terr != nil {
+					return handoffRetryNotPerformed, errors.Join(err, terr)
 				}
 			} else {
-				m.setLimitReached(entry.instance, limitErr.ResetAt)
+				m.setLimitReached(entry.instance, limitErr.ResetAt, limitErr.Evidence, limitBannerOf(limitErr))
 			}
 			if !entry.instance.ClearPendingHandoffMission(mission) {
-				return false, fmt.Errorf("pending mission changed while parking its usage limit")
+				return handoffRetryNotPerformed, fmt.Errorf("pending mission changed while parking its usage limit")
 			}
 			perr := m.persistSettlement(entry.repoID, entry.key, entry.instance)
 			m.clearPendingHandoffRetry(entry.repoID, entry.instance)
 			if perr != nil {
-				return false, errors.Join(err, perr)
+				return handoffRetryNotPerformed, errors.Join(err, perr)
 			}
-			return false, nil
+			return handoffRetryTransferred, nil
 		}
 		// Best-effort, unlike the settlement writes above (#2781): this raises a
 		// suppression marker over a mission that was never delivered, so losing it
@@ -268,8 +301,15 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 		// A startup-unknown row whose probe answered is in the same position: the
 		// probe proved only that the pane exists, readiness then failed, so the
 		// row goes back to unknown rather than keeping a binding nothing proved.
+		// A client-less remote row's burn was against the deadRemoteAgentServer
+		// sentinel rather than a real runtime, so the marker would wedge a row
+		// reattach can still bind — refuse to latch it and leave the row
+		// recoverable. (The bypass above keeps this unreachable for unbound rows
+		// today; this is the safety net for any future path that admits one.)
 		if (op == session.OpReplacing || wasUnknown) && errors.Is(err, task.ErrAgentReadiness) {
-			entry.instance.MarkStartupStateUnknown()
+			if !entry.instance.RemoteRuntimeUnbound() {
+				entry.instance.MarkStartupStateUnknown()
+			}
 			m.persistAndPublishInstance(entry.repoID, entry.instance)
 			m.clearPendingHandoffRetry(entry.repoID, entry.instance)
 		}
@@ -281,34 +321,34 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 			// resend and the row stays inert until that lands or exhausts.
 			if op == session.OpReplacing && status != session.PromptNotDelivered {
 				if terr := entry.instance.Transition(session.CommitHandoff()); terr != nil {
-					return false, &mutationCommittedError{err: fmt.Errorf(
+					return handoffRetryNotPerformed, &mutationCommittedError{err: fmt.Errorf(
 						"the pending handoff mission's delivery stayed unconfirmed, but the replacement fence could not be settled: %w",
 						errors.Join(err, terr))}
 				}
 			}
 			if evidenceErr := m.persistSettlement(entry.repoID, entry.key, entry.instance); evidenceErr != nil {
-				return false, errors.Join(err, evidenceErr)
+				return handoffRetryNotPerformed, errors.Join(err, evidenceErr)
 			}
 		}
-		return false, err
+		return handoffRetryNotPerformed, err
 	}
 	if op == session.OpReplacing {
 		if err := entry.instance.Transition(session.CommitHandoff()); err != nil {
-			return true, &mutationCommittedError{err: fmt.Errorf(
+			return handoffRetryPerformed, &mutationCommittedError{err: fmt.Errorf(
 				"delivered the pending handoff mission, but could not settle the replacement fence: %w", err)}
 		}
 	}
 	if !entry.instance.ClearPendingHandoffMission(mission) {
-		return true, &mutationCommittedError{err: fmt.Errorf("delivered the pending handoff mission, but its obligation changed before settlement")}
+		return handoffRetryPerformed, &mutationCommittedError{err: fmt.Errorf("delivered the pending handoff mission, but its obligation changed before settlement")}
 	}
 	perr := m.persistSettlement(entry.repoID, entry.key, entry.instance)
 	m.clearPendingHandoffRetry(entry.repoID, entry.instance)
 	if perr != nil {
-		return true, &mutationCommittedError{err: fmt.Errorf(
+		return handoffRetryPerformed, &mutationCommittedError{err: fmt.Errorf(
 			"delivered the pending handoff mission, but could not persist its settlement: %w", perr)}
 	}
 	m.info().Printf("handoff %q: delivered pending mission", entry.instance.Title)
-	return true, nil
+	return handoffRetryPerformed, nil
 }
 
 func (m *Manager) pendingHandoffRetryAllowed(repoID string, instance *session.Instance) bool {

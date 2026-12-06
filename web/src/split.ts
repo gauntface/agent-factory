@@ -34,10 +34,18 @@ import {
   type TabDropResult,
   type Edge,
   findLeaf,
+  findSplitById,
+  fitToSize,
+  focusSuccessorAfterDrop,
+  invisiblePaneCount,
   type LayoutNode,
   type LeafNode,
   leafCount,
   leaves,
+  minSubtreeSize,
+  PANE_DIVIDER_PX,
+  PANE_MIN_HEIGHT_PX,
+  PANE_MIN_WIDTH_PX,
   remapByIdentity,
   replaceTab,
   resolveDragTab,
@@ -46,15 +54,16 @@ import {
   setRatio,
   siblingSubtreeOf,
   singleLeaf,
+  synthIdentities,
   type SplitNode,
   splitLeaf,
   TAB_DND_MIME,
   tabsRebound,
   validate,
 } from "./layout.js";
-import { fetchPreviewOrigin, pauseStatusPoll, probeWebTab } from "./api.js";
+import { fetchEditorPortOrigin, fetchPreviewOrigin, pauseStatusPoll, probeWebTab } from "./api.js";
 import type { HoldAction } from "./delivery_hold.js";
-import { isProposalView, placeNewDocsTabs, showTab } from "./docs_autosplit.js";
+import { isProposalView, placeNewDocsTabs, rebindTab, showTab } from "./docs_autosplit.js";
 import { mountDocsTab } from "./docs_tab.js";
 import { icon } from "./icon.js";
 // isLoopbackWebUrl is deliberately NOT imported any more: #1817 folded that test into
@@ -92,14 +101,14 @@ function phoneWidth(): boolean {
 
 export interface SplitCallbacks {
   /** The FOCUSED pane's connection state, for the pane-header status line. */
-  onStatus(status: TerminalStatus): void;
+  onStatus(status: TerminalStatus, retryAt?: number): void;
   /** Real DOM focus of any pane's terminal, for the nav-vs-terminal mode (#1693):
    *  true when a pane's xterm gains the keyboard, false when focus leaves every pane. */
   onFocusChange(focused: boolean): void;
   /** The layout mirror the store keeps for the tab bar: which tab the focused pane
    *  shows (activeTab), which tabs are shown across all panes, and the pane count.
    *  Fired only on a real change, so it can safely write the store without looping. */
-  onLayout(info: { focusedTab: number; shownTabs: number[]; paneCount: number }): void;
+  onLayout(info: { focusedTab: number; shownTabs: number[]; openTabs: number[]; paneCount: number }): void;
 }
 
 /** One live pane: its persistent DOM (reused across tree re-renders so the xterm is
@@ -122,6 +131,8 @@ interface Pane {
   // this against the current identity at pane.tab and rebuilds on a mismatch.
   identity: string;
   status: TerminalStatus;
+  /** epoch ms of the next reconnect attempt while `status` is "reconnecting" (#6430) */
+  retryAt?: number;
   // A web/iframe pane (TabKind.Web) has no AttachTerminal: it mounts an iframe in
   // `host` instead. webUrl is the target currently mounted (so reconcile can tell
   // a same-tab no-op from a target change), and webDispose tears down the iframe's
@@ -156,6 +167,8 @@ function webFallbackMs(): number {
  *  previewProbeLabel/previewProbeMessage. */
 const PREVIEW_PROBE_HOST = "afprobe.localhost";
 export const PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
+export const EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
+const EDITOR_PROBE_PATH = "/_af/editor-probe";
 
 /** How long to wait for the probe frame to report. Overridable for tests. */
 function previewProbeMs(): number {
@@ -201,19 +214,37 @@ export function previewOriginReachable(origin: string, fresh = false): Promise<b
   } catch {
     return Promise.resolve(false);
   }
-  // A user-initiated ↻ bypasses the cache. A success is pinned for the SPA's lifetime
-  // (see below) — the right thing between two ordinary loads of the same pane, but
-  // `fresh` is the explicit "give me the CURRENT page" gesture. A port that was
-  // reachable when first probed may have stopped being BROWSER-reachable since: the
-  // daemon's preview listener stays bound and keeps vending the same origin, but the
-  // browser's own path to the port can break — the preview-port ssh forward drops
-  // while the main forward stays up. A cached `true` would then navigate the frame to
-  // a dead origin with no fallback; re-probing on demand restores the "fails CLOSED"
-  // path the cache exists to preserve.
-  //
-  // Only the port THIS origin names is dropped — a port that moved is a different key
-  // and was never cached against the new one — so the dedup across panes that share a
-  // port (one probe answers for the whole page) is kept for every non-fresh load.
+  return framedReachable(port, `http://${PREVIEW_PROBE_HOST}:${port}/`, PREVIEW_PROBE_MESSAGE, fresh);
+}
+
+/** Whether THIS BROWSER can reach a W5.2 editor-port origin (#6002). Same framed
+ *  probe and fail-closed contract as `previewOriginReachable`, against the editor
+ *  listener's own probe page; keyed on the full origin (scheme+host+port), since
+ *  that listener sits on the front-door host and may be https. */
+export function editorOriginReachable(origin: string, fresh = false): Promise<boolean> {
+  let key: string;
+  try {
+    key = "editor:" + new URL(origin).origin;
+  } catch {
+    return Promise.resolve(false);
+  }
+  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh);
+}
+
+/** What the pane tells the user when the editor port cannot be reached and the
+ *  same-origin mirror is used instead. */
+export function editorOriginUnreachableMessage(origin: string): string {
+  let port = "";
+  try {
+    port = new URL(origin).port;
+  } catch {
+    // fall through with an empty port
+  }
+  const which = port !== "" ? `port ${port}` : "the editor port";
+  return `This editor's own address (${which}) is not reachable from this browser, so it is shown on the shared address instead. Expose ${which} the same way as the af port (for example \`tailscale serve --tcp=${port} tcp://127.0.0.1:${port}\`).`;
+}
+
+function framedReachable(port: string, probeSrc: string, probeMessage: string, fresh: boolean): Promise<boolean> {
   if (fresh) {
     previewReachable.delete(port);
   } else {
@@ -255,7 +286,7 @@ export function previewOriginReachable(origin: string, fresh = false): Promise<b
     };
     const onMessage = (e: MessageEvent): void => {
       // Only the frame we just created may answer, and only with the fixed string.
-      if (e.source === frame.contentWindow && e.data === PREVIEW_PROBE_MESSAGE) {
+      if (e.source === frame.contentWindow && e.data === probeMessage) {
         finish(true);
       }
     };
@@ -263,7 +294,7 @@ export function previewOriginReachable(origin: string, fresh = false): Promise<b
     window.addEventListener("message", onMessage);
     // No `load` handler: a browser that cannot resolve the name still fires load on
     // its own error page, so the POSTED MESSAGE is the only trustworthy signal.
-    frame.src = `http://${PREVIEW_PROBE_HOST}:${port}/`;
+    frame.src = probeSrc;
     document.body.appendChild(frame);
   });
   previewReachable.set(port, probe);
@@ -365,10 +396,42 @@ export class SplitView {
   // changed layout. setRatio rebuilds every SplitNode it walks, so persisting a
   // divider drag produces a new root for a layout already on screen, and a
   // reference check would rebuild on the next resync — the same rewind, one
-  // gesture later. The stale nodes the live dividers still capture are harmless:
-  // a divider resolves its split by ID when it persists, and the only state it
-  // reads back (ratio) is what it wrote during that same drag.
+  // gesture later. The stale nodes the live dividers still capture are harmless
+  // because buildDivider re-resolves its split from the CURRENT tree on each
+  // pointerdown (findSplitById), so the in-place ratio write lands on the live
+  // node — and onUp aliases builtTree back to the post-setRatio tree, keeping
+  // sameLayout closed across consecutive drags. Without that, a second drag would
+  // mutate only the stale captured node, diverging builtTree from tree mid-gesture
+  // and flipping the very gate this field exists to guard (#6555).
   private builtTree: LayoutNode | null = null;
+
+  // The tree after the pane-minimum fit (#6429): the layout the DOM is asked to
+  // show, equal to `tree` minus whichever leaves the host cannot give
+  // PANE_MIN_WIDTH_PX/PANE_MIN_HEIGHT_PX. `tree` itself is untouched — the
+  // hidden panes keep their terminals and come back the moment the host grows,
+  // the same way the TUI keeps its pane bindings across a "too narrow" span.
+  // null until the first fit, in which case the full tree is the display one.
+  private displayTree: LayoutNode | null = null;
+
+  // The ".af-split-narrow" notice shown while the fit hides panes — the visible,
+  // deliberate half of the degradation. Created lazily on the first hide.
+  private narrowEl: HTMLElement | null = null;
+
+  // The root element the current DOM was built from — the element buildNode
+  // returned for this.tree's root. syncFitHidden walks it in parallel with the
+  // tree to hide/show nodes in place (#6555).
+  private builtRootEl: HTMLElement | null = null;
+
+  // One ResizeObserver-detected host resize is one refit, however many entries
+  // the observer batches.
+  private refitQueued = false;
+
+  // Set when focusPane lands on a leaf the fit hid: the queued reconcile
+  // un-hides it, and the keyboard handoff (refocus) must happen AFTER that,
+  // not at the call site — pane.term.focus() on a display:none container
+  // silently no-ops, leaving the highlight and the keyboard on different
+  // panes (#6562). Consumed by the refit's run().
+  private pendingRefocus = false;
 
   // Counts explicit layout/focus mutations, for the stale-async guard — see
   // layoutGeneration(), which is the documented contract.
@@ -388,6 +451,20 @@ export class SplitView {
   // sets stopped before xterm tears the textarea down), so the callback alone would
   // leave it stale-true across a session switch and arm a spurious refocus.
   private termHoldsFocus = false;
+
+  // The session and leaf whose terminal held the keyboard when a deselect tore
+  // the view down — the only memory that the keyboard was interrupted rather
+  // than deliberately detached, since the disposed terminal's suppressed blur
+  // never reaches onPaneFocus. The different-session branch consumes it: when
+  // the SAME session is re-shown right after (its row flapped unopenable
+  // mid-op and came back — a fenced row can still deselect for an op's
+  // duration: the live-session restore #8053 kept bound is out, but an
+  // unreachable or swap-owned row's restore, a respawn, or a teardown gap
+  // still is), the rebuilt pane gets the keyboard back instead of leaving
+  // it silently on document.body while store.focus still reads "terminal"
+  // (#8053). Null when the deselected view had no terminal attached — a
+  // detached (rail-mode) operator is never re-attached.
+  private interruptedTermFocus: { sessionId: string; leafId: string | null } | null = null;
 
   // Last values reported via onLayout, so a no-op reconcile never re-fires it (which
   // would re-enter the store→rerender→setSession loop).
@@ -420,7 +497,17 @@ export class SplitView {
     private readonly host: HTMLElement,
     private readonly cb: SplitCallbacks,
     private readonly narrow: () => boolean = phoneWidth,
-  ) {}
+  ) {
+    // A host resize is the only fit input that never arrives through a commit or
+    // a session update — the window shrinking under a fixed layout is exactly
+    // the #6429 sliver case. The guard is for the node unit tests, which stage a
+    // host-less SplitView and never drive reconcile(). The observer watches only
+    // the host box, and the fit mutates children, never the host, so the
+    // callback cannot retrigger itself.
+    if (this.host && typeof ResizeObserver === "function") {
+      new ResizeObserver(() => this.scheduleRefit()).observe(this.host);
+    }
+  }
 
   /**
    * Shows `sessionId`'s layout, building/rebuilding terminals as needed. Called on
@@ -461,7 +548,12 @@ export class SplitView {
     const archivedChanged = archived !== this.archived;
     this.archived = archived;
     const tabCount = tabIds.length > 0 ? tabIds.length : 1;
+    const nextSynth = synthIdentities(tabKinds, tabNames);
     if (sessionId === null || token === null) {
+      // A disposed terminal's blur is suppressed, so the deselect never reports
+      // that the keyboard was interrupted — record it here, BEFORE teardown
+      // clears the mirror, so re-showing the same session can hand it back.
+      this.captureInterruptedTermFocus();
       this.teardown();
       this.sessionId = null;
       this.tree = null;
@@ -483,7 +575,7 @@ export class SplitView {
       // tab took that slot — the misroute this whole change exists to close. A pane
       // whose tab merely MOVED then finds its identity already matching and is left
       // streaming untouched; only a genuinely replaced tab rebuilds.
-      const settled = remapByIdentity(this.tree ?? singleLeaf(initialTab), prevIds, tabIds);
+      const settled = remapByIdentity(this.tree ?? singleLeaf(initialTab), prevIds, tabIds, nextSynth);
       this.tree = this.placeDocs(sessionId, validate(settled, tabCount), tabIds, tabKinds);
       // Always re-retain: `ids` must track the roster even when the remap left the
       // tree identical, or the record would claim ordinals were bound against a list
@@ -530,14 +622,30 @@ export class SplitView {
     // come back bound to whatever tab slid into its slot.
     this.tree = this.placeDocs(
       sessionId,
-      validate(this.retainedTree(sessionId, tabIds) ?? singleLeaf(initialTab), tabCount),
+      validate(this.retainedTree(sessionId, tabIds, nextSynth) ?? singleLeaf(initialTab), tabCount),
       tabIds,
       tabKinds,
     );
     this.retain(sessionId, this.tree, tabIds);
-    // Focus the first pane of the newly shown session by default.
-    this.focusedId = leaves(this.tree)[0]?.id ?? null;
+    // Was this show the same session a deselect just interrupted mid-keystroke?
+    // Consumed regardless, so a stale record can never arm a later show.
+    const interrupted = this.takeInterruptedTermFocus(sessionId);
+    // Focus the first pane of the newly shown session by default — or, when the
+    // deselect interrupted THIS session while its terminal held the keyboard,
+    // the pane the keyboard was actually in, so a multi-pane layout cannot
+    // re-attach the operator to a sibling's PTY (#8053).
+    this.focusedId = this.reselectFocusedLeaf(interrupted);
     this.reconcile();
+    // A deselect interrupted THIS session mid-keystroke: its terminal held the
+    // keyboard, the suppressed blur left DOM focus on document.body, and
+    // store.focus still reads "terminal" — the same desync
+    // reEngageFocusAfterRebuild closes for a same-session rebuild. Hand the
+    // rebuilt pane the keyboard, but only while focus still sits where the
+    // teardown parked it: an operator who moved it into a control during the
+    // gap is not yanked back.
+    if (interrupted && this.focusParkedOnBody()) {
+      this.reEngageFocusedPane();
+    }
     this.report();
   }
 
@@ -553,7 +661,7 @@ export class SplitView {
    *  bar then highlights Agent over a pane showing tab N, and the next close computes
    *  its shift from the stale 0 and yanks the pane to Agent (#1855). Reading the
    *  settled tab keeps the store's claim and the pane's binding the same statement. */
-  settledTab(sessionId: string, tabIds: string[]): number {
+  settledTab(sessionId: string, tabIds: string[], nextSynth?: readonly string[]): number {
     if (sessionId === this.sessionId) {
       if (!this.tree || !this.focusedId) {
         return 0;
@@ -562,25 +670,25 @@ export class SplitView {
       // rerender. Resolve the focused leaf against that incoming identity list now;
       // reading its old ordinal would briefly name a neighbour and make observers
       // mistake a roster repaint for a user focus change.
-      const remapped = remapByIdentity(this.tree, this.tabIds, tabIds);
+      const remapped = remapByIdentity(this.tree, this.tabIds, tabIds, nextSynth);
       return findLeaf(remapped, this.focusedId)?.tab ?? 0;
     }
     // Read the REMAPPED tree, exactly as setSession will: this answers "which tab will
     // that pane show once selected?", and the two must agree or the bar highlights one
     // tab while the pane binds another (#1855). Passing the same ids setSession gets is
     // what keeps the answers identical.
-    const retained = this.retainedTree(sessionId, tabIds);
+    const retained = this.retainedTree(sessionId, tabIds, nextSynth);
     return retained ? (leaves(retained)[0]?.tab ?? 0) : 0;
   }
 
   /** The retained tree for `sessionId`, remapped onto `tabIds` — the only supported
    *  way to read one. Returns null for a session never shown. */
-  private retainedTree(sessionId: string, tabIds: string[]): LayoutNode | null {
+  private retainedTree(sessionId: string, tabIds: string[], nextSynth?: readonly string[]): LayoutNode | null {
     const rec = this.trees.get(sessionId);
     if (!rec) {
       return null;
     }
-    return remapByIdentity(rec.tree, rec.ids, tabIds);
+    return remapByIdentity(rec.tree, rec.ids, tabIds, nextSynth);
   }
 
   private placeDocs(sessionId: string, tree: LayoutNode, tabIds: string[], tabKinds: number[]): LayoutNode {
@@ -612,21 +720,34 @@ export class SplitView {
    *  overlapping awaited gestures by issue order, so a stale apply still refuses
    *  to clobber a NEWER one that already landed (rebindTargetAfterAwait). */
   setFocusedTabAwaited(tab: number): void {
-    if (this.showTab(tab)) {
+    if (this.showTab(tab, true)) {
       this.land();
     }
   }
 
   /** Applies docs_autosplit's showTab rule to the tree and focus; false without a
    *  focused pane. */
-  private showTab(tab: number): boolean {
+  private showTab(tab: number, awaited = false): boolean {
     if (!this.tree || !this.focusedId) {
       return false;
     }
     const ratio = (this.sessionId && this.proposalRatios.get(this.sessionId)) || 0.5;
-    const next = showTab(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
+    // An awaited mutation's rebind is bookkeeping: it must not re-lay-out a view the tab already shows.
+    const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
+    const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    // The focused pane's status becomes the header status. showTab re-points
+    // focusedId directly — e.g. clicking an already-mounted Docs tab in a
+    // proposal view keeps the tree but moves focus to the Docs leaf, and
+    // reconcile is a no-op when the tree is unchanged, so the store would
+    // otherwise keep the PREVIOUS pane's status (a stuck "reconnecting").
+    // Publish only on a real focus move; the unchanged-tree path returns the
+    // same focus and the awaited rebind's "already shows tab" branch does too.
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
 
@@ -665,6 +786,16 @@ export class SplitView {
 
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur(): void {
+    // An explicit blur revokes a queued keyboard handoff (#6576): a detach,
+    // view switch, or rail exit issued while a refit frame is still pending
+    // must win over the deferred refocus — deferred focus never overrides a
+    // later user choice.
+    this.pendingRefocus = false;
+    // The same for a pending flap resume (#8053): a Ctrl+] (or view switch)
+    // issued during the deselected gap is an explicit detach, so the re-show
+    // must not re-attach the terminal — DOM focus stays on document.body
+    // through it, which focusParkedOnBody alone cannot tell from the flap.
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }
@@ -693,6 +824,12 @@ export class SplitView {
     if (!this.tree) {
       return;
     }
+    // Cycle the FULL tree, not just the visible leaves: a pane the fit hid
+    // (#6429) is not gone — focusing it makes it the protected leaf, and the
+    // next reconcile un-hides it (the same way the TUI restores a pane when
+    // focus moves to it). Cycling only the visible set would strand focus on
+    // narrow hosts, and on the phone-collapse layout it would break Alt+j/k
+    // entirely — exactly one pane is ever mounted there.
     const ids = leaves(this.tree).map((l) => l.id);
     if (ids.length <= 1) {
       this.refocus();
@@ -729,6 +866,9 @@ export class SplitView {
     this.trees.clear();
     this.sessionId = null;
     this.tree = null;
+    // Logout forgets the interrupted-focus record too: a later login's re-show
+    // of the same session is a fresh session switch, not a flap (#8053).
+    this.interruptedTermFocus = null;
     // Reset the onLayout dedup trackers so the first select after a fresh login always
     // re-reports its (single-leaf) layout to the store.
     this.lastFocusedTab = -1;
@@ -816,6 +956,13 @@ export class SplitView {
     if (heldFocus) {
       const fallback = leaves(this.tree)[0]?.id ?? null;
       this.focusedId = (siblingSubtree ? leaves(siblingSubtree)[0]?.id : null) ?? fallback;
+      // The focused pane's status becomes the header status. publishFocusedStatus
+      // before commit(): the successor already has a live terminal that never
+      // re-emits a status event, and the trailing refocus() cannot re-publish it
+      // (focusPane early-returns because focusedId was just re-pointed), so
+      // without this the store keeps the CLOSED pane's status (e.g. a stuck
+      // "reconnecting" + stale retryAt).
+      this.publishFocusedStatus();
     }
     this.commit();
     this.refocus();
@@ -846,6 +993,126 @@ export class SplitView {
     this.termHoldsFocus = false;
     // The DOM is gone, so the next reconcile must build it whatever the tree says.
     this.builtTree = null;
+    this.displayTree = null;
+    this.builtRootEl = null;
+    this.pendingRefocus = false;
+  }
+
+  /** Coalesces ResizeObserver entries into at most one refit per frame: the
+   *  report follows so a resize that hid or restored panes updates the strip's
+   *  shown-tabs mirror the same pass. */
+  private scheduleRefit(): void {
+    if (this.refitQueued) {
+      return;
+    }
+    this.refitQueued = true;
+    const run = (): void => {
+      this.refitQueued = false;
+      this.reconcile();
+      this.report();
+      // The keyboard handoff that could not land before the refit (#6562):
+      // the focused pane is rendered now, so focus() can finally take.
+      if (this.pendingRefocus) {
+        this.pendingRefocus = false;
+        this.refocus();
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 0);
+    }
+  }
+
+  /** Applies the fit's hide/show state to the BUILT DOM in place (#6555). The
+   *  wrappers always mirror the full retained tree, so a leaf the fit dropped is
+   *  still mounted — it just gets display:none, and a split whose every leaf is
+   *  hidden collapses whole, divider included. Nothing is detached or reparented:
+   *  re-inserting an <iframe> would destroy its browsing context, so Web/VS Code
+   *  panes keep their document across any number of refits. The DOM children of a
+   *  split wrap are exactly [a, divider, b] — the shape buildNode appends — so the
+   *  walk mirrors the tree node-for-node. */
+  private syncFitHidden(fit: { tree: LayoutNode; hidden: string[] }): void {
+    if (!this.tree || !this.builtRootEl) {
+      return;
+    }
+    const hiddenIds = new Set(fit.hidden);
+    const walk = (node: LayoutNode, el: HTMLElement): boolean => {
+      if (node.kind === "leaf") {
+        const hidden = hiddenIds.has(node.id);
+        el.classList.toggle("af-pane-hidden", hidden);
+        return hidden;
+      }
+      const aEl = el.children[0] as HTMLElement | undefined;
+      const divider = el.children[1] as HTMLElement | undefined;
+      const bEl = el.children[2] as HTMLElement | undefined;
+      if (!aEl || !divider || !bEl) {
+        return false;
+      }
+      const hiddenA = walk(node.a, aEl);
+      const hiddenB = walk(node.b, bEl);
+      const hidden = hiddenA && hiddenB;
+      // A fully-hidden side drops out of flex with display:none — but the
+      // visible sibling must not keep its "ratio 1 0" basis: when the sum of
+      // a container's flex-grows is under 1 each item claims only grow × the
+      // free space rather than a normalized share, so a lone 0.5 would leave
+      // the pane visibly shrunk with half the wrap unallocated. Give the whole
+      // side to whichever child survived. Writes are guarded — assigning
+      // style.flex records a DOM mutation even when the value is unchanged.
+      const wantA = hiddenB ? "1 1 0" : `${node.ratio} 1 0`;
+      const wantB = hiddenA ? "1 1 0" : `${1 - node.ratio} 1 0`;
+      if (aEl.style.flex !== wantA) {
+        aEl.style.flex = wantA;
+      }
+      if (bEl.style.flex !== wantB) {
+        bEl.style.flex = wantB;
+      }
+      el.classList.toggle("af-split-hidden", hidden);
+      divider.classList.toggle("af-divider-hidden", hiddenA || hiddenB);
+      return hidden;
+    };
+    walk(this.tree, this.builtRootEl);
+  }
+
+  /** Keeps the ".af-split-narrow" notice in step with the fit on EVERY pass
+   *  (#6556): the hidden count can change while the visible tree does not (a
+   *  split opened into an already-narrow host, a hidden leaf closed), and a
+   *  refit never rebuilds — so the notice mounts, unmounts, and rewrites its
+   *  count here rather than inside the rebuild gate. The text write is guarded:
+   *  assigning textContent records a DOM mutation even when nothing changed. */
+  private syncNarrowNotice(fit: { hidden: string[] }): void {
+    if (!this.host) {
+      return;
+    }
+    const hidden = this.invisiblePanes(fit);
+    if (hidden === 0) {
+      this.narrowEl?.remove();
+      return;
+    }
+    if (!this.narrowEl) {
+      this.narrowEl = el("div", "af-split-narrow");
+    }
+    const text = `${hidden} pane${hidden === 1 ? "" : "s"} hidden — too narrow; resize or close a pane`;
+    if (this.narrowEl.textContent !== text) {
+      this.narrowEl.textContent = text;
+    }
+    if (this.narrowEl.parentElement !== this.host) {
+      this.host.prepend(this.narrowEl);
+    }
+  }
+
+  /** Panes invisible under the narrow-layout rules (#6589): the fit's dropped
+   *  leaves in every band, plus every non-focused leaf in the session-first
+   *  band, where the ≤768px CSS hides them outright. */
+  private invisiblePanes(fit: { hidden: string[] }): number {
+    return this.tree
+      ? invisiblePaneCount(
+          fit.hidden,
+          leaves(this.tree).map((l) => l.id),
+          this.focusedId,
+          this.narrow(),
+        )
+      : fit.hidden.length;
   }
 
   /** Brings the live panes + DOM in line with the current tree: disposes gone panes,
@@ -858,6 +1125,24 @@ export class SplitView {
     }
     const desired = leaves(this.tree);
     const wanted = new Set(desired.map((l) => l.id));
+
+    // Whether the FOCUSED pane was dropped this pass — its leaf closed by a pure-shrink
+    // remapByIdentity (a dead pane whose tab was the highest-ordinal one) or by
+    // validate's dedup. The disposed terminal suppresses its blur, so without an
+    // explicit re-engage the keyboard would be left on document.body while store.focus
+    // still reads "terminal" (the same desync reEngageFocusAfterRebuild corrects for
+    // a rebuilt focused pane). Tracked separately from focusedRebuilt: a dropped pane
+    // is gone, so the rebuild loop below never marks it rebuilt (focusedRebuilt stays
+    // false) and the rebuild path alone would miss it — focus would silently move to
+    // desired[0] without re-attaching the keyboard.
+    const focusedDropped = this.focusedId !== null && !wanted.has(this.focusedId);
+
+    // Whether the keyboard is in the focused pane's terminal as the pass starts. Building the new tree
+    // can reparent a pane that is kept (a split added around it), and moving a node blurs the textarea
+    // inside it without any rebuild or drop to mark it: that loss is undone below, for a user who had
+    // the keyboard and not for one who had left it.
+    const heldPane = this.focusedId !== null && wanted.has(this.focusedId) ? this.panes.get(this.focusedId) : undefined;
+    const heldKeyboard = this.termHoldsFocus && !!heldPane?.term && heldPane.container.contains(document.activeElement);
 
     // Drop panes no longer in the tree.
     for (const [id, pane] of this.panes) {
@@ -877,8 +1162,48 @@ export class SplitView {
 
     // Keep a valid focus.
     if (!this.focusedId || !wanted.has(this.focusedId)) {
-      this.focusedId = desired[0]?.id ?? null;
+      // A focused leaf dropped out-of-band hands the keyboard to the pane that grew
+      // into its region (closePane's sibling rule, #5983), read from the tree the DOM
+      // was last built from — never the root-first leaf of an unrelated branch.
+      const successor =
+        this.focusedId && this.builtTree
+          ? focusSuccessorAfterDrop(this.builtTree, this.focusedId, wanted)
+          : null;
+      this.focusedId = successor ?? desired[0]?.id ?? null;
+      // The focused pane's status becomes the header status. The successor already
+      // has a live terminal that never re-emits a status event on a no-rebuild pass,
+      // so without this the store keeps the DROPPED pane's status (e.g. a stale
+      // "reconnecting" + retryAt). A newly-built successor self-publishes too, so a
+      // redundant publish here is harmless; only the no-rebuild case needs it.
+      this.publishFocusedStatus();
     }
+
+    // Fit the layout to the host (#6429): leaves the floors cannot hold drop
+    // out of the DISPLAY tree only — their panes and terminals stay live so
+    // output keeps streaming into them, and a host that grows back restores
+    // the exact layout, the same bindings the TUI keeps under "too narrow".
+    // An unmeasurable host (display:none session view, or the null a unit test
+    // stages) skips the fit and shows everything, as it always has.
+    const hostW = this.host ? this.host.clientWidth : 0;
+    const hostH = this.host ? this.host.clientHeight : 0;
+    let fit =
+      hostW > 0 && hostH > 0
+        ? fitToSize(this.tree, hostW, hostH, this.focusedId)
+        : { tree: this.tree, hidden: [] as string[] };
+    // The hidden-pane notice is a real flex row whose height the fit must pay
+    // for (#6561): mounted after the fact it shrinks every surviving pane
+    // below the floor the fit just verified. When a pass decides leaves must
+    // hide, mount/update the notice now — before the fit's result is applied —
+    // measure its rendered height, and refit against what remains. Everything
+    // stays inside this synchronous pass, so there is no paint and no flicker.
+    if (this.invisiblePanes(fit) > 0) {
+      this.syncNarrowNotice(fit);
+      const noticeH = this.narrowEl?.offsetHeight ?? 0;
+      if (noticeH > 0 && noticeH < hostH) {
+        fit = fitToSize(this.tree, hostW, hostH - noticeH, this.focusedId);
+      }
+    }
+    this.displayTree = fit.tree;
 
     // Rebuild the split wrappers, inserting the persistent containers. Containers now
     // in the live DOM have real dimensions for the FitAddon.
@@ -887,13 +1212,25 @@ export class SplitView {
     // screen would detach every live pane and silently rewind its xterm viewport to
     // the top, killing wheel-scroll on a session.updated that touched nothing this
     // pane shows (a tab created in another window, #1812/#1815) — see builtTree.
+    // The DOM mirrors the full retained tree, never the fit's display tree (#6555):
+    // a mere resize crossing the hidden/visible threshold must not reparent pane
+    // containers at all — re-inserting an <iframe> destroys its browsing context,
+    // reloading Web/VS Code panes and losing their state. Hide/restore is applied
+    // as CSS on the live tree by syncFitHidden below.
     if (!sameLayout(this.tree, this.builtTree)) {
       const rootEl = this.buildNode(this.tree);
       rootEl.style.flex = "1 1 0";
       this.host.replaceChildren(rootEl);
       this.builtTree = this.tree;
+      this.builtRootEl = rootEl;
     }
+    this.syncFitHidden(fit);
+    this.syncNarrowNotice(fit);
 
+    // "Multi" follows the RETAINED layout, not the visible set (#6563): the
+    // pane heads carry the close button, and hiding them the moment the fit
+    // leaves one visible pane removes the only touch route to close a pane —
+    // the same gate the phone menu's "Hide pane" reads through paneCount.
     const multi = desired.length > 1;
     this.host.classList.toggle("af-split-multi", multi);
 
@@ -1009,7 +1346,7 @@ export class SplitView {
           this.token,
           sessionStreamEndpoint(this.sessionId, realId, leaf.tab),
           {
-            onStatus: (s) => this.onPaneStatus(leaf.id, s),
+            onStatus: (s, retryAt) => this.onPaneStatus(leaf.id, s, retryAt),
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
@@ -1044,39 +1381,67 @@ export class SplitView {
     }
 
     this.applyFocusClass();
-    this.reEngageFocusAfterRebuild(focusedRebuilt);
+    this.reEngageFocusAfterRebuild(focusedRebuilt, focusedDropped);
+    if (heldKeyboard && !focusedRebuilt && !focusedDropped && heldPane && !heldPane.container.contains(document.activeElement)) {
+      this.refocus();
+    }
   }
 
-  /** Re-attaches the keyboard after reconcile rebuilt the FOCUSED pane, correcting
-   *  the desync where `store.focus` stays "terminal" while DOM focus fell back to
-   *  `document.body` (the disposed terminal's blur is suppressed, so nothing else
-   *  reports the loss).
+  /** Re-attaches the keyboard after reconcile rebuilt the FOCUSED pane, or closed it
+   *  and re-pointed focus at a survivor, correcting the desync where `store.focus`
+   *  stays "terminal" while DOM focus fell back to `document.body` (a disposed
+   *  terminal's blur is suppressed, so nothing else reports the loss).
    *
-   *  Gated on BOTH a focused-pane rebuild AND `termHoldsFocus` so it only fires when
-   *  the operator was keyboard-attached at the moment of the rebuild: a passive
-   *  repaint (rename, archive flip on a sibling, proxy change) that reaches a user
-   *  who DELIBERATELY detached to rail via Ctrl+] does not rebuild the focused pane
-   *  (so `focusedRebuilt` is false anyway), and a same-session rebuild that happens
-   *  to reach a rail-mode user is skipped by `termHoldsFocus` — neither yanks a
-   *  detached operator back into "terminal" without intent.
+   *  Gated on a focused-pane change AND `termHoldsFocus` so it only fires when the
+   *  operator was keyboard-attached at the moment of the change: a passive repaint
+   *  (rename, archive flip on a sibling, proxy change) that reaches a user who
+   *  DELIBERATELY detached to rail via Ctrl+] does not rebuild or close the focused
+   *  pane (so `focusedRebuilt`/`focusedDropped` are both false), and a same-session
+   *  change that happens to reach a rail-mode user is skipped by `termHoldsFocus` —
+   *  neither yanks a detached operator back into "terminal" without intent.
    *
-   *  Two rebuild outcomes land differently, and both are the correct one:
+   *  `focusedRebuilt`: the focused pane's terminal/iframe was torn down and rebuilt
+   *  this pass (an out-of-band close slid a different tab into its ordinal). The new
+   *  terminal never auto-focuses, so refocus() hands it the keyboard.
    *
-   *    - Rebuilt as a TERMINAL: refocus() → focus() focuses the new textarea, whose
-   *      focus listener echoes onPaneFocus(_, true), re-confirming store.focus=
-   *      "terminal" against the new DOM-focal textarea. The desync is undone.
-   *    - Rebuilt as a WEB/VS Code pane (no terminal to hand the keyboard to): DOM
-   *      focus is on document.body and no textarea blur can arm onPaneFocus's
-   *      corrector, so report the loss ourselves — store.focus lands on "rail",
-   *      which is the right mode when the focused pane ceases to be a terminal.
+   *  `focusedDropped`: the focused pane was CLOSED this pass (a pure-shrink
+   *  remapByIdentity evicted a dead pane that happened to hold focus, or validate's
+   *  dedup dropped it) and focus was re-pointed at the first survivor. The closed
+   *  terminal's blur was suppressed, so without an explicit re-engage the keyboard
+   *  would stay on `document.body` while `store.focus` still reads "terminal" — the
+   *  same desync as the rebuild case. Mirrors closePane's explicit refocus on a
+   *  user-initiated close.
+   *
+   *  Both outcomes land the same way, and each is the correct one:
+   *
+   *    - The new focused pane has a TERMINAL: refocus() → focus() focuses its
+   *      textarea, whose focus listener echoes onPaneFocus(_, true), re-confirming
+   *      store.focus="terminal" against the now-DOM-focal textarea. The desync is
+   *      undone.
+   *    - The new focused pane is a WEB/VS Code pane (no terminal to hand the
+   *      keyboard to): DOM focus is on document.body and no textarea blur can arm
+   *      onPaneFocus's corrector, so report the loss ourselves — store.focus lands
+   *      on "rail", which is the right mode when the focused pane ceases to be a
+   *      terminal.
    *
    *  Split out from reconcile() so the boolean contract is unit-testable without a
    *  DOM/xterm/WS (split_focus.test.ts stages the pane map directly); the end-to-end
    *  behavior is pinned by the Playwright selftest. */
-  private reEngageFocusAfterRebuild(focusedRebuilt: boolean): void {
-    if (!focusedRebuilt || !this.termHoldsFocus) {
+  private reEngageFocusAfterRebuild(focusedRebuilt: boolean, focusedDropped = false): void {
+    if ((!focusedRebuilt && !focusedDropped) || !this.termHoldsFocus) {
       return;
     }
+    this.reEngageFocusedPane();
+  }
+
+  /** The outcome half of reEngageFocusAfterRebuild: the focused pane gets the
+   *  keyboard back when it has a terminal, else the suppressed blur is reported
+   *  so store.focus lands on "rail" (the right mode when the focused pane ceases
+   *  to be a terminal) instead of staying pinned on a dead "terminal". setSession
+   *  also calls it directly for the deselect→reselect flap (#8053): there the
+   *  same desync stands, but the reEngageFocusAfterRebuild gate does not reach
+   *  it — teardown cleared termHoldsFocus during the gap. */
+  private reEngageFocusedPane(): void {
     const focused = this.focusedId ? this.panes.get(this.focusedId) : null;
     if (focused?.term) {
       this.refocus();
@@ -1084,6 +1449,46 @@ export class SplitView {
       this.cb.onFocusChange(false);
       this.termHoldsFocus = false;
     }
+  }
+
+  /** Records that the session about to be torn down held the keyboard, and in
+   *  which pane. Called by setSession's deselect branch BEFORE teardown clears
+   *  termHoldsFocus; the disposed terminal's blur is suppressed, so without
+   *  this record the interruption is invisible to the re-show (#8053).
+   *  Deliberately does NOT clear an existing record on a no-op deselect: a
+   *  second setSession(null) during the same unbound gap (syncSplit runs on
+   *  every store change) has nothing attached, and overwriting with null would
+   *  forget the interruption before the session comes back. */
+  private captureInterruptedTermFocus(): void {
+    if (this.termHoldsFocus && this.sessionId) {
+      this.interruptedTermFocus = { sessionId: this.sessionId, leafId: this.focusedId };
+    }
+  }
+
+  /** Answers whether `sessionId` is the session the last deselect interrupted
+   *  mid-keystroke, and clears the record either way — consumption is
+   *  unconditional so a stale record cannot arm a later, unrelated show. */
+  private takeInterruptedTermFocus(sessionId: string): { leafId: string | null } | null {
+    const record = this.interruptedTermFocus?.sessionId === sessionId ? { leafId: this.interruptedTermFocus.leafId } : null;
+    this.interruptedTermFocus = null;
+    return record;
+  }
+
+  /** The leaf the newly shown session's focus should start on: the leaf the
+   *  keyboard was interrupted in when this show re-selects that same session
+   *  and the leaf survived the gap, else the tree's first leaf (#8053). */
+  private reselectFocusedLeaf(interrupted: { leafId: string | null } | null): string | null {
+    if (interrupted?.leafId && this.tree && findLeaf(this.tree, interrupted.leafId)) {
+      return interrupted.leafId;
+    }
+    return this.tree ? (leaves(this.tree)[0]?.id ?? null) : null;
+  }
+
+  /** Whether DOM focus still sits where a teardown leaves it — parked on
+   *  document.body (or nowhere) — rather than on a control the operator chose
+   *  during the deselect gap (#8053). */
+  private focusParkedOnBody(): boolean {
+    return document.activeElement === null || document.activeElement === document.body;
   }
 
   private createPane(leaf: LeafNode): Pane {
@@ -1097,7 +1502,14 @@ export class SplitView {
 
     // Click-to-focus (#1694): mousedown fires before xterm's textarea focus, so the
     // pane is the focused one by the time keys flow.
-    container.addEventListener("mousedown", () => this.focusPane(leaf.id));
+    container.addEventListener("mousedown", (e) => {
+      this.onPaneMouseDown(leaf.id);
+      // A header click lands on non-focusable chrome, whose default action would
+      // blur the textarea refocus() just focused. Keep the keyboard where we put it.
+      if (!paneHost.contains(e.target as Node | null)) {
+        e.preventDefault();
+      }
+    });
 
     const pane: Pane = {
       leafId: leaf.id,
@@ -1471,15 +1883,41 @@ export class SplitView {
     // mirror — unchanged from every release before this one, and the only thing that
     // works through a single forwarded port.
     let previewSrcOnce: Promise<string> | null = null;
+    // The editor-port origin (W5.2) answers with a SINGLE-USE bootstrap URL, so it is
+    // re-asked on every load; its plain origin is what "Open" should hand the user.
+    let editorPortBootstrap = false;
+    let editorPortOpenHref = "";
     const resolvePreviewSrc = (fresh: boolean): Promise<string> => {
-      if (fresh) {
-        // A user-initiated ↻ / Retry re-asks. `preview_listen_addr` applies LIVE
+      if (fresh || editorPortBootstrap) {
+        // A user-initiated ↻ / Retry re-asks. An editor-port bootstrap URL is
+        // single-use (W5.2), so it is never replayed: every load asks again. `preview_listen_addr` applies LIVE
         // (#2480), so between two loads of the SAME pane the listener may have moved
         // port or been turned off — and a cached answer would keep pointing the frame
         // at a dead port instead of falling back to the mirror or picking up the new
         // one. Re-asking is what ↻ already means for the liveness probe and the cache
         // buster; the origin is the third thing "give me the current page" covers.
         previewSrcOnce = null;
+        editorPortBootstrap = false;
+        editorPortOpenHref = "";
+      }
+      if (previewSrcOnce === null && isVSCode && mayUsePreviewOrigin && !this.archived && !canUsePreviewOrigin(window.location)) {
+        // A remote viewer resolves *.localhost to its own machine, so the per-session
+        // label cannot partition its editor storage. When the operator declared a port
+        // pool, the editor gets its own port on the front-door host instead.
+        previewSrcOnce = fetchEditorPortOrigin(sessionId, this.token ?? "").then(async (r) => {
+          if (r === null) {
+            return "";
+          }
+          // The daemon allocated a port; only the browser can say whether it can
+          // reach it (#6002). Unreachable keeps the same-origin mirror and says why.
+          if (!(await editorOriginReachable(r.origin, fresh))) {
+            console.warn(editorOriginUnreachableMessage(r.origin));
+            return "";
+          }
+          editorPortBootstrap = true;
+          editorPortOpenHref = r.origin;
+          return r.bootstrapUrl;
+        });
       }
       if (previewSrcOnce === null) {
         previewSrcOnce =
@@ -1541,8 +1979,9 @@ export class SplitView {
       // address that actually renders the app correctly, so "Open" must hand the user
       // that one rather than the mirror it was built from.
       if (previewSrc !== "") {
-        open.href = previewSrc;
-        fbLink.href = previewSrc;
+        const openTo = editorPortOpenHref !== "" ? editorPortOpenHref : previewSrc;
+        open.href = openTo;
+        fbLink.href = openTo;
       } else {
         open.href = openHref;
         fbLink.href = openHref;
@@ -1635,17 +2074,50 @@ export class SplitView {
       if (!parent) {
         return;
       }
+      // Re-resolve the split node from the CURRENT tree so the in-place ratio write
+      // stays on the live tree object. After a prior drag's setRatio rebuilt
+      // this.tree with fresh split nodes, the node this closure captured (from
+      // builtTree) is stale — mutating it would diverge builtTree from this.tree
+      // and flip the sameLayout gate mid-gesture, rebuilding the split DOM during a
+      // drag and detaching the divider (pointerup never fires, the ratio is not
+      // persisted, and the af-resizing-* body classes stay stuck). findSplitById
+      // returns null only when the split was closed out-of-band, in which case the
+      // divider is no longer in the DOM and pointerdown cannot reach it — but the
+      // fallback keeps the drag legal regardless.
+      const live = this.tree ? findSplitById(this.tree, node.id) : null;
+      const split = live ?? node;
       divider.setPointerCapture(e.pointerId);
-      document.body.classList.add(node.dir === "row" ? "af-resizing-col" : "af-resizing-row");
+      document.body.classList.add(split.dir === "row" ? "af-resizing-col" : "af-resizing-row");
       const rect = parent.getBoundingClientRect();
+      // The floors are px, not fractions (#6429): a drag may shrink a side down
+      // to its usable minimum — covering every leaf inside the subtree — but
+      // never into a sliver. The wrapper's own box is fixed for the drag's life
+      // (flex moves its children, not it), so the rect captured here stays valid.
+      const leafMin = split.dir === "row" ? PANE_MIN_WIDTH_PX : PANE_MIN_HEIGHT_PX;
+      // The clamp prices only the leaves the fit leaves VISIBLE (#6573): the
+      // DOM is the retained tree since #6558, so split.a/split.b still carry
+      // fit-hidden leaves — pricing their floors in deadlocks the drag (four
+      // panes fit to two: each side's retained floor exceeds the whole span).
+      const visibleRoot = this.displayTree ?? this.tree;
+      const visible = visibleRoot ? new Set(leaves(visibleRoot).map((l) => l.id)) : undefined;
+      const minA = minSubtreeSize(split.a, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const minB = minSubtreeSize(split.b, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const span = Math.max(1, (split.dir === "row" ? rect.width : rect.height) - PANE_DIVIDER_PX);
+      const lo = minA / span;
+      const hi = 1 - minB / span;
       const onMove = (ev: PointerEvent) => {
-        const ratio =
-          node.dir === "row" ? (ev.clientX - rect.left) / rect.width : (ev.clientY - rect.top) / rect.height;
-        const clamped = Math.min(0.9, Math.max(0.1, ratio));
-        // Mutate the live node's ratio (the tree is not in the store, so an in-place
-        // update is fine) and reflect it immediately; the terminals' ResizeObservers
-        // re-fit on their own as the flex basis changes.
-        node.ratio = clamped;
+        const pos = split.dir === "row" ? ev.clientX - rect.left : ev.clientY - rect.top;
+        const want = pos / span;
+        // When even the minimums cannot coexist (the host shrank mid-gesture),
+        // the drag cannot go anywhere legal — hold the last valid ratio.
+        const clamped = lo <= hi ? Math.min(Math.min(hi, 0.9), Math.max(Math.max(lo, 0.1), want)) : split.ratio;
+        // Mutate the live node's ratio in place and reflect it immediately; the
+        // terminals' ResizeObservers re-fit on their own as the flex basis
+        // changes. Because `split` was re-resolved from this.tree (which builtTree
+        // aliases after a reconcile), the write lands on the same object both
+        // reference — so sameLayout(tree, builtTree) stays true mid-gesture and a
+        // reconcile cannot take the replaceChildren rebuild branch.
+        split.ratio = clamped;
         aEl.style.flex = `${clamped} 1 0`;
         bEl.style.flex = `${1 - clamped} 1 0`;
       };
@@ -1653,10 +2125,16 @@ export class SplitView {
         divider.releasePointerCapture(ev.pointerId);
         divider.removeEventListener("pointermove", onMove);
         divider.removeEventListener("pointerup", onUp);
+        divider.removeEventListener("pointercancel", onUp);
         document.body.classList.remove("af-resizing-col", "af-resizing-row");
-        // Persist the final ratio into the retained tree by id.
+        // Persist the final ratio into the retained tree by id. setRatio allocates
+        // fresh split nodes, so this.tree no longer shares identity with the node
+        // the drag just mutated — update builtTree to alias the new tree so the
+        // next drag's re-resolve finds a node that IS the builtTree's node, keeping
+        // sameLayout closed until a real layout change rebuilds the DOM.
         if (this.tree) {
-          this.tree = setRatio(this.tree, node.id, node.ratio);
+          this.tree = setRatio(this.tree, split.id, split.ratio);
+          this.builtTree = this.tree;
           if (this.sessionId && this.tree.kind === "split" && isProposalView(this.tree, this.tabKinds)) {
             this.proposalRatios.set(this.sessionId, this.tree.ratio);
           }
@@ -1667,6 +2145,11 @@ export class SplitView {
       };
       divider.addEventListener("pointermove", onMove);
       divider.addEventListener("pointerup", onUp);
+      // A pointercancel (the browser taking over the gesture, or an accessibility
+      // cancel) must run the same cleanup as pointerup: without it the body classes
+      // and the move/up listeners would leak, pinning cursor: col/row-resize and
+      // user-select: none over the entire app until another drag completed.
+      divider.addEventListener("pointercancel", onUp);
     });
     return divider;
   }
@@ -1777,6 +2260,14 @@ export class SplitView {
     if (landed) {
       this.focusedId = landed.id;
     }
+    // The focused pane's status becomes the header status. publishFocusedStatus
+    // before commit(): the no-rebuild center-drop successor already has a live
+    // terminal that never re-emits a status event, and the trailing refocus()
+    // cannot re-publish it (focusPane early-returns because focusedId was just
+    // re-pointed), so without this the store keeps the PREVIOUS pane's status
+    // (#4500 review). A no-op when the pane does not yet exist (the edge-split
+    // path: the new half's AttachTerminal self-publishes "connecting"→"open").
+    this.publishFocusedStatus();
     this.commit();
     this.refocus();
     return true;
@@ -1867,6 +2358,44 @@ export class SplitView {
 
   // --- internal: focus + status ---------------------------------------------
 
+  /** Click-to-focus (#1694, #4341). focusPane only moves the bookkeeping; the DOM
+   *  focus handoff lives in refocus(), so a click that does not reach xterm's own
+   *  textarea (the pane header) must go through both or the highlight and the
+   *  keyboard disagree. A click on the pane that already holds focus is left to
+   *  xterm: re-focusing here would steal the keyboard from rail mode on every
+   *  click of an already-selected pane. */
+  private onPaneMouseDown(leafId: string): void {
+    if (this.focusedId === leafId) {
+      return;
+    }
+    this.focusPane(leafId);
+    this.refocus();
+  }
+
+  /** Publishes the FOCUSED pane's connection status as the header status — the
+   *  invariant "The focused pane's status becomes the header status." `focusPane`
+   *  calls this on an explicit focus move, and every OUT-OF-BAND `focusedId`
+   *  re-point that bypasses `focusPane` (a tab drop, a pane close, a reconcile
+   *  successor pick) must call it too. Those paths' trailing `refocus()` cannot
+   *  rely on a focus echo to re-publish: `focusPane` early-returns once
+   *  `focusedId` has been re-pointed to the leaf, and `onPaneFocus` only diverts
+   *  to `focusPane` when focus DIFFERS — so the compensating publish never fires,
+   *  and store.termStatus/termRetryAt would keep describing the PREVIOUS pane
+   *  (e.g. a stuck "reconnecting" + stale retryAt) until some unrelated event
+   *  churned it. The edge-split path self-corrects (a brand-new pane's
+   *  AttachTerminal emits "connecting"→"open" with focus already re-pointed), so
+   *  this is a no-op when the pane does not yet exist there. */
+  private publishFocusedStatus(): void {
+    const leafId = this.focusedId;
+    if (!leafId) {
+      return;
+    }
+    const pane = this.panes.get(leafId);
+    if (pane) {
+      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : undefined);
+    }
+  }
+
   private focusPane(leafId: string): void {
     if (this.focusedId === leafId) {
       return;
@@ -1879,11 +2408,19 @@ export class SplitView {
     // that already holds focus must not invalidate an in-flight close.
     this.layoutGen++;
     this.applyFocusClass();
-    // The focused pane's status becomes the header status.
-    const pane = this.panes.get(leafId);
-    if (pane) {
-      this.cb.onStatus(pane.status);
+    // Focus just moved to a leaf the fit hid (#6429): queue a refit so the
+    // protected-leaf rule mounts it again — focus must always land on something
+    // rendered. Not via commit(): the tree is untouched, and reconcile is far
+    // more than a focus move needs when the focused pane is already visible.
+    // The refocus() the caller is about to run cannot land yet (#6562): the
+    // pane's textarea is not rendered, so focus() no-ops and the keyboard
+    // would stay wherever it was — the intent is consumed after the refit.
+    if (this.displayTree && !findLeaf(this.displayTree, leafId)) {
+      this.pendingRefocus = true;
+      this.scheduleRefit();
     }
+    // The focused pane's status becomes the header status.
+    this.publishFocusedStatus();
     this.report();
   }
 
@@ -1925,13 +2462,19 @@ export class SplitView {
     void pauseStatusPoll(sessionID, token).catch(() => {});
   }
 
-  private onPaneStatus(leafId: string, status: TerminalStatus): void {
+  private onPaneStatus(leafId: string, status: TerminalStatus, retryAt?: number): void {
     const pane = this.panes.get(leafId);
     if (pane) {
       pane.status = status;
+      pane.retryAt = status === "reconnecting" ? retryAt : undefined;
     }
+    // A status flip moves a tab in or out of openTabs; report() dedups when it
+    // does not. It must run before onStatus: that callback updates the store
+    // synchronously, and a reader looking at openTabs on a session switch has
+    // to see THIS session's layout, not the previous one's.
+    this.report();
     if (leafId === this.focusedId) {
-      this.cb.onStatus(status);
+      this.cb.onStatus(status, retryAt);
     }
   }
 
@@ -1973,17 +2516,33 @@ export class SplitView {
     // (focusPane), so this is the one funnel that sees every way the focused tab can
     // change (#1901 Codex).
     this.syncFocusedTabId();
-    const shownTabs = this.tree ? leaves(this.tree).map((l) => l.tab) : [];
+    // shown/open count the panes actually on screen (#6429): a leaf the fit
+    // hid keeps its terminal but is neither shown nor answerable from its own
+    // pane — its tab answers through the strip like any unpinned tab.
+    const display = this.displayTree ?? this.tree;
+    const shownTabs = display ? leaves(display).map((l) => l.tab) : [];
+    // A tab counts as answerable only while its pane's stream is open: a
+    // connecting/reconnecting pane shows the Connecting placeholder, not the
+    // agent's question, so attention acknowledgement keys off openTabs.
+    const openTabs = display
+      ? leaves(display)
+          .filter((l) => this.panes.get(l.id)?.status === "open")
+          .map((l) => l.tab)
+      : [];
     const focusedTab = this.focusedId ? (findLeaf(this.tree ?? { kind: "leaf", id: "", tab: 0 }, this.focusedId)?.tab ?? 0) : 0;
-    const paneCount = shownTabs.length;
-    const shownKey = shownTabs.join(",");
+    // paneCount answers "how many panes EXIST", not "how many are on screen"
+    // (#6563): the fit may hide every sibling, and close affordances that gate
+    // on the visible count would vanish exactly when the layout still needs
+    // one — the retained leaf count is what closePane's availability follows.
+    const paneCount = this.tree ? leaves(this.tree).length : 0;
+    const shownKey = `${shownTabs.join(",")}|${openTabs.join(",")}`;
     if (focusedTab === this.lastFocusedTab && shownKey === this.lastShown && paneCount === this.lastPaneCount) {
       return;
     }
     this.lastFocusedTab = focusedTab;
     this.lastShown = shownKey;
     this.lastPaneCount = paneCount;
-    this.cb.onLayout({ focusedTab, shownTabs, paneCount });
+    this.cb.onLayout({ focusedTab, shownTabs, openTabs, paneCount });
   }
 
   /** Recomputes the focused pane's CURRENT tab id (by stable daemon id) and records the

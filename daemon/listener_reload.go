@@ -38,6 +38,10 @@ import (
 //     here succeeds.
 type webListeners struct {
 	manager *Manager
+	// closed latches daemon shutdown so a reconcile that races it binds nothing.
+	// retryStop is non-nil while the startup bind-retry goroutine runs (W9.9).
+	closed    bool
+	retryStop chan struct{}
 	// webMux is the shared control-plane mux (also served on the unix socket).
 	webMux http.Handler
 	// previewMux is the web-tab preview listener's OWN mux: one catch-all route that
@@ -59,6 +63,30 @@ type webListeners struct {
 	// accepting (or the network.listen_addr="" opt-out).
 	webHandle     *tcpListenerHandle
 	webConfigAddr string
+	// webRefusal is the refusal reason currently in force for the control
+	// listener (#5137): non-empty while the configured posture is one the daemon
+	// refuses to bind (non-loopback + tokenless + no opt-in). It doubles as the
+	// idempotence key — reconcile re-runs for every apply, but the refusal is
+	// re-recorded (and the ERROR re-logged) only when the reason changes, so an
+	// unrelated save under a refused posture does not spam the log. Cleared by
+	// every path that leaves the refused posture: a successful bind, the opt-out
+	// teardown, or a posture the predicate no longer refuses.
+	webRefusal string
+	// foreignRefusals latches the #6858 no-takeover refusals this daemon has
+	// already made, keyed by the PROVEN conflicting endpoint — the address a
+	// foreign daemon was seen holding, or the one the default home claims —
+	// which can be narrower than the requested listen_addr: a wildcard attempt
+	// refused over a 127.0.0.1 hold must not refuse a later, genuinely
+	// distinct 127.0.0.2 request. Once a bind was refused because another AF
+	// home claims or holds the port, NO later attempt overlapping a proven
+	// endpoint binds — not on a retry tick and not on an unrelated apply —
+	// because any bind that lands in the other daemon's restart gap IS the
+	// takeover this gate exists to prevent. Unlike webRefusal (a posture
+	// verdict re-derived on every reconcile), a foreign refusal is an event,
+	// so it must be remembered to stay refused. It clears only on daemon
+	// restart — re-evaluation — or by configuring a different address, which
+	// is the remedy the refusal names.
+	foreignRefusals map[string]string
 	// webBoundAddr is the RESOLVED address that binding is accepting on — what
 	// ":0" or ":8443" actually became. It is what a save surface must report back
 	// to an operator who just moved the listener (#3722): the config value alone
@@ -80,12 +108,55 @@ type webListeners struct {
 	previewConfigAddr string
 	previewBoundAddr  string
 	previewGen        uint64
+
+	// webTracker tracks the control listener's hijacked (WebSocket) conns
+	// across ALL generations. Per-generation it would be a lie: a rebind
+	// retires the old handle while its hijacked streams stay open by design,
+	// so a refusal arriving generations later must reach every conn the kind
+	// is still serving — the retired generations' included. Severs are called
+	// only from the policy-retire paths; the preview listener has none, so it
+	// gets no tracker.
+	webTracker *connTracker
+
+	// webFreeze is the control listener's postureFreeze — kind-scoped for the
+	// same reason as webTracker: every generation's gate consults this one
+	// freeze, so a refusal covers generations already draining from an earlier
+	// rebind, not just the handle bound right now (#5137 review). postureSeq
+	// issues each control generation its order: the freeze pins every seq up
+	// to the latest issued, and a listener bound after the refusal reads live
+	// because its seq clears the pin's `through`. The preview listener keeps
+	// no freeze — its posture is fixed and no refusal retires it.
+	webFreeze  postureFreeze
+	postureSeq uint64
+	// boundSeq is the seq of the generation currently bound (webHandle), set at
+	// adoption. The relaxation pin needs it to draw `through` at boundSeq-1:
+	// generations older than the bound one are all retired or never-served and
+	// may still drain — they freeze — while the bound generation itself must
+	// keep the live read or an allowed posture change would never reach it.
+	// Stale whenever webHandle is nil; only consulted while one is bound.
+	boundSeq uint64
+	// postureBeforeSwap is the config the daemon's sockets were serving under
+	// when the current ApplyConfig began — captured at retireWebBeforePostureSwap
+	// while the old live config is still published. A refusal-driven retire
+	// pins the kind's gate onto it so the drain can never evaluate the
+	// refused config being published (#5137); outside an apply it is nil and
+	// the pin falls back to the live read, which in that context IS the
+	// still-unswapped config.
+	postureBeforeSwap *config.Config
+
+	// applyCarryRefusedSocket is the apply's #5183 carry decision, handed from
+	// pre-swap to reconcile (listener_probation.go). nil = startup reconcile.
+	applyCarryRefusedSocket *bool
 }
 
 // newWebListeners builds the manager (never binds — startHTTPServer's initial
 // bind and ApplyConfig's rebinds both go through reconcileFromLocked/bind* below).
 func newWebListeners(manager *Manager, webMux, previewMux http.Handler) *webListeners {
-	return &webListeners{manager: manager, webMux: webMux, previewMux: previewMux, listenTCP: net.Listen}
+	listenTCP := net.Listen
+	if manager.listenTCP != nil {
+		listenTCP = manager.listenTCP
+	}
+	return &webListeners{manager: manager, webMux: webMux, previewMux: previewMux, listenTCP: listenTCP, webTracker: newConnTracker()}
 }
 
 // reconcile brings the two socket listeners in line with newCfg, rebinding only
@@ -98,6 +169,9 @@ func newWebListeners(manager *Manager, webMux, previewMux http.Handler) *webList
 func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err error) {
 	wl.mu.Lock()
 	defer wl.mu.Unlock()
+	if wl.closed {
+		return nil, nil
+	}
 	// A handle retained after unexpected listener death outlives the empty
 	// binding sentinel. Disabling that listener must still enter bindWebLocked's
 	// teardown path so accepted connections do not survive reconciliation.
@@ -117,7 +191,23 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 		return wl.manager.lifecycle.snapshot().listeners
 	}()
 	var webErr, previewErr error
-	if newCfg.ListenAddr != wl.webConfigAddr ||
+	// #5137: a non-loopback listen_addr with the token off and no explicit
+	// allow_unauthenticated_network opt-in is a posture the daemon REFUSES to
+	// bind. The refusal is checked before the address-change test, not as an
+	// error inside the bind: it is policy, not a bind failure, so it does not
+	// join `failed`/`errs` — nothing is deferred to a next start that would
+	// refuse again, and the save surface gets the reason through the
+	// apply-time warning instead. It runs on EVERY reconcile (not only when the
+	// address changed): an auth-posture edit can withdraw the opt-in under a
+	// serving listener, and that listener must retire here.
+	// ONE deferral (#5183): an upgrade candidate keeps a journaled socket bound
+	// under the token floor instead (listener_probation.go).
+	refusal, floor := wl.probationReconcileLocked(newCfg, config.ListenerBindRefusal(newCfg))
+	if refusal != "" {
+		if wl.webRefusal != refusal || wl.webHandle != nil {
+			wl.refuseWebLocked(newCfg.ListenAddr, refusal)
+		}
+	} else if newCfg.ListenAddr != wl.webConfigAddr ||
 		(newCfg.ListenAddr == "" && wl.webHandle != nil) ||
 		(newCfg.ListenAddr == "" && lcfg.TCPConfigured) {
 		webErr = wl.bindWebLocked(newCfg.ListenAddr)
@@ -155,6 +245,31 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 			previewErr = wl.bindPreviewLocked(newCfg.PreviewListenAddr)
 		}
 	}
+	// Settle judgement: a generation still BOUND once the apply's listener
+	// outcome is known returns to the live read — the freeze exists to carry
+	// generations through their retire drain or the publish→adopt window, not
+	// to gate a socket that stays in service (#5137 review). The case that
+	// needs it is the relax+rebind apply whose bind FAILED: the pre-swap pin
+	// covered the bound generation for the window, bindWebLocked retained it,
+	// and nothing else would ever lift the pin — the listener would gate on
+	// the old posture indefinitely while ApplyConfig reports the relaxation
+	// applied. A successful rebind leaves the OLD generation frozen for its
+	// drain (correct — it is retired, and boundSeq already names its
+	// successor), and a refusal leaves no handle, so only a still-serving
+	// socket is ever unfrozen here.
+	if wl.webHandle != nil && wl.boundSeq > 0 {
+		wl.webFreeze.unfreezeFrom(wl.boundSeq)
+	}
+	// The #5183 floor disarms only once the socket state settled above: an
+	// earlier clear would leave a still-bound socket serving the swapped
+	// tokenless config unfloored until its retire.
+	if !floor && wl.manager.tokenFloorArmed() {
+		wl.manager.setTokenFloor(false)
+	}
+	// What `af daemon status` shows for a listener that is not accepting: the
+	// failure while it is failing, cleared once it binds or is configured off.
+	wl.recordBindError(true, webErr)
+	wl.recordBindError(false, previewErr)
 	var errs []error
 	if webErr != nil {
 		errs = append(errs, webErr)
@@ -165,6 +280,130 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 		failed = append(failed, "network.preview_listen_addr")
 	}
 	return failed, errors.Join(errs...)
+}
+
+// retireWebBeforePostureSwap enforces the #5137 refusal BEFORE ApplyConfig's
+// live-config swap publishes newCfg. The ordering is the point: the auth keys
+// are live-posture — livePosture reads the swapped config per request — so the
+// moment the swap lands, a still-bound socket answers under the NEW posture,
+// while reconcile (which owns the refusal bookkeeping) runs only afterward.
+// Between the two, a socket the incoming config renders refused would serve
+// the full control API unauthenticated on a network interface: a hand edit
+// that flips network.require_token off under a bound network listener, or a
+// retained socket whose failed rebind left it answering on an address the file
+// no longer names. Retiring here — before the publish — closes that window.
+//
+// Four judgments:
+//
+//   - The apply RELAXES auth (require_token or the loopback switch dropping):
+//     pin the kind's shared freeze onto the serving config before anything
+//     publishes, covering every generation already issued — including ones an
+//     earlier rebind or opt-out retired that are still draining off the
+//     handle's view entirely (#5137 review).
+//   - Under an active upgrade transaction nothing retires (#5183): the
+//     journaled socket stays bound under the token floor (probationPreSwapLocked).
+//   - The CONFIGURED posture refused (non-loopback network.listen_addr, token
+//     off, no opt-in): refuseWebLocked retires the socket AND records the
+//     refusal — the same work reconcile does post-swap, run early under the
+//     same webRefusal idempotence gate, so the ERROR still logs once per
+//     distinct refusal.
+//   - The configured posture allowed but the still-BOUND socket refused: a
+//     failed rebind deliberately retains the previous listener, so the file
+//     can name a safe loopback while the socket answering is still the old
+//     network bind — and the swap is about to strip its token requirement.
+//     That socket is retired WITHOUT recording a refusal: the configured
+//     address is allowed, and reconcile may still bind it, so status must not
+//     report a refusal the file never asked for.
+func (wl *webListeners) retireWebBeforePostureSwap(newCfg *config.Config) {
+	wl.mu.Lock()
+	defer wl.mu.Unlock()
+	// The live config has not swapped yet, so this (#5183 floor included) is
+	// what every bound socket is still serving — the value a freeze pins each
+	// gate onto, so drain-window requests keep the posture they were admitted
+	// with rather than the weaker one about to publish.
+	wl.postureBeforeSwap = wl.manager.servedPosture()
+	// A relaxation apply is a drain-window hazard even when NOTHING is refused:
+	// generations already retired by a rebind or opt-out are invisible to the
+	// serving-socket check below (webHandle names only the newest generation)
+	// but still gate requests on the live read — which this publish is about
+	// to weaken under them (#5137 review). Pin every issued generation onto
+	// the serving config before any retire or swap. Over-pinning is safe: the
+	// pin value is the config those generations were admitted under, so a
+	// drain can never evaluate a posture weaker than the one that let it in.
+	if authPostureRelaxed(wl.postureBeforeSwap, newCfg) {
+		// `through` stops before the bound generation ONLY while that
+		// generation stays in service: an apply relaxing auth without moving
+		// listen_addr must reach the socket it was written for, so the bound
+		// listener keeps the live read. When the same apply retires it — the
+		// address is moving or the "" opt-out tears it down — the bound
+		// generation drains like any other retired one and is frozen with
+		// them: publish would otherwise hand it the relaxed posture across
+		// the whole bind gap, and a FAILED rebind would then retain it in the
+		// weakened posture indefinitely (#5137 review — keep the replaced
+		// generation on its admitting posture until a successor adopts).
+		through := wl.postureSeq
+		if wl.webHandle != nil && wl.boundSeq > 0 &&
+			newCfg.ListenAddr != "" && newCfg.ListenAddr == wl.webConfigAddr {
+			through = wl.boundSeq - 1
+		}
+		wl.webFreeze.pin(wl.postureBeforeSwap, through)
+	}
+	if wl.probationPreSwapLocked(newCfg) {
+		return
+	}
+	if refusal := config.ListenerBindRefusal(newCfg); refusal != "" {
+		if wl.webRefusal != refusal || wl.webHandle != nil {
+			wl.refuseWebLocked(newCfg.ListenAddr, refusal)
+		}
+		return
+	}
+	if wl.webHandle == nil {
+		return
+	}
+	// Judge the SERVING socket under the incoming auth posture: webConfigAddr
+	// is the config value that produced it, which a failed rebind deliberately
+	// leaves diverged from the file's network.listen_addr. A file that now
+	// names loopback does not make a still-bound network socket safe to carry
+	// into a tokenless posture.
+	serving := *newCfg
+	serving.ListenAddr = wl.webConfigAddr
+	if config.ListenerBindRefusal(&serving) == "" {
+		return
+	}
+	addr := wl.webBoundAddr
+	if addr == "" {
+		addr = wl.webConfigAddr
+	}
+	// Pin the whole kind BEFORE retiring: the socket was serving under the
+	// still-live pre-swap config, and after it publishes the refused config
+	// must not gate drain-window requests on ANY generation still draining —
+	// this retired socket's or an earlier rebind's (#5137 review). through is
+	// the latest issued seq, covering every control generation in existence.
+	// The pin value is the served posture TIGHTENED: a refusal retires the
+	// socket because its posture is no longer sanctioned, so drains must not
+	// keep the unauthenticated admission an opted-in tokenless config had.
+	wl.webFreeze.pin(refusalPinPosture(wl.postureBeforeSwap), wl.postureSeq)
+	wl.webHandle.retire()
+	// Same severing as refuseWebLocked: this retire exists because the socket's
+	// incoming posture is one it must not serve, and a hijacked stream opened
+	// under the tokened posture would otherwise keep working it unauthenticated
+	// — retire's drain does not reach hijacked connections.
+	wl.webTracker.sever()
+	wl.webHandle = nil
+	if wl.manager.lifecycle != nil {
+		wl.manager.lifecycle.clearTCPBound()
+	}
+	// Not accepting and not configured-for-bind, same as refuseWebLocked's
+	// teardown half: webConfigAddr/webBoundAddr clear so the reconcile below
+	// sees the configured address as a fresh bind to attempt, and status never
+	// echoes a bound address that no longer serves.
+	wl.webConfigAddr = ""
+	wl.webBoundAddr = ""
+	wl.webGen++
+	log.ErrorLog.Printf("the control listener still bound on %s is retired before its token requirement is lifted: that address is "+
+		"network-reachable, and af refuses to carry it into an unauthenticated posture without network.allow_unauthenticated_network — "+
+		"the configured network.listen_addr %q is unaffected and still applies in this apply", addr, newCfg.ListenAddr)
+	return
 }
 
 // bindWebLocked (re)binds the control-plane web listener to the config address
@@ -185,6 +424,27 @@ func (wl *webListeners) reconcile(newCfg *config.Config) (failed []string, err e
 // rebindWebSamePortLocked: release, bind, roll back on failure.
 // Caller holds wl.mu.
 func (wl *webListeners) bindWebLocked(addr string) error {
+	// A latched #6858 foreign refusal already in force short-circuits BEFORE
+	// the refusal-clearing below: re-running the whole gate on every reconcile
+	// would re-log the refusal and re-bump the generation each time. Unlike
+	// the #5137 posture refusal it is an event the latch remembers, not a
+	// verdict re-derived from the current config. The match is by endpoint —
+	// boundListenerBlocks — so an equivalent spelling of a refused address
+	// (127.0.0.1:08443, a wildcard covering it) still reads as latched.
+	if wl.webHandle == nil && len(wl.foreignRefusals) > 0 {
+		if req, err := net.ResolveTCPAddr("tcp", addr); err == nil {
+			for latchedAddr, refusal := range wl.foreignRefusals {
+				if boundListenerBlocks(latchedAddr, req) && wl.webRefusal == refusal {
+					return nil
+				}
+			}
+		}
+	}
+	// Reaching bindWebLocked at all means the posture is not refused (#5137) —
+	// reconcile checks ListenerBindRefusal first — so any recorded refusal is
+	// stale: the opt-in landed, the token came on, or the address moved back to
+	// loopback. Clear it here rather than at each call site.
+	wl.webRefusal = ""
 	if addr == "" {
 		if wl.webHandle != nil {
 			// RETIRED, not closed: the network.listen_addr="" opt-out is a config
@@ -227,10 +487,31 @@ func (wl *webListeners) bindWebLocked(addr string) error {
 		// the done-watcher below clears listener state only while its own generation
 		// is current, and a torn-down listener must not have its state cleared twice.
 		wl.webGen++
-		if n := wl.manager.sandboxTokens.revokeAll(); n > 0 {
-			log.WarningLog.Printf("network.listen_addr is now empty: revoked %d sandbox callback credential(s) — the control listener is closed, so nothing can call back until it is re-enabled and those sessions are re-provisioned", n)
-		}
 		return nil
+	}
+	// Leaving the refused posture for an allowed bind: with no old socket
+	// retained (webHandle==nil) nothing is serving, so the lifecycle's
+	// configured half can honestly move to the address about to be attempted —
+	// which also clears a recorded TCPRefusalReason, so a bind FAILURE below
+	// reports "configured, not bound" instead of a stale refusal the posture
+	// no longer carries. A retained socket skips this: a failed rebind keeps
+	// the PREVIOUS configured address serving, and the configured half must
+	// keep naming it.
+	// The #6858 no-takeover gate: once-latched refusals stay refused for this
+	// daemon's life, and the default home's claim refuses before any bind —
+	// checked before the lifecycle's configured half moves to the attempted
+	// address, so a refused bind reports refused, never "configured, not
+	// bound". The gate applies to a REBIND target too: a daemon serving on
+	// another port that re-applies a refused or claimed address must not
+	// take it during the other daemon's restart gap — refuseOrKeepLocked
+	// then latches the refusal and keeps the healthy listener serving.
+	if req, rerr := net.ResolveTCPAddr("tcp", addr); rerr == nil {
+		if refusal, latch := wl.foreignGateRefusalLocked(addr, req); refusal != "" {
+			return wl.refuseOrKeepLocked(addr, refusal, latch)
+		}
+	}
+	if wl.webHandle == nil && wl.manager.lifecycle != nil {
+		wl.manager.lifecycle.setTCPConfigured(addr)
 	}
 	cfg := wl.manager.Config()
 	// policy/notice are snapshotted only for the one-time enable banner below; under
@@ -238,6 +519,7 @@ func (wl *webListeners) bindWebLocked(addr string) error {
 	// network.require_loopback_token live per request, so this value never enforces auth.
 	policy := webListenerPolicy(cfg)
 	notice := config.ListenerExposureNotice(cfg)
+	policy, notice = wl.probationBannerLocked(policy, notice)
 	handle, info, err := wl.webBind(addr)
 	if err != nil {
 		// The #5140 shape: the new bind failed EADDRINUSE on an address the
@@ -259,6 +541,20 @@ func (wl *webListeners) bindWebLocked(addr string) error {
 		// rather than settled here.
 		if errors.Is(err, syscall.EADDRINUSE) {
 			req := listenErrAddr(err, addr)
+			// Whose socket is the conflict? A live af daemon of ANOTHER
+			// home holding the port is a takeover in waiting: our retry
+			// loop would win the bind the moment that daemon's restart
+			// releases it (#6858). The check runs FIRST: a wildcard
+			// request can be co-blocked by the preview sibling AND a
+			// foreign socket, or by our own listener AND one — deferring
+			// for the sibling or releasing ours fixes neither, and the
+			// refusal must latch regardless. A foreign refusal is the
+			// terminal answer here; every non-foreign conflict —
+			// sibling-only, own-only, a third-party squatter, anything
+			// unprovable — falls through to the paths below unchanged.
+			if refusal, latch := foreignHolderRefusal(req); refusal != "" {
+				return wl.refuseOrKeepLocked(addr, refusal, latch)
+			}
 			if wl.previewBoundAddr != "" && boundListenerBlocks(wl.previewBoundAddr, req) {
 				return siblingBlockedError{fmt.Errorf("apply network.listen_addr %q: %w — daemon still serving on %s", addr, err, servingOn(wl.webConfigAddr))}
 			}
@@ -277,14 +573,23 @@ func (wl *webListeners) bindWebLocked(addr string) error {
 // on the web mux under the current config, policy and live posture. Hoisted
 // out of bindWebLocked so the swap path's rollback can re-bind a released
 // listener without re-running the whole gate. Caller holds wl.mu.
+//
+// The probation token floor (posturePair) and the cross-generation hijack
+// tracker ride here rather than in the callers because EVERY path that
+// creates a control listener must get both: the ordinary bind, the #5140
+// release-then-bind retry, the swap, and the rollback re-bind alike.
 func (wl *webListeners) webBind(bindAddr string) (*tcpListenerHandle, tcpListenerInfo, error) {
 	cfg := wl.manager.Config()
+	wl.postureSeq++
 	return startTCPListenerWithListen(wl.webMux, bindAddr, cfg, webListenerPolicy(cfg), withWebShell, nil,
 		&livePosture{
 			snapshot:         wl.manager.Config,
+			posturePair:      wl.manager.authPosturePair,
 			policyFromConfig: true,
 			sandboxTokens:    &wl.manager.sandboxTokens,
-		}, wl.listenTCP)
+			freeze:           &wl.webFreeze,
+			seq:              wl.postureSeq,
+		}, wl.webTracker, wl.listenTCP)
 }
 
 // adoptWebListenerLocked installs a freshly bound listener as THE control-plane
@@ -301,6 +606,7 @@ func (wl *webListeners) adoptWebListenerLocked(addr string, handle *tcpListenerH
 	wl.webHandle = handle
 	wl.webConfigAddr = addr
 	wl.webBoundAddr = info.Addr
+	wl.boundSeq = wl.postureSeq // the adopted generation is always the seq webBind just issued
 	wl.webGen++
 	gen := wl.webGen
 	if wl.manager.lifecycle != nil {
@@ -320,7 +626,6 @@ func (wl *webListeners) adoptWebListenerLocked(addr string, handle *tcpListenerH
 	go func() {
 		<-info.done
 		wl.mu.Lock()
-		revoked := 0
 		if wl.webGen == gen {
 			if wl.manager.lifecycle != nil {
 				wl.manager.lifecycle.clearTCPBound()
@@ -343,12 +648,8 @@ func (wl *webListeners) adoptWebListenerLocked(addr string, handle *tcpListenerH
 			// the one I did not think of, which is the argument for the rule being
 			// stated on the state itself rather than remembered at each site.
 			wl.webGen++
-			revoked = wl.manager.sandboxTokens.revokeAll()
 		}
 		wl.mu.Unlock()
-		if revoked > 0 {
-			log.WarningLog.Printf("the control listener on %s is no longer accepting: revoked %d sandbox callback credential(s) issued against it; those sessions lose callback until the listener is restored and they are re-provisioned", addr, revoked)
-		}
 	}()
 	if old != nil {
 		// The OLD listener is RETIRED, never closed (#3722). A remote config write
@@ -372,18 +673,6 @@ func (wl *webListeners) adoptWebListenerLocked(addr string, handle *tcpListenerH
 // started, so nothing minted against it moved, and the banner would claim a
 // move that never happened. Caller holds wl.mu.
 func (wl *webListeners) announceWebListenerLocked(addr string, info tcpListenerInfo, policy tokenGatePolicy, notice string) {
-	// The listener moved, so every sandbox callback credential minted against the
-	// old one now points at a closed address (#3012 review). Each sandbox has the
-	// URL baked into the environment file written at provision time and nothing
-	// rewrites it, so those tokens can no longer be used by the sandboxes holding
-	// them. Revoke rather than leave live credentials aimed at nothing, and SAY so:
-	// otherwise the capability vanishes silently inside sandboxes nobody is
-	// watching. Same rule the registry already applies across a daemon restart —
-	// a credential does not outlive the listener it was issued against. Affected
-	// sessions regain callback when they are re-provisioned.
-	if n := wl.manager.sandboxTokens.revokeAll(); n > 0 {
-		log.WarningLog.Printf("network.listen_addr moved to %s: revoked %d sandbox callback credential(s) minted against the previous listener; those sessions lose callback until they are re-provisioned", addr, n)
-	}
 	// The enable banner + posture, logged once per bind (initial and rebind). The
 	// bearer-token line is the operator's only channel to a network listener's
 	// credential; the posture switch and the exposure notice explain who may connect
@@ -394,7 +683,8 @@ func (wl *webListeners) announceWebListenerLocked(addr string, info tcpListenerI
 	case notice != "":
 		// The exposure warning REPLACES the tokenless banner line for a network bind
 		// rather than joining it — saying the same thing twice is how a warning stops
-		// being read (#2168: warn, never refuse).
+		// being read. Reachable only under the opt-in since #5137: without it the
+		// bind never reaches here (refuseWebLocked).
 		log.WarningLog.Printf("%s", notice)
 	case policy.tokenDisabled:
 		log.InfoLog.Printf("  all peers connect with NO token (network.require_token defaults to false; set network.require_token = true to require auth)")
@@ -405,6 +695,71 @@ func (wl *webListeners) announceWebListenerLocked(addr string, info tcpListenerI
 	default:
 		log.InfoLog.Printf("  listener is network-bound: every peer must present the token above, INCLUDING loopback-origin requests — a same-host reverse proxy is NOT exempt (front it and let the proxy pass the token, or set network.require_token=false only on a fully trusted network)")
 	}
+}
+
+// refuseWebLocked records the #5137 refusal of the control-plane listener: the
+// configured addr is a non-loopback bind with the token off and no explicit
+// network.allow_unauthenticated_network opt-in. The listener is RETIRED if one
+// is serving (the refusal applies live — an auth-posture edit can withdraw the
+// opt-in under a bound socket), the lifecycle gets the refused signature, and
+// the reason is logged at ERROR — the posture is configured, reachable-looking,
+// and silently doing nothing without it.
+//
+// It returns no error because it never fails: refusing is not a bind attempt.
+// The reason goes to the log once per distinct refusal — reconcile's
+// webRefusal gate suppresses re-runs — rather than through errs, because a
+// refused listener is not a deferred rebind: no next start changes the answer,
+// and FailedListenerKeys would have a save surface claim exactly that.
+// Caller holds wl.mu.
+func (wl *webListeners) refuseWebLocked(addr, refusal string) {
+	// Pin the kind BEFORE retiring: retire's drain keeps running in-flight
+	// handlers, and an already-accepted conn can dispatch a request that
+	// reaches the gate after the refused config has published — under the
+	// live read it would evaluate tokenless on a socket that was just
+	// refused (#5137 review). The pin is kind-scoped and unconditional on a
+	// bound handle: generations an earlier opt-out or rebind already retired
+	// can still be draining with webHandle==nil, and they are exactly the
+	// sockets this exists to cover. `through` is the latest issued seq —
+	// every control generation in existence. postureBeforeSwap is the config
+	// the kind was serving; nil outside an apply, where the live read is
+	// still the pre-change config anyway.
+	prev := wl.postureBeforeSwap
+	if prev == nil {
+		prev = wl.manager.Config()
+	}
+	wl.postureBeforeSwap = nil
+	wl.webFreeze.pin(refusalPinPosture(prev), wl.postureSeq)
+	if wl.webHandle != nil {
+		// Retire, not close — the posture flip can arrive ON this listener (a
+		// remote config write over the TCP route), so a synchronous close severs
+		// the reply carrying it, exactly like the opt-out above (#3722).
+		wl.webHandle.retire()
+		wl.webHandle = nil
+		if wl.manager.lifecycle != nil {
+			wl.manager.lifecycle.clearTCPBound()
+		}
+	}
+	// Then sever what retire cannot, whether or not a handle exists RIGHT NOW:
+	// hijacked WebSocket streams survive Shutdown AND Close (the server stopped
+	// counting them at the upgrade) AND survive their generation — an opt-out
+	// or rebind can retire the handle while its streams stay open in the
+	// tracker. A refusal exists to STOP this listener serving, so an open PTY
+	// or events stream on ANY generation must not keep working the refused
+	// posture.
+	wl.webTracker.sever()
+	// Not accepting and not configured-for-bind: webConfigAddr stays "" so the
+	// next allowed reconcile still sees an address change to bind, and
+	// webBoundAddr stays "" so save surfaces never echo a bound address that is
+	// refused. The configured half lives ONLY in the lifecycle (setTCPRefused),
+	// which is where `af daemon status` distinguishes refused from never-tried.
+	wl.webConfigAddr = ""
+	wl.webBoundAddr = ""
+	wl.webGen++
+	wl.webRefusal = refusal
+	if wl.manager.lifecycle != nil {
+		wl.manager.lifecycle.setTCPRefused(addr, refusal)
+	}
+	log.ErrorLog.Printf("%s", refusal)
 }
 
 // bindPreviewLocked is bindWebLocked for the web-tab preview listener: same
@@ -473,7 +828,7 @@ func (wl *webListeners) previewBind(bindAddr string) (*tcpListenerHandle, tcpLis
 	cfg := wl.manager.Config()
 	return startTCPListenerWithListen(wl.previewMux, bindAddr, cfg, previewListenerPolicy(cfg), previewShell, previewOriginAuth(wl.manager),
 		&livePosture{snapshot: wl.manager.Config, policyFromConfig: false, previewOrigin: true,
-			previewWarmingUp: func() bool { return !wl.manager.Ready() }}, wl.listenTCP)
+			previewWarmingUp: func() bool { return !wl.manager.Ready() }}, nil, wl.listenTCP)
 }
 
 // adoptPreviewListenerLocked is adoptWebListenerLocked for the preview
@@ -601,6 +956,11 @@ func (m *Manager) ListenerAddress(key string) string {
 func (wl *webListeners) close() error {
 	wl.mu.Lock()
 	defer wl.mu.Unlock()
+	wl.closed = true
+	if wl.retryStop != nil {
+		close(wl.retryStop)
+		wl.retryStop = nil
+	}
 	var errs []error
 	if wl.webHandle != nil {
 		errs = append(errs, wl.webHandle.close())

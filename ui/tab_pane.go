@@ -97,6 +97,42 @@ type TabPane struct {
 	// tmux.ErrSessionGone when the session vanished mid-capture so the pane shows
 	// its session-gone fallback exactly as before.
 	previewSrc PreviewSource
+
+	// isNaming reports whether an instance is the row the create form is
+	// naming. It is called off the event loop; nil means no row ever is.
+	isNaming func(*session.Instance) bool
+
+	// webUIHint supplies the placeholders' answer to "where is the web UI":
+	// the app's resolved listener state, re-read each time a web/vscode tab
+	// composes its message so a poll landing or a live listener rebind shows
+	// on the next refresh rather than freezing an address that moved. Like
+	// isNaming it can be called off the event loop; nil means unknown.
+	webUIHint func() WebUIHint
+}
+
+// namingFallback is the agent slot's copy for the create form's own row.
+const namingFallback = "Please enter a name for the session."
+
+// SetNamingCheck installs the predicate the creating fallback asks whether an
+// instance is the create form's row (#7407). It must be safe to call off the
+// event loop.
+func (p *TabPane) SetNamingCheck(isNaming func(*session.Instance) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.isNaming = isNaming
+}
+
+// creatingFallbackLocked is the agent slot's copy for an instance whose create
+// op is raised. The create form raises that op on its row the moment the form
+// opens, long before any request exists, and keeps it there while a refused
+// name is retried. "Setting up workspace…" is reserved for a create actually in
+// flight, so no in-progress signal outlives the request it stood for (#7407).
+// Caller holds p.mu.
+func (p *TabPane) creatingFallbackLocked(instance *session.Instance) string {
+	if p.isNaming != nil && p.isNaming(instance) {
+		return namingFallback
+	}
+	return "Setting up workspace…"
 }
 
 // PreviewSnapshot binds rendered content to the owner that can truthfully scroll
@@ -472,7 +508,7 @@ func (p *TabPane) fillHostHistoryLocked(
 	// gesture disappear into a phantom blank line. Keep AF chrome out of this
 	// value too; TabbedWindow renders the scroll cue in its header, outside the
 	// child's history coordinate system.
-	content := capturePaneHistoryRows(snapshot.Content)
+	content := carrySGRAcrossRows(capturePaneHistoryRows(snapshot.Content))
 	if history.CompleteFill(token, &p.viewport, content) {
 		p.renderRevision++
 	}
@@ -493,7 +529,7 @@ func (p *TabPane) updateAgent(instance *session.Instance, guard contentGuard) er
 		p.mu.Unlock()
 		return nil
 	case instance.IsCreating():
-		p.setFallbackState("Setting up workspace…")
+		p.setFallbackState(p.creatingFallbackLocked(instance))
 		p.mu.Unlock()
 		return nil
 	case instance.IsTearingDown():
@@ -514,7 +550,7 @@ func (p *TabPane) updateAgent(instance *session.Instance, guard contentGuard) er
 		// Lost (#1108): the tmux session vanished with no kill on record —
 		// same synchronous-with-the-sidebar treatment as Dead, but the message
 		// says what happened rather than implying a plain corpse.
-		p.setFallbackState("Session lost — its tmux session is gone.")
+		p.setFallbackState(lostSessionCopy(instance))
 		p.mu.Unlock()
 		return nil
 	}
@@ -557,49 +593,16 @@ func (p *TabPane) updateAgent(instance *session.Instance, guard contentGuard) er
 	// Always update with content, even if empty, so a newly created instance
 	// displays immediately.
 	if len(snapshot.Content) == 0 && !instance.Started() {
-		p.setFallbackState("Please enter a name for the session.")
+		p.setFallbackState(namingFallback)
 	} else {
-		p.publishContent(tabContentState{fallback: false, text: snapshot.Content})
+		p.publishContent(tabContentState{fallback: false, text: carrySGRAcrossRows(snapshot.Content)})
 	}
 	return nil
 }
 
-// webTabPlaceholder is the TUI content for a web/iframe tab, which the terminal
-// cannot render: the target URL plus a pointer to where it can be viewed. Shared
-// by updateShell and canEnterScrollModeLocked so the two never diverge.
-func webTabPlaceholder(url string) string {
-	return fmt.Sprintf("%s\n\nWeb tab — view in the web UI or open in a browser", url)
-}
-
-// vscodeTabPlaceholder is the TUI content for a VS Code tab. Unlike a web tab
-// there is no URL to show: the editor is a daemon-managed per-session
-// code-server on a 0600 unix socket, reachable only through the daemon's proxy
-// (#1873), so the only meaningful pointer is the web UI itself.
-func vscodeTabPlaceholder() string {
-	return "Open this VS Code tab in the web UI."
-}
-
-// docsTabPlaceholder is the TUI pane for a proposal Docs tab. The editor is web
-// only, so the pane names the proposal and the way to read it from a terminal.
-func docsTabPlaceholder(slug string) string {
-	return fmt.Sprintf("The Proposal tab is web only. Open it in the web UI to edit proposal %s.\n\nIn a terminal, run: af proposal path %s", slug, slug)
-}
-
-// tabPlaceholder returns the TUI placeholder for a tab kind the terminal cannot
-// render, and ok=false for kinds it can (agent/shell/process, which have a PTY).
-// Shared by updateShell and canEnterScrollModeLocked so the two never diverge.
-func tabPlaceholder(tab *session.Tab) (string, bool) {
-	switch tab.Kind {
-	case session.TabKindWeb:
-		return webTabPlaceholder(tab.URL), true
-	case session.TabKindVSCode:
-		return vscodeTabPlaceholder(), true
-	case session.TabKindDocs:
-		return docsTabPlaceholder(tab.Proposal), true
-	default:
-		return "", false
-	}
-}
+// The web/vscode/docs placeholder copy lives in tab_placeholder.go, including
+// WebUIHint — the app's answer to "where is the web UI", which those
+// placeholders render (#7811).
 
 // updateShell reproduces the former TerminalPane.UpdateContent for the
 // shell/process tab at activeTab.
@@ -634,21 +637,21 @@ func (p *TabPane) updateShell(instance *session.Instance, activeTab int, guard c
 	// clean placeholder instead of falling through to the misleading "Terminal
 	// session not available" branch below (neither kind is ever TabAlive).
 	if tabs := instance.GetTabs(); activeTab >= 0 && activeTab < len(tabs) {
-		if placeholder, ok := tabPlaceholder(tabs[activeTab]); ok {
+		if placeholder, ok := tabPlaceholder(tabs[activeTab], p.webUI()); ok {
 			p.setFallbackState(placeholder)
 			p.mu.Unlock()
 			return nil
 		}
 	}
 
-	// Remote instances have no local shell tab. When terminal_cmd is configured
-	// the tab is an interactive-only surface (#843): prompt the user to attach.
-	// Otherwise keep the "not available" fallback and name the config knob.
+	// Remote instances have no local shell tab. When the backend advertises a
+	// terminal surface the tab is interactive-only (#843): prompt the user to
+	// attach. Otherwise keep the "not available" fallback.
 	if caps := instance.Capabilities(); caps.Workspace == session.WorkspaceRemote {
 		if caps.TerminalTab {
 			p.setFallbackState("Enter to open a remote terminal.")
 		} else {
-			p.setFallbackState("Set remote_hooks.terminal_cmd for a remote terminal.\nUse the Agent tab for output.")
+			p.setFallbackState("This tab streams from the sandbox.\nSelect the Agent tab for session output.")
 		}
 		p.mu.Unlock()
 		return nil
@@ -704,7 +707,7 @@ func (p *TabPane) updateShell(instance *session.Instance, activeTab int, guard c
 		return fmt.Errorf("tab pane: failed to capture terminal content: %w", err)
 	}
 	p.setScrollOwnerLocked(snapshot.Owner)
-	p.publishContent(tabContentState{fallback: false, text: snapshot.Content})
+	p.publishContent(tabContentState{fallback: false, text: carrySGRAcrossRows(snapshot.Content)})
 	return nil
 }
 
@@ -723,9 +726,31 @@ func (p *TabPane) String() string {
 	}
 	rect := layout.Rect{W: p.width, H: p.height}
 
-	// In scroll/copy mode always use the viewport.
+	// In scroll/copy mode always use the viewport. Render with an unbounded
+	// content width so the raw (possibly wider) scrollback rows survive the
+	// viewport's own MaxWidth truncation — view.View() clips wide rows with an
+	// empty tail (no marker), so a naive fitLine(view.View()) pass would only
+	// see lines already trimmed to p.width and add nothing. Then apply the same
+	// per-line fitLine ellipsis pass the normal-mode branch uses (#4175) so a
+	// cut that drops real content gets a visible … like every other surface.
+	// The width/style are restored before returning so scroll geometry (which
+	// depends on Width/Height, not Style) is untouched. Trailing pad spaces are
+	// trimmed first: viewport pads short rows to the widest visible row with
+	// spaces, and without trimming those fitLine's raw measure would mark a
+	// blank tail as lost content and append a spurious ….
 	if p.scroll.Active() {
-		return layout.ClampToRect(p.viewport.View(), rect)
+		savedW := p.viewport.Width
+		savedStyle := p.viewport.Style
+		p.viewport.Width = 0
+		p.viewport.Style = savedStyle.UnsetMaxWidth()
+		view := p.viewport.View()
+		p.viewport.Width = savedW
+		p.viewport.Style = savedStyle
+		viewLines := strings.Split(view, "\n")
+		for i := range viewLines {
+			viewLines[i] = fitLine(strings.TrimRight(viewLines[i], " "), p.width)
+		}
+		return layout.ClampToRect(strings.Join(viewLines, "\n"), rect)
 	}
 
 	if p.content.fallback {
@@ -855,14 +880,14 @@ func (p *TabPane) canEnterScrollModeLocked(instance *session.Instance, activeTab
 			p.setFallbackState("Session no longer running.")
 			return false
 		case session.LiveLost:
-			p.setFallbackState("Session lost — its tmux session is gone.")
+			p.setFallbackState(lostSessionCopy(instance))
 			return false
 		}
 	}
 	// A web/vscode tab has no scrollback (no PTY): keep the placeholder rather than
 	// entering scroll mode over an empty capture. Mirrors updateShell's branch.
 	if tabs := instance.GetTabs(); activeTab >= 0 && activeTab < len(tabs) {
-		if placeholder, ok := tabPlaceholder(tabs[activeTab]); ok {
+		if placeholder, ok := tabPlaceholder(tabs[activeTab], p.webUI()); ok {
 			p.setFallbackState(placeholder)
 			return false
 		}
@@ -912,13 +937,22 @@ func (p *TabPane) ResetToNormalMode(instance *session.Instance, activeTab int) e
 	// through to its live screen rather than a fallback.
 	switch {
 	case instance.IsCreating():
-		p.setFallbackState("Setting up workspace…")
+		p.setFallbackState(p.creatingFallbackLocked(instance))
 	case instance.IsTearingDown():
 		p.setFallbackState("Tearing down session…")
 	case instance.GetLiveness() == session.LiveDead:
 		p.setFallbackState("Session no longer running.")
 	case instance.GetLiveness() == session.LiveLost:
-		p.setFallbackState("Session lost — its tmux session is gone.")
+		p.setFallbackState(lostSessionCopy(instance))
 	}
 	return nil
+}
+
+// lostSessionCopy names what was lost without naming a mechanism the row does
+// not have: a sandbox session has no daemon-side tmux session.
+func lostSessionCopy(instance *session.Instance) string {
+	if instance != nil && instance.Capabilities().Workspace == session.WorkspaceRemote {
+		return "Session lost — its sandbox is not reachable."
+	}
+	return "Session lost — its tmux session is gone."
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -73,6 +72,45 @@ func tmuxSocketFilesystemDir() (string, error) {
 // Start creates and starts a new tmux session, then attaches to it. Program is the command to run in
 // the session (ex. claude). workdir is the git worktree directory.
 func (t *TmuxSession) Start(workDir string) error {
+	// A Start that fails AFTER its prepare step minted launch capabilities has
+	// nothing for them to belong to; one that succeeds installs them and retires
+	// what the session held before. A refusal at the existing-session gate minted
+	// nothing and leaves the live session's capability alone.
+	t.beginCapabilityPrepare()
+	err := t.start(workDir)
+	if err != nil {
+		t.revokePendingCapabilities()
+	} else {
+		t.commitCapabilities(true)
+		// Stamp the launch's pane-root identity for the vanished-session
+		// sweep's membership evidence (#7435 R6): this is the one point every
+		// spawn passes through — agent launch, shell/process tab, respawn —
+		// and a session whose pane later vanishes can still prove its cohort
+		// only if the root was recorded while tmux could answer for it.
+		// Best-effort like the evidence itself: an unanswerable pane query
+		// leaves the sweep fail-closed rather than failing a healthy launch.
+		// The stamp runs on EVERY successful spawn, not only when no evidence
+		// exists yet: a respawn of an existing TmuxSession (a restored shell
+		// tab) always replaced the pane — a surviving start() reaches here
+		// only through new-session — so evidence the previous launch left
+		// names a different pane incarnation and must be restamped (Codex
+		// 4597265491). The supersede clears the stale pair first, so even a
+		// re-stamp that cannot answer retires it: keeping an anchor whose
+		// StartID predates the actual root would lower tier 2's
+		// no-earlier-than bound onto the wrong incarnation. The server
+		// identity retired inside start() at the new-session issue (#7469
+		// R1a), keyed to "a new incarnation can exist" rather than to this
+		// success path: a spawn that fails after new-session leaves the
+		// record absent, never stale — so this path only re-stamps.
+		t.reconcilePaneRootEvidence(paneRootAnswer{supersede: true})
+		if _, rootErr := t.PaneRootProcess(); rootErr != nil {
+			log.InfoLog.Printf("tmux session %s: could not record pane-root identity at spawn: %v", t.sanitizedName, rootErr)
+		}
+	}
+	return err
+}
+
+func (t *TmuxSession) start(workDir string) error {
 	// A fresh attempt supersedes any earlier proof: whatever an aborted Start
 	// established about this name, it is about to be re-established or replaced.
 	t.setProvenNoPane(false)
@@ -118,10 +156,27 @@ func (t *TmuxSession) Start(workDir string) error {
 	// the one seam every af spawn — create, restore, respawn, tab — passes
 	// through. The name is already proved absent above and nothing has run
 	// new-session, so a refusal here can leave no pane behind.
+	//
+	// The stat must be bounded, not a raw os.Stat: workDir is not confined to
+	// af's home — sibling worktrees live beside the user's repo, `--here`
+	// launches in the user's own checkout, and restore re-uses persisted paths
+	// verbatim, so the path can sit on an existing-but-wedged bind/NFS/FUSE
+	// mount whose stat blocks in an uninterruptible D state. An unbounded
+	// stat here would wedge the daemon's synchronous create handler (and any
+	// lock held under it) forever instead of entering environmental backoff
+	// (#5295 review). statSocketDir runs the lookup inside fsprobe.Stat's 2s
+	// flight and returns the typed ErrProbeTimedOut + context.DeadlineExceeded
+	// pair on non-answer, which the lost-restore environmental classifier
+	// reads as the bounded environmental class — the same discipline
+	// tmuxSocketFilesystemDir and the worktree-add probe already keep.
 	if workDir != "" {
-		if fi, err := os.Stat(workDir); err != nil || !fi.IsDir() {
+		st, err := statSocketDir(workDir)
+		if err != nil || st == nil || !st.IsDir() {
 			// Not just "missing": an unreadable or un-stat-able directory is
-			// equally unverifiable, and either verdict refuses the spawn.
+			// equally unverifiable, and either verdict refuses the spawn. A
+			// bounded non-answer (ErrProbeTimedOut: context.DeadlineExceeded)
+			// is joined into the chain so the lost-restore classifier routes
+			// the session to environmental backoff instead of hanging.
 			if err == nil {
 				err = fmt.Errorf("not a directory")
 			}
@@ -140,11 +195,13 @@ func (t *TmuxSession) Start(workDir string) error {
 	// explain anything the new one does (#3579).
 	t.resetDialogKeystroke()
 	t.resetClaudeTrustState()
+	// And a hold timed against the previous pane process is not this one's.
+	t.dialogHold.clear()
 
 	// Create a new detached tmux session and start claude in it. The -e
 	// markers (when supported) let `af doctor` trace any process the pane
 	// spawns back to this session even after it is orphaned (#1104).
-	// No separate program read here: launchEnvironment snapshots the command and
+	// No separate program read here: prepareLaunchEnvironment snapshots the command and
 	// its generated-args declaration together, so the two cannot be torn apart by a
 	// concurrent rewrite (#3083 review).
 	wrappedProgram, launchEnv, importNames, sessionEnv, defaultCommand, envErr := t.prepareLaunchEnvironment(workDir)
@@ -155,26 +212,42 @@ func (t *TmuxSession) Start(workDir string) error {
 		return fmt.Errorf("%w: prepare filtered session environment: %w", ErrSessionNotStarted, envErr)
 	}
 	args := []string{"new-session", "-d", "-s", t.sanitizedName, "-c", workDir}
-	args = append(args, sessionEnvFlags(t.sanitizedName, newSessionGeneration())...)
+	args = append(args, sessionEnvFlags(t.sanitizedName, newSessionGeneration(), t.launchInstanceID())...)
 	for _, entry := range sessionEnv {
 		args = append(args, "-e", entry)
 	}
 	args = append(args, wrappedProgram)
 	if defaultCommand != "" {
-		args = append(args, ";", "set-option", "-t", exactTarget(t.sanitizedName), "default-command", defaultCommand)
+		args = append(args, ";", "set-option", "-t", ExactTarget(t.sanitizedName), "default-command", defaultCommand)
 	}
 	t.programMu.RLock()
 	remainOnExit := t.remainOnExit
 	account := t.account
 	accountAgent := t.accountAgent
+	skipWindowSizePin := t.skipWindowSizePin
 	t.programMu.RUnlock()
+	if !skipWindowSizePin {
+		// Pin window-size manual atomically with the spawn so a plain
+		// `tmux attach` — the one resize path the daemon cannot see — never
+		// resizes the pane to a client's terminal: the reflow would read as
+		// churn and answer a live attention request with no work behind it
+		// (#7434). Every af-driven resize still applies (resize-window works
+		// on a manual window, and flips the option to manual on its own
+		// anyway), so this only changes what an external client does to an
+		// unviewed session — the shape every pane already has the moment an
+		// af viewer attaches once. window-size is a WINDOW option, so -w and
+		// the window target (=name:) are what land it; a session-scoped -t
+		// =name silently sets nothing (#7437 review). -q covers only the
+		// option being unknown before tmux 2.9, which predates the option.
+		args = append(args, ";", "set-option", "-w", "-q", "-t", ExactTarget(t.sanitizedName), "window-size", "manual")
+	}
 	if remainOnExit {
 		// Atomic with new-session so even a command that exits instantly is
 		// held as a dead pane rather than racing the option (#4479). The pane's
 		// own @af_pane_pid stamp is written by the launch shim inside the pane
 		// (sessionenv stamps its own pid — the shim IS the pane root), so no
 		// spawn-side command is needed and nothing here races death (#5319).
-		args = append(args, ";", "set-option", "-w", "-t", exactTarget(t.sanitizedName), "remain-on-exit", "on")
+		args = append(args, ";", "set-option", "-w", "-t", ExactTarget(t.sanitizedName), "remain-on-exit", "on")
 	}
 	// Mask the UNSELECTED account boundary names so a shell tab or
 	// default-command process in this account's session can never inherit
@@ -199,7 +272,7 @@ func (t *TmuxSession) Start(workDir string) error {
 			if _, ok := selected[name]; ok {
 				continue
 			}
-			args = append(args, ";", "set-environment", "-r", "-t", exactTarget(t.sanitizedName), name)
+			args = append(args, ";", "set-environment", "-r", "-t", ExactTarget(t.sanitizedName), name)
 		}
 	}
 	// Bootstrap before deciding whether new-session needs a temporary
@@ -208,11 +281,31 @@ func (t *TmuxSession) Start(workDir string) error {
 	// loses its agent-specific environment. Thread the result into command
 	// selection so a failed bootstrap falls back without repeating its timeout.
 	serverErr := EnsureDaemonServer()
-	args, envErr = t.importClientEnvironmentArgs(args, importNames)
+	args, restoreUpdateEnvironment, envErr := t.importClientEnvironmentArgs(args, importNames)
 	if envErr != nil {
 		// Same proof as above: still read-only, still before new-session.
 		t.proveNoPaneIfDeterminatelyAbsent()
 		return fmt.Errorf("%w: prepare existing tmux session environment: %w", ErrSessionNotStarted, envErr)
+	}
+	if restoreUpdateEnvironment != nil {
+		// tmux abandons a ;-chained queue at the first failed command, so the
+		// queue's own trailing restore is not guaranteed: any mid-queue failure
+		// would leave the server's update-environment permanently expanded to
+		// the credential import list, and every later launch would re-read the
+		// corrupted value as its baseline. Re-apply the baseline on EVERY exit
+		// path once the expansion is queued — a slightly delayed restore on a
+		// failure rather than never (#5390). Bounded like every tmux command in
+		// this package; best-effort, because a server too wedged to answer has
+		// no healthy session outcome to withhold anyway.
+		defer func() {
+			ctx, cancel := tmuxTimeoutContext()
+			if err := t.runTmuxBounded(ctx, restoreUpdateEnvironment...); err != nil {
+				log.WarningLog.Printf(
+					"could not restore tmux update-environment after %s launch (credential import list may stay expanded): %v",
+					t.sanitizedName, err)
+			}
+			cancel()
+		}()
 	}
 	cmd, systemdScoped := newTmuxServerCommandAfterEnsure(serverErr, args...)
 	// A fresh tmux server snapshots its first client's environment. Filter the
@@ -221,6 +314,20 @@ func (t *TmuxSession) Start(workDir string) error {
 	// for an already-running server whose global environment predates this fix.
 	cmd.Env = append([]string(nil), launchEnv...)
 
+	// The gate above proved no session behind the name; the pane process
+	// starts inside this call (#7147).
+	t.setSpawnedAt(time.Now())
+	// new-session ISSUING is the server record's retirement boundary —
+	// "a new incarnation can exist", never Start's success (#7469 R1a).
+	// From here on a replacement server may answer the same socket: if the
+	// spawn then fails readiness or exits, the previous incarnation's
+	// (socket, server pid) must already be absent from memory and from the
+	// row the next persistence writes, or a detached own helper carrying
+	// the REPLACEMENT's TMUX tuple reads foreign — named, left alive, while
+	// teardown deletes the worktree under it. Absent is undecidable, which
+	// keeps today's verdict either way; a stamp or seed clears the retired
+	// marker when fresh evidence lands.
+	t.RetireServerIdentity()
 	ptmx, commandDone, err := startPtyTracked(t.ptyFactory, cmd)
 	if err != nil {
 		if systemdScoped {
@@ -232,22 +339,44 @@ func (t *TmuxSession) Start(workDir string) error {
 		// session. ExistsOrUnknown is safe here: the only action gated on true is a
 		// bounded best-effort kill-session, never a false liveness claim.
 		if t.ExistsOrUnknown() {
-			leaked := SessionProcessTrees(t.cmdExec, t.sanitizedName)
-			// Bound the cleanup kill-session (#2028): on bare exec.Command it could
-			// hang forever on a wedged tmux server, and Start is on the daemon's
-			// create/launch path, so an unbounded stall here wedges that handler. Route
-			// it through the same bounded runner as the rest of the package's tmux
-			// commands (#1917) — a tripped deadline degrades to a best-effort cleanup
-			// failure, the same as any other kill-session error below.
-			ctx, cancel := tmuxTimeoutContext()
-			cleanupErr := t.runTmuxBounded(ctx, "kill-session", "-t", exactTarget(t.sanitizedName))
-			cancel()
-			if cleanupErr != nil {
-				err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
-			} else if len(leaked) > 0 {
-				// Start failed and we are tearing the partial session down ourselves;
-				// its processes are going with it by design, not escaping (#2765).
-				go reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait)
+			captured, captureErr := captureSessionProcessTrees(t.cmdExec, t.sanitizedName, "", false)
+			leaked := captured.Procs
+			// Protection is decided from the SAME snapshot the capture used —
+			// even a partial one is better than a second, later table: a pane
+			// process dying on the cleanup kill reparents a reaper the pane
+			// spawned, and protection decided afterwards is decided from the
+			// wrong tree (Codex on #7433, #7435 item 3).
+			protected := reapProtectedSet(captured.Snapshot, leaked, nil)
+			if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+				// A dead pane's live pid is undecidable (#7988): kill-session
+				// must not run while its ownership is undecided — the row it
+				// comes from is the evidence every retry re-decides. The tmux
+				// session is left standing; the create is not: the refusal
+				// rides inside the start error, which still wraps
+				// ErrSessionNotStarted, so the caller drops the create and
+				// removes the worktree (backend_local.go). That is correct
+				// only because a session found on this path cannot be THIS
+				// start's — a failed PtyFactory.Start means the new-session
+				// command never ran, so whatever answers the name is not
+				// this attempt's pane.
+				err = fmt.Errorf("%w (a dead pane's live pid is undecidable, so the session was left for the retry: %w)", err, captureErr)
+			} else {
+				// Bound the cleanup kill-session (#2028): on bare exec.Command it could
+				// hang forever on a wedged tmux server, and Start is on the daemon's
+				// create/launch path, so an unbounded stall here wedges that handler. Route
+				// it through the same bounded runner as the rest of the package's tmux
+				// commands (#1917) — a tripped deadline degrades to a best-effort cleanup
+				// failure, the same as any other kill-session error below.
+				ctx, cancel := tmuxTimeoutContext()
+				cleanupErr := t.runTmuxBounded(ctx, "kill-session", "-t", ExactTarget(t.sanitizedName))
+				cancel()
+				if cleanupErr != nil {
+					err = fmt.Errorf("%w (cleanup error: %w)", err, cleanupErr)
+				} else if len(leaked) > 0 {
+					// Start failed and we are tearing the partial session down ourselves;
+					// its processes are going with it by design, not escaping (#2765).
+					go reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait, protected, nil)
+				}
 			}
 		}
 		return fmt.Errorf("%w: error starting tmux session: %w", ErrSessionNotStarted, err)
@@ -268,8 +397,8 @@ func (t *TmuxSession) Start(workDir string) error {
 	// 10s and leave that give-up case unreachable past the poll's own 2s deadline
 	// (#2099 poll-loop class). probeSessionWithin/tmuxTimeoutContextWithin are what
 	// make the deadline actually fire on time. Mirrors the paste-delivery poll.
-	timeout := time.After(2 * time.Second)
-	pollDeadline := time.Now().Add(2 * time.Second)
+	timeout := time.After(sessionReadyDeadline)
+	pollDeadline := time.Now().Add(sessionReadyDeadline)
 	sleepDuration := 5 * time.Millisecond
 	for {
 		if exists, known := t.probeSessionWithin(time.Until(pollDeadline)); known && exists {
@@ -291,45 +420,58 @@ func (t *TmuxSession) Start(workDir string) error {
 			commandDone = nil
 			if commandErr != nil {
 				_ = ptmx.Close()
-				var launchErr error
-				if systemdScoped {
-					launchErr = fmt.Errorf("error starting tmux session: systemd-run --user --scope failed to create session %q: %w", t.sanitizedName, commandErr)
-				} else {
-					launchErr = fmt.Errorf("error starting tmux session: tmux new-session for %q failed: %w", t.sanitizedName, commandErr)
-				}
-
-				// tmux's own resource failure mode the exit status cannot
-				// carry: the server dying on its socket/state filesystem
-				// (ENOSPC creating the socket or the tmux-<uid> dir) reports
-				// only as "can't create socket"/"no space" text in the
-				// child's output — invisible to errors.Is by design, and the
-				// lost-restore classifier never reads message text. Probe
-				// that filesystem from THIS process so a real resource verdict
-				// rides the chain instead of the launch failure charging the
-				// structural retry budget (#5295 review).
-				socketDir, statErr := tmuxSocketFilesystemDir()
-				if probeErr := socketFSProbe(socketDir); probeErr != nil {
-					launchErr = errors.Join(launchErr,
-						fmt.Errorf("write probe of tmux socket filesystem %s also failed: %w", socketDir, probeErr))
-				}
-				if statErr != nil {
-					launchErr = errors.Join(launchErr,
-						fmt.Errorf("could not inspect tmux socket filesystem %s: %w", socketDir, statErr))
-				}
-
 				// The launch process began. Its exit status, even paired with later
 				// name absence, cannot prove a pane never ran and is not still flushing
 				// after tmux removed its session. Keep every answered post-spawn failure
 				// outside ErrSessionNotStarted so LocalBackend preserves the worktree.
-				return launchErr
+				return t.classifyLaunchError(commandErr, systemdScoped)
 			}
 		case <-timeout:
+			// Snapshot commandDone BEFORE closing the PTY. ptmx.Close()
+			// hangs up the launch client's controlling terminal, which can
+			// cause cmd.Wait() to publish a shutdown-induced nonzero exit;
+			// if that wait goroutine wins the race with a receive AFTER the
+			// close, the code would treat the shutdown-induced status as the
+			// original launch failure and return before
+			// CloseAndWaitForPaneExit — potentially leaving a late-created
+			// session or pane running while reporting a misleading launch
+			// error. Draining before the close means only an exit that was
+			// ALREADY pending at the deadline (a genuine launch failure)
+			// takes this early-return path; a close-induced exit falls
+			// through to the readiness-timeout path below, which
+			// CloseAndWaitForPaneExit reconciles.
+			//
+			// The deadline and the launch-exit channel can both be ready at
+			// the same select (Go chooses pseudo-randomly among ready cases),
+			// and the exit can also land after the deadline fires. A pending
+			// nonzero launch exit is the actionable cause — the same facts
+			// as the commandErr case above — so drain it non-blockingly and
+			// classify it the same way before falling back to the
+			// readiness-timeout path. Without this drain the exit is
+			// silently discarded (the deadline is already past, so no later
+			// iteration can read it), the operator is told a misleading
+			// "machine too busy / program exited instantly" readiness
+			// timeout, and LocalBackend deletes the fresh worktree on what
+			// is purely goroutine scheduling — the deletion flip the
+			// commandErr case's invariant exists to prevent. The drain also
+			// preserves the socketFSProbe errno evidence the timeout arm
+			// alone skips, so a real resource verdict still rides the chain
+			// for the lost-restore environmental classifier (#5295 review).
+			var lateCommandErr error
+			select {
+			case lateCommandErr = <-commandDone:
+			default:
+			}
 			ptmx.Close()
-			// The pane program exiting instantly (bad path, rejected flag)
-			// takes the whole tmux session down before this existence poll
-			// ever sees it — name the likely cause and the exact command so
-			// the user isn't left with a bare timeout (#1116, #1131).
-			timeoutErr := fmt.Errorf("timed out waiting for tmux session %s; the pane program may have exited immediately after launch — check that it runs and accepts its flags (program: %q)", t.sanitizedName, t.programCmd())
+			if lateCommandErr != nil {
+				return t.classifyLaunchError(lateCommandErr, systemdScoped)
+			}
+			// Two things look identical from here: tmux never showed us the
+			// session inside the deadline (a loaded machine delays the server
+			// fork, #4606), or the pane program exited instantly (bad path,
+			// rejected flag) and took the whole session down before this poll saw
+			// it (#1116, #1131). Say what was observed and name both.
+			timeoutErr := sessionReadyTimeoutError(t.sanitizedName, t.programCmd())
 			if systemdScoped {
 				timeoutErr = fmt.Errorf("systemd-run --user --scope completed but the tmux session did not appear: %w", timeoutErr)
 			}
@@ -374,12 +516,22 @@ func (t *TmuxSession) Start(workDir string) error {
 	}
 	ptmx.Close()
 
+	// The server this session was created on, read once while tmux still
+	// answers for it. If the attach below finds the session gone, comparing
+	// this pid with whichever server answers then is what tells a pane that
+	// died from a server that died or was replaced (#6581). Diagnostic only:
+	// an unanswered read leaves it empty and changes nothing else.
+	var createdOnServer string
+	if gen, _ := t.confirmedGeneration(); gen != nil {
+		createdOnServer = gen.serverPID
+	}
+
 	// Set history limit to enable scrollback (default is 2000, we'll use 10000 for
 	// more history). Bounded like every other tmux command in this package (#1917/
 	// #2028): these run on the daemon's create path, so a wedged server must not
 	// hang them; both are best-effort and only log on failure.
 	ctx, cancel := tmuxTimeoutContext()
-	if err := t.runTmuxBounded(ctx, "set-option", "-t", exactTarget(t.sanitizedName), "history-limit", "10000"); err != nil {
+	if err := t.runTmuxBounded(ctx, "set-option", "-t", ExactTarget(t.sanitizedName), "history-limit", "10000"); err != nil {
 		// Logged at INFO with no "Warning:" text (#2166): the level is the
 		// severity signal, and an embedded "Warning:" makes an INFO line trip a
 		// log scraper that greps for the word.
@@ -389,7 +541,7 @@ func (t *TmuxSession) Start(workDir string) error {
 
 	// Enable mouse scrolling for the session
 	ctx, cancel = tmuxTimeoutContext()
-	if err := t.runTmuxBounded(ctx, "set-option", "-t", exactTarget(t.sanitizedName), "mouse", "on"); err != nil {
+	if err := t.runTmuxBounded(ctx, "set-option", "-t", ExactTarget(t.sanitizedName), "mouse", "on"); err != nil {
 		log.InfoLog.Printf("failed to enable mouse scrolling for session %s: %v", t.sanitizedName, err)
 	}
 	cancel()
@@ -413,6 +565,12 @@ func (t *TmuxSession) Start(workDir string) error {
 		// claim against a merely-slow server. This only picks the error wording;
 		// no destructive action is gated on it (#1962).
 		vanished := !t.ExistsOrUnknown()
+		// Which server answers now, read BEFORE Close: the report names the
+		// server's state at the vanish, not after af's own teardown ran.
+		var fate serverFateReport
+		if vanished {
+			fate = t.serverFateSince(createdOnServer)
+		}
 		// Preserve the teardown's unknown classification for callers even though
 		// Launch now independently fails closed on every post-spawn Start error.
 		state, cleanupErr := t.Close()
@@ -423,319 +581,12 @@ func (t *TmuxSession) Start(workDir string) error {
 			err = fmt.Errorf("%w: %w", err, ErrTmuxTimeout)
 		}
 		if vanished {
-			return fmt.Errorf("tmux session %s vanished before attach; the pane program likely exited immediately after launch — check that it runs and accepts its flags (program: %q): %w", t.sanitizedName, t.programCmd(), err)
+			return t.vanishedBeforeAttachError(fate, err)
 		}
 		return fmt.Errorf("error restoring tmux session: %w", err)
 	}
 
 	return nil
-}
-
-// CheckAndHandleTrustPrompt checks the pane content once for a trust prompt
-// and dismisses it if found. It reports whether a dialog was in the way of the
-// pane's composer — NOT whether the dismissal keystroke landed.
-//
-// That distinction is the #3302 contract: task.DismissTrustPrompt treats false
-// as "the pane shows no dialog", which is the create path's permission to type
-// the user's prompt into the pane. A dialog that was positively identified but
-// whose keystroke failed is still on screen, so every such branch returns true
-// and lets the caller retry within its budget — the same fail-closed answer
-// handleCodexSafetyBuffering already gives on its send-keys failures. An
-// unreadable pane likewise reports true: a failed capture is not an observed
-// dialog-free pane, and the caller's readiness re-wait fails fast on a session
-// that is genuinely gone.
-func (t *TmuxSession) CheckAndHandleTrustPrompt() bool {
-	t.inputMu.Lock()
-	defer t.inputMu.Unlock()
-
-	content, err := t.CapturePaneContent()
-	if err != nil {
-		return true
-	}
-
-	// Key off the agent actually running in the pane, token-matched — a loose
-	// substring check would route e.g. /opt/claude-wrapper/run through the
-	// claude branch (#1116 defect class).
-	switch DetectAgentFromCommand(t.programCmd()) {
-	case ProgramClaude:
-		if claudeTrustPromptPresent(content) {
-			// NOT a bare Enter. Claude Code 2.1.257 made "No, exit" the
-			// preselected option of the folder-trust dialog, so the Enter this
-			// branch used to send chose to QUIT the agent (#3579).
-			// answerClaudeTrustPrompt reads the pane, moves the cursor onto the
-			// affirmative row by label, and confirms only what it has seen
-			// selected — the same look-then-act contract the codex branch below
-			// already keeps.
-			return t.answerClaudeTrustPrompt(content)
-		}
-		// The MCP trust modal is NOT atomic: Claude Code paints the question and
-		// options before it paints the "Enter to confirm" footer, so a capture
-		// taken mid-paint shows the question without the footer.
-		// claudeTrustPromptPresent requires the complete modal structure, so it
-		// returns false for a partially rendered frame. Without this guard, that
-		// false falls through to the return false below, and
-		// task.DismissTrustPrompt treats it as "pane is clear" — the prompt is
-		// delivered directly into the live but partially painted MCP picker.
-		//
-		// Requiring the confirmed structure to send a key is correct. Requiring
-		// the confirmed structure to PROCEED is not: "I could not confirm a trust
-		// prompt" and "there is definitely no trust prompt" are different answers
-		// and must not map to the same return value. The MCP question appearing
-		// on screen is enough to hold; the folder-trust handler already has
-		// settling logic for the same reason.
-		if claudeMCPDialogPartiallyRendered(content) {
-			return true
-		}
-		// A pane with no dialog on it retires the refusal notice, so a later
-		// dialog af cannot read is reported again rather than swallowed.
-		//
-		// It deliberately does NOT release a pending movement key. A capture
-		// taken mid-repaint can match no dialog at all, and treating that as
-		// "the dialog is gone" would let the next complete frame re-send a key
-		// af has already sent. Only an observed change of the selected row, or
-		// a new pane process (Start), releases that.
-		t.claudeTrust.refusalLogged = false
-		// Clearing firstSeen too is safe in the one direction that matters: it
-		// can only make af wait longer before typing into the NEXT dialog, never
-		// sooner. A pending movement key is a different matter and stays.
-		t.claudeTrust.firstSeen = time.Time{}
-	case ProgramCodex:
-		if t.handleCodexSafetyBuffering(content) {
-			return true
-		}
-		if t.handleCodexUpdatePrompt(content) {
-			return true
-		}
-		if CodexTrustPromptPresent(content) {
-			// Codex's directory-trust modal is a ListSelectionView that hides
-			// the terminal cursor, while the ordinary composer exposes one. The
-			// dialog text can appear verbatim in quoted agent output (logs,
-			// diffs of this very file), so the text pattern alone is not proof a
-			// modal owns the pane. Require a hidden cursor before accepting
-			// "Yes, continue", and fail closed on a cursor-read error: blocking
-			// costs one poll, but injecting Enter into an active composer is
-			// irreversible. Mirrors inspectCodexSafetyPrompt (#2220, #3302).
-			cursor, err := t.readPaneCursorState()
-			if err != nil {
-				return true
-			}
-			if cursor.Visible {
-				return false
-			}
-			if err := t.TapEnter(); err != nil {
-				log.ErrorLog.Printf("could not tap enter on Codex directory-trust screen: %v", err)
-				return true
-			}
-			t.noteDialogKeystroke(codexDirectoryTrustDialogName, codexDirectoryTrustAffirmative, "Enter")
-			return true
-		}
-	default:
-		if DocTrustPromptPresent(content) {
-			if err := t.TapDAndEnter(); err != nil {
-				log.ErrorLog.Printf("could not tap enter on trust screen: %v", err)
-				return true
-			}
-			t.noteDialogKeystroke(docTrustDialogName, "", "D", "Enter")
-			return true
-		}
-	}
-	return false
-}
-
-// codexComposerGlyphs is the set of glyphs Codex draws at the START of its
-// composer line: "›" (U+203A) at every reasoning effort, and "»" (U+00BB)
-// while the Ultra tier is active — upstream codex-rs/tui
-// bottom_pane/effort_ignition.rs EffortTier::prompt_glyph (Max→"›",
-// Ultra→"»"), consumed by chat_composer.rs's prompt span and the ONLY place
-// "»" is rendered at rust-v0.163.0. Picker, trust-dialog, and update-dialog
-// selection markers keep "›" at every effort (bottom_pane/picker_option.rs
-// numbered_row), so a line-leading "»" never carries the selected-option
-// ambiguity a line-leading "›" can — it can only be the composer (#5383).
-const codexComposerGlyphs = "›»"
-
-// IsCodexComposerLine reports whether the line's first non-blank character is
-// a Codex composer glyph. Position is the whole contract — the composer is
-// drawn at the START of its line, so the same glyph mid-line is prose, not a
-// prompt (#3085). Distinguishing the composer from a selected option that
-// shares the "›" marker is the CALLER's job, not the glyph's: readiness runs
-// CodexTrustPromptPresent first, and the safety/update pickers gate on their
-// hidden-cursor modal state.
-func IsCodexComposerLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	for _, glyph := range codexComposerGlyphs {
-		if strings.HasPrefix(trimmed, string(glyph)) {
-			return true
-		}
-	}
-	return false
-}
-
-// CodexTrustPromptPresent reports whether content shows Codex's directory-trust
-// modal introduced by 0.144.6:
-//
-//	Do you trust the contents of this directory?
-//	› 1. Yes, continue
-//	  2. No, quit
-//	Press enter to continue
-//
-// This modal is on the config-agent delivery path before the real composer.
-// Its selected option uses the SAME `›` glyph as Codex's composer, so the old
-// readiness check treated it as ready, pasted the briefing into the modal, and
-// used the trailing Enter to select Yes. Every tmux command succeeded while
-// Codex recorded no user turn, leaving an empty composer by attach time (#2220).
-//
-// The match is anchored on the question, both option labels and the affordance.
-// CheckAndHandleTrustPrompt also runs on live-session polls, so a prose mention
-// of one phrase must never inject Enter into a working agent.
-var ansiCSISequence = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-
-func CodexTrustPromptPresent(content string) bool {
-	content = ansiCSISequence.ReplaceAllString(strings.ReplaceAll(content, "\r\n", "\n"), "")
-	question, selectedYes, noOption, affordance, last := -1, -1, -1, -1, -1
-	for idx, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if line == "" {
-			continue
-		}
-		last = idx
-		switch {
-		case strings.HasPrefix(line, "Do you trust the contents of this directory?"):
-			question = idx
-		case line == "› 1. Yes, continue":
-			selectedYes = idx
-		case line == "2. No, quit":
-			noOption = idx
-		case line == "Press enter to continue":
-			affordance = idx
-		}
-	}
-	return question >= 0 && question < selectedYes && selectedYes < noOption &&
-		noOption < affordance && affordance == last
-}
-
-// DocTrustPromptPresent reports whether content ends at the documentation-link
-// confirmation prompt shared by aider/gemini:
-//
-//	<reverse-video>https://aider.chat/docs/...
-//	<question text> (Y)es/(N)o/(D)on't ask again [Yes]:
-//
-// aider's InputOutput.confirm_ask accepts caller-controlled question text, then
-// appends the confirmation suffix above. InputOutput.offer_url separately renders
-// its URL subject in reverse video before asking. Match that renderer-owned SGR
-// prefix immediately before the final prompt line. Do not key daemon input on the
-// overridable prose. In particular, this source file contains the old prose and
-// affordance together; a strings.Contains matcher lets repo-controlled text inject
-// D+Enter (#2638).
-//
-// The reverse-video URL subject and final-line requirements both matter. The
-// affordance appears on unrelated aider confirmations, while an ordinary URL can
-// appear immediately before one. Without the renderer prefix those two unrelated
-// lines compose a false positive. A no-color or otherwise ambiguous capture is not
-// proof of a prompt and stays false.
-//
-// This is deliberately conservative because the two errors are asymmetric. A miss
-// costs one manual keypress, and the real dialog remains visible for the next poll
-// to retry. A false positive types D+Enter into a live agent that asked nothing; it
-// can answer a different question or modify the agent's input, and the daemon's
-// continuous poll repeats it while the text remains visible (#1952).
-//
-// This is the single copy, shared with task's readiness check (task/runner.go
-// isReadyContent) so the dismissal and the readiness signal can never drift apart
-// again — the drift between this and the Claude branch beside it is exactly how
-// #1952 happened. It lives here because task already imports session/tmux; the
-// reverse edge would be an import cycle.
-func DocTrustPromptPresent(content string) bool {
-	const confirmPrefix = "(Y)es/(N)o/(D)on't ask again [Yes]:"
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(content, "\n")
-	last := len(lines) - 1
-	for last >= 0 && strings.TrimSpace(ansiCSISequence.ReplaceAllString(lines[last], "")) == "" {
-		last--
-	}
-	if last < 1 || !strings.HasSuffix(
-		strings.TrimSpace(ansiCSISequence.ReplaceAllString(lines[last], "")), confirmPrefix,
-	) {
-		return false
-	}
-	return reverseVideoURLSubject(lines[last-1])
-}
-
-func reverseVideoURLSubject(line string) bool {
-	reverse := false
-	remaining := line
-	for strings.HasPrefix(remaining, "\x1b[") {
-		end := strings.IndexByte(remaining, 'm')
-		if end < 2 {
-			return false
-		}
-		for _, code := range strings.Split(remaining[2:end], ";") {
-			switch code {
-			case "", "0", "27":
-				reverse = false
-			case "7":
-				reverse = true
-			}
-		}
-		remaining = remaining[end+1:]
-	}
-	visible := strings.TrimSpace(ansiCSISequence.ReplaceAllString(remaining, ""))
-	return reverse && !strings.ContainsAny(visible, " \t") &&
-		(strings.HasPrefix(visible, "https://") || strings.HasPrefix(visible, "http://"))
-}
-
-// claudeTrustPromptPresent reports whether the captured pane content is showing
-// one of Claude Code's launch-time gates that af auto-dismisses with Enter: the
-// folder-trust prompt (either wording) or the "new MCP server" trust prompt.
-//
-// This runs on the daemon's CONTINUOUS Snapshot poll (session/agentserver_local.go
-// CheckAndHandleTrustPrompt), and CapturePaneContent is visible-only
-// (capture-pane -p, no -S), so `content` is whatever is on screen right now —
-// including ordinary agent output. A bare substring match on natural-language
-// prompt text would therefore risk firing a spurious Enter on unrelated output.
-//
-// Claude Code reworded the folder-trust gate from the interrogative
-// "Do you trust the files in this folder?" to a "Quick safety check: Is this a
-// project you created or one you trust? ... ❯ 1. Yes, I trust this folder /
-// Enter to confirm · Esc to cancel" dialog. af's dismissal missed the new
-// wording, so brand-new sessions hung at the prompt and rendered a blank pane.
-//
-// We match the reworded prompt ANCHORED: the natural-language question must
-// co-occur with a dialog-chrome marker only the real modal renders ("Yes, I
-// trust this folder" or the "Enter to confirm" affordance), so a stray mention
-// of the phrase in scrollback or agent output never triggers a dismissal. The
-// old wording is a self-contained, dialog-specific string and stays matched
-// as-is.
-//
-// The MCP prompt ("New MCP server found. Do you trust this new MCP server? ❯
-// 1. Yes ... Enter to confirm") is anchored on its unique question "do you
-// trust this new mcp server" AND the modal's "Enter to confirm" footer being
-// the last non-blank content in the pane. The phrase alone cannot tell a live
-// modal from output that merely quotes it — af's own source contains the
-// phrase verbatim — so the footer-is-last rule (the same discipline
-// claudeTrustPickerStructure applies to the folder-trust branch,
-// claude_trust.go:307-310, and CodexTrustPromptPresent applies as its
-// `affordance == last` rule) refuses a quoted phrase whose agent composer or
-// further output is painted below it. Requiring the footer at the END is
-// strictly stronger than requiring it anywhere in the content: a working
-// agent paints its composer beneath its output, so a quoted dialog has
-// something after it and a live one does not.
-func claudeTrustPromptPresent(content string) bool {
-	lower := strings.ToLower(content)
-
-	// Reworded folder-trust dialog — the question co-occurs with the
-	// dialog-only option label. Both strings are specific to this modal.
-	reworded := strings.Contains(content, "Is this a project you created or one you trust") &&
-		strings.Contains(content, "Yes, I trust this folder")
-
-	// MCP trust dialog — anchored on its unique question (case-insensitive)
-	// AND the modal's footer being the last content on screen, so a quoted
-	// mention of the phrase with the composer painted below it does not fire.
-	mcpDialog := strings.Contains(lower, "do you trust this new mcp server") &&
-		claudeMCPTrustFooterIsLast(content)
-
-	return reworded ||
-		mcpDialog ||
-		strings.Contains(content, "Do you trust the files in this folder?")
 }
 
 // RestoreResult says whether RestoreWithResult reattached to the persisted
@@ -785,7 +636,10 @@ func (t *TmuxSession) restoreWithResult(workDir string, confirmedFresh bool) (Re
 	// a server that is merely wedged around a still-live session would create a
 	// duplicate. The #386 respawn design has always fired only on definitive
 	// absence, and this preserves it.
-	existsOrUnknown, answered := sessionExistsReportingAnswer(t.cmdExec, t.sanitizedName)
+	existsOrUnknown, answered, existErr := t.restoreExistence()
+	if existErr != nil {
+		return RestoreReattached, existErr
+	}
 	if !existsOrUnknown {
 		if workDir == "" {
 			return RestoreReattached, fmt.Errorf("tmux session %q does not exist", t.sanitizedName)
@@ -799,7 +653,18 @@ func (t *TmuxSession) restoreWithResult(workDir string, confirmedFresh bool) (Re
 		// callers before the program rewrite happens.) The live-session
 		// reattach branch below is unaffected: a live pane is not re-launched
 		// into anything.
-		if fi, err := os.Stat(workDir); err != nil || !fi.IsDir() {
+		//
+		// The stat is routed through statSocketDir (fsprobe.Stat) for the
+		// same reason Start's gate is: this branch runs on the daemon's
+		// synchronous restore poll, and a persisted worktree path can sit on
+		// an existing-but-wedged mount whose unbounded stat would block the
+		// poll (and the locks it holds) forever instead of entering
+		// environmental backoff (#5295 review). The bounded non-answer's
+		// ErrProbeTimedOut + context.DeadlineExceeded pair is joined into the
+		// ErrSpawnDirMissing chain so the classifier routes the session to
+		// capped environmental backoff rather than hanging.
+		st, err := statSocketDir(workDir)
+		if err != nil || st == nil || !st.IsDir() {
 			if err == nil {
 				err = fmt.Errorf("not a directory")
 			}
@@ -810,7 +675,12 @@ func (t *TmuxSession) restoreWithResult(workDir string, confirmedFresh bool) (Re
 		log.InfoLog.Printf("tmux session %q missing on Restore; re-spawning in %s", t.sanitizedName, workDir)
 		// Program AND declaration together: the resume flags are af-authored, so a
 		// stale declaration would refuse an account-scoped restore (#3083 review).
-		t.rewriteProgramCmdByAf(resumeProgram)
+		t.rewriteProgramCmdByAf(t.resumeRewrite())
+		if step := t.takeBeforeRespawn(); step != nil {
+			if err := step(); err != nil {
+				return RestoreReattached, err
+			}
+		}
 		if err := t.Start(workDir); err != nil {
 			return RestoreReattached, err
 		}
@@ -833,7 +703,9 @@ func (t *TmuxSession) restoreWithResult(workDir string, confirmedFresh bool) (Re
 	// so any earlier absence proof is invalidated. Without this clear, a reattach
 	// through this branch inherits a stale flag and stopForAccountSwap skips its
 	// liveness check for a pane that is still running.
-	return RestoreReattached, t.reattach(workDir, answered, confirmedFresh)
+	return RestoreReattached, t.reattach(reattachOptions{
+		answered: answered, confirmedFresh: confirmedFresh, refreshAccount: true, baseline: workDir != "",
+	})
 }
 
 // ReattachOnly performs only the live-session rebind half of
@@ -854,17 +726,84 @@ func (t *TmuxSession) restoreWithResult(workDir string, confirmedFresh bool) (Re
 // still exists, the monitor simply never fires, and the pane's retained output
 // stays previewable.
 func (t *TmuxSession) ReattachOnly(workDir string, answered bool) error {
-	return t.reattach(workDir, answered, false)
+	return t.reattach(reattachOptions{answered: answered, refreshAccount: true, baseline: workDir != ""})
 }
 
-// reattach is the live-session rebind shared by restoreWithResult and
-// ReattachOnly. answered is whether the existence probe that routed here
-// answered, and confirmedFresh is restoreWithResult's.
-func (t *TmuxSession) reattach(workDir string, answered, confirmedFresh bool) error {
+// ReattachInert rebinds a session that is still alive and does nothing else:
+// no definitive-absence respawn (there is no directory to spawn into) and no
+// account-environment refresh. It is the load path of a row whose worktree was
+// deleted outside af (#5102), kept only so its live pane stays bound and the
+// row stays archivable. The refresh exists to heal the scope env a later spawn
+// inherits, and nothing will spawn into a deleted worktree; running it anyway
+// is a dozen bounded tmux commands whose transient failure would load the row
+// startup-unknown — excluded from reconciliation and refused by archive, the
+// one remedy the row is being kept for. A confirmed-absent session is reported
+// exactly as RestoreWithResult("") reports it.
+//
+// Its monitor baselines like any reattach of persisted state: the pane predates
+// this process, so its first capture is not new output. A fresh monitor would
+// report it as an update across a mere daemon restart, recording false churn and
+// overwriting a persisted Ready or LimitReached with Running.
+func (t *TmuxSession) ReattachInert() error {
+	existsOrUnknown, answered := sessionExistsReportingAnswer(t.cmdExec, t.sanitizedName)
+	if !existsOrUnknown {
+		return fmt.Errorf("tmux session %q does not exist", t.sanitizedName)
+	}
+	return t.reattach(reattachOptions{answered: answered, baseline: true})
+}
+
+// reattachOptions are the choices reattach's callers make explicitly.
+type reattachOptions struct {
+	// answered is whether the existence probe that routed here answered.
+	answered bool
+	// confirmedFresh is restoreWithResult's: Start's own new-session is what
+	// answered the name.
+	confirmedFresh bool
+	// refreshAccount re-derives the pane's account environment; false only for
+	// ReattachInert.
+	refreshAccount bool
+	// baseline is whether this rebinds persisted state, whose first capture
+	// only establishes the monitor's baseline. It used to be inferred from a
+	// non-empty workDir, which is what Restore's callers with persisted state
+	// pass — but ReattachInert reattaches persisted state with no directory to
+	// name (#5102), so the choice is the caller's to state.
+	baseline bool
+}
+
+// reattach is the live-session rebind shared by restoreWithResult,
+// ReattachOnly and ReattachInert.
+func (t *TmuxSession) reattach(opts reattachOptions) error {
+	answered, confirmedFresh := opts.answered, opts.confirmedFresh
+	// Clear ClosedConclusively only when this rebind has positive evidence the
+	// session is LIVE: reattaching in front of a pane that genuinely exists
+	// invalidates any earlier absence proof (the justification written into
+	// restoreWithResult's live-session branch). An UNANSWERED rebind —
+	// ReattachOnly(dir, false) from restoreProcessTab's wedge path, or
+	// ReattachInert under a wedged has-session — establishes no liveness, so a
+	// latched ClosedConclusively from a prior conclusive close is still the best
+	// evidence the next swap's stop pass has. Clearing it here would make a
+	// conclusively-dead process tab read as "vanished unobserved" and refuse the
+	// entire swap with ErrAccountSwapAgentTeardownBlind. The flag's sole consumer
+	// (stopForAccountSwap) already re-proves absence through
+	// ClosedConclusivelyAndStillAbsent, so keeping the latch on an unanswered
+	// rebind is safe: a stale latch fails closed and runs the real close. This
+	// mirrors the monitor's generation carry: a wedged probe is no evidence the
+	// request resolved, so the generation — like the proof — is preserved.
+	//
+	// ProvenNoPane is cleared UNCONDITIONALLY. Unlike ClosedConclusively, its bare
+	// getter is consumed without a fresh absence probe in
+	// closeTabForDestructiveTeardown (teardown.go) and stopForAccountSwap
+	// (account_swap.go); a stale bit carried through an unanswered rebind would
+	// skip stopping a live pane whose name was recreated after a pre-spawn
+	// failure and let destructive teardown delete the worktree under it. The
+	// unanswered rebind is no evidence the pre-spawn absence still holds, so the
+	// bit must go.
 	t.setProvenNoPane(false)
-	t.setClosedConclusively(false)
+	if answered || confirmedFresh {
+		t.setClosedConclusively(false)
+	}
 	monitor := newStatusMonitor()
-	if workDir != "" {
+	if opts.baseline {
 		monitor = newReattachStatusMonitor()
 	}
 	// Bind the fresh monitor to the generation that just answered live: the
@@ -901,10 +840,34 @@ func (t *TmuxSession) reattach(workDir string, answered, confirmedFresh bool) er
 	// would pay the same deadline for the same non-answer — twelve times over —
 	// violating the one-bounded-has-session discipline the generation probe
 	// above and ReattachOnly's doc both promise (Codex on #4473).
-	if !confirmedFresh && answered {
+	if opts.refreshAccount && !confirmedFresh && answered {
 		if err := t.refreshRestoredAccountEnvironment(); err != nil {
 			return fmt.Errorf("%w: %w", ErrAccountEnvironmentRefresh, err)
 		}
+	}
+	// A session created before the window-size pin existed still answers
+	// `latest`: a user's own `tmux attach` would resize its window — the one
+	// reflow path no af call can mark (#7434). Re-pin it here, once per live
+	// rebind, on the exact-name window target this monitor owns (never a
+	// session found by listing): window-size is a WINDOW option, so -w and
+	// =name: are what land it — a session-scoped -t =name sets nothing while
+	// -q swallows the miss (#7437 review). Best-effort and quiet: a wedged
+	// server is the only failure mode and the monitor still binds below, and
+	// -q makes the write a no-op on tmux < 2.9 where the option does not
+	// exist. Skipped for confirmedFresh — Start's new-session queue already
+	// wrote it in the same call — for an unanswered probe, where a second
+	// command would pay the same deadline for the same non-answer, and for
+	// panes that keep tmux's attach-sizes behaviour (SkipWindowSizePin:
+	// account login panes, the config agent).
+	t.programMu.RLock()
+	skipWindowSizePin := t.skipWindowSizePin
+	t.programMu.RUnlock()
+	if answered && !confirmedFresh && !skipWindowSizePin {
+		ctx, cancel := tmuxTimeoutContext()
+		if err := t.runTmuxBounded(ctx, "set-option", "-w", "-q", "-t", ExactTarget(t.sanitizedName), "window-size", "manual"); err != nil {
+			log.WarningLog.Printf("could not pin window-size manual on %s: %v", t.sanitizedName, err)
+		}
+		cancel()
 	}
 	// Teardown attribution follows the GENERATION, not the monitor slot: a
 	// resolved id matching the outgoing monitor's generation shares its mark
@@ -923,5 +886,74 @@ func (t *TmuxSession) reattach(workDir string, answered, confirmedFresh bool) er
 		answered:   answered || confirmedFresh,
 		startedAt:  resolvedAt,
 	})
+	// Anchor coverage (#7435 R6): a reattached session whose pane-root
+	// identity was never recorded — a restored shell/process tab carrying no
+	// persisted pair — stamps its resolved root here so a later vanish still
+	// has membership evidence to judge its escapees against. Once stamped the
+	// launch/verify paths own the refresh; a nil stamp is the only case that
+	// pays the bounded pane query on this path. The query runs only when tmux
+	// just answered — an unanswered rebind must not spend another probe on a
+	// server that already failed to reply (the rebinding-only contract).
+	if (answered || confirmedFresh) && t.paneRootEvidence.Load() == nil {
+		if _, rootErr := t.PaneRootProcess(); rootErr != nil {
+			log.InfoLog.Printf("tmux session %s: could not record pane-root identity on reattach: %v", t.sanitizedName, rootErr)
+		}
+	}
 	return nil
+}
+
+// classifyLaunchError is the single classification of an answered nonzero
+// launch exit shared by the readiness poll's commandDone and timeout arms. It
+// wraps the exit as the actionable launch cause, joins the
+// tmuxSocketFilesystemDir/socketFSProbe errno verdict so a real resource verdict
+// rides the chain for the lost-restore environmental classifier (#5295
+// review), and returns OUTSIDE ErrSessionNotStarted so LocalBackend preserves
+// the worktree — the invariant from #2207/#2211 that an answered post-spawn
+// failure, even paired with later name absence, cannot prove a pane never ran
+// and is not still flushing after tmux removed its session.
+//
+// Both select arms reach it so the strict both-ready race (the deadline and the
+// exit simultaneously ready, or the exit landing just after the deadline) is
+// resolved deterministically in favor of the actionable cause rather than
+// nondeterministically flipping between "worktree preserved" and "worktree
+// deleted" on goroutine scheduling.
+func (t *TmuxSession) classifyLaunchError(commandErr error, systemdScoped bool) error {
+	var launchErr error
+	if systemdScoped {
+		launchErr = fmt.Errorf("error starting tmux session: systemd-run --user --scope failed to create session %q: %w", t.sanitizedName, commandErr)
+	} else {
+		launchErr = fmt.Errorf("error starting tmux session: tmux new-session for %q failed: %w", t.sanitizedName, commandErr)
+	}
+	// tmux's own resource failure mode the exit status cannot carry: the
+	// server dying on its socket/state filesystem (ENOSPC creating the
+	// socket or the tmux-<uid> dir) reports only as "can't create
+	// socket"/"no space" text in the child's output — invisible to errors.Is
+	// by design, and the lost-restore classifier never reads message text.
+	// Probe that filesystem from THIS process so a real resource verdict
+	// rides the chain instead of the launch failure charging the structural
+	// retry budget (#5295 review).
+	socketDir, statErr := tmuxSocketFilesystemDir()
+	if probeErr := socketFSProbe(socketDir); probeErr != nil {
+		launchErr = errors.Join(launchErr,
+			fmt.Errorf("write probe of tmux socket filesystem %s also failed: %w", socketDir, probeErr))
+	}
+	if statErr != nil {
+		launchErr = errors.Join(launchErr,
+			fmt.Errorf("could not inspect tmux socket filesystem %s: %w", socketDir, statErr))
+	}
+	return launchErr
+}
+
+// sessionReadyDeadline bounds how long Start waits for tmux to report a freshly
+// created session. It is scheduler latency, not work, so a machine under heavy
+// load can exceed it with a healthy program (#4606).
+const sessionReadyDeadline = 2 * time.Second
+
+// sessionReadyTimeoutError is the Start deadline error. It reports the wait
+// that expired and both causes it cannot tell apart, rather than blaming the
+// program's flags. The leading "timed out waiting for tmux session <name>" is
+// matched by callers and tests.
+func sessionReadyTimeoutError(name, program string) error {
+	return fmt.Errorf("timed out waiting for tmux session %s: it did not appear within %s. Either the machine is too busy for tmux to create it in time (check the load average and retry), or the pane program exited immediately after launch (check that it runs and accepts its flags) (program: %q)",
+		name, sessionReadyDeadline, program)
 }

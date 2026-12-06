@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,46 @@ import (
 // "errored:"-prefixed value: create-per-run prompts resume with their session;
 // targeted cron occurrences skip, while targeted watch events queue for replay.
 const TaskStatusLimitParked = "parked: usage limit"
+
+// The "sent" run status carries the delivery verdict the daemon itself reached
+// (#6224). Plain "sent" means the pane evidence PROVED the prompt landed; the two
+// values below are the sends that were made but not proven, so an operator
+// reading af tasks list/get can tell "the agent got it" from "staged in the
+// composer, possibly forever". Neither is "errored:"-prefixed: the keystrokes
+// were accepted, so nothing here is a failed run, and no surface counts them as
+// one. They are their own heads (no ':'), so a closed-vocabulary consumer needs
+// them listed (sandboxRunStatusHeads).
+const (
+	// TaskStatusSentUnverified: tmux accepted the paste and Enter, but the pane
+	// never showed proof the prompt was received — a collapsed-paste placeholder
+	// that stayed staged, a withheld remedy Enter, or a withheld redelivery.
+	TaskStatusSentUnverified = "sent-unverified"
+	// TaskStatusSentUnconfirmed: the pane could not be observed at all, so the
+	// daemon has no verdict either way. It re-verifies like sent-unverified:
+	// the send's turn watch stays armed and promotes the verdict to sent if
+	// the agent demonstrably begins that send's turn inside its evidence
+	// window (#6819); a pane that stays unobservable leaves it unconfirmed.
+	TaskStatusSentUnconfirmed = "sent-unconfirmed"
+)
+
+// taskSendStatus is the run status for a send into an existing target session:
+// "sent" only when delivery was proven, otherwise the matching unproven value.
+// A verdict the daemon does not recognise (an older or newer peer) is not
+// evidence of delivery and reads as unconfirmed.
+func taskSendStatus(deliveryStatus session.PromptDeliveryStatus) string {
+	switch deliveryStatus {
+	case session.PromptDelivered:
+		return "sent"
+	case session.PromptSentUnverified:
+		return TaskStatusSentUnverified
+	case session.PromptNotDelivered:
+		// A send that returns without an error cannot also have provably failed;
+		// if one does, record the failure rather than a send.
+		return taskStatusErroredPromptUndelivered
+	default:
+		return TaskStatusSentUnconfirmed
+	}
+}
 
 // Indirected so delivery tests can observe the daemon RPCs without dialing —
 // or spawning — a real daemon. Both helpers loop back through the daemon's
@@ -58,6 +99,14 @@ func deliverTaskPrompt(t *task.Task, prompt string, deferWhileAttached bool) (st
 // public run status: whether a newly parked session already retained this exact
 // prompt for resume. Such a prompt must not also enter the watch replay queue.
 func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bool) (string, bool, error) {
+	var run task.RunKey
+	return deliverTaskPromptRun(t, prompt, deferWhileAttached, &run)
+}
+
+// deliverTaskPromptRun is deliverTaskPromptOutcome that also reports the run's
+// identity through run when the delivery created a session (zero for a send
+// into a target session): the key its status write must carry (#5661).
+func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, run *task.RunKey) (string, bool, error) {
 	_, err := config.LoadConfig()
 	if err != nil {
 		// Pre-flight: this returns before any create or send, so the watch paths
@@ -76,11 +125,20 @@ func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bo
 	// A nonempty target survives byte-identical, so the lookup below is unchanged:
 	// only an all-whitespace value moves, and it moves to "no target session".
 	target := task.CanonicalTargetSession(t.TargetSession)
+	// A retarget closes the old park episode wherever this attempt lands
+	// (#7843): the announced park named the session the delivery was held for.
+	taskParkedDeliveries.noteRetarget(t.ID, target)
+	if target == "" && t.SandboxOwner != "" {
+		// A sandbox-created task never spawns a session: that would run on the
+		// daemon host. Skip the run with a recorded reason, never fall back.
+		return "", false, notAttempted(sandboxRefusal("a sandbox-created task has no target session; it never starts one"))
+	}
 	if target == "" {
 		data, err := createSessionForTask(CreateSessionRequest{
 			TitleBase:  task.TaskRunBaseTitle(*t),
 			RepoPath:   t.ProjectPath,
 			Program:    t.Program,
+			Host:       t.Host,
 			Prompt:     prompt,
 			TaskRepoID: t.RepoID,
 			TaskOrigin: true,
@@ -107,6 +165,7 @@ func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bo
 			}
 			return "", false, wrapped
 		}
+		*run = task.RunKey{ID: data.ID, StartedAt: data.CreatedAt}
 		// The freshly created session hit a usage-limit wall during startup and
 		// was parked, not failed (#1146 PR4). Record the parked status so the run
 		// is NOT counted as a failure; the resume machinery re-delivers the
@@ -115,8 +174,15 @@ func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bo
 			log.InfoLog.Print(taskParkedLogMessage(t.ID, data.Title))
 			return TaskStatusLimitParked, true, nil
 		}
+		// A create whose prompt send PROVED it never landed carries the verdict
+		// home on the session record (#5278): report the failed outcome here,
+		// at the status write's owner, rather than "started".
+		if data.LastPromptDeliveryStatus == session.PromptNotDelivered {
+			log.InfoLog.Printf("task %s started instance %q but its prompt provably did not land", t.ID, data.Title)
+			return taskStatusErroredPromptUndelivered, false, nil
+		}
 		log.InfoLog.Print(taskStartedLogMessage(t.ID, data.Title))
-		return "started", false, nil
+		return task.RunStartedStatus, false, nil
 	}
 
 	// Route through the daemon's serialized create-or-send path. When several
@@ -131,15 +197,44 @@ func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bo
 		Title:      target,
 		RepoPath:   t.ProjectPath,
 		Program:    t.Program,
+		Host:       t.Host,
 		Prompt:     prompt,
 		TaskRepoID: t.RepoID,
 		TaskOrigin: true,
+		// Names this delivery's owning task so an unproven verdict —
+		// sent-unverified, or sent-unconfirmed when the pane could not be
+		// observed — can arm the daemon's re-verification feed against this
+		// run's recorded status (#6590, #6819).
+		TaskID: t.ID,
+		// Re-checked at the daemon boundary on EVERY firing, and a missing target
+		// is never created (#5571 W3.5).
+		SandboxOwner: t.SandboxOwner,
 		// An automated delivery (cron fire or watch event): hold it while a TUI is
 		// attached to the target so it never pastes into and submits the user's
 		// in-progress input (#1586). The caller decides how a hold is handled.
 		DeferWhileAttached: deferWhileAttached,
 	})
 	if err != nil {
+		// A committed auto-create is a durable mutation, not a clean delivery
+		// failure the daemon may freely re-fire: the absent-target branch
+		// provisioned a sandbox but could not confirm its teardown/startup, so
+		// the recorded-for-inspection row still owns the title (#3357). Surface
+		// the committed marker verbatim — without the generic delivery-failure
+		// wrap below — so RunTask's caller (the scheduler, `af tasks trigger`)
+		// can branch on isMutationCommitted and a re-fire does not treat the
+		// durable row as retryable.
+		if isMutationCommitted(err) {
+			// A committed auto-create still CREATED a session (#3357): apply
+			// its key before propagating the committed error, so a caller that
+			// correlates the run despite the error (the watch path keying its
+			// status write) reads the same identity a clean create would have
+			// reported (#7880). result carries the created session's identity
+			// because deliverPromptForTaskRPC preserves committed results.
+			if result.sessionID != "" {
+				*run = task.RunKey{ID: result.sessionID, StartedAt: result.sessionCreatedAt}
+			}
+			return "", false, err
+		}
 		wrapped := fmt.Errorf("failed to deliver prompt to target session %q: %w", target, err)
 		// deliverPromptForTask reached the manager over net/rpc, which flattened
 		// any pre-flight notAttempted tag to a plain string. Re-mint the in-process
@@ -153,9 +248,49 @@ func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bo
 		return "", false, wrapped
 	}
 	status := result.status
+	// A targeted delivery that auto-created its absent target reports the
+	// created session's identity through the response (#5661). Key the run's
+	// status write to it — mirroring the create-per-run branch above — so the
+	// write does not land as an unkeyed event that clears LastRunID and advances
+	// the row's clock past the session's creation time, which would refuse
+	// every later keyed failure verdict for that run as stale and leave the row
+	// reading "started" while the auto-created session is dead. A send into an
+	// existing target reports no identity (zero), which is the correct unkeyed
+	// write the contract describes.
+	if result.sessionID != "" {
+		*run = task.RunKey{ID: result.sessionID, StartedAt: result.sessionCreatedAt}
+	}
 	if status == TaskStatusLimitParked {
-		log.InfoLog.Printf("task %s parked delivery to target session %q at a usage limit; prompt not sent", t.ID, target)
+		// One line per park episode, not one per re-check (#7843): the watch
+		// drainer retries a parked head every drainBaseBackoff, and the mark
+		// stands until a verdict, a drop, or a task change ends the episode.
+		announce, remind, checks := taskParkedDeliveries.noteParked(t.ID, target, nowFunc())
+		if announce {
+			log.InfoLog.Printf("task %s parked delivery to target session %q at a usage limit; prompt not sent%s",
+				t.ID, target, parkedLimitResetSuffix(t, target))
+		} else if remind {
+			log.InfoLog.Printf("task %s delivery to target session %q is still parked at a usage limit (%d re-checks since it parked)",
+				t.ID, target, checks)
+		}
 		return status, result.promptRetained, nil
+	}
+	// A create whose initial prompt send PROVED it never landed carries the
+	// verdict home on the created session (#5278): report the failed outcome
+	// here, at the status write's owner, rather than "started" — the same
+	// verdict the create-per-run branch already reports. Without this a
+	// provably-undelivered auto-created run reads as healthy.
+	if result.sessionID != "" && result.lastPromptDeliveryStatus == session.PromptNotDelivered {
+		log.InfoLog.Printf("task %s auto-created target session %q but its prompt provably did not land", t.ID, target)
+		return taskStatusErroredPromptUndelivered, false, nil
+	}
+	if status == "sent" {
+		status = taskSendStatus(result.deliveryStatus)
+	}
+	// Any non-park verdict ends an announced park for this pair — the send
+	// landed, the target cleared and deferred to an attached TUI, or the run
+	// finished badly — and the ordinary line below reports the outcome.
+	if mark, ok := taskParkedDeliveries.end(t.ID); ok {
+		log.InfoLog.Printf("task %s: parked delivery to target session %q ended (%s)", t.ID, mark.target, status)
 	}
 	log.InfoLog.Printf("task %s delivered prompt to target session %q (%s)", t.ID, target, status)
 	return status, false, nil
@@ -188,14 +323,71 @@ func taskParkedLogMessage(taskID, title string) string {
 // crashed/stale client can never wedge the delivery — it lands on the next poll
 // once the lease lapses.
 func deliverCronTaskPrompt(t *task.Task, prompt string) (string, error) {
+	var run task.RunKey
+	return deliverCronTaskPromptRun(t, prompt, &run)
+}
+
+// deliverCronTaskPromptRun is deliverCronTaskPrompt that also reports the run's
+// identity (see deliverTaskPromptRun).
+func deliverCronTaskPromptRun(t *task.Task, prompt string, run *task.RunKey) (string, error) {
 	for {
-		status, err := deliverTaskPrompt(t, prompt, true)
+		status, _, err := deliverTaskPromptRun(t, prompt, true, run)
 		if err != nil || status != StatusDeferredAttached {
 			return status, err
 		}
-		time.Sleep(cronDeferPollInterval)
+		// A parked delivery stops parking the moment the daemon starts to
+		// stop (#7440): it would otherwise wait for its next transport failure,
+		// racing the drain, and could still be parked when the stop gives up
+		// on it. Only a targeted send parks (an attached target defers it),
+		// and a targeted send writes no fire marker, so the stop drops this
+		// occurrence, as a targeted cron occurrence that cannot be delivered
+		// is skipped; nothing replays it (#7474).
+		if parkUntilNextPoll() {
+			return status, errDaemonStopping()
+		}
 	}
 }
+
+// replayedFireAbort is a fire the daemon's stop cut short whose marker is kept,
+// so the next daemon replays it. Its text tells the caller so, and never
+// invites a retry, whatever the inner error said (#7468 review): an inner
+// "retry after it restarts" would lead a user to re-trigger, and the replay
+// and the retry would deliver twice. The cause stays in the chain for
+// errors.Is and errors.As, and it is logged.
+type replayedFireAbort struct {
+	taskID string
+	cause  error
+}
+
+func (e *replayedFireAbort) Error() string {
+	return fmt.Sprintf("%s; this run of task %s was interrupted, and the daemon replays it when it next starts", daemonStoppingErrText, e.taskID)
+}
+
+func (e *replayedFireAbort) Unwrap() error { return e.cause }
+
+// parkUntilNextPoll waits out one cronDeferPollInterval, and reports true as
+// soon as the daemon is stopping, however much of the interval is left.
+func parkUntilNextPoll() (stopping bool) { return parkFor(cronDeferPollInterval) }
+
+// parkFor waits out d the same way: it reports true as soon as the daemon is
+// stopping, however much of d is left.
+func parkFor(d time.Duration) (stopping bool) {
+	deadline := time.Now().Add(d)
+	for {
+		if daemonDrainingFn() {
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		time.Sleep(min(left, cronParkStopPoll))
+	}
+}
+
+// cronParkStopPoll is how often a parked delivery checks whether the daemon
+// has started to stop.
+const cronParkStopPoll = 20 * time.Millisecond
 
 // repoHasSessionTitle reports whether a persisted session with the given
 // title exists in the repo. Mirrors api.repoHasInstanceTitle, which daemon/
@@ -215,14 +407,39 @@ func repoHasSessionTitle(repoID, title string) (bool, error) {
 
 // RunTask executes a cron task by delivering its prompt (create a session,
 // or send into TargetSession) and recording the run status. It is the single
-// firing path for cron tasks: the in-daemon scheduler and the `af tasks
-// trigger` CLI both land here. Watch tasks are refused — they fire from
-// their watch command's stdout, and a manual trigger has no event line to
-// render the prompt with.
+// firing path for cron tasks: the in-daemon scheduler, the boot replay of an
+// interrupted fire, and the `af tasks trigger` CLI all land here. Watch tasks
+// are refused — they fire from their watch command's stdout, and a manual
+// trigger has no event line to render the prompt with.
 // expect optionally asserts that the task is still bound to the project the
 // caller authorized it against; the in-daemon scheduler passes the zero value,
 // having no project context to assert.
 func RunTask(taskID string, expect task.ProjectExpectation) (err error) {
+	return runTaskDelivery(taskID, expect, nil)
+}
+
+// runTaskDelivery is RunTask with one extra input: replay is non-nil for a
+// boot-time re-entry of an already-intended fire (#5503), carrying the marker
+// snapshot the boot scan read. It changes two outcomes — the replay only ever
+// satisfies THAT marker's occurrence (a pending marker that was meanwhile
+// consumed or replaced belongs to a different run, and this call must not
+// deliver for it), and a pending marker whose residue proves the interrupted
+// attempt completed is discharged rather than treated as this run's own
+// occurrence — because a replay exists to satisfy the old intent, while a
+// fresh cron fire or manual trigger landing on the same stale marker is a NEW
+// occurrence that must still deliver.
+func runTaskDelivery(taskID string, expect task.ProjectExpectation, replay *taskFireMarker) (err error) {
+	// A slot in the daemon's delivery tracker, held for the whole run, so a
+	// stop joins this delivery before it releases the home (#7440). Once the
+	// stop has closed the tracker, a new delivery is refused here, before it
+	// writes anything: no status, and an owed fire's marker stays for the
+	// replacement daemon to replay.
+	deliveryDone, admitted := beginTaskDelivery()
+	if !admitted {
+		return errDaemonStopping()
+	}
+	defer deliveryDone()
+
 	// Validate the task ID before it flows into any filesystem path. The
 	// CLI boundary also validates, but this is the shared chokepoint that
 	// protects every caller.
@@ -280,7 +497,10 @@ func RunTask(taskID string, expect task.ProjectExpectation) (err error) {
 	defer lockFile.Close()
 
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("another run is already active for task %s", taskID)
+		if replay == nil {
+			noteFireCoalescedBesideHeld(t)
+		}
+		return fmt.Errorf("%w for task %s", errTaskRunActive, taskID)
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
@@ -297,6 +517,40 @@ func RunTask(taskID string, expect task.ProjectExpectation) (err error) {
 	// the right behavior. (Watch events, which carry distinct per-event {{line}}
 	// payloads, are NOT coalesced: they each queue durably and replay in order.)
 
+	// Record the fire's intent BEFORE anything that can be interrupted (#5503).
+	// The marker is what makes a daemon killed mid-delivery replayable: it names
+	// the task and the instant the run owned the occurrence, and the create path
+	// binds the committed title and instance id into it as they mint. A write
+	// failure degrades this run to pre-fix behavior — the delivery still
+	// proceeds; the ledger exists to rescue fires, never to block them.
+	var fire *taskFireMarker
+	pendingFire := false
+	if replay != nil {
+		// A replay owes the occurrence the boot scan snapshot recorded — under
+		// this task's flock, that exact marker. A scheduled or manual fire that
+		// landed first may have discharged it (marker gone), or crashed and been
+		// re-marked (different IntendedAt); either way this run is nobody's
+		// deliverer and must not mint a marker of its own.
+		m, rerr := readTaskFireMarker(taskID)
+		if rerr != nil {
+			return rerr
+		}
+		if m == nil || !m.IntendedAt.Equal(replay.IntendedAt) {
+			return nil
+		}
+		fire, pendingFire = m, true
+	} else if task.CanonicalTargetSession(t.TargetSession) == "" {
+		// Targeted (--target-session) fires write NO marker and get no replay —
+		// master behaviour; crash-safe targeted delivery is its own slice
+		// (#5503, follow-up). Everything below this guard serves the untargeted
+		// path only.
+		var fireErr error
+		fire, pendingFire, fireErr = ensureTaskFireMarker(taskID)
+		if fireErr != nil {
+			log.WarningLog.Printf("could not record cron fire marker for task %s; an interrupted run will not be replayed: %v", taskID, fireErr)
+		}
+	}
+
 	// Once this fire holds the lock it owns the task's run status: every
 	// failure from here on — git missing, project path not a repo, or a
 	// delivery error — must be recorded so a cron task's LastRunStatus
@@ -306,13 +560,56 @@ func RunTask(taskID string, expect task.ProjectExpectation) (err error) {
 	// The success path writes its own status below; this defer fires only when
 	// err is non-nil, so the status is never double-written. The "errored:"
 	// prefix matches the watcher convention the TUI keys on (#797).
+	//
+	// One exception (#5503): an error that lands while the daemon is draining
+	// is the shutdown interrupting the delivery, not the delivery failing. It
+	// records "aborted: daemon shutting down" and KEEPS the fire marker — the
+	// replacement daemon replays the owed occurrence on boot. Every other
+	// error still discharges the marker: the occurrence concluded, badly.
 	defer func() {
 		if err == nil {
 			return
 		}
 		now := time.Now()
-		if _, uerr := task.UpdateTaskStatus(taskID, &now, "errored: "+err.Error()); uerr != nil {
-			log.ErrorLog.Printf("failed to record errored status for task %s: %v", taskID, uerr)
+		status := "errored: " + err.Error()
+		// A held fire is not a failed run (#7518): it records its own status.
+		if heldStatus, held := heldTaskFireStatus(err); held {
+			status = heldStatus
+		}
+		// A reconcile failure is not a completed run either — the marker stays
+		// so the next boot retries the reconcile rather than silently dropping
+		// an occurrence whose outcome could not be established.
+		keepFire := errors.Is(err, errTaskFireReconcile)
+		// A typed upgrade-gate refusal is self-proving shutdown evidence: the
+		// transaction only exists across a daemon replacement, and it can still
+		// be open while the replacement serves — after the old daemon's drain
+		// flag is gone — so it is never conjuncted with daemonDrainingFn
+		// (#5503 review).
+		if isLiveUpgradeGateErr(err) || (daemonDrainingFn() && isShutdownAbortErr(err)) {
+			status = taskStatusAbortedShutdown
+			keepFire = true
+			if !isLiveUpgradeGateErr(err) {
+				// Tell the caller what the stop did to this run (#7440), not
+				// the transport error it ended on. A kept marker is replayed
+				// by the next daemon, so that caller must not fire it again;
+				// a run with no marker (a targeted send) is simply undone.
+				if fire != nil {
+					log.WarningLog.Printf("task %s: the daemon's stop interrupted this run, which is kept for replay: %v", taskID, err)
+					err = &replayedFireAbort{taskID: taskID, cause: err}
+				} else if !IsDaemonStoppingErr(err) {
+					err = fmt.Errorf("%s; retry after it restarts: %w", daemonStoppingErrText, err)
+				}
+			}
+		}
+		// A held replay asks again on a cadence (replayTaskFire). The same verdict
+		// again is not a new run outcome, so it does not rewrite the status.
+		if !errors.Is(err, errTaskFireRuntimeUnknown) || t.LastRunStatus != status {
+			if _, uerr := task.UpdateTaskStatus(taskID, &now, status); uerr != nil {
+				log.ErrorLog.Printf("failed to record run status for task %s: %v", taskID, uerr)
+			}
+		}
+		if !keepFire {
+			clearTaskFire(taskID)
 		}
 	}()
 
@@ -330,7 +627,67 @@ func RunTask(taskID string, expect task.ProjectExpectation) (err error) {
 		return fmt.Errorf("project path %s is not a valid git repository", t.ProjectPath)
 	}
 
-	status, err := deliverCronTaskPrompt(t, t.Prompt)
+	// A pending marker means a prior attempt died before its outcome landed
+	// (#5503). Residue proves it already completed (the discharge was lost, not
+	// the run): a replay discharges it, while a NEW fire rewrites a fresh
+	// marker and delivers — the new occurrence is still owed its own run.
+	// Otherwise reconcile adopts the persisted row, or reaps/quarantines the
+	// provable leftovers, before the still-owed fire delivers again.
+	if fire != nil && pendingFire {
+		if taskFireResidue(t, fire) {
+			clearTaskFire(taskID)
+			if replay != nil {
+				return nil
+			}
+			pendingFire = false
+			if fresh, _, ferr := ensureTaskFireMarker(taskID); ferr == nil {
+				fire = fresh
+			} else {
+				fire = nil
+			}
+		}
+		if fire != nil && pendingFire {
+			done, recErr := reconcilePendingTaskFire(t, fire)
+			if recErr != nil && replay == nil && errors.Is(recErr, errTaskFireRuntimeUnknown) {
+				// A NEW occurrence never waits on an older one that is held
+				// (#7518), or one unverifiable session would stop the task
+				// firing. This run delivers its own occurrence, which is not a
+				// second run of the held one: that one is either still running
+				// in its Lost session or, if that agent is in fact gone, folded
+				// into this delivery of the same prompt, the coalescing an owed
+				// fire already gets from a fresh one. Its marker is retired here
+				// so no replay delivers it later as well.
+				log.WarningLog.Printf("task %s: the fire intended %s was held (%v); this new fire retires it, so the held occurrence is never delivered on its own, and delivers its own occurrence instead",
+					taskID, fire.IntendedAt.Format(time.RFC3339), recErr)
+				clearTaskFire(taskID)
+				done, recErr = true, nil
+			}
+			if recErr != nil {
+				return recErr
+			}
+			if done {
+				// Reconcile discharged the marker's OWN occurrence inside —
+				// the adopted row or the landed send is its product. A replay
+				// is finished: it exists only to satisfy that occurrence.
+				// A fresh invocation is a NEW occurrence and still owes its
+				// own delivery, so it mints a marker of its own and falls
+				// through to deliver (#5503 review): adopt-then-deliver, one
+				// delivery per occurrence. The marker file — not the returned
+				// struct — is what a later interrupt reads back, and a write
+				// failure degrades this run to pre-fix behavior, so the error
+				// is logged, never fatal.
+				if replay != nil {
+					return nil
+				}
+				if _, _, ferr := ensureTaskFireMarker(taskID); ferr != nil {
+					log.WarningLog.Printf("could not record cron fire marker for task %s; an interrupted run will not be replayed: %v", taskID, ferr)
+				}
+			}
+		}
+	}
+
+	var run task.RunKey
+	status, err := deliverCronTaskPromptRun(t, t.Prompt, &run)
 	if err != nil {
 		return err
 	}
@@ -338,9 +695,21 @@ func RunTask(taskID string, expect task.ProjectExpectation) (err error) {
 	// Update task status. Use UpdateTaskStatus so we don't re-validate Program
 	// — the task already ran via deliverTaskPrompt, and the stored Program
 	// value may predate current enum validation (see #664).
+	//
+	// Run-keyed (#5645, #5661): the write goes through the one run-status state
+	// machine, so a failure stamped for this run during its delivery is not
+	// overwritten by "started", and a stale writer cannot claim a newer run.
 	now := time.Now()
-	if _, err := task.UpdateTaskStatus(taskID, &now, status); err != nil {
+	// The verdict stamps the delivery's target too: a restarted daemon re-arms
+	// a sent-unverified send's re-verification on the session the send went to,
+	// and the task's config may have been retargeted since (#6590).
+	if _, _, err := task.RecordRunStatusForTarget(taskID, run, &now, status, task.CanonicalTargetSession(t.TargetSession)); err != nil {
 		log.ErrorLog.Printf("failed to update task status: %v", err)
 	}
+	// The delivery completed — the occurrence is consumed whether or not the
+	// status write above landed. Keeping the marker on a failed status write
+	// would replay a delivered prompt; a surviving adopted row is reconcile's
+	// own safety net for the reverse direction.
+	clearTaskFire(taskID)
 	return nil
 }

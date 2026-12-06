@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/rpc"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,7 +87,7 @@ func TestListBackends_OffersEverySupportedBackend(t *testing.T) {
 	// the builder passes any list through, this one proves the list it is given is
 	// the canonical one. Together they say a new backend reaches every client.
 	cfg, cfgErr := config.ResolveConfig(repo)
-	assert.Equal(t, backendCatalog(config.SupportedBackends, cfg, cfgErr, repo), resp.Backends,
+	assert.Equal(t, backendCatalog(config.SupportedBackends, cfg, cfgErr, repo, ""), resp.Backends,
 		"ListBackends must hand the canonical enum to backendCatalog untouched")
 
 	assert.Equal(t, BackendAvailable, optionByName(t, resp, config.BackendLocal).Status, "local needs no repo config")
@@ -328,12 +330,112 @@ func TestListBackends_UnreadableConfigIsUnknownNotUnavailable(t *testing.T) {
 		assert.NotEmptyf(t, opt.Reason, "%s must say what stopped the check", name)
 	}
 
-	// local reads no repo config, and a create with no explicit backend still runs
-	// local through this failure — so calling it unknown would be its own lie, and
-	// the user can still create a session while they fix the file.
+	// local reads no repo config, so choosing it explicitly still works while the
+	// user fixes the file — calling it unknown would be its own lie.
 	assert.Equal(t, BackendAvailable, optionByName(t, resp, config.BackendLocal).Status)
-	assert.Equal(t, config.BackendLocal, resp.Default)
-	assert.Equal(t, BackendAvailable, resp.DefaultStatus)
+	// A create with NO explicit backend no longer falls back to local through this
+	// failure (#5801): it refuses with the config error, so the default is not a
+	// usable backend and the catalog says it could not be evaluated, with the
+	// reason, instead of promising local.
+	assert.Equal(t, "", resp.Default)
+	assert.Equal(t, BackendUnknown, resp.DefaultStatus)
+	assert.Contains(t, resp.DefaultReason, "cannot determine the backend")
+	assert.Contains(t, resp.DefaultReason, "config.json", "the reason names the file")
+}
+
+// TestListBackends_UnreadableRepoConfigStillReportsGlobalHosts is the regression
+// for the host half of the unreadable-config contract — the same property
+// TestListBackends_UnreadableConfigIsUnknownNotUnavailable pins for backends.
+//
+// Hosts (and default_host) are GLOBAL-only configuration: a broken in-repo
+// config can stop ResolveConfigForRepo from returning a resolved cfg, but the
+// host names remain independently readable via config.LoadConfig. Before the
+// fix, hostCatalog returned nil whenever cfgErr != nil, silently dropping the
+// operator's entire host list — so a user with one syntax error in
+// .agent-factory/config.json saw zero host rows and an empty default_host in
+// every picker, indistinguishable from "no hosts configured", exactly when they
+// most needed an honest answer. The doc comment on hostCatalog already promised
+// "An unreadable config is reported as unknown per host rather than by omitting
+// them" — the code contradicted it from day one.
+//
+// After the fix, each globally listed host is emitted with Status=unknown and a
+// reason naming the source ResolveConfigForRepo actually failed on (carried by
+// cfgErr, so for a broken in-repo file it names that file), and default_host is
+// sourced from the global config rather than hidden.
+func TestListBackends_UnreadableRepoConfigStillReportsGlobalHosts(t *testing.T) {
+	// Global config with one host and a default pointing at it. The fixture is
+	// proven valid at runtime by the control sub-test below.
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	global := config.DefaultConfig()
+	global.Hosts = map[string]config.HostConfig{
+		"box1": {Host: "box1.tailnet.ts.net"},
+	}
+	global.DefaultHost = "box1"
+	require.NoError(t, config.SaveConfig(global))
+
+	t.Run("broken repo config: hosts unknown, default_host preserved", func(t *testing.T) {
+		repo := setupControlRepo(t)
+		dir := filepath.Join(repo, config.InRepoConfigDirName)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte("{ this is not json"), 0o644))
+
+		resp := listBackends(t, repo)
+
+		// The host list must NOT disappear: each globally listed host is reported
+		// as unknown with a reason naming the source that failed (for this fixture
+		// the in-repo file), so a client renders "cannot check" rows rather than
+		// "no hosts configured".
+		require.Len(t, resp.Hosts, 1, "the one globally configured host must appear as an unknown row, not be omitted")
+		host := resp.Hosts[0]
+		assert.Equal(t, "box1", host.Name)
+		assert.Equal(t, "box1.tailnet.ts.net", host.Address, "address comes from the global config, the only place hosts are defined")
+		assert.Equal(t, BackendUnknown, host.Status, "an unreadable repo config means we cannot check the host — neither yes nor no is honest")
+		assert.NotEmpty(t, host.Reason, "the row must say what stopped the check")
+		assert.Contains(t, host.Reason, "box1", "the reason names the host")
+		assert.Contains(t, host.Reason, config.InRepoConfigDirName, "the reason names the in-repo config file")
+		assert.NotContains(t, host.Reason, "requires", "must not invent a missing-key finding it never checked for")
+
+		// default_host is global-only, so it survives the broken repo layer and
+		// stays honest in both pickers' "· default" marker.
+		assert.Equal(t, "box1", resp.DefaultHost, "default_host must be sourced from the global config when only the repo layer is broken")
+	})
+
+	t.Run("valid repo config: hosts available, default_host set (control)", func(t *testing.T) {
+		// Identical global fixture, but a readable repo config. Proves the
+		// fixture is right and only the broken-config path was dropping hosts.
+		stubLookPath(t)
+		repo := setupControlRepo(t)
+		addOrigin(t, repo)
+		// No host-specific precondition beyond what stubLookPath + origin give,
+		// so the listed host resolves to available.
+		resp := listBackends(t, repo)
+
+		require.Len(t, resp.Hosts, 1)
+		host := resp.Hosts[0]
+		assert.Equal(t, "box1", host.Name)
+		assert.Equal(t, "box1.tailnet.ts.net", host.Address)
+		assert.NotEqual(t, BackendUnknown, host.Status, "with a readable repo config the host is checked, not reported as unknown")
+		assert.Equal(t, "box1", resp.DefaultHost)
+	})
+
+	t.Run("broken repo config and no global hosts: hosts key absent", func(t *testing.T) {
+		// When the global config itself defines no hosts, an absent Hosts key is
+		// the honest answer — the omission must not be relied on to mean
+		// "unreadable". Pin the one situation where omitting is correct.
+		emptyHome := t.TempDir()
+		t.Setenv("AGENT_FACTORY_HOME", emptyHome)
+		require.NoError(t, config.SaveConfig(config.DefaultConfig()))
+
+		repo := setupControlRepo(t)
+		dir := filepath.Join(repo, config.InRepoConfigDirName)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte("{ this is not json"), 0o644))
+
+		resp := listBackends(t, repo)
+		assert.Empty(t, resp.Hosts, "no hosts configured globally: the key is honestly absent")
+		assert.Empty(t, resp.DefaultHost)
+	})
 }
 
 // TestListBackends_NewBackendReachesClientsWithNoClientChange is THE anti-drift
@@ -360,7 +462,7 @@ func TestListBackends_NewBackendReachesClientsWithNoClientChange(t *testing.T) {
 	// consults no registry, so an unrecognized backend correctly reports no config
 	// requirement — that is the property under test.
 	cfg, cfgErr := config.ResolveConfig(repo)
-	catalog := backendCatalog([]string{config.BackendLocal, "fargate"}, cfg, cfgErr, repo)
+	catalog := backendCatalog([]string{config.BackendLocal, "fargate"}, cfg, cfgErr, repo, "")
 
 	names := make([]string, 0, len(catalog))
 	for _, opt := range catalog {
@@ -433,4 +535,72 @@ func TestListBackends_AnswersOverTheControlSocket(t *testing.T) {
 	assert.NotEmpty(t, hook.Reason, "the actionable reason is what the CLI prints; gob must carry it")
 	assert.Equal(t, config.BackendLocal, resp.Default)
 	assert.Equal(t, BackendAvailable, resp.DefaultStatus)
+}
+
+// TestBackendCatalog_CallbackAdvisoryOnlyOnInjectingKinds pins the W3.1 picker
+// contract (#5571): the callback advisory lands ONLY on kinds whose provisioner
+// actually delivers a credential (ssh/sandbox), it is advisory rather than a
+// status change — an "available" backend stays available — and it repeats the
+// same refusal the mint degrades with, so choose-time and create-time cannot
+// disagree.
+func TestBackendCatalog_CallbackAdvisoryOnlyOnInjectingKinds(t *testing.T) {
+	repo := setupControlRepo(t)
+	addOrigin(t, repo)
+	writeRepoBackendConfig(t, repo, map[string]any{
+		"docker": map[string]any{"image": "img:latest"},
+		"ssh":    map[string]any{"host": "sandbox.invalid"},
+	})
+	cfg, cfgErr := config.ResolveConfig(repo)
+	require.NoError(t, cfgErr)
+
+	const refusal = "refusing to give this sandbox a callback credential: require_token is false"
+	catalog := backendCatalog(config.SupportedBackends, cfg, cfgErr, repo, refusal)
+
+	for _, opt := range catalog {
+		injects := session.BackendKind(opt.Name).InjectsSandboxCallback()
+		if injects {
+			// The advisory is orthogonal to Status: it rides an injecting
+			// backend whether the backend is available, unavailable for an
+			// unrelated reason (no sandbox.ssh here), or unknown.
+			assert.Equal(t, refusal, opt.CallbackUnavailableReason,
+				"backend %s injects a callback, so the advisory must ride it", opt.Name)
+		} else {
+			assert.Empty(t, opt.CallbackUnavailableReason,
+				"backend %s never injects a callback, so it has nothing to lose", opt.Name)
+		}
+	}
+}
+
+// TestSandboxOptionCarriesTheCachedHostVerdict (#5571 W2.3 part B): the catalog
+// reads the readiness cache and never dials — unprobed and stale hosts stay
+// selectable but carry a note, only a fresh blocking verdict is unavailable.
+func TestSandboxOptionCarriesTheCachedHostVerdict(t *testing.T) {
+	cfg := &config.ResolvedConfig{}
+	cfg.SandboxSSH = "ssh backends-test-host"
+
+	opt := BackendOption{Name: "sandbox", Status: BackendAvailable}
+	applyHostReadiness(&opt, session.BackendSandbox, cfg)
+	if opt.Status != BackendAvailable || opt.Readiness != "unprobed" || opt.Note == "" {
+		t.Fatalf("never-probed host: got %+v, want available + unprobed note", opt)
+	}
+
+	session.RecordHostReadiness(cfg.SandboxSSH, errors.New("git is not on the host's PATH"))
+	opt = BackendOption{Name: "sandbox", Status: BackendAvailable}
+	applyHostReadiness(&opt, session.BackendSandbox, cfg)
+	if opt.Status != BackendUnavailable || !strings.Contains(opt.Reason, "git is not on the host's PATH") {
+		t.Fatalf("fresh blocking verdict: got %+v, want unavailable naming the fix", opt)
+	}
+
+	session.RecordHostReadiness(cfg.SandboxSSH, nil)
+	opt = BackendOption{Name: "sandbox", Status: BackendAvailable}
+	applyHostReadiness(&opt, session.BackendSandbox, cfg)
+	if opt.Status != BackendAvailable || opt.Readiness != "ready" || opt.Note != "" {
+		t.Fatalf("fresh pass: got %+v, want plain available", opt)
+	}
+
+	other := BackendOption{Name: "docker", Status: BackendAvailable}
+	applyHostReadiness(&other, session.BackendDocker, cfg)
+	if other.Readiness != "" || other.Note != "" {
+		t.Fatalf("a backend with no remote host must carry no readiness: %+v", other)
+	}
 }

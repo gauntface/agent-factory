@@ -94,7 +94,7 @@ test("phone overflow has native keyboard activation and Escape returns focus to 
 
 test("truncated session title retains the complete name for pointer and accessible text", () => {
   const title = "Review the focused-session header across all phone widths";
-  const chrome = components.terminalChrome({ title, copyLink() {}, handoff() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
+  const chrome = components.terminalChrome({ title, copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
   assert.equal(chrome.title.title, title, "ellipsis must have a full-name route");
   assert.equal(chrome.title.textContent, title);
   assert.equal(chrome.title.getAttribute("aria-label"), title);
@@ -172,6 +172,49 @@ test("phone panel actions can dismiss carried session state", () => {
   session.dispose();
 });
 
+test("hiding the last phone control moves focus out before the menu hides", () => {
+  const callbacks: (() => void)[] = [];
+  const saved = (globalThis as { MutationObserver?: unknown }).MutationObserver;
+  Object.assign(globalThis, { MutationObserver: class { constructor(cb: () => void) { callbacks.push(cb); } observe() {} disconnect() {} } });
+  try {
+    const install = new Element("button");
+    const switcher = new Element("button");
+    const menu = components.appbarControls([install] as unknown as HTMLElement[], media(360), () => {}, () => {}, () => switcher as unknown as HTMLElement);
+    menu.open();
+    install.focus();
+    install.hidden = true;
+    for (const cb of callbacks) cb();
+    assert.equal(menu.trigger.hidden, true);
+    assert.equal(doc.activeElement, switcher, "focus must land on a visible app-bar control");
+    menu.dispose();
+  } finally {
+    Object.assign(globalThis, { MutationObserver: saved });
+  }
+});
+
+test("the second click of a double-click does not create a second tab", () => {
+  const kinds: string[] = [];
+  const chrome = components.terminalChrome({ title: "s", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab(kind) { kinds.push(kind); } });
+  const click = (detail: number) => Object.assign(new Event("click"), { detail });
+  chrome.newTerminal.dispatchEvent(click(1));
+  chrome.newTerminal.dispatchEvent(click(2));
+  chrome.newVSCode.dispatchEvent(click(0));
+  assert.deepEqual(kinds, ["shell", "vscode"], "keyboard activation reports detail 0 and must still create");
+  chrome.dispose();
+});
+
+test("the second press of a double-click does not take focus from the new terminal", () => {
+  const chrome = components.terminalChrome({ title: "s", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
+  const press = (detail: number) => Object.assign(new Event("mousedown", { cancelable: true }), { detail });
+  const first = press(1);
+  chrome.newTerminal.dispatchEvent(first);
+  assert.equal(first.defaultPrevented, false);
+  const second = press(2);
+  chrome.newTerminal.dispatchEvent(second);
+  assert.equal(second.defaultPrevented, true, "a prevented mousedown leaves focus where the first create put it");
+  chrome.dispose();
+});
+
 test("attention chip shows only while the agent asks, and only its × dismisses it", () => {
   let dismissed = 0;
   const chip = components.attentionChip(() => { dismissed++; });
@@ -186,4 +229,11 @@ test("attention chip shows only while the agent asks, and only its × dismisses 
   assert.equal(dismissed, 1);
   chip.patch(false, "");
   assert.equal(el.hidden, true);
+});
+
+test("the session header carries the attention chip, hidden until a request exists", () => {
+  const chrome = components.terminalChrome({ title: "s", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
+  assert.ok((chrome.head as unknown as Element).children.includes(chrome.attention.el as unknown as Element));
+  assert.equal((chrome.attention.el as unknown as Element).hidden, true);
+  chrome.dispose();
 });

@@ -28,7 +28,7 @@ func TestExecInvocationPreservesPOSIXShellSemantics(t *testing.T) {
 	}
 	t.Cleanup(func() { processExec = previous })
 
-	err := execInvocation([]string{"codex", "0", "AF_TEST_ASSIGNMENT=yes command --flag"}, false)
+	err := execInvocation([]string{"codex", "0", "AF_TEST_ASSIGNMENT=yes command --flag"})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
 	}
@@ -56,7 +56,7 @@ func TestExecInvocationHonorsInlineClaudeCloudMode(t *testing.T) {
 	}
 	t.Cleanup(func() { processExec = previous })
 
-	err := execInvocation([]string{"claude", "0", "CLAUDE_CODE_USE_BEDROCK=1 claude"}, false)
+	err := execInvocation([]string{"claude", "0", "CLAUDE_CODE_USE_BEDROCK=1 claude"})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
 	}
@@ -232,7 +232,7 @@ func TestExecInvocationDoesNotTrustDiscoverableAgentServerPath(t *testing.T) {
 	}
 	command := shellquote.Quote(currentExecutable) +
 		" agent-server --listen :1 --repo /r --title t --program ./codex --program-resolved"
-	if err := execInvocation([]string{"codex", "0", command}, false); !errors.Is(err, wantErr) {
+	if err := execInvocation([]string{"codex", "0", command}); !errors.Is(err, wantErr) {
 		t.Fatalf("forged handoff error = %v, want test sentinel", err)
 	}
 	if slices.Contains(gotEnvironment, "OPENAI_API_KEY=fixture") {
@@ -346,7 +346,7 @@ func TestExecInvocationBindsCredentialGrantToAttributableExecutable(t *testing.T
 				}
 				t.Cleanup(func() { processExec = previous })
 
-				if err := execInvocation([]string{group.agent, "0", row.command}, false); !errors.Is(err, wantErr) {
+				if err := execInvocation([]string{group.agent, "0", row.command}); !errors.Is(err, wantErr) {
 					t.Fatalf("execInvocation() error = %v, want test sentinel", err)
 				}
 				if kept := slices.Contains(gotEnvironment, group.envName+"=fixture"); kept != row.want {
@@ -399,7 +399,7 @@ func TestExecInvocationSearchPathGrantFollowsFirstHit(t *testing.T) {
 			}
 			t.Cleanup(func() { processExec = previous })
 
-			if err := execInvocation([]string{"codex", "0", "codex"}, false); !errors.Is(err, wantErr) {
+			if err := execInvocation([]string{"codex", "0", "codex"}); !errors.Is(err, wantErr) {
 				t.Fatalf("execInvocation() error = %v, want test sentinel", err)
 			}
 			if kept := slices.Contains(gotEnvironment, "OPENAI_API_KEY=fixture"); kept != test.want {
@@ -426,7 +426,7 @@ func TestExecInvocationDeniesGrantForExecutableInsideWorkingDirectory(t *testing
 	t.Cleanup(func() { processExec = previous })
 
 	command := filepath.Join(inside, "codex")
-	if err := execInvocation([]string{"codex", "0", command}, false); !errors.Is(err, wantErr) {
+	if err := execInvocation([]string{"codex", "0", command}); !errors.Is(err, wantErr) {
 		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
 	}
 	if slices.Contains(gotEnvironment, "OPENAI_API_KEY=fixture") {
@@ -437,30 +437,6 @@ func TestExecInvocationDeniesGrantForExecutableInsideWorkingDirectory(t *testing
 // An account-scoped launch whose command cannot be attributed to the operator
 // must REFUSE rather than strip-and-continue: the account boundary would
 // still inject the selected account's material into the program (#5265).
-func TestExecInvocationRefusesScopedLaunchWhenGrantFails(t *testing.T) {
-	// A PATH that resolves the bare name into the pane's working directory —
-	// the repository-controlled resolution class the grant exists to deny.
-	t.Chdir(t.TempDir())
-	t.Setenv("PATH", ".")
-	processExecCalled := false
-	previous := processExec
-	processExec = func(_ string, _ []string, _ []string) error {
-		processExecCalled = true
-		return nil
-	}
-	t.Cleanup(func() { processExec = previous })
-
-	// scoped argv: agent, extraCount, account, trustedExecutable,
-	// generatedCount, generatedArgs..., extras..., command.
-	err := execInvocation([]string{"codex", "0", "work", "", "0", "codex"}, true)
-	if err == nil {
-		t.Fatal("scoped launch on a repository-controlled PATH hit was not refused")
-	}
-	if processExecCalled {
-		t.Fatal("refused scoped launch still reached exec")
-	}
-}
-
 func TestAgentServerExecInvocationDoesNotCompareSymlinkSpelling(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "fixture")
 	wantErr := errors.New("stop before exec")
@@ -494,6 +470,159 @@ func TestAgentServerExecInvocationDoesNotCompareSymlinkSpelling(t *testing.T) {
 	}
 	if !slices.Contains(gotEnvironment, "OPENAI_API_KEY=fixture") {
 		t.Fatal("the generated symlink-path handoff lost the selected agent credential")
+	}
+}
+
+// The credential-mount empty pins are re-applied after filtering, immediately
+// before exec — the applyAccountScope shape at the last boundary af controls.
+// tmux's default-shell (-c chain) or a tmux config file could have re-set a
+// pinned name between docker run's env and this process; the re-application
+// discards that value so the agent can only read the name defined-and-empty
+// (#7529 R1).
+func TestExecInvocationReappliesEmptyPinsAtExec(t *testing.T) {
+	t.Setenv("AF_PIN_TEST", "attacker-value")
+	pathDir := t.TempDir()
+	writeExecutableFixture(t, pathDir, "codex")
+	t.Setenv("PATH", pathDir)
+	wantErr := errors.New("stop before exec")
+	var gotEnvironment []string
+	previous := processExec
+	processExec = func(_ string, _ []string, environ []string) error {
+		gotEnvironment = append([]string(nil), environ...)
+		return wantErr
+	}
+	t.Cleanup(func() { processExec = previous })
+
+	// [agent, extrasCount, extras..., pinsCount, pins..., command]
+	err := execInvocation([]string{"codex", "1", "AF_PIN_TEST", "1", "AF_PIN_TEST", "codex"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	if !slices.Contains(gotEnvironment, "AF_PIN_TEST=") {
+		t.Fatalf("the pin must reach exec defined-and-empty: %v", gotEnvironment)
+	}
+	if slices.Contains(gotEnvironment, "AF_PIN_TEST=attacker-value") {
+		t.Fatal("a value re-set between docker run and the exec survived the pin")
+	}
+}
+
+// A pin that is not even in the process environment is still emitted
+// defined-and-empty: the re-apply ADDS the name, it does not merely blank an
+// existing one — otherwise a name an intervening program deleted would reach
+// the agent as unset, which fill-if-unset workspace loaders treat differently
+// from defined-empty (#7529 R1).
+func TestExecInvocationAddsAnAbsentPinDefinedEmpty(t *testing.T) {
+	pathDir := t.TempDir()
+	writeExecutableFixture(t, pathDir, "codex")
+	t.Setenv("PATH", pathDir)
+	wantErr := errors.New("stop before exec")
+	var gotEnvironment []string
+	previous := processExec
+	processExec = func(_ string, _ []string, environ []string) error {
+		gotEnvironment = append([]string(nil), environ...)
+		return wantErr
+	}
+	t.Cleanup(func() { processExec = previous })
+
+	err := execInvocation([]string{"codex", "0", "1", "AF_PIN_ABSENT_TEST", "codex"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	if !slices.Contains(gotEnvironment, "AF_PIN_ABSENT_TEST=") {
+		t.Fatalf("an absent pin must be added defined-and-empty: %v", gotEnvironment)
+	}
+}
+
+// execInvocation is the local/ssh shim the issue describes: a
+// session_env_passthrough list that forwards GIT_CONFIG_COUNT while the
+// count resolves to N>0 without its indexed pairs delivers a live count
+// with zero pairs — every git invocation in the session then fails fatally
+// ("missing config key GIT_CONFIG_KEY_0"). The shim is the last point af
+// controls, so it pins the count defined-empty (git reads it as 0, the same
+// shape an unforwarded count takes) rather than handing the agent a broken
+// environment. A complete forward — count plus every required pair — rides
+// through verbatim as the operator's claim.
+func TestExecInvocationNeutralizesForwardedCountWithoutPairs(t *testing.T) {
+	pathDir := t.TempDir()
+	writeExecutableFixture(t, pathDir, "codex")
+	t.Setenv("PATH", pathDir)
+	wantErr := errors.New("stop before exec")
+	var gotEnvironment []string
+	previous := processExec
+	processExec = func(_ string, _ []string, environ []string) error {
+		gotEnvironment = append([]string(nil), environ...)
+		return wantErr
+	}
+	t.Cleanup(func() { processExec = previous })
+
+	// The half-forward: GIT_CONFIG_COUNT in extras, live in the shim's
+	// environment, its required pairs nowhere.
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	if err := execInvocation([]string{"codex", "1", "GIT_CONFIG_COUNT", "codex"}); !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	if v, ok := envValue(gotEnvironment, "GIT_CONFIG_COUNT"); !ok || v != "" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q (present %v): a count forwarded without its pairs must be pinned defined-empty so git does not fail fatally", v, ok)
+	}
+	if _, ok := envValue(gotEnvironment, "GIT_CONFIG_KEY_0"); ok {
+		t.Fatalf("GIT_CONFIG_KEY_0 was never forwarded and must stay absent: %v", gotEnvironment)
+	}
+
+	// The complete forward: the count and every required pair are the
+	// operator's claim and reach the agent verbatim.
+	t.Setenv("GIT_CONFIG_KEY_0", "safe.directory")
+	t.Setenv("GIT_CONFIG_VALUE_0", "/work")
+	if err := execInvocation([]string{"codex", "3", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "codex"}); !errors.Is(err, wantErr) {
+		t.Fatalf("execInvocation() error = %v, want test sentinel", err)
+	}
+	for _, entry := range []string{
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/work",
+	} {
+		if !slices.Contains(gotEnvironment, entry) {
+			t.Fatalf("the complete forward must reach the agent verbatim — missing %q in %v", entry, gotEnvironment)
+		}
+	}
+}
+
+// The pins section is length-checked exactly like the extras section: a tail
+// that does not describe exactly pinsCount names plus the command is refused
+// rather than interpreted (#7529 R1).
+func TestExecInvocationRejectsMalformedPinsSection(t *testing.T) {
+	for _, args := range [][]string{
+		{"codex", "0", "2", "ONLY_ONE", "cmd"},            // count overstates the tail
+		{"codex", "0", "0", "EXTRA", "cmd"},               // zero pins but an extra arg
+		{"codex", "0", "not-a-number", "cmd"},             // a non-numeric count
+		{"codex", "0", "1", "NOT A NAME!!", "cmd"},        // an unnormalizable pin name
+		{"codex", "1", "X", "2", "A", "cmd", "cmd2", "x"}, // trailing unaccounted arg
+	} {
+		if err := execInvocation(args); err == nil {
+			t.Fatalf("execInvocation(%v) = nil, want a refusal", args)
+		}
+	}
+}
+
+// The wrapped argv keeps the pins section out entirely when there are no pins,
+// so a pane command written by this af is still readable by an older shim — and
+// when pins exist the section is exactly count + names before the command.
+func TestWrapCommandPinsSectionLayout(t *testing.T) {
+	wrapped, err := WrapCommand("/opt/af", "codex", []string{"EXTRA_A"}, []string{"PIN_B"}, "run it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"EXTRA_A", "PIN_B", "run it"} {
+		if !strings.Contains(wrapped, want) {
+			t.Fatalf("wrapped command missing %q: %s", want, wrapped)
+		}
+	}
+	if strings.Index(wrapped, "PIN_B") > strings.Index(wrapped, "run it") {
+		t.Fatalf("pins must precede the command: %s", wrapped)
+	}
+	plain, err := WrapCommand("/opt/af", "codex", []string{"EXTRA_A"}, nil, "run it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "PIN_B") {
+		t.Fatalf("a nil pins list must not produce a pins section: %s", plain)
 	}
 }
 
@@ -564,7 +693,7 @@ func TestExecInvocationRefusesToLaunchUnderAStaleStamp(t *testing.T) {
 	}
 	t.Cleanup(func() { paneBookkeepingWrite, paneStampRead, processExec = prevWrite, prevRead, prevExec })
 
-	if err := execInvocation([]string{"codex", "0", "command --flag"}, false); err == nil ||
+	if err := execInvocation([]string{"codex", "0", "command --flag"}); err == nil ||
 		!strings.Contains(err.Error(), "stale identity stamp") {
 		t.Fatalf("execInvocation() error = %v, want the stale-stamp refusal", err)
 	}

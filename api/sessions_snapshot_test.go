@@ -206,6 +206,114 @@ func TestListSessions_DiskFallbackSanitizesArchiveStorageMetadata(t *testing.T) 
 	}
 }
 
+// TestListSessions_DiskFallbackRestoresRelocationRecoveryOriginals verifies the
+// disk-fallback read path reverses the rollback-safe ownership projection that
+// ForStorage writes for a row carrying an UNRESOLVED worktree relocation
+// recovery, in both recovery shapes the persistence layer can emit:
+//
+//   - the plain shape (State = relocation_stalled), whose originals live in
+//     OriginalExternalWorktree / OriginalBranchCreatedByUs /
+//     OriginalStartupStateUnknown.
+//   - the cleanup-lifecycle shape (CleanupReady), which ForStorage projects to
+//     claim_stale + CleanupLifecycle and whose originals move into the
+//     CleanupOriginal* fields.
+//
+// For either shape a non-archived LiveLost row whose true ownership is known
+// (af-created worktree, StartupStateUnknown=false) must read back through the
+// disk fallback with its real ownership, and the fleet watch verdict must be
+// `lost` (recover with `af sessions restore`) — not `unknown` ("inspect it and
+// remove it explicitly"), which the ForStorage projection would force without
+// the restore.
+func TestListSessions_DiskFallbackRestoresRelocationRecoveryOriginals(t *testing.T) {
+	falseVal := false
+	trueVal := true
+	shapes := []struct {
+		name     string
+		recovery *session.GitWorktreeRelocationRecoveryData
+	}{
+		{
+			name: "plain",
+			recovery: &session.GitWorktreeRelocationRecoveryData{
+				State:                       sessiongit.RelocationRecoveryStalled,
+				OriginalExternalWorktree:    &falseVal,
+				OriginalBranchCreatedByUs:   &trueVal,
+				OriginalStartupStateUnknown: &falseVal,
+			},
+		},
+		{
+			name: "cleanup_lifecycle",
+			recovery: &session.GitWorktreeRelocationRecoveryData{
+				State:                       sessiongit.RelocationRecoveryCleanupReady,
+				OriginalExternalWorktree:    &falseVal,
+				OriginalBranchCreatedByUs:   &trueVal,
+				OriginalStartupStateUnknown: &falseVal,
+			},
+		},
+	}
+
+	for _, tc := range shapes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			stubSnapshot(t, daemonUnavailable)
+
+			stored := session.InstanceData{
+				Title: "recover-me", Status: session.Lost, Liveness: session.LiveLost,
+				Worktree: session.GitWorktreeData{
+					RepoPath: "/repos/project", WorktreePath: "/wt/recover-me",
+					BranchName: "af/recover-me", ExternalWorktree: false,
+					BranchCreatedByUs:  &trueVal,
+					RelocationRecovery: tc.recovery,
+				},
+			}.ForStorage()
+			if stored.ArchiveReport != nil {
+				t.Fatal("precondition: fixture projected an archive report; this regression is for the standalone relocation fence")
+			}
+			if !stored.StartupStateUnknown || !stored.Worktree.ExternalWorktree {
+				t.Fatalf("precondition: fixture is not a relocation-recovery fenced storage projection: startup_unknown=%v external=%v",
+					stored.StartupStateUnknown, stored.Worktree.ExternalWorktree)
+			}
+			if stored.Worktree.BranchCreatedByUs == nil || *stored.Worktree.BranchCreatedByUs {
+				t.Fatal("precondition: fixture did not project branch ownership to user-owned")
+			}
+
+			raw, err := json.Marshal([]session.InstanceData{stored})
+			if err != nil {
+				t.Fatalf("marshal storage fixture: %v", err)
+			}
+			if err := config.SaveRepoInstances("repo-a", raw); err != nil {
+				t.Fatalf("save storage fixture: %v", err)
+			}
+
+			got, err := listSessions("repo-a")
+			if err != nil {
+				t.Fatalf("listSessions disk fallback: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("got %d sessions, want 1", len(got))
+			}
+			view := got[0]
+			if view.StartupStateUnknown {
+				t.Fatalf("disk fallback leaked the compatibility-only startup_state_unknown flag for a %s recovery row", tc.name)
+			}
+			if view.Worktree.ExternalWorktree {
+				t.Fatalf("disk fallback leaked the compatibility-only external_worktree flag for a %s recovery row", tc.name)
+			}
+			if view.Worktree.BranchCreatedByUs == nil || !*view.Worktree.BranchCreatedByUs {
+				t.Fatalf("disk fallback did not restore af-created branch ownership for a %s recovery row", tc.name)
+			}
+
+			reason, detail := classifyWatchStop(view)
+			if reason != watchStopLost {
+				t.Fatalf("fleet watch verdict = %q, want %q; the disk fallback must report the row's real liveness, not the projected unknown verdict. detail=%q",
+					reason, watchStopLost, detail)
+			}
+			if !strings.Contains(detail, "af sessions restore") {
+				t.Fatalf("fleet watch lost detail = %q, want the restore instruction", detail)
+			}
+		})
+	}
+}
+
 func TestListSessions_DiskFallbackProjectsIdleReason(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	stubSnapshot(t, daemonUnavailable)
@@ -288,11 +396,15 @@ func TestListSessions_DiskFallbackCorruptLoud(t *testing.T) {
 }
 
 // TestGetSessionByTitle_DaemonUp verifies get resolves from the live snapshot,
-// and that a miss against a reachable daemon returns not-found without reading
-// disk (the daemon is authoritative).
+// that a snapshot miss widens to the disk scan — a persisted row can be absent
+// from the snapshot while refresh or materialization is still catching up, so
+// it resolves rather than claiming no project holds it (#6882), mirroring the
+// daemon's own in-memory-miss-then-disk resolver — and that a title held by
+// neither reports the not-found sentinel.
 func TestGetSessionByTitle_DaemonUp(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	// Disk holds the title so a "not found" proves disk was not consulted.
+	// Disk holds a title the snapshot does not: the snapshot-miss disk union
+	// must resolve it.
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "ghost"}})
 	if err != nil {
 		t.Fatalf("marshal disk: %v", err)
@@ -312,9 +424,17 @@ func TestGetSessionByTitle_DaemonUp(t *testing.T) {
 		t.Fatalf("got %q, want two", got.Title)
 	}
 
-	_, _, err = getSessionByTitle("ghost")
+	got, _, err = getSessionByTitle("ghost")
+	if err != nil {
+		t.Fatalf("getSessionByTitle(ghost) disk-union: %v", err)
+	}
+	if got.Title != "ghost" {
+		t.Fatalf("got %q, want ghost", got.Title)
+	}
+
+	_, _, err = getSessionByTitle("absent")
 	if err == nil {
-		t.Fatalf("expected not-found for a title absent from the live snapshot")
+		t.Fatalf("expected not-found for a title held by neither snapshot nor disk")
 	}
 	if !errors.Is(err, errTitleNotFound) {
 		t.Fatalf("expected errTitleNotFound sentinel, got: %v", err)

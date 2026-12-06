@@ -60,10 +60,18 @@ type HTTPRoute struct {
 	//
 	// Denied by this rule, with the reason each is tempting:
 	//
-	//   - CreateSession — no session named; starts one on the host anyway.
-	//   - SendPrompt, CreateTab, AddTask (via Task.TargetSession) — reach an
-	//     existing agent, reproducing DeliverPrompt one at a time.
-	//   - Snapshot — the enumeration that makes the above aimable.
+	//   - DeliverPrompt (and every route not admitted below) — runs instructions
+	//     through any agent on the machine.
+	//
+	// W3.5 (#5571) ADMITS the verbs a local agent's af has, each bounded to the
+	// caller's own project by its handler (sandbox_scope.go): Snapshot,
+	// SendPrompt, ArchiveSession, CreateSession (listed host, no account choice),
+	// CreateTab/CloseTab/RenameTab/ReorderTab (own session), and ListTasks,
+	// AddTask, RemoveTask (cron tasks that deliver a prompt to an off-box session
+	// of the project). What stays denied from that group, and why: watch tasks
+	// (their script runs on the daemon host), UpdateTask/TriggerTask/RestartTask
+	// (a patch can turn a delivery task into one that spawns locally), and any
+	// session or task of another project.
 	//   - ListProjects, ListDirectory — read-only, and still hand a compromised
 	//     sandbox the operator's absolute host paths and an arbitrary directory
 	//     walk of the daemon's filesystem. Reconnaissance is authority's
@@ -145,11 +153,12 @@ var httpRoutes = []HTTPRoute{
 
 	// Sessions.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CreateSession",
-		Description: "Create a new session (git worktree + agent) in a repo.",
-		requestType: reflect.TypeOf(CreateSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.createSession) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CreateSession",
+		Description:    "Create a new session (git worktree + agent) in a repo.",
+		requestType:    reflect.TypeOf(CreateSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.createSessionScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -157,6 +166,13 @@ var httpRoutes = []HTTPRoute{
 		Description: "List the runtimes a session in this repo can be created on, whether the repo's config supports each, and the backend an unspecified create defaults to.",
 		requestType: reflect.TypeOf(ListBackendsRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListBackends) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/CheckHost",
+		Description: "Probe a listed host (or every listed host) for the tools a sandbox session needs and record its readiness. Refuses a name outside the global host list.",
+		requestType: reflect.TypeOf(CheckHostRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckHost) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -182,6 +198,15 @@ var httpRoutes = []HTTPRoute{
 		// see whether the caller is a sandbox and narrow to its own session (#3056).
 		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.snapshot) },
 	},
+	// Not sandboxAllowed: it reads any session's agent tab by id, and a sandbox
+	// must not read another session's screen.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/PreviewSession",
+		Description: "Read the last lines (1-40, default 40) of a session's agent tab, by stable id, as plain text with escapes and control characters removed; read only.",
+		requestType: reflect.TypeOf(PreviewSessionRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PreviewSession) },
+	},
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/KillSession",
@@ -190,14 +215,15 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.killSession) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ArchiveSession",
-		Description: "Archive a session: tear down tmux and relocate its worktree to the archive dir, keeping the record; refused before mutation when enabled tasks target it.",
-		requestType: reflect.TypeOf(ArchiveSessionRequest{}),
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ArchiveSession",
+		Description:    "Archive a session: tear down tmux and relocate its worktree to the archive dir, keeping the record; refused before mutation when enabled tasks target it.",
+		requestType:    reflect.TypeOf(ArchiveSessionRequest{}),
 		// rpcHandlerCtx so the unix-socket peer pid ConnContext stamped reaches
 		// the teardown-requester registry — the `archive --self` caller blocked
 		// on this response is exempted from its own pane reap (#5182).
-		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.archiveSession) },
+		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.archiveSessionScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -208,24 +234,25 @@ var httpRoutes = []HTTPRoute{
 	},
 	{
 		Method:      http.MethodPost,
+		Path:        "/v1/PruneSessions",
+		Description: "`af sessions prune`: without apply, a strictly read-only listing of the old archived sessions a reclaim would remove and the allocated bytes each would free; with apply, deletes the worktrees that same verdict lists (optionally bound to a confirmed plan by session id), keeps each branch and leaves a pruned tombstone row.",
+		requestType: reflect.TypeOf(PruneSessionsRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PruneSessions) },
+	},
+	{
+		Method:      http.MethodPost,
 		Path:        "/v1/RestoreSession",
 		Description: "Restore an archived, Lost, or Dead session; an optional expected daemon boot ID refuses before admission if the process changed.",
 		requestType: reflect.TypeOf(RestoreSessionRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RestoreSession) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PreviewSession",
-		Description: "Read the last lines (1-40, default 40) of a session's agent tab, by stable id, as plain text with escapes and control characters removed; read only.",
-		requestType: reflect.TypeOf(PreviewSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PreviewSession) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SendPrompt",
-		Description: "Send a prompt to an existing session's agent.",
-		requestType: reflect.TypeOf(SendPromptRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SendPrompt) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/SendPrompt",
+		Description:    "Send a prompt to an existing session's agent.",
+		requestType:    reflect.TypeOf(SendPromptRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.sendPromptScoped) },
 	},
 	// Promoted out of internalHTTPRoutes in #1934 — the follow-up promised in
 	// #1592 Phase 2 PR3, which then sat unwritten while the state it exits stayed
@@ -251,6 +278,25 @@ var httpRoutes = []HTTPRoute{
 		Description: "Retire a pending handoff mission on the operator's attestation that it already landed — settles the replacement fence and startup-unknown flag without resending.",
 		requestType: reflect.TypeOf(ConfirmHandoffDeliveryRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ConfirmHandoffDelivery) },
+	},
+	// The operator repair for a conversation af never recorded or recorded
+	// stale (#6769): validates the id against the session's own rollout store
+	// before writing it to the Agent tab — strict correlation only, never a
+	// guess. The running pane is untouched; the recorded id matters the next
+	// time af builds a resume command. Not sandboxAllowed: the validator reads
+	// the rollout store from the daemon host's filesystem, and every off-box
+	// backend the sandbox scope admits (ssh/sandbox/docker/remote) keeps its
+	// rollout store on the remote host, where the daemon cannot inspect it —
+	// so the authorized target set and the validatable target set have an empty
+	// intersection. Admitting the route to the scope would publish a verb no
+	// sandbox-credentialed request can complete (#6805 dead-end). The operator
+	// path (unix socket, operator token) remains fully functional.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/SetConversation",
+		Description: "Record a provider conversation id on a session's Agent tab after proving it against the session's own conversation store — the repair for an unrecorded or stale recorded conversation.",
+		requestType: reflect.TypeOf(SetConversationRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetConversation) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -279,16 +325,19 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/RebindProject",
-		Description: "Move a registered project's stable identity (id, a prj_… registry id) to the checkout at path — the repair after that checkout was moved or recloned elsewhere. Path resolves on the daemon's filesystem; the rebind refuses a root another project already owns.",
+		Description: "Move a registered project's stable identity (id, a prj_… registry id) to the checkout at path — the repair after that checkout was moved or recloned elsewhere. Path resolves on the daemon's filesystem; the rebind refuses a root another project already owns. With expected_root and expected_checkout_id (the pair the caller last saw the project bound to — a same-path reclone changes the checkout half while the root spelling stays), it applies only if the registry still records both, and otherwise answers 409 project_rebound; omitted, last writer wins.",
 		requestType: reflect.TypeOf(RebindProjectRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RebindProject) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetAttention",
-		Description: "Set (with an optional reason) or clear a session's attention request — the agent's explicit ask for the user. It clears when the user submits a line in the agent pane, dismisses it in the web UI, or when the agent starts work again after it went idle.",
-		requestType: reflect.TypeOf(SetAttentionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetAttention) },
+		Method:         http.MethodPost,
+		Path:           "/v1/SetAttention",
+		sandboxAllowed: true,
+		Description:    "Set (with an optional reason) or clear a session's attention request — the agent's explicit ask for the user. It clears when the user submits a line in the agent pane, dismisses it in the web UI, or when the agent starts work again after it went idle.",
+		requestType:    reflect.TypeOf(SetAttentionRequest{}),
+		// rpcHandlerCtx, not rpcHandler: a sandbox caller is constrained to its
+		// own session, like Snapshot's owner narrowing (#3056).
+		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.setAttention) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -296,6 +345,13 @@ var httpRoutes = []HTTPRoute{
 		Description: "Set or clear (empty color) the display color of a registered project (id, a prj_… registry id) — a hex color such as #2f5fd8 that web clients use for the session frame and the favicon.",
 		requestType: reflect.TypeOf(SetProjectColorRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetProjectColor) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/RebindProjectGuarded",
+		Description: "Guarded twin of RebindProject: requires expected_root or expected_checkout_id and exists only on daemons that enforce the pair — a daemon predating it answers the marked 404, which clients map to an upgrade refusal rather than letting the precondition drop silently.",
+		requestType: reflect.TypeOf(RebindProjectRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RebindProjectGuarded) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -324,32 +380,36 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.DeliverPrompt) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CreateTab",
-		Description: "Spawn a tab in a session: a process tab (command) or shell tab in the worktree, a web tab (kind=web) that iframes a url/port (localhost is daemon-proxied, external is direct), or a VS Code tab (kind=vscode) serving the session's worktree in a daemon-managed code-server (no url/port: the worktree is the target).",
-		requestType: reflect.TypeOf(CreateTabRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CreateTab) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CreateTab",
+		Description:    "Spawn a tab in a session: a process tab (command) or shell tab in the worktree, a web tab (kind=web) that iframes a url/port (localhost is daemon-proxied, external is direct), or a VS Code tab (kind=vscode) serving the session's worktree in a daemon-managed code-server (no url/port: the worktree is the target).",
+		requestType:    reflect.TypeOf(CreateTabRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.createTabScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CloseTab",
-		Description: "Close a non-agent tab of a session (the agent tab cannot be closed). Address the tab by tab_id (its stable id) when you have one: it wins over tab_name/tab_index, which name a tab that may since have been closed and had its name or slot reused. A tab_id that no longer resolves is refused rather than falling back — closing is destructive, so a misroute kills the wrong tab's session.",
-		requestType: reflect.TypeOf(CloseTabRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.closeTab) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CloseTab",
+		Description:    "Close a non-agent tab of a session (the agent tab cannot be closed). Address the tab by tab_id (its stable id) when you have one: it wins over tab_name/tab_index, which name a tab that may since have been closed and had its name or slot reused. A tab_id that no longer resolves is refused rather than falling back — closing is destructive, so a misroute kills the wrong tab's session.",
+		requestType:    reflect.TypeOf(CloseTabRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.closeTabScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/RenameTab",
-		Description: "Rename a tab of a session. Only web, process and VS Code tabs can be renamed — agent and shell tabs render fixed labels. The name is sanitized and made unique, so the resolved name is returned. Address the tab by tab_id (its stable id) when you have one: it wins over tab_name/tab_index, which name a tab that may since have been closed and had its name or slot reused. A tab_id that no longer resolves is refused rather than falling back.",
-		requestType: reflect.TypeOf(RenameTabRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RenameTab) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/RenameTab",
+		Description:    "Rename a tab of a session. Only web, process, VS Code and docs tabs can be renamed — agent and shell tabs render fixed labels. The name is sanitized and made unique, so the resolved name is returned. Address the tab by tab_id (its stable id) when you have one: it wins over tab_name/tab_index, which name a tab that may since have been closed and had its name or slot reused. A tab_id that no longer resolves is refused rather than falling back.",
+		requestType:    reflect.TypeOf(RenameTabRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.renameTabScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ReorderTab",
-		Description: "Move a tab within a session's roster. Index 0 is reserved for the agent tab, so only slots 1..n-1 can be moved or targeted. Address the tab by tab_id (its stable id) when you have one — see RenameTab; it matters most here, since a reorder is what invalidates every other client's tab_index.",
-		requestType: reflect.TypeOf(ReorderTabRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ReorderTab) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ReorderTab",
+		Description:    "Move a tab within a session's roster. Index 0 is reserved for the agent tab, so only slots 1..n-1 can be moved or targeted. Address the tab by tab_id (its stable id) when you have one — see RenameTab; it matters most here, since a reorder is what invalidates every other client's tab_index.",
+		requestType:    reflect.TypeOf(ReorderTabRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.reorderTabScoped) },
 	},
 
 	// Accounts (#3384). The login verb the CLI, the TUI config tab and the web all
@@ -377,6 +437,45 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(AccountLoginRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AccountLogin) },
 	},
+	// The quota/usage report (#2983 Part 1): the daemon serves the same
+	// records→quota.Build read `af quota` makes, so the TUI, the web, and a
+	// remote `af quota` all render one report. The served rows are pre-rendered
+	// display rows — "not reported" is the daemon's own word, never a client
+	// guessing what an empty cell means.
+	//
+	// Not sandboxAllowed: it reports the operator's fleet-wide session health
+	// (which agents are running, which are parked at limits, when they reset)
+	// with no per-session owner to narrow to, so a sandbox credential does not
+	// earn it — the same class as ListTasks, not the owner-scoped Snapshot.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/QuotaReport",
+		Description: "Report per-agent provider quota (what the provider exposes — today \"not reported\" everywhere) alongside what af's own sessions have observed: running counts, sessions parked at a usage limit, and the earliest recorded reset.",
+		requestType: reflect.TypeOf(QuotaReportRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.QuotaReport) },
+	},
+
+	// The auto-handoff rails surface (#6776 slice 5): status reads the durable
+	// halt/backoff/move records plus the daemon's engaged flag, and reset
+	// clears the ONE record the operator names. Not sandboxAllowed, like
+	// QuotaReport: status reports the operator's fleet state — stable session
+	// identities, account names, a mover's halt — with no session owner to
+	// narrow to, and reset is the operator's authority over the mover's rails
+	// themselves. A sandbox credential earns neither.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/HandoffStatus",
+		Description: "Report the auto-handoff rails: the resolved mode, whether the engine is observing, the durable halt record, refusal backoffs, and the recent-move ledger the switch-loop rail and move credits count.",
+		requestType: reflect.TypeOf(HandoffStatusRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffStatus) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/HandoffReset",
+		Description: "Clear one named auto-handoff rail record — halt, backoff, or moves — optionally scoped to one stable session identity.",
+		requestType: reflect.TypeOf(HandoffResetRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffReset) },
+	},
 
 	// Config. The read/write pair behind the web config editor; both are thin
 	// wrappers over the same config package calls the TUI and `af config set`
@@ -384,9 +483,22 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/GetConfig",
-		Description: "List every user-facing global config key with its purpose, type, default, and current value.",
+		Description: "List every user-facing global config key with its purpose, type, default, and current value. Pass repo_path to show a project's effective values instead, with a scope marker and the global value on each overridden key.",
 		requestType: reflect.TypeOf(GetConfigRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.GetConfig) },
+	},
+	// The explain read (#4803): the same ResolvedValue `af config get --explain`
+	// prints, served so the UIs answer "which layer supplied this" through the
+	// identical resolver. Not sandboxAllowed: candidate locations are absolute
+	// host paths, and reading them hands a compromised sandbox the operator's
+	// filesystem layout — the same reconnaissance ListProjects/ListDirectory
+	// are denied for.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/ExplainConfig",
+		Description: "Explain one config key's provenance: every source candidate with its value, location, and the reason it won, was shadowed, was absent, or is disallowed. Global by default; pass repo_path to explain it in a project.",
+		requestType: reflect.TypeOf(ExplainConfigRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ExplainConfig) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -409,7 +521,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/UnsetConfigValue",
-		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, require_token, require_loopback_token, cors_allowed_origins) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh) — exactly as `af config unset` does (both alias spellings, atomically).",
+		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, editor_origin_ports, require_token, require_loopback_token, allow_unauthenticated_network, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh, sandbox.binary) — exactly as `af config unset` does (both alias spellings, atomically).",
 		requestType: reflect.TypeOf(UnsetConfigValueRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.UnsetConfigValue) },
 	},
@@ -431,14 +543,14 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/StartProposal",
-		Description: "Create a proposal from templates, attach the session to it, open its Proposal tab, and return the rules for the agent.",
+		Description: "Create a proposal from templates, attach the session to it, open its Proposal tab, and return the rules for the agent. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
 		requestType: reflect.TypeOf(StartProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.StartProposal) },
 	},
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/AttachProposal",
-		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules.",
+		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
 		requestType: reflect.TypeOf(AttachProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AttachProposal) },
 	},
@@ -473,7 +585,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/SaveProposalDoc",
-		Description: "Save a proposal doc as a human edit against a base commit; merges with git merge-file, and answers 409 proposal_conflict with ours/theirs/base when the edits conflict.",
+		Description: "Save a proposal doc as a human edit against a base commit; merges with git merge-file, and answers 409 proposal_conflict with ours/theirs/base when the edits conflict. A save with writer and seq is refused with 409 proposal_stale_save when the daemon has already seen that seq or a later one from the writer for the doc.",
 		requestType: reflect.TypeOf(SaveProposalDocRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SaveProposalDoc) },
 	},
@@ -498,27 +610,6 @@ var httpRoutes = []HTTPRoute{
 		requestType: reflect.TypeOf(CheckpointProposalRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
 	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetProposalPushMode",
-		Description: "Set the push mode (auto or manual) of the session's Proposal tabs for its proposal, and return its push status.",
-		requestType: reflect.TypeOf(SetProposalPushModeRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetProposalPushMode) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/HoldProposalPush",
-		Description: "Hold the session's pending proposal push until the next human save, and return its push status.",
-		requestType: reflect.TypeOf(HoldProposalPushRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HoldProposalPush) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SendProposalChanges",
-		Description: "Send the session its unseen proposal edits as a prompt now when the agent is Ready, or on the next tick where it is, and return its push status.",
-		requestType: reflect.TypeOf(SendProposalChangesRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SendProposalChanges) },
-	},
 	// Tasks.
 	{
 		Method:      http.MethodPost,
@@ -528,18 +619,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListOnComplete) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ListTasks",
-		Description: "List every task across all repos.",
-		requestType: reflect.TypeOf(ListTasksRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListTasks) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListTasks",
+		Description:    "List every task across all repos.",
+		requestType:    reflect.TypeOf(ListTasksRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listTasksScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/AddTask",
-		Description: "Append a new task and re-arm the scheduler; an enabled archived/archiving target_session is refused before commit.",
-		requestType: reflect.TypeOf(AddTaskRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.addTask) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AddTask",
+		Description:    "Append a new task and re-arm the scheduler; an enabled archived/archiving target_session is refused before commit.",
+		requestType:    reflect.TypeOf(AddTaskRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.addTaskScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -549,11 +642,12 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.updateTask) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/RemoveTask",
-		Description: "Remove a task by ID.",
-		requestType: reflect.TypeOf(RemoveTaskRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RemoveTask) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/RemoveTask",
+		Description:    "Remove a task by ID.",
+		requestType:    reflect.TypeOf(RemoveTaskRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.removeTaskScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -567,7 +661,7 @@ var httpRoutes = []HTTPRoute{
 		Path:        "/v1/TriggerTask",
 		Description: "Fire a cron task now through the daemon's scheduler path (refuses disabled and watch tasks).",
 		requestType: reflect.TypeOf(TriggerTaskRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.TriggerTask) },
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.triggerTask) },
 	},
 }
 
@@ -593,6 +687,10 @@ var httpRoutes = []HTTPRoute{
 //     daemon refuses before its legacy mutation can run.
 //   - Preview is the daemon-sole-capturer render path, an implementation detail of
 //     how the TUI draws, not something a user scripts.
+//   - WorkspaceFacts is the kill-confirmation workspace read for both the
+//     off-box TUI (remote measurement of what a kill destroys) and the web
+//     client's local-worktree kept-branch lookup (web/src/api.ts:620-626),
+//     not something a user scripts.
 //   - Pause/ResumeStatusPoll are attach-coordination infra (best-effort poll
 //     leases, #1160) that no CLI user should call.
 //
@@ -612,6 +710,13 @@ var internalHTTPRoutes = []HTTPRoute{
 		Description: "Capture a session tab's content (daemon-sole-capturer render path for the TUI: remote/scroll/preview).",
 		requestType: reflect.TypeOf(PreviewRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.Preview) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/WorkspaceFacts",
+		Description: "Measure an off-box session's workspace (dirty files, unpushed commits, extra branches, stashes, whether it exists) so a kill confirmation can state what it destroys. Unmeasurable workspaces answer measured=false with a reason.",
+		requestType: reflect.TypeOf(WorkspaceFactsRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.WorkspaceFacts) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -640,6 +745,11 @@ var internalHTTPRoutes = []HTTPRoute{
 func sandboxAllowedPath(path string) bool {
 	return sandboxAllowedPaths[path]
 }
+
+// SandboxAllowedPath is sandboxAllowedPath for other packages' tests: the CLI's
+// end-to-end scope test asks the real table, not a copy of it, whether each route
+// a verb touches is one a sandbox credential is admitted to.
+func SandboxAllowedPath(path string) bool { return sandboxAllowedPath(path) }
 
 // sandboxAllowedPaths is the derived lookup, filled in init() rather than by a
 // var initializer. That is not style: httpRoutes' initializer transitively

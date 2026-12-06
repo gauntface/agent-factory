@@ -53,6 +53,7 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 	if metadata, err := metadataForSource(data, prettyConfigPath, FormatJSON); err == nil {
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
+		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)
 		if warnRootAgents {
 			warnLegacyRootAgents(metadata.shape, prettyConfigPath)
 		}
@@ -67,11 +68,9 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 		known := knownJSONConfigKeys()
 		for key := range topLevel {
 			switch {
-			case key == "auto_yes" || key == "theme" || key == "appearance":
+			case key == "auto_yes" || key == "theme" || key == "appearance" || key == "backlog":
 				// Compatibility warning emitted above. Do not follow it with the
 				// generic unknown-key warning for the same removed setting.
-			case key == "backlog":
-				warnRemovedBacklogTable(prettyConfigPath)
 			case key == "keys":
 				log.WarningLog.Printf("config %s: \"keys\" is ignored in config.json — the keymap is TOML-only; move it to a [keys] table in %s", prettyConfigPath, TomlConfigFileName)
 			case !known[key]:
@@ -125,6 +124,7 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 		applyGroupedConfigAliases(config, tables, metadata.shape)
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
+		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)
 		warnLegacyRootAgents(metadata.shape, prettyConfigPath)
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatTOML)
 	}
@@ -188,19 +188,25 @@ func warnUnknownTomlKeys(data []byte, prettyConfigPath string) {
 	}
 	for _, keyErr := range strictErr.Errors {
 		key := keyErr.Key()
-		if removedAutoYesKeyPath(key) || (len(key) > 0 && key[0] == "theme") {
+		if removedAutoYesKeyPath(key) || removedBacklogKeyPath(key) || (len(key) > 0 && key[0] == "theme") {
 			// Compatibility warning emitted by parseConfigTOML. Avoid a second,
 			// generic warning that loses the migration recipe.
-			continue
-		}
-		if len(key) > 0 && key[0] == "backlog" {
-			warnRemovedBacklogTable(prettyConfigPath)
 			continue
 		}
 		if len(key) == 1 && configAliasSection(key[0]) {
 			// Config intentionally keeps the grouped tables out of its runtime and
 			// JSON shape. Their approved leaves are checked below; do not reduce an
 			// unknown leaf to a misleading warning about the whole table.
+			continue
+		}
+		if len(key) == 2 && configAliasSection(key[0]) && configAliasLeaf(key[0], key[1]) {
+			// A root-dotted spelling of an approved alias leaf (e.g.
+			// `network.allowed_hosts = [...]`) reaches strict mode as a
+			// two-component key, unlike the [section] header form, which
+			// collapses to one. applyGroupedConfigAliases loads it either way,
+			// so warning here would falsely claim a functioning setting is
+			// ignored. Unknown dotted leaves still fall through and warn below
+			// (and again in the leaf loop), so no typo goes silent.
 			continue
 		}
 		log.WarningLog.Printf("config %s: unknown key %q is ignored by this version of af", prettyConfigPath, strings.Join(key, "."))
@@ -270,14 +276,33 @@ func validateConfig(config *Config, prettyConfigPath string, warnShellValues boo
 		return nil, fmt.Errorf("Config issue in %s: session_env_passthrough: %w", prettyConfigPath, err)
 	}
 	config.SessionEnvPassthrough = normalizedSessionEnv
+	normalizedAgentConfig, err := NormalizeSandboxAgentConfig(config.SandboxAgentConfig)
+	if err != nil {
+		return nil, fmt.Errorf("Config issue in %s: sandbox_agent_config: %w", prettyConfigPath, err)
+	}
+	config.SandboxAgentConfig = normalizedAgentConfig
 	normalizedCandidates, err := normalizeLimitAccountCandidates(config.LimitAccountCandidates)
 	if err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
 	}
 	config.LimitAccountCandidates = normalizedCandidates
 
+	// The [account_handoff] table validates as a unit like the other identity
+	// keys above: a bad leaf is a hard error, never a silent fallback — the
+	// engine reads thresholds verbatim, and mode = "live" is rejected outright
+	// until its slice ships.
+	if err := validateAccountHandoff(config.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
+	}
+
 	sanitizeLimitPatterns(config)
+	sanitizeHosts(config)
+	sanitizeAllowedHosts(config, prettyConfigPath)
 	config.Appearance = NormalizeAppearance(config.Appearance)
+	config.Web.TerminalFontSizePhone = sanitizeWebTerminalFontSize(
+		"web.terminal_font_size_phone", config.Web.TerminalFontSizePhone, defaultWebTerminalFontSizePhone, prettyConfigPath)
+	config.Web.TerminalFontSizeDesktop = sanitizeWebTerminalFontSize(
+		"web.terminal_font_size_desktop", config.Web.TerminalFontSizeDesktop, defaultWebTerminalFontSizeDesktop, prettyConfigPath)
 	config.LimitRetryInterval = sanitizeLimitRetryInterval(config.LimitRetryInterval, prettyConfigPath)
 	config.WorktreeRoot = normalizeWorktreeRoot(config.WorktreeRoot, prettyConfigPath)
 	config.DetachKeys = sanitizeDetachKeys(config.DetachKeys, prettyConfigPath)
@@ -342,10 +367,30 @@ func validateConfig(config *Config, prettyConfigPath string, warnShellValues boo
 	if err != nil {
 		return nil, err
 	}
+	// A shift+<rune> override Bubble Tea can never emit (Key has no Shift
+	// field, so Shift+A is emitted as "A", never "shift+a") was, before this
+	// change, a silently dead binding. Apply the "warn now, reject later"
+	// policy (#4599): warn for each one on load and drop it, so a config that
+	// already contains one upgrades without refusing to start over a binding
+	// that was already inert — including in the daemon's config reads
+	// (control_server.go, taskrun.go), which go through this same LoadConfig.
+	// The hard error for an existing dead binding stays a separate, later
+	// change. keys.ValidateOverrides below still hard-errors every other
+	// defect, and `af config set keys` (which calls keys.ValidateOverrides
+	// directly) still rejects writing a NEW dead binding.
+	overrides = discardDeadShiftRuneOverrides(config.Keys, overrides, prettyConfigPath)
 	if err := keys.ValidateOverrides(overrides); err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
 	}
 	config.keyOverrides = overrides
+
+	// The missing-claude advice is a property of the MERGED config, not the
+	// probe: DefaultConfig ran it before this file's program_overrides.claude
+	// was decoded, so gating there would tell an operator who already set the
+	// override to set it again (#5588). It runs last so a config that fails
+	// validation — and so never becomes effective — earns no advice. The
+	// no-file load paths make the same call on their in-memory defaults.
+	warnMissingClaudeOverride(config.ProgramOverrides)
 
 	return config, nil
 }

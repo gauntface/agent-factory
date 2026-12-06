@@ -1,14 +1,19 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 	"github.com/sachiniyer/agent-factory/ui"
 )
@@ -31,6 +36,11 @@ type snapshotFetchedMsg struct {
 	// for the previous repo is still in flight, and applying its old-repo
 	// sessions/tasks would bleed the previous project into the new view.
 	repoID string
+	// skippedRepos is the daemon's report of repos it could not load, carried
+	// on THIS snapshot's response (#6986) and scoped to repoID exactly like
+	// data is — an empty repoID reports the whole set. Rows and skip state
+	// travel in one response, so they are always from the same snapshot.
+	skippedRepos []daemon.SkippedRepo
 	// tasks is the repo's task list re-read from disk on the same poll (#1168).
 	// Tasks are a disk-backed store shared between the TUI and the daemon — not
 	// solely daemon-owned like sessions (#960) — so an out-of-band `af tasks
@@ -41,6 +51,9 @@ type snapshotFetchedMsg struct {
 	// disk task read still succeeds.
 	tasks    []task.Task
 	tasksErr error
+	// remote is the target's registry and tasks read on this poll, nil locally.
+	remote    *remoteReads
+	remoteSeq uint64
 	// alarms carries any persistent watch-task delivery-failure alarms projected
 	// on the same daemon snapshot (#1238). It rides the session snapshot because
 	// it is a field of the one authoritative Snapshot response, not a separate
@@ -52,8 +65,22 @@ type snapshotFetchedMsg struct {
 	// (#1590). allReposErr is carried separately (like tasksErr) so a failed
 	// cross-repo read leaves the last-known project rows intact rather than
 	// blanking the section on a hiccup.
-	allRepos    []session.InstanceData
-	allReposErr error
+	allRepos []session.InstanceData
+	// allReposSkipped is the skipped set on the same all-repos response —
+	// the completeness witness the retained set is written from (#6986).
+	allReposSkipped []daemon.SkippedRepo
+	allReposErr     error
+	// mutationSeq is the project-mutation count this poll STARTED from — the
+	// same read-start bookkeeping remoteSeq applies to the task channel. A
+	// poll already in flight when a delete completed can carry the deleted
+	// repo's sessions from BEFORE it, so retiring the deletion tombstone on
+	// this poll's "live sessions" would resurrect the row (#7522 review).
+	mutationSeq uint64
+	// registry is the project registry and the spelling of every path the
+	// Projects union compares, read on the same off-loop poll (#7397): a root on
+	// a stalled mount then delays this poll, never Update. Nil in remote mode,
+	// where the union reads the target's cached registry instead.
+	registry *projectRegistryView
 }
 
 // -- Ticker commands --
@@ -90,17 +117,60 @@ func (m *home) fetchSnapshotCmd() tea.Cmd {
 	repoID := m.repoID
 	repoRoot := m.repoRoot
 	fetch := m.snapshotFetcher
+	lifetime := m.ctx
+	remoteSeq := m.remote.seq           // the task-mutation count this poll starts from
+	mutationSeq := m.projectMutationSeq // the project-mutation count likewise (#7522)
+	// Record the fetch as in flight on the loop, before the goroutine runs: a
+	// poll started here can still land after a delete that bumps
+	// projectMutationSeq past this seq, and a tombstone recorded by that delete
+	// must outlive the delete's own synchronous clean refresh to filter this
+	// poll's pre-delete session rows (#7522 review).
+	m.noteSnapshotFetchStarted(mutationSeq)
 	allRepos := allReposSnapshotFetcher
 	liveArming := liveTaskArmingFetcher
+	registryGen := m.registryViewGen
+	rootAgentKeys := m.rootAgentKeys()
+	spellings := m.spellingCache()
 	return func() tea.Msg {
-		resp, err := fetch(repoID)
+		// The registry read runs beside the daemon fetches rather than after
+		// them, so a slow mount stretches this poll by its own wait, not by the
+		// sum. It revalidates every spelling it covers, off the loop, which is
+		// what keeps the cache the loop's reads lean on current.
+		var registry *projectRegistryView
+		registryRead := make(chan struct{})
+		go func() {
+			defer close(registryRead)
+			if isRemoteTarget() {
+				return
+			}
+			registry = readProjectRegistryView(rootAgentKeys, nil, spellings, true)
+			registry.gen = registryGen
+			spellings.retain(registry.spellings)
+		}()
+		// context.Background, not the switch path's bounded ctx, preserves the
+		// off-loop poll's semantics: this runs on a tea.Cmd goroutine, never on
+		// the event loop, so an unbounded read cannot park the UI. A wedged
+		// daemon delays this one poll's reconcile, not the user — the next tick
+		// is armed only after this returns, so the bound is a separate concern
+		// from the on-loop hang #6045 fixes.
+		resp, err := fetch(context.Background(), repoID)
 		// Re-read the ACTIVE repo's tasks on the same poll so an out-of-band task
 		// change live-projects into the TUI (#1168). Scoped to the captured
 		// repoRoot, not cwd, so a poll after an in-place project switch (#1461)
 		// reads the switched-to project's tasks — not the launch repo's. Its own
 		// error is carried separately so a warming-daemon RPC failure never
 		// suppresses a successful disk task read.
-		tasks, tasksErr := task.LoadTasksForKnownRepo(repoRoot, repoID)
+		var remote *remoteReads
+		var tasks []task.Task
+		var tasksErr error
+		if isRemoteTarget() {
+			remote = fetchRemoteReads(lifetime)
+			if repoID != "" {
+				tasks, tasksErr = filterTasksToProject(remote.tasks, repoRoot, repoID), remote.tasksErr
+			}
+		} else {
+			tasks, tasksErr = task.LoadTasksForKnownRepo(repoRoot, repoID)
+		}
 		// The disk read is the DEFINITION and stays authoritative; what it cannot
 		// see is whether the running scheduler is holding each task, which is
 		// observable only inside the daemon. Fetched here, beside the snapshot,
@@ -118,11 +188,15 @@ func (m *home) fetchSnapshotCmd() tea.Cmd {
 		// always-visible Projects section's per-repo counts stay live (#1590).
 		// Read here (not in the handler) to keep the daemon RPC off the event
 		// loop; its error is carried separately so a hiccup keeps the last rows.
-		allReposData, allReposErr := allRepos()
+		allReposData, allReposSkipped, allReposErr := allRepos(context.Background())
+		<-registryRead
 		return snapshotFetchedMsg{
 			data: resp.Instances, alarms: resp.DeliveryAlarms, err: err,
-			tasks: tasks, tasksErr: tasksErr, repoID: repoID,
-			allRepos: allReposData, allReposErr: allReposErr,
+			skippedRepos: resp.SkippedRepos,
+			tasks:        tasks, tasksErr: tasksErr, repoID: repoID, remote: remote, remoteSeq: remoteSeq,
+			allRepos: allReposData, allReposSkipped: allReposSkipped, allReposErr: allReposErr,
+			mutationSeq: mutationSeq,
+			registry:    registry,
 		}
 	}
 }
@@ -138,6 +212,41 @@ var coldStartWarmupPoll = 250 * time.Millisecond
 // the daemon is wedged reporting "starting".
 var coldStartWarmupWait = 2 * time.Minute
 
+// switchSnapshotFetchTimeout bounds a single cold-start / project-switch snapshot
+// read. The LOCAL unix-socket transport bounds only the dial — the http.Client
+// sets no Timeout and the daemon's http.Server sets only ReadHeaderTimeout — so
+// once the daemon accepts the connection a wedged handler would hold the read
+// forever (#6045). The deadline rides the transport read via
+// snapshotThroughDaemon → SnapshotWithAlarmsCtx, and its expiry surfaces as a
+// daemonNoAnswerError: the switch reports it and leaves the current project
+// intact (#1788), and cold start logs the outage while the background poll
+// retries. The switch fetch runs in a tea.Cmd (#7377), so the bound no longer
+// caps how long Update can freeze; it caps how long a "Loading <project>…" waits
+// on a daemon that never answers before saying so.
+//
+// It is PER-ATTEMPT, not the whole operation: a warming daemon answers
+// IsDaemonStartingErr promptly (it never holds the read), so each bounded attempt
+// returns fast and fetchSnapshotWaitingOutWarmup keeps re-entering while that
+// error is the outcome, with coldStartWarmupWait's 2-minute ceiling as the
+// whole-operation deadline. A var so the regression test shrinks it.
+var switchSnapshotFetchTimeout = 10 * time.Second
+
+// daemonNoAnswerError is a snapshot attempt that hit switchSnapshotFetchTimeout:
+// the daemon accepted the request and never answered. Error() is what the user
+// reads — the wait and nothing else, mirroring the project list's "no answer
+// from the daemon within 3s" — while the transport error it wraps stays
+// reachable for the log (#7377).
+type daemonNoAnswerError struct {
+	within time.Duration
+	err    error
+}
+
+func (e *daemonNoAnswerError) Error() string {
+	return fmt.Sprintf("no answer from the daemon within %s", e.within)
+}
+
+func (e *daemonNoAnswerError) Unwrap() error { return e.err }
+
 // coldStartFromSnapshot populates the projection store from the daemon's authoritative
 // Snapshot at startup, replacing the legacy instances.json disk read (#960 PR 6:
 // the TUI no longer reads the store — the daemon is the source of truth). Each
@@ -148,29 +257,46 @@ var coldStartWarmupWait = 2 * time.Minute
 // (non-warming) daemon failure. Startup renders recovery and keeps normal
 // snapshot polling alive; unavailable data is never presented as an empty list.
 func (m *home) coldStartFromSnapshot() error {
-	data, err := m.fetchColdStartSnapshot(m.repoID)
+	data, skipped, err := m.fetchColdStartSnapshot(m.repoID)
 	m.snapshotUnavailable = err != nil
 	if err != nil {
 		return err
 	}
+	// A repo skipped on the launch snapshot must be announced from the first
+	// painted frame (#6986): the empty sidebar behind it is not a healthy
+	// empty repo.
+	m.mergeSkippedReposFor(m.repoID, skipped)
 	m.materializeSnapshot(data)
 	return nil
 }
+
+// defaultSnapshotBuildWorkers bounds how many snapshot records are restored at once.
+// Each restore spawns a few tmux subprocesses (has-session, list-panes,
+// display-message), so serial builds made the launch — and a project switch —
+// cost grow with the number of sessions in the project (#6423); an unbounded
+// fan-out would instead flood tmux with a subprocess per session.
+const defaultSnapshotBuildWorkers = 16
 
 // materializeSnapshot builds each snapshot record into a live instance and adds
 // it to the projection. Split out of coldStartFromSnapshot so switchProject can
 // fetch a target project's snapshot up front — while the outgoing project is
 // still intact — and only materialize it once the fetch has succeeded (#1788).
 // A single unrestorable record is logged and skipped, never aborting the batch.
+//
+// The restores overlap (defaultSnapshotBuildWorkers at a time) but the store is fed on
+// this goroutine in snapshot order, so the sidebar order, the adopted-op
+// bookkeeping and the store's own single-writer contract are unchanged.
 func (m *home) materializeSnapshot(data []session.InstanceData) {
-	for _, d := range data {
-		inst, err := buildInstanceFromSnapshot(d)
-		if err != nil {
-			// The session's tmux/worktree may have been destroyed externally;
-			// log and skip rather than failing the whole launch.
-			log.WarningLog.Printf("skipping session %q from snapshot: %v", d.Title, err)
-			continue
-		}
+	workers := m.snapshotBuildWorkers
+	if workers <= 0 {
+		workers = defaultSnapshotBuildWorkers
+	}
+	if m.primeSessionSnapshot != nil {
+		// One `tmux list-panes -a` answers the existence, generation and pane-row
+		// probes of every restore in the batch (#6423); released when it is done.
+		defer m.primeSessionSnapshot()()
+	}
+	for _, inst := range buildSnapshotInstances(data, workers) {
 		// A row BUILT from a snapshot can already carry a daemon-owned op, and it is
 		// just as adopted as one mirrored onto an existing row — the cold-start
 		// variant of the same corpse (#3005).
@@ -179,36 +305,140 @@ func (m *home) materializeSnapshot(data []session.InstanceData) {
 	}
 }
 
-// fetchColdStartSnapshot fetches the cold-start snapshot, tolerating a warming
-// daemon (#829) exactly like create/kill: callDaemon already waits out one
-// warm-up window internally, and this retries the whole fetch while the daemon
-// reports the typed "starting" error so a minutes-long restore yields the real
-// session list rather than an empty sidebar that looks like a fresh install
-// (#766/#868). On a hard error the daemon is unavailable and the launch aborts —
-// post-#782 the daemon is always-on, so there is no degraded standalone path.
-// The repoID is passed explicitly rather than read from m.repoID so switchProject
-// can fetch the INCOMING project's snapshot before it re-scopes the model (#1788).
-func (m *home) fetchColdStartSnapshot(repoID string) ([]session.InstanceData, error) {
+// primeTmuxSessionSnapshot lists every tmux pane once and primes the restore-time
+// probes with it. A failed listing (no tmux server, a remote target) primes
+// nothing, and every restore then asks tmux per session exactly as before.
+func primeTmuxSessionSnapshot() func() {
+	snap, err := tmux.CaptureSessionSnapshot()
+	if err != nil {
+		return func() {}
+	}
+	return tmux.PrimeSessionSnapshot(snap)
+}
+
+// buildSnapshotInstances restores the snapshot records with at most `workers`
+// builds in flight and returns the successes in snapshot order. Records still
+// awaiting their worktree are skipped, and a record that fails to build is logged
+// and dropped: the session's tmux/worktree may have been destroyed externally,
+// and that must not fail the whole launch.
+func buildSnapshotInstances(data []session.InstanceData, workers int) []*session.Instance {
+	build := buildInstanceFromSnapshot // read once: a test seam, swapped on another goroutine
+	// One context for the whole batch: every restore of a project shares a single
+	// repo/config resolution instead of repeating it per session (#6446).
+	rc := session.NewRestoreContext()
+	built := make([]*session.Instance, len(data))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	if workers > len(data) {
+		workers = len(data)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				inst, err := build(data[i], rc)
+				if err != nil {
+					log.WarningLog.Printf("skipping session %q from snapshot: %v", data[i].Title, err)
+					continue
+				}
+				built[i] = inst
+			}
+		}()
+	}
+	for i, d := range data {
+		if snapshotAwaitingWorktree(d) {
+			continue
+		}
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	out := built[:0]
+	for _, inst := range built {
+		if inst != nil {
+			out = append(out, inst)
+		}
+	}
+	return out
+}
+
+// fetchColdStartSnapshot fetches the launch snapshot before the TUI starts. It
+// tolerates a warming daemon (#829) exactly like create/kill — see
+// fetchSnapshotWaitingOutWarmup — and tells the user on stdout that it is
+// waiting, matching newHome's other pre-TUI startup messages. On a hard error
+// the daemon is unavailable and the launch aborts — post-#782 the daemon is
+// always-on, so there is no degraded standalone path. A project switch never
+// comes here: it runs the same wait in a tea.Cmd, where nothing may write to
+// stdout over the alt-screen (#7377).
+func (m *home) fetchColdStartSnapshot(repoID string) ([]session.InstanceData, []daemon.SkippedRepo, error) {
+	return fetchSnapshotWaitingOutWarmup(context.Background(), m.snapshotFetcher, repoID, func() {
+		fmt.Println("Restoring sessions… (daemon warming up)")
+	})
+}
+
+// fetchSnapshotWaitingOutWarmup fetches repoID's snapshot through fetch,
+// retrying while the daemon reports the typed "starting" error so a
+// minutes-long restore yields the real session list rather than an empty
+// sidebar that looks like a fresh install (#766/#868), up to
+// coldStartWarmupWait. onWarming, when set, runs once on the first warming
+// reply.
+//
+// Each attempt is bounded by switchSnapshotFetchTimeout, and an attempt that
+// hits it returns a daemonNoAnswerError rather than the transport's text —
+// unless the daemon answered "starting", which is warming, not silence. ctx
+// ends the whole wait: a cancelled ctx returns ctx.Err() promptly, between
+// attempts or during one. It blocks for as long as the daemon warms, so it
+// must never run on the bubbletea event loop (#7377): cold start calls it
+// before the TUI starts, and switchProject from a tea.Cmd.
+//
+// The repoID is passed explicitly rather than read from a home so switchProject
+// can fetch the INCOMING project's snapshot while the outgoing one is still
+// fully intact (#1788).
+func fetchSnapshotWaitingOutWarmup(
+	ctx context.Context,
+	fetch func(context.Context, string) (daemon.SnapshotResponse, error),
+	repoID string,
+	onWarming func(),
+) ([]session.InstanceData, []daemon.SkippedRepo, error) {
 	deadline := time.Now().Add(coldStartWarmupWait)
 	announced := false
 	for {
-		resp, err := m.snapshotFetcher(repoID)
+		attempt, cancel := context.WithTimeout(ctx, switchSnapshotFetchTimeout)
+		resp, err := fetch(attempt, repoID)
+		// Read before cancel: cancel would turn an unexpired attempt's Err into
+		// Canceled, but leaves an expired one's DeadlineExceeded in place.
+		timedOut := errors.Is(attempt.Err(), context.DeadlineExceeded)
+		cancel()
 		if err == nil {
-			return resp.Instances, nil
+			return resp.Instances, resp.SkippedRepos, nil
 		}
-		if !daemon.IsDaemonStartingErr(err) {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
 		}
-		if !announced {
-			// Pre-TUI stdout, matching newHome's other startup messages: tell the
-			// user we are waiting on the daemon rather than showing an empty list.
-			fmt.Println("Restoring sessions… (daemon warming up)")
-			announced = true
+		// Classify by the daemon's reply before the clock (#7381): an attempt
+		// whose daemon answered "starting" is warming, even if its deadline
+		// fired too.
+		warming := daemon.IsDaemonStartingErr(err)
+		if timedOut && !warming {
+			return nil, nil, &daemonNoAnswerError{within: switchSnapshotFetchTimeout, err: err}
 		}
+		if !warming {
+			return nil, nil, err
+		}
+		if !announced && onWarming != nil {
+			onWarming()
+		}
+		announced = true
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("daemon is still restoring sessions after %s; try again in a moment", coldStartWarmupWait)
+			return nil, nil, fmt.Errorf("daemon is still restoring sessions after %s; try again in a moment", coldStartWarmupWait)
 		}
-		time.Sleep(coldStartWarmupPoll)
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(coldStartWarmupPoll):
+		}
 	}
 }
 
@@ -248,6 +478,15 @@ func (m *home) handleSnapshot(msg snapshotFetchedMsg) bool {
 	m.snapshotUnavailable = false
 	m.snapshotFailureSince = nil
 	changed := wasUnavailable
+	// The reply's skipped set rode the same response as data (#6986): fold this
+	// fetch's scope into the retained set so a skipped repo never renders as a
+	// clean empty sidebar. An empty scope is the unscoped read — the reply IS
+	// the whole set — so registry mode takes the same path. Deliberately not
+	// gated on m.repoID below: the skipped set is global completeness state,
+	// not scoped rows.
+	if m.mergeSkippedReposFor(msg.repoID, msg.skippedRepos) {
+		changed = true
+	}
 	// An empty active scope owns no sessions, so there is nothing to reconcile
 	// (#2864). The daemon reads an empty repoID as "every repo" — the same
 	// all-repos answer the cold start deliberately refuses in registry mode
@@ -384,32 +623,28 @@ func (m *home) reconcileSnapshot(data []session.InstanceData) bool {
 		snapByTitle[d.Title] = d
 	}
 
-	existing := make(map[string]*session.Instance, len(data))
-	for _, inst := range m.store.GetInstances() {
-		existing[inst.Title] = inst
-	}
-
-	// Capture the selected instance's STABLE identity (title) so we can re-pin it
-	// after removals shift indices — selection must never drift because a snapshot
-	// arrived. Capturing the pointer would go stale when the selected row is itself
-	// swapped (same title, different CreatedAt) in this same cycle: swapInstanceFromSnapshot
-	// rebuilds a brand-new *session.Instance, orphaning the captured pointer, so a
-	// pointer-equality re-pin would miss it and selection would drift (#969). The
-	// title survives the swap because the rebuilt instance keeps it — the same
-	// title-based re-resolution the async handlers already use (GetInstanceByTitle).
+	// Capture the selected row so we can re-pin it after removals shift indices —
+	// selection must never drift because a snapshot arrived. The re-pin resolves
+	// it through store.Resolve: the pointer while the store still holds it, and
+	// the title only once a swap has dropped it — the selected row itself swapped
+	// (same title, different CreatedAt) in this cycle, where swapInstanceFromSnapshot
+	// rebuilds a brand-new *session.Instance and the title is what survives (#969).
+	// Pointer first is what keeps the row being named on the form: its draft title
+	// can spell an existing session's title, and resolving it by that title moved
+	// the cursor onto the other session (#7060).
 	// The capture reads the sidebar's cursor-derived selection (nil while the
 	// cursor rests on a section header), not the store's sticky display
 	// binding: a reconcile must only re-pin the cursor when the cursor was
 	// actually on an instance row, never yank it off a header.
-	var selectedTitle string
-	if selected := m.sidebar.GetSelectedInstance(); selected != nil {
-		selectedTitle = selected.Title
-	}
+	selected := m.sidebar.GetSelectedInstance()
 
 	changed := false
 
 	for _, d := range data {
-		inst := existing[d.Title]
+		// By title, through the store: the row being named never answers, so a
+		// draft that spells a snapshot session's title can neither shadow that
+		// session's update nor keep a new one off the rail (#7060).
+		inst := m.store.GetInstanceByTitle(d.Title)
 		if inst == nil {
 			if m.addInstanceFromSnapshot(d) {
 				changed = true
@@ -438,7 +673,7 @@ func (m *home) reconcileSnapshot(data []session.InstanceData) bool {
 			// first would reclassify its adopted op as local — vetoing every later
 			// retry and turning a transient build failure into the permanent stale row
 			// this change exists to prevent.
-			if m.swapInstanceFromSnapshot(d) {
+			if m.swapInstanceFromSnapshot(d, selected) {
 				m.adoptedSnapshotOps.forget(inst)
 				changed = true
 			}
@@ -457,7 +692,7 @@ func (m *home) reconcileSnapshot(data []session.InstanceData) bool {
 		// Archived→live transition specifically (not merely !Started), so it fires
 		// on real restores without disturbing live in-place updates.
 		if inst.GetLiveness() == session.LiveArchived && snapshotLiveness(inst.GetLiveness(), d) != session.LiveArchived {
-			if m.swapInstanceFromSnapshot(d) {
+			if m.swapInstanceFromSnapshot(d, selected) {
 				changed = true
 			}
 			continue
@@ -491,7 +726,7 @@ func (m *home) reconcileSnapshot(data []session.InstanceData) bool {
 		toRemove = append(toRemove, inst)
 	}
 	for _, inst := range toRemove {
-		m.store.RemoveInstanceByTitle(inst.Title)
+		m.store.RemoveInstance(inst)
 		// The map is keyed by pointer, so an entry for a row that has left the store
 		// would never be read again but would keep the instance alive.
 		m.adoptedSnapshotOps.forget(inst)
@@ -503,6 +738,30 @@ func (m *home) reconcileSnapshot(data []session.InstanceData) bool {
 	// exit without each one having to remember this map (#3005).
 	m.adoptedSnapshotOps.pruneTo(m.store.GetInstances())
 
+	// Re-pin the selection to the same logical instance (store.Resolve) if it
+	// survived the reconcile, BEFORE the pane-prune relayout. Resolve falls back
+	// to the title once a swap dropped the pointer, so it re-pins across a swap
+	// because the rebuilt instance keeps the same title (#969), and never moves
+	// the row being named onto a session its draft spells (#7060). The store's
+	// SelectInstance records the assertion;
+	// the sidebar moves its cursor onto the asserted row on its next read. If
+	// the selected row is gone from the snapshot, leave the sidebar's own
+	// clamp behavior as-is.
+	//
+	// The re-pin runs ahead of pruneDeadPanes's relayout for the same #5298
+	// reason the swap path pre-pins ahead of its own: that relayout reads the
+	// sidebar (the footer's row-verb target), and a rebuild running while the
+	// cursor still holds its removal-drifted flat index commits the drifted
+	// row via pushSelection and rewrites the lastCursor* identity evidence the
+	// re-pin's replaced-session (by-name) tab lookup depends on. Running the
+	// assertion first turns that relayout's sync into a cursor move on intact
+	// evidence instead of a drift commit. The re-pin still runs after the
+	// per-row loop and the removals above (which shift indices), so it
+	// re-resolves the survivor against the post-removal roster.
+	if inst := m.store.Resolve(selected); inst != nil {
+		m.store.SelectInstance(inst)
+	}
+
 	// Prune panes whose backing session can no longer render — a removed
 	// instance takes its open panes with it (#1088), and a session archived out
 	// of band (`af sessions archive` while the TUI runs, #1028) leaves its pane
@@ -510,21 +769,10 @@ func (m *home) reconcileSnapshot(data []session.InstanceData) bool {
 	// selectionChanged tick, so the focus ring and pane layout are consistent
 	// the moment the reconcile returns. Unconditional: pruneDeadPanes is O(open
 	// panes) and only relayouts when it actually closed something, so a reconcile
-	// with nothing to prune is a cheap no-op.
+	// with nothing to prune is a cheap no-op. The selection re-pin above already
+	// ran, so this relayout's sidebar sync commits a cursor move, not a drift.
 	if m.pruneDeadPanes() {
 		m.relayout()
-	}
-
-	// Re-pin the selection to the same logical instance (by title) if it
-	// survived the reconcile. Re-resolving by title correctly re-pins across a
-	// swap because the rebuilt instance keeps the same title (#969). The store's
-	// SelectInstance records the assertion; the sidebar moves its cursor onto
-	// the asserted row on its next read. If the selected title is gone from the
-	// snapshot, leave the sidebar's own clamp behavior as-is.
-	if selectedTitle != "" {
-		if inst := m.store.GetInstanceByTitle(selectedTitle); inst != nil {
-			m.store.SelectInstance(inst)
-		}
 	}
 
 	return changed
@@ -545,12 +793,26 @@ func sameSession(inst *session.Instance, d session.InstanceData) bool {
 	return inst.CreatedAt.Equal(d.CreatedAt)
 }
 
+// snapshotAwaitingWorktree reports whether a record is the daemon's pending
+// create projection: published (so clients see the session at once) before the
+// worktree exists, so its empty worktree path is an expected transient and the
+// next reconcile picks the row up. The same empty path on a record with no
+// create in flight stays a real fault and keeps its warning, whatever its
+// liveness says (the pending projection itself claims LiveReady).
+func snapshotAwaitingWorktree(d session.InstanceData) bool {
+	return d.InFlightOp == session.OpCreating && d.Worktree.WorktreePath == ""
+}
+
 // addInstanceFromSnapshot builds a live instance from a snapshot record and adds
 // it to the projection store. Returns true on success (a real change). A build
 // failure is logged and skipped — a single unrestorable record must not abort
 // the whole reconcile.
 func (m *home) addInstanceFromSnapshot(d session.InstanceData) bool {
-	inst, err := buildInstanceFromSnapshot(d)
+	if snapshotAwaitingWorktree(d) {
+		log.InfoLog.Printf("deferring instance %q: create in flight, worktree not populated yet", d.Title)
+		return false
+	}
+	inst, err := buildInstanceFromSnapshot(d, nil)
 	if err != nil {
 		log.WarningLog.Printf("failed to build instance %q from snapshot: %v", d.Title, err)
 		return false
@@ -563,9 +825,14 @@ func (m *home) addInstanceFromSnapshot(d session.InstanceData) bool {
 // swapInstanceFromSnapshot replaces a stale same-title row with a freshly
 // built instance for the recreated session (#765), preserving the selection.
 // Built BEFORE the swap so a transient build failure leaves the existing row in
-// place rather than dropping it.
-func (m *home) swapInstanceFromSnapshot(d session.InstanceData) bool {
-	inst, err := buildInstanceFromSnapshot(d)
+// place rather than dropping it. selected is the row the sidebar cursor rested
+// on at the start of this reconcile (nil while it rested on a section header),
+// captured once before the per-row loop — see reconcileSnapshot.
+func (m *home) swapInstanceFromSnapshot(d session.InstanceData, selected *session.Instance) bool {
+	if snapshotAwaitingWorktree(d) {
+		return false
+	}
+	inst, err := buildInstanceFromSnapshot(d, nil)
 	if err != nil {
 		log.WarningLog.Printf("failed to build recreated instance %q from snapshot: %v", d.Title, err)
 		return false
@@ -592,334 +859,53 @@ func (m *home) swapInstanceFromSnapshot(d session.InstanceData) bool {
 		// The row vanished between read and swap; add it fresh.
 		m.store.AddInstance(inst)()
 	}
+	// Record the roster the TUI observed at swap time: the daemon builds a
+	// recreated session's tabs one call at a time, so a poll can swap in a
+	// partial roster, and the real-TUI scenarios (scripts/tui-swap-pane-repin-
+	// scenario.sh, #5620) need this evidence to tell that setup race from a
+	// re-pin defect.
+	tabNames := make([]string, 0, len(inst.GetTabs()))
+	for _, tab := range inst.GetTabs() {
+		tabNames = append(tabNames, tab.Name)
+	}
+	log.InfoLog.Printf("same-title swap of %q: replacement roster [%s]", d.Title, strings.Join(tabNames, ","))
+	// Pre-pin the cursor to the surviving selected row BEFORE any
+	// sidebar-reading relayout this swap can trigger (#5298 ordering, applied
+	// to the swap path). ReplaceInstanceByTitle re-sorts the whole projection,
+	// so a non-selected swap drifts the cursor's flat index too — an open pane
+	// on the swapped session makes reconcilePanesForTabs call relayout, and a
+	// cursor still holding its removal/re-sort drifted flat index then commits
+	// a different row through pushSelection, rewriting lastCursor* and
+	// clobbering that session's tab identity ahead of the tail re-pin.
+	// Re-pin the surviving selected row (store.Resolve) so the relayout's sidebar
+	// sync is a cursor move on intact lastCursor* evidence instead of a drift
+	// commit: a non-selected swap re-resolves the still-present row the cursor
+	// was on by pointer, and a selected-swap — whose pointer the swap dropped —
+	// resolves by title to the fresh replacement ReplaceInstanceByTitle kept
+	// under it. ReplaceInstance's silent re-point deliberately never asserts — a
+	// cursor resting on a section header must not be yanked onto any row — so
+	// the nil (header) capture re-pins nothing here, the same capture
+	// reconcileSnapshot uses to drive the tail re-pin.
+	// The sidebar consumes the assertion lazily on its next read; the pane
+	// reconcile's relayout (when a pane closed or re-bound) is that read, so
+	// moveCursorToInstance resolves the replacement's equivalent tab by name
+	// from the corpse's intact evidence instead of letting pushSelection commit
+	// the stale flat index and rewrite lastCursor* first.
+	if sel := m.store.Resolve(selected); sel != nil {
+		m.store.SelectInstance(sel)
+	}
 	// The tree selection is another binding into the same replaced-session
 	// roster. Carry it through the same name domain as panes: every ID is freshly
 	// minted, while the equivalent replacement tab keeps its name (#1991). Bound
 	// before the pane reconcile for the same #5298 reason as the in-place path —
 	// a sidebar-reading relayout must not run while the selection binding is
-	// unresolved — but the CURSOR re-pin still belongs to the reconcile's final
-	// SelectInstance: the re-sort leaves the flattened indices stale until then.
+	// unresolved. The pre-pin above closed the swap's window for the CURSOR too
+	// (the in-place path uses SyncCursorToActiveTab; the swap re-sorts, so it
+	// re-pins by identity via SelectInstance instead), leaving only the active-tab
+	// binding for remapActiveTabForTabs to resolve.
 	m.remapActiveTabForTabs(inst, oldKeys, replacedSessionTabs)
 	if m.reconcilePanesForTabs(inst, oldKeys, replacedSessionTabs) {
 		m.relayout()
 	}
 	return true
-}
-
-// updateInstanceFromSnapshot reconciles an existing row's tab list and
-// metadata to the snapshot IN PLACE (same pointer, so view state survives).
-// Returns whether anything changed.
-func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.InstanceData) bool {
-	changed := false
-	// A combined agent+account handoff replaces the process behind the same row
-	// and tmux address. Reconcile every source CurrentAgentName consults before
-	// later action predicates choose which agent's accounts to load.
-	if inst.ReconcileAgentRuntimeSnapshot(d) {
-		changed = true
-	}
-	// Account identity and its pending delivery obligation can change while the
-	// row stays Running/Ready. Mirror them before action predicates are evaluated,
-	// so Retry addresses the daemon's transaction instead of stale local state.
-	if inst.ReconcileAccountHandoffSnapshot(d.Account, d.AccountAgent, d.AccountAutoSelected, d.PendingAccountSwap) {
-		changed = true
-	}
-	if inst.ReconcilePendingHandoffSnapshot(d.PendingHandoffMission, d.HandoffDeliveryStatus) {
-		changed = true
-	}
-	// Startup-unknown is a fail-closed, monotonic outcome for this live runtime.
-	// Marking it locally also clears the stale started binding, matching a cold
-	// materialization of the same snapshot.
-	if d.StartupStateUnknown && !inst.StartupStateUnknown() {
-		inst.MarkStartupStateUnknown()
-		changed = true
-	}
-	// Mirror the daemon's durable mechanical evidence BEFORE the liveness
-	// transition below (#5221 review): the task-run completion gate consults it
-	// inside the transition, and a Ready snapshot can carry a turn observation
-	// the edge needs to see. The run marker itself is mirrored outright — a
-	// client that missed the snapshot carrying the evidence (always possible:
-	// the final Ready snapshot scrubs the window fields with the run) cannot
-	// re-derive the end locally, so the daemon's decision is authoritative.
-	if inst.ReconcileIdleEvidence(d.LastPromptAttemptAt, d.LastPromptDeliveryStatus, d.LastPaneChurnAt,
-		d.TaskRunPromptAttemptAt, d.TaskRunTurnObservedAt) {
-		changed = true
-	}
-	if inst.ReconcileTaskRunState(d.TaskRunActive, d.TaskRunIdleEdgeHeld, d.TaskRunTurnGateHeld) {
-		changed = true
-	}
-	// Mirror the daemon's authoritative LIVENESS onto the row (#960 PR 5, #1195):
-	// the daemon poll computes Running/Ready/Lost/Archived/LimitReached (the #935
-	// liveness) and the TUI renders it. Applied UNCONDITIONALLY — daemon liveness
-	// always wins — which is what makes #1187 structurally impossible: a
-	// locally-archiving row still receives the terminal Archived instead of being
-	// stranded. The op axis is reconciled separately below so a liveness write
-	// never clobbers a local optimistic marker by accident.
-	lv := snapshotLiveness(inst.GetLiveness(), d)
-	if inst.GetLiveness() != lv {
-		_ = inst.Transition(session.ObserveLiveness(lv))
-		changed = true
-	}
-	// A kill tombstone is durable while an operation marker is process-local.
-	// Adopt it monotonically and clear any old marker under one session lock, so
-	// a same-session row cannot briefly project a killed handoff as Loading. An
-	// older snapshot with UserKilled=false cannot roll an adopted tombstone back.
-	if inst.ReconcileUserKilledSnapshot(d.UserKilled) {
-		changed = true
-	}
-	snapshotOp := d.InFlightOp
-	tombstoned := d.UserKilled || inst.UserKilled()
-	if tombstoned {
-		snapshotOp = session.OpNone
-	}
-	// A retained tombstone can already be Lost/Archived before the user retries
-	// its teardown. Those terminal liveness values therefore do not prove THIS
-	// retry completed: success removes the record, while the RPC completion
-	// clears the optimistic fence on failure. Preserve that local OpKilling until
-	// one of those determinate outcomes arrives; the snapshot op still stays
-	// scrubbed because no daemon process owns it after the tombstone commit.
-	preserveKillRetry := tombstoned && inst.GetInFlightOp() == session.OpKilling
-	if !preserveKillRetry && m.reconcileSnapshotOp(inst, snapshotOp, lv) {
-		changed = true
-	}
-	// Mirror the usage-limit reset time (#1146) alongside the liveness. It's
-	// display-only metadata that rides LiveLimitReached — which composes to Ready,
-	// so the liveness compare above is what surfaces the [limit] badge; this only
-	// keeps its "resets <t>" suffix fresh. Set it on its own axis (not via
-	// SetLimitReached) so the liveness stays applied unconditionally above. When
-	// the daemon has moved the session off LimitReached, the reset field is left
-	// inert: LimitResetAt/ToInstanceData both gate on the liveness, so a stale
-	// value can never leak to the badge or to disk.
-	if lv == session.LiveLimitReached {
-		if curReset, _ := inst.LimitResetAt(); !curReset.Equal(d.LimitResetAt) {
-			inst.SetLimitResetAt(d.LimitResetAt)
-			changed = true
-		}
-	}
-	// Mirror the daemon's live model diagnostic on its own projection axis. It
-	// can appear or clear while liveness stays Ready/Running, so folding it into
-	// the status compare above would leave the TUI stale until an unrelated event.
-	if inst.ReconcileAgentModelChange(d.ModelChange) {
-		changed = true
-	}
-	// The incomplete-archive notice is another projection-only axis. Automatic
-	// Lost recovery can add it while liveness stays Lost/Running, and retained-tree
-	// cleanup can clear it without changing status, so same-row polls must mirror
-	// both transitions explicitly.
-	if inst.ReconcileArchiveWarning(d.ArchiveWarning) {
-		changed = true
-	}
-	// Automatic restore can exhaust its attempts while liveness stays Lost. Mirror
-	// that durable terminal axis independently so an already-open TUI surfaces the
-	// reason immediately rather than only after cold-start materialization.
-	if inst.ReconcileLostRestoreFailure(d.LostRestoreFailure) {
-		changed = true
-	}
-	// The environmental wait is the same axis at the non-terminal end: it
-	// appears while the loop defers a retry and disappears when an attempt
-	// goes through or the failure turns structural (#5295). A row whose
-	// tombstone was already adopted keeps it cleared: a delayed pre-kill
-	// snapshot still carries the armed wait while its UserKilled=false
-	// leaves the monotonic tombstone untouched, so applying the snapshot
-	// value here would re-arm a wait no restore can ever consume — the
-	// same lie the tombstone commit itself retires (#5295 review).
-	wait := d.LostRestoreWait
-	if tombstoned {
-		wait = nil
-	}
-	if inst.ReconcileLostRestoreWait(wait) {
-		changed = true
-	}
-	// Same shape for the re-created-root notice (#2629): it appears when the
-	// daemon heals a root and clears when any client opens that session's pane,
-	// both while the liveness sits at Ready. Reconciling it here is what makes an
-	// already-open rail drop the note once the user has actually looked, instead
-	// of showing it until the next restart.
-	if inst.ReconcileRootRecreateContext(d.RootRecreateContext) {
-		changed = true
-	}
-	// Backends without user-managed tabs (the off-box docker/ssh/hook runtimes)
-	// have a tab list their runtime owns — a single agent tab, fixed at Launch —
-	// so there is nothing for the snapshot to reconcile against. Skipping is a
-	// no-op rather than a behavior change: ReconcileTabsFromData already returns
-	// early for an instance with no local worktree, which is every sandbox
-	// instance (#1874).
-	if inst.Capabilities().TabManagement {
-		// Capture the slot→identity list before the tab reconcile mutates it: an
-		// out-of-band tab change (another client, `af sessions tab-delete` /
-		// `tab-rename`, daemon-side) must apply the SAME pane close/rebind
-		// semantics as the TUI `w` kill, or an open pane is left showing a
-		// shifted/stale tab — or, keyed by name, HIJACKED onto a different tab
-		// that reused the freed name (#1088 + #960 + #1886/#1905). The stable id
-		// in each key is what lets a pane follow its own tab across a rename or
-		// close+recreate.
-		oldKeys := paneTabKeys(inst)
-		tabsChanged, err := inst.ReconcileTabsFromData(d.Tabs)
-		if err != nil {
-			log.WarningLog.Printf("failed to reconcile tabs for %q from snapshot: %v", d.Title, err)
-		}
-		if tabsChanged {
-			changed = true
-		}
-		// Re-bind the roster's bindings whenever the tab IDENTITY list moved —
-		// NOT merely when the reconcile reported a visible change. The two are
-		// not the same: an id adoption is deliberately silent, and a binding
-		// holding an id that just left the roster must still be repaired.
-		// Gating this on tabsChanged left panes on dead ids whenever the roster
-		// change didn't register as "visible" (#1886).
-		if !sameTabSlotKeys(oldKeys, paneTabKeys(inst)) {
-			// The tree's selection is the OTHER binding into that roster, and it
-			// needs the SAME identity remap — a reorder lands entirely here (no
-			// local action, #1813), and the clamps only keep the index in range,
-			// which a permutation never violates, so an index-keyed selection
-			// silently becomes a different tab.
-			//
-			// Resolve it BEFORE the pane reconcile's relayout: relayout re-reads
-			// the sidebar (the footer's row-verb target), and a rebuild while
-			// the cursor still holds its pre-shrink flat index drifts it onto the
-			// NEXT row — the following session's instance row when the dropped
-			// tab was the last child — which pushSelection commits as the new
-			// display selection, leaving the remap below no session to repair
-			// (#5298).
-			if m.remapActiveTabForTabs(inst, oldKeys, sameSessionTabs) {
-				// An in-place roster update never re-sorts the projection, so the
-				// sidebar indices are current and can follow the remapped tab now.
-				m.sidebar.SyncCursorToActiveTab()
-				changed = true
-			}
-			if m.reconcilePanesForTabs(inst, oldKeys, sameSessionTabs) {
-				m.relayout()
-			}
-		}
-	}
-	return changed
-}
-
-// reconcileSnapshotOp mirrors the daemon snapshot's operation axis while
-// preserving local optimistic operations until the daemon liveness confirms an
-// outcome. Snapshot ops are transient but authoritative for daemon-side
-// archive/restore windows (#1436); terminal snapshots carry OpNone and clear
-// stale overlays through the Transition chokepoint.
-func (m *home) reconcileSnapshotOp(inst *session.Instance, op session.InFlightOp, lv session.Liveness) bool {
-	if op != session.OpNone {
-		return m.adoptSnapshotOp(inst, op, lv)
-	}
-
-	switch inst.GetInFlightOp() {
-	case session.OpArchiving, session.OpKilling:
-		if lv == session.LiveArchived || lv == session.LiveLost {
-			_ = inst.Transition(session.ClearOp())
-			m.adoptedSnapshotOps.forget(inst)
-			return true
-		}
-	case session.OpRestoring:
-		if lv != session.LiveArchived {
-			_ = inst.Transition(session.ClearOp())
-			m.adoptedSnapshotOps.forget(inst)
-			return true
-		}
-	case session.OpReplacing:
-		// A daemon handoff owns the replacement fence. Once its snapshot settles
-		// to OpNone, the projection must release the same fence regardless of the
-		// resulting liveness (running, limit-parked, or startup-unknown).
-		_ = inst.Transition(session.ClearOp())
-		m.adoptedSnapshotOps.forget(inst)
-		return true
-	case session.OpRespawning:
-		// Same contract for the limit-resume fence (#2997), and for the same reason:
-		// a respawn settles to running, back to limit-parked, or to lost, so keying
-		// the release on any particular liveness would strand the fence on the
-		// others. This clause is what makes adopting the op above safe — and unlike
-		// OpCreating, a missed release would not even show, since OpRespawning
-		// composes to the settled liveness rather than masking it as Loading.
-		_ = inst.Transition(session.ClearOp())
-		// Drop the provenance with the op, exactly as the three cases above do
-		// (#3005/#3006 landed after this case was written). Leaving it is benign only
-		// by accident — vetoesReconcile short-circuits on OpNone, so the stale entry is
-		// never read — but it survives pruneTo for as long as the row is live, and the
-		// next path that consults provenance without checking the op first would
-		// inherit a wrong answer.
-		m.adoptedSnapshotOps.forget(inst)
-		return true
-	}
-	return false
-}
-
-func (m *home) adoptSnapshotOp(inst *session.Instance, op session.InFlightOp, lv session.Liveness) bool {
-	if inst.GetInFlightOp() == op {
-		// Already carrying it, but provenance may not be recorded yet — a row whose
-		// op the daemon reported before this build learned to track it, or one this
-		// reconcile adopted on an earlier pass. Record it either way: the guards ask
-		// about the CURRENT op, not about who set it first.
-		m.adoptedOpsFor().note(inst, op)
-		return false
-	}
-	if inst.GetInFlightOp() != session.OpNone {
-		_ = inst.Transition(session.ClearOp())
-	}
-
-	var err error
-	switch op {
-	case session.OpCreating:
-		err = inst.Transition(session.BeginCreate())
-	case session.OpKilling:
-		err = inst.Transition(session.BeginKill())
-	case session.OpArchiving:
-		if lv == session.LiveArchived {
-			m.adoptedOpsFor().note(inst, op)
-			return true
-		}
-		err = inst.Transition(session.BeginArchive())
-	case session.OpRestoring:
-		err = inst.Transition(session.MarkRestoring())
-	case session.OpReplacing:
-		err = inst.Transition(session.BeginHandoff())
-	case session.OpRespawning:
-		// A limit resume re-spawning the runtime (#2997). Adopted so this TUI's action
-		// gating agrees with the daemon that owns the fence. It DOES also change how
-		// the row reads, which an earlier version of this comment wrongly denied:
-		// ui/tree/render.go masks the liveness glyph for any non-None op, so a
-		// respawning row shows the blank working glyph rather than its limit diamond,
-		// and web/src/status.ts classifies it as working (project.ts counts it that
-		// way). That is consistent with every other op and with #1766 — a resume in
-		// flight IS work in flight — and the "[limit] resets …" title prefix still
-		// renders throughout, so the state is not hidden. Without adopting, this TUI's own
-		// ValidateRuntimeAction(RuntimeActionHandoff) reads OpNone and opens the
-		// picker, and the daemon then refuses the selected handoff because its
-		// authoritative instance still carries the fence — an action offered and
-		// then rejected. The settle path below must clear it; see there for why
-		// adopting is safe here in a way adopting OpCreating on an established row
-		// was not.
-		err = inst.Transition(session.BeginRespawn())
-	default:
-		return false
-	}
-	if err != nil {
-		log.WarningLog.Printf("failed to adopt snapshot op %v for %q: %v", op, inst.Title, err)
-		return false
-	}
-	// The row now carries a DAEMON-owned op with no local completion handler
-	// waiting on it. Recorded here, at the only moment the fact is known (#3005).
-	m.adoptedOpsFor().note(inst, op)
-	return true
-}
-
-// snapshotLiveness resolves the daemon-owned liveness a snapshot record carries
-// (#1195). It prefers the explicit `liveness` field; a record from a daemon that
-// predates the field (LivenessUnset) falls back to the legacy `status` int.
-//
-// A legacy TRANSIENT (Loading/Deleting) carries NO real liveness in the two-axis
-// model — the new daemon only ever sends liveness, so a legacy transient is
-// version-skew noise from an upgrade window. It must NOT be mapped to Ready
-// (LivenessForStatus's default), which would flip a mid-kill row (legacy
-// `status: Deleting`) to Ready during the window. Instead we keep the row's
-// CURRENT liveness untouched; the daemon reports a real liveness on a later poll
-// once it's upgraded. `cur` is the existing row's liveness for exactly this.
-func snapshotLiveness(cur session.Liveness, d session.InstanceData) session.Liveness {
-	if d.Liveness != session.LivenessUnset {
-		return d.Liveness
-	}
-	if d.Status == session.Loading || d.Status == session.Deleting {
-		return cur
-	}
-	return session.LivenessForStatus(d.Status)
 }

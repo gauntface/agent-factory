@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/systemdunit"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -35,6 +35,10 @@ import (
 //     exponential backoff
 //   - ≥5 non-zero exits within 10 minutes = crash loop (status "errored",
 //     restarts stop)
+//   - the daemon's own stop is never a failure: once it begins, no watch
+//     command is restarted, and an exit it caused — systemd stopping the
+//     watch's bound scope, or refusing one while the daemon's unit has a stop
+//     job queued — is not counted (#7392, watcher_shutdown.go)
 //   - both stops are DURABLE: only a gesture naming this task re-arms it —
 //     `af tasks restart <id>`, an enable/disable or watch_cmd/project_path/name
 //     edit of this task, a full reload, or a daemon start. A write to some
@@ -49,9 +53,9 @@ import (
 //     are expired at replay time with a logged count (#1129)
 //   - each run buffers its recent output (last 10 lines / 2KB: stdout lines
 //     that did not become delivered events, plus stderr). Non-zero exits log
-//     that tail, and the crash-loop breaker persists "errored: <exit>:
-//     <first line>" into last_run_status so `af tasks list` and the TUI
-//     show why the task errored (#797)
+//     that tail, and the crash-loop breaker persists "errored: gave up after
+//     N failures in W (last: <exit>): <newest line>" into last_run_status so
+//     `af tasks list` and the TUI show why the task errored (#797, #5329)
 const (
 	// maxWatchLineBytes caps how much of a single stdout line becomes an
 	// event; the rest of the line is discarded with a logged note.
@@ -64,7 +68,10 @@ const (
 
 	// watcherStopGrace bounds how long a stop request waits after SIGTERM
 	// before escalating to a process-group SIGKILL. Mirrors
-	// sigtermFallbackGrace on the daemon-shutdown path.
+	// sigtermFallbackGrace on the daemon-shutdown path. It is also how long
+	// run()'s lifecycle graces wait for the daemon's stop, so it is pinned to
+	// at least the bound-scope stop timeout plus slack (watcher_shutdown.go,
+	// #7404).
 	watcherStopGrace = 5 * time.Second
 
 	// watcherTailMaxLines/watcherTailMaxBytes bound the per-run buffer of
@@ -121,32 +128,60 @@ type watcherSupervisor struct {
 	// scheduler's does: before arming has run, an empty watcher map means "not
 	// observed yet", never "this watch task is not armed" (#3623).
 	armed bool
+	// shutdownCh closes when the daemon begins stopping (beginShutdown, the
+	// first step of drainDaemon) — long before Stop, which is the last (#7392).
+	// From then on no watch command is restarted and no exit is a failure.
+	shutdownMu    sync.Mutex
+	shutdownCh    chan struct{}
+	shutdownBegun bool
 
 	// Injection points for tests: loadTasks substitutes fixture task lists,
 	// deliver observes events without spawning sessions, setStatus observes
-	// lifecycle statuses without a task store, and queueDir redirects the
+	// lifecycle statuses without a task store, recoverStatus substitutes the
+	// conditional stale-terminal recovery write, and queueDir redirects the
 	// durable event queues to a scratch directory.
-	loadTasks   func() ([]task.Task, error)
-	deliver     func(taskID, line string, options watchDeliveryOptions) error
-	setStatus   func(taskID, status string)
-	recordDrops func(taskID string, total int, droppedAt time.Time) error
-	logPath     func(taskID string) (string, error)
-	queueDir    func() (string, error)
+	loadTasks     func() ([]task.Task, error)
+	deliver       func(taskID, line string, options watchDeliveryOptions) error
+	setStatus     func(taskID, status string)
+	recoverStatus func(taskID string, armed task.Task, status string) (bool, error)
+	recordDrops   func(taskID string, total int, droppedAt time.Time) error
+	logPath       func(taskID string) (string, error)
+	queueDir      func() (string, error)
 	// observeTargetLimit orders a backlog event's retention admission against
 	// limit publication. A later transition cannot make that already-admitted
 	// event retroactively part of the protected episode.
 	observeTargetLimit func(taskID string) (limited bool, err error)
 
-	shell            string
-	baseBackoff      time.Duration
-	maxBackoff       time.Duration
-	crashWindow      time.Duration
-	crashMaxExits    int
-	eventsPerMinute  int
-	stopGrace        time.Duration
-	drainBaseBackoff time.Duration
-	drainMaxBackoff  time.Duration
-	queueMaxAge      time.Duration
+	shell string
+	// lifelineExe is the af binary each watch command is started under as its
+	// watch lifeline (#5329, internal/watchlifeline), binding the command's
+	// lifetime to this daemon's; empty starts the shell directly.
+	// lifelineUnsupported records that a probe found the binary not to speak
+	// the protocol — one warning per degradation, cleared when a probe speaks
+	// it again. lifelineProbeHold suppresses probing only until its unix-nano
+	// deadline: a no-ack can be a transient launcher failure (systemd-run may
+	// exit before exec'ing the lifeline), so the probe retries after
+	// watchLifelineProbeRetry rather than latching off until daemon restart.
+	lifelineExe         string
+	lifelineUnsupported atomic.Bool
+	lifelineProbeHold   atomic.Int64
+	// rearmMu guards lifelineRearm, the broadcast channel every successful
+	// probe closes and replaces: a run that started unbound binds a member
+	// lifeline the moment the degraded window ends instead of waiting out its
+	// retry (#6771). lifelineMemberWarned scopes the cannot-bind warning to
+	// once per daemon, like lifelineUnsupported does for probe failures.
+	rearmMu              sync.Mutex
+	lifelineRearm        chan struct{}
+	lifelineMemberWarned atomic.Bool
+	baseBackoff          time.Duration
+	maxBackoff           time.Duration
+	crashWindow          time.Duration
+	crashMaxExits        int
+	eventsPerMinute      int
+	stopGrace            time.Duration
+	drainBaseBackoff     time.Duration
+	drainMaxBackoff      time.Duration
+	queueMaxAge          time.Duration
 }
 
 func newWatcherSupervisor() *watcherSupervisor {
@@ -168,7 +203,9 @@ func newWatcherSupervisorWithEventsPerMinute(eventsPerMinute int) *watcherSuperv
 		observeTargetLimit: func(string) (bool, error) {
 			return false, nil
 		},
+		recoverStatus:    task.RecoverStaleWatcherStatus,
 		shell:            watcherShell(),
+		lifelineExe:      resolveWatchLifelineExe(),
 		baseBackoff:      watcherBaseBackoff,
 		maxBackoff:       watcherMaxBackoff,
 		crashWindow:      watcherCrashWindow,
@@ -182,8 +219,10 @@ func newWatcherSupervisorWithEventsPerMinute(eventsPerMinute int) *watcherSuperv
 }
 
 // Stop terminates every watcher: SIGTERM to each process group, group SIGKILL
-// after the grace. Blocks until all watcher goroutines have returned.
+// after the grace. Blocks until all watcher goroutines have returned. It implies
+// beginShutdown, which a daemon stop has normally latched long before.
 func (s *watcherSupervisor) Stop() {
+	s.beginShutdown()
 	s.mu.Lock()
 	s.stopped = true
 	stale := make([]*taskWatcher, 0, len(s.watchers))
@@ -213,15 +252,31 @@ func (s *watcherSupervisor) newTaskWatcher(t task.Task) *taskWatcher {
 		startedCh:      make(chan struct{}),
 		dropped:        dropped,
 		persistedDrops: dropped,
+		armTask:        t,
 	}
-	// Resolve the repo the task belongs to so a delivery alarm can be scoped to
-	// the right repo's snapshot (#1238). A resolution failure only costs the
-	// alarm its repo scope — it never disables the watcher — so it is logged and
-	// left empty rather than propagated.
-	if repo, err := config.RepoFromPath(t.ProjectPath); err != nil {
-		log.WarningLog.Printf("watch task %s: cannot resolve repo for delivery-alarm scope: %v", t.ID, err)
-	} else {
-		w.repoID = repo.ID
+	// Scope the delivery-failure alarm to the repo whose snapshot should carry
+	// it (#1238). A task's retained RepoID is its authoritative project binding
+	// (#2719): the delivery boundary refuses an implicit rebind when the path
+	// later resolves elsewhere, and the task pane scopes by that same retained
+	// ID (task/repo_scope.go, app/remote_mode.go filterTasksToProject). Use it
+	// when present so the alarm follows the task the operator sees — otherwise a
+	// task bound to repo A whose ProjectPath now resolves to repo B (symlink
+	// retarget, daemon restart re-derivation) would land its alarm in B's
+	// snapshot, or in no repo-scoped snapshot at all for an unresolvable path,
+	// while the TUI still lists the task under A. A legacy/unbound row carries
+	// no retained binding, so it keeps the historical path-derived scope; a
+	// resolution failure there only costs the alarm its repo scope — it never
+	// disables the watcher — so it is logged and left empty rather than
+	// propagated.
+	switch {
+	case t.RepoID != "":
+		w.repoID = t.RepoID
+	default:
+		if repo, err := config.RepoFromPath(t.ProjectPath); err != nil {
+			log.WarningLog.Printf("watch task %s: cannot resolve repo for delivery-alarm scope: %v", t.ID, err)
+		} else {
+			w.repoID = repo.ID
+		}
 	}
 	// Recover any backlog a previous watcher/daemon left behind (#1129); the
 	// run loop starts the drainer if the queue is non-empty. A queue-dir
@@ -234,10 +289,12 @@ func (s *watcherSupervisor) newTaskWatcher(t task.Task) *taskWatcher {
 	return w
 }
 
-// watcherSignature captures the fields that define the watch process itself;
-// a change to any of them restarts the script on reload.
-// tailBuffer and its failure-summary helpers live in tailbuffer.go (extracted
-// to keep watcher.go under its file-length ceiling, #1145).
+// watcherSignature lives in watcher_restart.go, tailBuffer and its failure/give-up
+// summary helpers in tailbuffer.go, the run-health helpers — signal
+// classification, backoff pacing, and stale terminal-status recovery — in
+// watcher_health.go, and the event pipeline (handleEvent through
+// deliverWatchEventWithOptions) in watcher_events.go — all extracted to keep
+// watcher.go under its file-length ceiling (#1145).
 
 // taskWatcher supervises one watch task: it restarts the script with backoff
 // on failure and feeds its stdout lines to the supervisor's deliver hook.
@@ -245,6 +302,18 @@ func (s *watcherSupervisor) newTaskWatcher(t task.Task) *taskWatcher {
 // delivers synchronously, so a slow delivery backpressures the script's
 // stdout pipe rather than reordering events.
 type taskWatcher struct {
+	// readerBusy counts stdout deliveries in flight and readerProgress counts
+	// lines read or delivered; awaitWatchReaders reads them (via readerWorking)
+	// to tell a reader still processing already-emitted events — whose data sits
+	// in the kernel pipe — from one blocked on a writer that never closes (#4321).
+	readerBusy     atomic.Int32
+	readerProgress atomic.Uint64
+	// exitedClean is set as run() enters the clean-exit grace: the command
+	// exited 0 and the watcher is only waiting to see whether a stop caused
+	// it. A re-arm treats that watcher as already terminal (terminal), so the
+	// gesture is not dropped during the grace (#7423).
+	exitedClean atomic.Bool
+
 	taskID string
 	name   string
 	cmdStr string
@@ -284,6 +353,14 @@ type taskWatcher struct {
 	lastDroppedAt   time.Time
 	lastDeliveredAt time.Time
 	terminalStatus  string
+	// runAlive marks that a watch process is currently running, so the
+	// crashWindow recovery timer can tell "alive a full window" from "died
+	// just before it" — only the former may retire a stale terminal status.
+	runAlive bool
+	// armTask is the store row this watcher armed over: the recovery may
+	// replace its last_run_status only while the stored row is still this
+	// one — any rewrite since is newer evidence (Codex #5457).
+	armTask task.Task
 	// draining marks a live drainLoop goroutine, so at most one drains the
 	// queue at a time and replay order is preserved.
 	draining bool
@@ -337,6 +414,14 @@ func (w *taskWatcher) finished() bool {
 	}
 }
 
+// terminal reports whether the watcher has stopped for good, or is only
+// waiting out the clean-exit grace before it records that it has. A re-arm
+// replaces either: before #7404 added the grace, an exit 0 finished the
+// watcher at once, and a re-arm in those 5 seconds must still re-arm (#7423).
+func (w *taskWatcher) terminal() bool {
+	return w.finished() || w.exitedClean.Load()
+}
+
 func (w *taskWatcher) stopRequested() bool {
 	select {
 	case <-w.stopCh:
@@ -364,15 +449,18 @@ func (w *taskWatcher) run() {
 
 	backoff := w.sup.baseBackoff
 	var failures []time.Time
+	stopping := w.sup.daemonStopping()
 
 	for {
-		if w.stopRequested() {
+		// A stopping daemon restarts nothing (#7392): the latch is set at the
+		// start of shutdown, long before Stop closes stopCh.
+		if w.stopRequested() || w.sup.shuttingDown() {
 			return
 		}
 
 		started := time.Now()
 		tail, runErr := w.runOnce()
-		if w.stopRequested() {
+		if w.stopRequested() || w.sup.shuttingDown() {
 			if runErr != nil {
 				log.InfoLog.Printf("watch task %s: watch command terminated during stop/reload (%v); not a failure", w.taskID, runErr)
 			}
@@ -380,6 +468,23 @@ func (w *taskWatcher) run() {
 		}
 
 		if runErr == nil {
+			// An exit 0 can be the daemon's stop too. A script that handles the
+			// scope's SIGTERM gracefully (`trap 'exit 0' TERM`, or a Python or
+			// Node handler) exits 0 before the latch arrives. "stopped" is
+			// durable, so it waits the same grace and is not recorded when a
+			// stop arrives. The grace returns the moment one does, so it never
+			// holds Stop (#7404). A re-arm during the grace reads this watcher
+			// as terminal and stops it, so the grace ends on stopCh, records
+			// nothing, and a replacement runs (#7423).
+			w.exitedClean.Store(true)
+			switch w.awaitDaemonStop(graceCleanExit) {
+			case daemonStopArrived:
+				log.InfoLog.Printf("watch task %s: watch command exited cleanly as the daemon began stopping; not recording it as stopped", w.taskID)
+				return
+			case watcherStopArrived:
+				log.InfoLog.Printf("watch task %s: watch command exited cleanly as this task was stopped or reloaded; not recording it as stopped", w.taskID)
+				return
+			}
 			// The condition, stated so an operator can act on it: this stop
 			// holds until something names THIS task (#3837).
 			log.InfoLog.Printf("watch task %s: watch command exited cleanly; stopped until this task is restarted (af tasks restart %s), re-enabled, or the daemon restarts", w.taskID, w.taskID)
@@ -387,18 +492,33 @@ func (w *taskWatcher) run() {
 			return
 		}
 
-		// A SIGTERM-shaped death is often daemon shutdown or a unit restart
-		// reaching the child before the stop request reaches this loop — unit
-		// managers signal the whole control group, not just the daemon. Give
-		// the stop channel a grace before treating it as a script failure, so
-		// shutdown doesn't log spurious failed/restarting warnings or count
-		// toward the crash-loop breaker.
-		if exitedFromSignal(runErr, syscall.SIGTERM) {
-			select {
-			case <-w.stopCh:
+		// Two exits are the daemon's own stop arriving just before the latch
+		// does (#7392, watcher_shutdown.go): systemd's SIGTERM to the watch's
+		// bound scope, which stopping the daemon's unit sends first, and a
+		// scope systemd refused because that unit has a stop job installed.
+		// Each gets a grace to see the stop arrive before it is counted, so a
+		// stop logs no failed/restarting warning and spends no budget.
+		graced := false
+		switch {
+		case exitedFromSignal(runErr, syscall.SIGTERM):
+			graced = true
+			switch w.awaitDaemonStop(graceSigterm) {
+			case daemonStopArrived:
+				log.InfoLog.Printf("watch task %s: watch command was terminated as the daemon began stopping; not a failure", w.taskID)
+				return
+			case watcherStopArrived:
 				log.InfoLog.Printf("watch task %s: watch command terminated during stop/reload; not a failure", w.taskID)
 				return
-			case <-time.After(w.sup.stopGrace):
+			}
+		case scopeRefusedForDaemonStop(tail):
+			graced = true
+			switch w.awaitDaemonStop(graceScopeRefused) {
+			case daemonStopArrived:
+				log.InfoLog.Printf("watch task %s: systemd refused the watch command's scope because the daemon's unit is stopping; not a failure", w.taskID)
+				return
+			case watcherStopArrived:
+				log.InfoLog.Printf("watch task %s: systemd refused the watch command's scope as this task was stopped or reloaded; not a failure", w.taskID)
+				return
 			}
 		}
 
@@ -410,8 +530,21 @@ func (w *taskWatcher) run() {
 		}
 		failures = failures[cut:]
 		if len(failures) >= w.sup.crashMaxExits {
+			// The trip is durable, so it must never be the daemon's stop: an
+			// exit the daemon cannot attribute yet (a script that traps TERM
+			// and exits 1) gets the same grace before it can give up.
+			if !graced {
+				switch w.awaitDaemonStop(graceBreaker) {
+				case daemonStopArrived:
+					log.InfoLog.Printf("watch task %s: watch command failed (%v) as the daemon began stopping; not giving up", w.taskID, runErr)
+					return
+				case watcherStopArrived:
+					log.InfoLog.Printf("watch task %s: watch command failed (%v) as this task was stopped or reloaded; not giving up", w.taskID, runErr)
+					return
+				}
+			}
 			log.ErrorLog.Printf("watch task %s: %d failures within %s (last: %v); giving up until this task is restarted (af tasks restart %s), re-enabled, or the daemon restarts%s", w.taskID, len(failures), w.sup.crashWindow, runErr, w.taskID, tail.logSuffix())
-			w.persistTerminalStatus(failureSummary(runErr, tail))
+			w.persistTerminalStatus(giveUpSummary(runErr, tail, len(failures), w.sup.crashWindow))
 			return
 		}
 
@@ -427,38 +560,13 @@ func (w *taskWatcher) run() {
 		select {
 		case <-w.stopCh:
 			return
+		case <-stopping:
+			log.InfoLog.Printf("watch task %s: not restarting the watch command: the daemon is stopping", w.taskID)
+			return
 		case <-time.After(wait):
 		}
 		backoff = next
 	}
-}
-
-// nextBackoff computes the delay before the next restart and the backoff to
-// carry into the following cycle. A run that stayed healthy for a whole crash
-// window resets the chain: it waits baseBackoff and leaves the carried backoff
-// at baseBackoff, so the next failure restarts the documented 1s→2s→4s…
-// sequence from the base rather than from 2*baseBackoff (#1005). An unhealthy
-// run waits the current backoff and doubles it toward maxBackoff for next time.
-func nextBackoff(current, base, max time.Duration, healthy bool) (wait, next time.Duration) {
-	if healthy {
-		return base, base
-	}
-	next = current * 2
-	if next > max {
-		next = max
-	}
-	return current, next
-}
-
-// exitedFromSignal reports whether err is an exec exit caused by the given
-// signal (as opposed to a non-zero exit code or a start failure).
-func exitedFromSignal(err error, sig syscall.Signal) bool {
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) {
-		return false
-	}
-	ws, ok := ee.Sys().(syscall.WaitStatus)
-	return ok && ws.Signaled() && ws.Signal() == sig
 }
 
 // runOnce spawns the script once and consumes its stdout until the shell
@@ -466,17 +574,11 @@ func exitedFromSignal(err error, sig syscall.Signal) bool {
 // run's output tail (never nil) for the caller's failure logging.
 func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 	tail := &tailBuffer{}
-	cmd := systemdunit.NewBoundChildCommand(w.sup.shell, "-c", w.cmdStr)
-	cmd.Dir = w.dir
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"AF_TASK_ID="+w.taskID,
 		"AF_TASK_NAME="+w.name,
 		"AF_PROJECT_PATH="+w.dir,
 	)
-	// Own process group so the whole tree — including grandchildren the
-	// script backgrounded with `&` or `disown` — can be signaled together,
-	// mirroring the post-worktree hook runner (#610, #769).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	// stderr appends to the per-task log, size-capped by the same rotation
 	// policy as the main log (#1062): NewRotatingFile rotates on open when the
@@ -506,12 +608,12 @@ func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 	if err != nil {
 		return tail, fmt.Errorf("failed to create stdout pipe: %w", err)
 	}
-	cmd.Stdout = pw
 
 	// stderr flows through a pipe we own for the same reasons, teed to the
 	// per-task log and into the failure tail (#797). Pipe failure degrades to
 	// the pre-#797 direct-to-file wiring rather than failing the run.
 	var stderrR, stderrW *os.File
+	var stderrFile *os.File
 	if er, ew, perr := os.Pipe(); perr != nil {
 		log.WarningLog.Printf("watch task %s: cannot create stderr pipe (stderr won't appear in failure logs): %v", w.taskID, perr)
 		// Degrade to the pre-#797 direct-to-file wiring. cmd.Stderr must be a
@@ -527,16 +629,34 @@ func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 			if f, ferr := os.OpenFile(stderrLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); ferr != nil {
 				log.WarningLog.Printf("watch task %s: cannot reopen stderr log: %v", w.taskID, ferr)
 			} else {
-				cmd.Stderr = f
+				stderrFile = f
 				defer f.Close()
 			}
 		}
 	} else {
 		stderrR, stderrW = er, ew
-		cmd.Stderr = stderrW
+		stderrFile = stderrW
 	}
 
-	if err := cmd.Start(); err != nil {
+	cmd, lifeline, err := w.sup.startWatchProcess(w.taskID, w.cmdStr, w.stopCh, func(cmd *exec.Cmd) {
+		cmd.Dir = w.dir
+		cmd.Env = env
+		// Own process group so the whole tree — including grandchildren the
+		// script backgrounded with `&` or `disown` — can be signaled together,
+		// mirroring the post-worktree hook runner (#610, #769). Under a
+		// lifeline the lifeline leads this group and the shell joins it.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Stdout = pw
+		if stderrFile != nil {
+			cmd.Stderr = stderrFile
+		}
+	}, r, stderrR)
+	if lifeline != nil {
+		// Held for the whole run: closing it is what tells the lifeline its
+		// daemon is gone. It closes after the group is reaped below.
+		defer lifeline.Close()
+	}
+	if err != nil {
 		_ = r.Close()
 		_ = pw.Close()
 		if stderrR != nil {
@@ -547,6 +667,33 @@ func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 	}
 	if w.startedCh != nil {
 		w.startedOnce.Do(func() { close(w.startedCh) })
+	}
+	// A run that stays alive a full crash window has proven healthy, so
+	// while it runs a timer retires a stale terminal status from an earlier
+	// life (#5441). Arming HERE — after startWatchProcess confirms the shell
+	// is running — makes the window measure real liveness (Codex #5457).
+	disarm := w.armRecovery()
+	defer disarm()
+	// The run's anchor pins the process-group number for the run's whole
+	// life: a live member that ignores the group's SIGTERM — proven before
+	// the spawn returns — so kill(-pgid) can only ever name this run's own
+	// group, while the watchdog signals it and while the reaper cleans it
+	// (reapWatchGroupLeader). Its stdin pipe is held here, so this
+	// daemon's death ends it too.
+	anchor := spawnWatchGroupAnchor(cmd.Process.Pid)
+	if anchor == nil {
+		log.WarningLog.Printf("watch task %s: cannot spawn a process-group anchor for the watch command; "+
+			"if the leader's exit cannot be awaited without reaping it, the group cleanup kill is skipped", w.taskID)
+	}
+	// A run that started while the lifeline was degraded stays uncovered
+	// against an unclean daemon death until a lifeline binds to it: the
+	// binder joins a member lifeline to the run's group once a probe re-arms
+	// — and retries at the probe cadence — so the run is not left unbound
+	// for its whole life (#6771). finish tears down whatever it bound.
+	var rebind *watchLifelineBinder
+	if lifeline == nil && w.sup.lifelineExe != "" {
+		rebind = w.sup.startWatchLifelineBinder(w.taskID, cmd.Process.Pid, w.stopCh)
+		defer rebind.finish()
 	}
 	_ = pw.Close() // the child holds its own dup
 	if stderrW != nil {
@@ -577,33 +724,86 @@ func (w *taskWatcher) runOnce() (*tailBuffer, error) {
 	}
 
 	// Watchdog for stop requests: SIGTERM the group so the script can clean
-	// up, escalate to a group SIGKILL after the grace.
-	waitDone := make(chan struct{})
+	// up, escalate to a group SIGKILL after the grace. A lifeline catches
+	// that SIGTERM and keeps supervising; the SIGKILL ends it with the group.
+	leaderExited := make(chan struct{})
+	watchdogDone := make(chan struct{})
 	go func(pgid int) {
+		defer close(watchdogDone)
 		select {
 		case <-w.stopCh:
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			_ = watchGroupKill(-pgid, syscall.SIGTERM)
 			select {
-			case <-waitDone:
+			case <-leaderExited:
 			case <-time.After(w.sup.stopGrace):
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				_ = watchGroupKill(-pgid, syscall.SIGKILL)
 			}
-		case <-waitDone:
+		case <-leaderExited:
 		}
 	}(cmd.Process.Pid)
 
-	waitErr := cmd.Wait()
-	close(waitDone)
-
 	// Group-kill on every exit path (#769): backgrounded grandchildren must
 	// not outlive the watcher. This also closes any inherited stdout/stderr
-	// write ends, so both reader goroutines are guaranteed to reach EOF.
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	// write ends, so both reader goroutines are guaranteed to reach EOF. The
+	// watchdog is joined, and the kill sent, while the group's number is
+	// still pinned — by the unreaped leader, and by the anchor member the
+	// run has kept since it started — so neither can name a reused group
+	// (reapWatchGroupLeader).
+	groupKilled, waitErr := reapWatchGroupLeader(cmd, anchor, func() {
+		close(leaderExited)
+		// The group's number stays pinned until the kill below lands on the
+		// anchor; this is the last moment a member bind can safely target it.
+		// Stop and join the binder's attempts BEFORE the number is freed —
+		// the reader drain below can hold runOnce open indefinitely, so the
+		// deferred finish alone is too late to keep a stale setpgid out of a
+		// reused group.
+		if rebind != nil {
+			rebind.stopAttempts()
+		}
+		// The run ends when the leader is observed dead: disarm HERE, not
+		// at runOnce return — reader drain can hold runOnce open past the
+		// crash window, and a timer firing then would write "started" for
+		// a process that no longer exists.
+		disarm()
+		<-watchdogDone
+	})
+	if lifeline != nil {
+		waitErr = lifeline.shellResult(waitErr)
+	}
 	close(stdoutWritersStopped)
-	<-readerDone
-	<-stderrDone
+	awaitWatchReaders(w.taskID, groupKilled, w.sup.stopGrace, []*os.File{r, stderrR}, w.readerWorking(), readerDone, stderrDone)
 
 	return tail, waitErr
+}
+
+// deliverLine hands one complete stdout line to handleEvent, marking the reader
+// busy for its duration: a synchronous delivery (session creation, prompt
+// delivery) can outlast stopGrace, and awaitWatchReaders must not mistake that
+// reader for one stuck on an escaped writer and close the pipe with later
+// events still staged in it (#4321 review).
+func (w *taskWatcher) deliverLine(line string, tail *tailBuffer) {
+	w.readerBusy.Add(1)
+	defer func() {
+		w.readerBusy.Add(-1)
+		w.readerProgress.Add(1)
+	}()
+	w.handleEvent(line, tail)
+}
+
+// readerWorking returns a stateful predicate for awaitWatchReaders: true while
+// the stdout reader is delivering an event, has read or delivered anything since
+// the previous call, or is parked on usage-limit backpressure. Only a reader that
+// is idle — blocked in Read with nothing arriving for a whole grace — is treated
+// as held by an escaped writer. The bound may stop WAITING; it never discards
+// events the reader has yet to deliver.
+func (w *taskWatcher) readerWorking() func() bool {
+	last := w.readerProgress.Load()
+	return func() bool {
+		cur := w.readerProgress.Load()
+		progressed := cur != last
+		last = cur
+		return progressed || w.readerBusy.Load() > 0 || w.limitBackpressureParked()
+	}
 }
 
 // consumeLines turns newline-terminated stdout lines into events. Lines over
@@ -627,9 +827,10 @@ func (w *taskWatcher) consumeLines(r io.Reader, tail *tailBuffer, stdoutWritersS
 			return
 		}
 		chunk, err := br.ReadSlice('\n')
+		w.readerProgress.Add(1)
 		switch {
 		case err == nil:
-			w.handleEvent(strings.TrimRight(string(chunk), "\r\n"), tail)
+			w.deliverLine(strings.TrimRight(string(chunk), "\r\n"), tail)
 		case errors.Is(err, bufio.ErrBufferFull):
 			// ReadSlice's buffer filled before a newline: keep the first
 			// maxWatchLineBytes as the event and discard the rest of the line.
@@ -655,7 +856,7 @@ func (w *taskWatcher) consumeLines(r io.Reader, tail *tailBuffer, stdoutWritersS
 				return
 			}
 			log.WarningLog.Printf("watch task %s: stdout line exceeded %d bytes; truncated (%d bytes discarded)", w.taskID, maxWatchLineBytes, discarded)
-			w.handleEvent(line, tail)
+			w.deliverLine(line, tail)
 		case errors.Is(err, io.EOF):
 			if len(chunk) > 0 {
 				log.WarningLog.Printf("watch task %s: discarding %d bytes of unterminated stdout output (events must be newline-terminated lines)", w.taskID, len(chunk))
@@ -696,232 +897,6 @@ func (w *taskWatcher) consumeStderr(r io.Reader, logFile io.Writer, tail *tailBu
 			return
 		}
 	}
-}
-
-// handleEvent routes one stdout line: with a backlog pending it is queued
-// behind it (delivering directly would reorder the stream, #1129); otherwise
-// it is rate-limited and delivered synchronously exactly as before, with a
-// failed delivery queued for replay instead of dropped. Called from the single
-// reader goroutine, so direct deliveries stay serialized in order. Lines that
-// do not become a delivered event this run — rate-dropped, failed, or queued —
-// go to the failure tail (#797).
-func (w *taskWatcher) handleEvent(line string, tail *tailBuffer) {
-	// FIFO gating: once a backlog exists, every newer event goes through the
-	// queue until it drains. Backlogged enqueues bypass the rate limiter —
-	// the limiter gates deliveries to the target (the drainer reserves a slot
-	// per replayed event); the queue's own count/byte caps bound the backlog.
-	// A live event is a real recovery point (#3242): the FRESH count heals a
-	// failed load the moment storage recovers, restoring FIFO immediately; if
-	// it stays unreadable this reads 0 and falls through to direct delivery ON
-	// PURPOSE — enqueue refuses unknown state, so queue-routing would only
-	// drop the event, and delivering beats FIFO. Cost: ordering, not loss.
-	if w.queue != nil && w.queue.pendingCountFresh() > 0 {
-		limitParked := w.targetLimitRequiresRetention()
-		w.enqueueEvent(line, tail, limitParked)
-		return
-	}
-
-	if !w.tryReserveEventSlot() {
-		// A rate-full window is normally permission to drop a chatty source's
-		// newest event. A targeted session already at a usage limit is different:
-		// this distinct event was never attempted and must establish protected
-		// backlog before the ordinary rate policy can consume it. The observer is
-		// fail-closed and ordered against in-flight limit snapshots. Without a
-		// queue there is nowhere to retain it, so fall through to the visible drop
-		// counter and warning instead of silently claiming it was preserved.
-		if w.queue != nil && w.targetLimitRequiresRetention() {
-			w.enqueueEvent(line, tail, true)
-			return
-		}
-		// One warning per window, not per drop — a flooding script must not
-		// also flood the daemon log. The counter keeps the exact total.
-		// Rate-dropped events are deliberately NOT queued: the limiter is
-		// protective policy against a chatty script, not an outage signal.
-		if dropped, logIt := w.recordEventDrop(); logIt {
-			log.WarningLog.Printf("watch task %s: event rate exceeded %d/min; dropping excess events (%d dropped so far)", w.taskID, w.sup.eventsPerMinute, dropped)
-		}
-		tail.add(line)
-		return
-	}
-
-	err := w.sup.deliver(w.taskID, line, watchDeliveryOptions{})
-	w.recordDeliveryResult(time.Now(), err)
-	if err != nil {
-		limitParked := false
-		parkedStatusRecorded := false
-		switch {
-		case errors.Is(err, errTargetLimitReached):
-			// The target is at a known usage-limit wall. Preserve the event and
-			// refund its unused rate slot, but do not raise a delivery-failure
-			// alarm: the pipeline is intentionally parked until liveness clears.
-			limitParked = true
-			parkedStatusRecorded = watchParkedStatusRecorded(err)
-			w.releaseEventSlot()
-			log.InfoLog.Printf("watch task %s: target session is at a usage limit; deferring event until the limit clears", w.taskID)
-		case errors.Is(err, errTargetBusy):
-			// Not a failure: a TUI is attached to the target, so the event is
-			// held and retried after detach rather than pasted into live typing
-			// (#1586). A deferral delivers nothing, so refund the rate slot it
-			// reserved above — otherwise the live attempt AND the drainer's replay
-			// would each spend one, double-charging the target's per-minute budget
-			// and eventually dropping events. Queue it (preserving FIFO) and log
-			// quietly.
-			w.releaseEventSlot()
-			log.InfoLog.Printf("watch task %s: target session attached; deferring event until detach (#1586)", w.taskID)
-		case errors.Is(err, errAtConcurrencyLimit):
-			// Not a failure either: the task is at its max_concurrent_runs cap
-			// (#1892), so nothing was created. Refund the rate slot for the same
-			// reason a deferral does — the event will be delivered by the drainer,
-			// which spends its own slot then, and burning one per refusal would
-			// charge the cap's whole parked period against the per-minute budget.
-			// Queueing it preserves FIFO and is what makes the cap queue rather than
-			// drop; the drainer retries until a session finishes.
-			w.releaseEventSlot()
-			log.InfoLog.Printf("watch task %s: at its max_concurrent_runs limit; queueing event until a session finishes (#1892)", w.taskID)
-		default:
-			// A genuine failure that never got as far as the target delivered
-			// nothing either, so it refunds too (#2102) — otherwise the live
-			// attempt AND every drainer retry each spend a slot, leaking the
-			// per-minute budget exactly when an outage needs it for recovery. Only
-			// pre-flight failures qualify: a failed create or send may have landed
-			// (see errNotAttempted), and a delivered event must stay charged.
-			if errors.Is(err, errNotAttempted) {
-				w.releaseEventSlot()
-			}
-			log.ErrorLog.Printf("watch task %s: failed to deliver event: %v", w.taskID, err)
-		}
-		w.enqueueEvent(line, tail, limitParked, parkedStatusRecorded)
-	}
-}
-
-// enqueueEvent appends the line to the durable backlog and wakes the drainer.
-// The line also lands in the run's failure tail — it did not become a
-// delivered event this run (#797). With no durable queue, or when the append
-// fails WITHOUT retaining the record, the event is neither delivered nor held
-// and is counted through recordEventDrop, whatever delivery outcome sent it
-// here — a usage-limit park, an attached target, a concurrency park, or a
-// genuine failure. An error is not proof of loss: a close/flush or cap fault
-// can follow a landed record, so retention decides.
-func (w *taskWatcher) enqueueEvent(line string, tail *tailBuffer, limitParked bool, parkedStatusRecorded ...bool) {
-	tail.add(line)
-	if w.queue == nil {
-		if dropped, logIt := w.recordEventDrop(); logIt {
-			log.WarningLog.Printf("watch task %s: undelivered event cannot be retained; durable event queue unavailable (%d dropped so far)", w.taskID, dropped)
-		}
-		return
-	}
-	statusRecorded := len(parkedStatusRecorded) > 0 && parkedStatusRecorded[0]
-	retained, err := w.queue.enqueueWithParkedStatus(line, limitParked, statusRecorded)
-	if err != nil {
-		if retained {
-			// The record is in the backlog despite the degraded write; it will
-			// replay, so it is no loss — but the drainer still needs waking.
-			log.ErrorLog.Printf("watch task %s: queued event for replay, but the queue reported a degraded append: %v", w.taskID, err)
-			w.ensureDrainer()
-			return
-		}
-		log.ErrorLog.Printf("watch task %s: failed to queue event for replay; dropping it: %v", w.taskID, err)
-		w.recordEventDrop()
-		return
-	}
-	w.ensureDrainer()
-}
-
-// ensureDrainer starts the drain goroutine unless one is live or a stop is in
-// flight. Callers: enqueueEvent (an event just queued) and run (a backlog
-// recovered from disk).
-func (w *taskWatcher) ensureDrainer() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.draining || w.stopRequested() {
-		return
-	}
-	w.draining = true
-	w.wg.Add(1)
-	go w.drainLoop()
-}
-
-// stopDraining clears the draining flag so a later enqueue can start a fresh
-// drainer.
-func (w *taskWatcher) stopDraining() {
-	w.mu.Lock()
-	w.draining = false
-	w.mu.Unlock()
-}
-
-// deliverWatchEvent is the queue-less entry used by focused delivery tests.
-// Production supplies its queue-head identity through the options-aware half.
-func deliverWatchEvent(taskID, line string) error {
-	return deliverWatchEventWithOptions(taskID, line, watchDeliveryOptions{})
-}
-
-// deliverWatchEventWithOptions is the production delivery hook: it re-loads the
-// task (so prompt/target_session edits apply without restarting the script),
-// renders {{line}}, routes through the same delivery path cron fires use, and
-// records the run status (#664 path).
-func deliverWatchEventWithOptions(taskID, line string, options watchDeliveryOptions) error {
-	// The three pre-flight checks below fail before anything is created or sent,
-	// so they are tagged notAttempted and the caller refunds their rate slot
-	// (#2102). Everything past them can fail with the delivery already in
-	// flight, and stays charged.
-	t, err := task.GetTask(taskID)
-	if err != nil {
-		return notAttempted(fmt.Errorf("failed to load task: %w", err))
-	}
-	if !t.Enabled {
-		return notAttempted(fmt.Errorf("task %s is disabled", taskID))
-	}
-	prompt := task.RenderWatchPrompt(t.Prompt, line)
-	if strings.TrimSpace(prompt) == "" {
-		return notAttempted(fmt.Errorf("event rendered an empty prompt (line %q)", line))
-	}
-	status, promptRetained, err := deliverTaskPromptOutcome(t, prompt, true)
-	if err != nil {
-		return err
-	}
-	if status == StatusDeferredAttached {
-		// A TUI is attached full-screen to the target session; the delivery was
-		// held so it can't paste into and submit the user's in-progress input
-		// (#1586). Signal the caller (handleEvent / drainLoop) to re-queue and
-		// retry after detach — the event is neither lost nor delivered into live
-		// typing. errTargetBusy is exempt from the delivery-failure alarm and
-		// logged quietly, since a deferral is expected, not an outage.
-		return errTargetBusy
-	}
-	// A parked replay retries the same queue head on the base cadence. The queue
-	// sequence, not mutable LastRunStatus presentation, says whether this exact
-	// occurrence was already recorded. A later success still writes normally.
-	// A live targeted park has no sequence until handleEvent durably enqueues it;
-	// writing the visible status here would leave a false park if that append
-	// fails. Defer only that shape: the drainer immediately retries the queued
-	// head with a cursor and publishes through commitParkedStatus. Create-per-run
-	// parks retain their prompt on the created session and still write here.
-	statusRecorded := status == TaskStatusLimitParked && options.parkedStatusRecorded
-	deferParkedStatus := status == TaskStatusLimitParked && !promptRetained && options.commitParkedStatus == nil
-	if !deferParkedStatus && (status != TaskStatusLimitParked || !statusRecorded) {
-		now := time.Now()
-		writeStatus := func() error {
-			_, err := updateWatchTaskStatus(taskID, &now, status)
-			return err
-		}
-		var err error
-		if status == TaskStatusLimitParked && options.commitParkedStatus != nil {
-			statusRecorded, err = options.commitParkedStatus(writeStatus)
-		} else {
-			err = writeStatus()
-			statusRecorded = status == TaskStatusLimitParked && err == nil
-		}
-		if err != nil {
-			log.ErrorLog.Printf("failed to update task status: %v", err)
-		}
-	}
-	if status == TaskStatusLimitParked && !promptRetained {
-		// A targeted watch owns distinct external data, so its queue must replay.
-		// A create-per-run watch already stored this prompt on the one parked
-		// session; queueing it too would create duplicate sessions on every retry.
-		return &watchTargetLimitError{statusRecorded: statusRecorded}
-	}
-	return nil
 }
 
 // watcherLogPath resolves (and creates the directory for) the per-task

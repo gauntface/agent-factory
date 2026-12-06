@@ -44,10 +44,15 @@ import (
 // The wrappers are listed under the surface whose calls they serve; a file may
 // appear under both when both surfaces route through it.
 var goSurfaces = map[string][]string{
-	// daemon/control_client.go is the CLI's gob control-socket path.
-	"cli": {"api", "daemon/control_client.go"},
-	// apiclient/ is the TUI's HTTP path to the daemon.
-	"tui": {"app", "apiclient"},
+	// daemon/control_client.go is the CLI's gob control-socket path. The task
+	// verbs live beside it in control_client_tasks.go (the file-length split),
+	// so both files name the surface's construction sites.
+	"cli": {"api", "daemon/control_client.go", "daemon/control_client_tasks.go"},
+	// apiclient/ is the TUI's HTTP path to the daemon, and ui/ is where the
+	// config editor's remote target builds its read/write/explain requests
+	// directly (#3708, #4803) — a surface scan that skipped it would let those
+	// request types grow a field the pane can never send.
+	"tui": {"app", "apiclient", "ui"},
 }
 
 // auditedRequests binds a daemon request type name to its reflect.Type so field
@@ -67,9 +72,6 @@ var auditedRequests = map[string]reflect.Type{
 	"ReadProposalDocRequest":        reflect.TypeOf(daemon.ReadProposalDocRequest{}),
 	"WriteProposalDocRequest":       reflect.TypeOf(daemon.WriteProposalDocRequest{}),
 	"SaveProposalDocRequest":        reflect.TypeOf(daemon.SaveProposalDocRequest{}),
-	"SetProposalPushModeRequest":    reflect.TypeOf(daemon.SetProposalPushModeRequest{}),
-	"HoldProposalPushRequest":       reflect.TypeOf(daemon.HoldProposalPushRequest{}),
-	"SendProposalChangesRequest":    reflect.TypeOf(daemon.SendProposalChangesRequest{}),
 	"AccountLoginRequest":           reflect.TypeOf(daemon.AccountLoginRequest{}),
 	"ListAccountsRequest":           reflect.TypeOf(daemon.ListAccountsRequest{}),
 	"RegisterAccountRequest":        reflect.TypeOf(daemon.RegisterAccountRequest{}),
@@ -80,17 +82,27 @@ var auditedRequests = map[string]reflect.Type{
 	"ConfirmHandoffDeliveryRequest": reflect.TypeOf(daemon.ConfirmHandoffDeliveryRequest{}),
 	"CreateSessionRequest":          reflect.TypeOf(daemon.CreateSessionRequest{}),
 	"CreateTabRequest":              reflect.TypeOf(daemon.CreateTabRequest{}),
+	"CheckHostRequest":              reflect.TypeOf(daemon.CheckHostRequest{}),
 	"DeleteProjectRequest":          reflect.TypeOf(daemon.DeleteProjectRequest{}),
 	"DeliverPromptRequest":          reflect.TypeOf(daemon.DeliverPromptRequest{}),
+	"ExplainConfigRequest":          reflect.TypeOf(daemon.ExplainConfigRequest{}),
+	"GetConfigRequest":              reflect.TypeOf(daemon.GetConfigRequest{}),
+	"HandoffResetRequest":           reflect.TypeOf(daemon.HandoffResetRequest{}),
 	"HandoffSessionRequest":         reflect.TypeOf(daemon.HandoffSessionRequest{}),
+	"HandoffStatusRequest":          reflect.TypeOf(daemon.HandoffStatusRequest{}),
 	"KillSessionRequest":            reflect.TypeOf(daemon.KillSessionRequest{}),
 	"ListBackendsRequest":           reflect.TypeOf(daemon.ListBackendsRequest{}),
+	"ListProgramsRequest":           reflect.TypeOf(daemon.ListProgramsRequest{}),
 	"ListTasksRequest":              reflect.TypeOf(daemon.ListTasksRequest{}),
 	"PauseStatusPollRequest":        reflect.TypeOf(daemon.PauseStatusPollRequest{}),
 	"PingRequest":                   reflect.TypeOf(daemon.PingRequest{}),
 	"PreviewRequest":                reflect.TypeOf(daemon.PreviewRequest{}),
+	"WorkspaceFactsRequest":         reflect.TypeOf(daemon.WorkspaceFactsRequest{}),
+	"PruneSessionsRequest":          reflect.TypeOf(daemon.PruneSessionsRequest{}),
+	"QuotaReportRequest":            reflect.TypeOf(daemon.QuotaReportRequest{}),
 	"ReapConfigAgentRequest":        reflect.TypeOf(daemon.ReapConfigAgentRequest{}),
 	"RegisterProjectRequest":        reflect.TypeOf(daemon.RegisterProjectRequest{}),
+	"ListProjectsRequest":           reflect.TypeOf(daemon.ListProjectsRequest{}),
 	"RenameTabRequest":              reflect.TypeOf(daemon.RenameTabRequest{}),
 	"ReorderTabRequest":             reflect.TypeOf(daemon.ReorderTabRequest{}),
 	"RestoreSessionRequest":         reflect.TypeOf(daemon.RestoreSessionRequest{}),
@@ -107,6 +119,7 @@ var auditedRequests = map[string]reflect.Type{
 	"RebindProjectRequest":          reflect.TypeOf(daemon.RebindProjectRequest{}),
 	"SetProjectColorRequest":        reflect.TypeOf(daemon.SetProjectColorRequest{}),
 	"SetAttentionRequest":           reflect.TypeOf(daemon.SetAttentionRequest{}),
+	"SetConversationRequest":        reflect.TypeOf(daemon.SetConversationRequest{}),
 }
 
 // minGoLiterals guards against a vacuous pass: if the surfaces are refactored to

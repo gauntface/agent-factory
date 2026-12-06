@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	xansi "github.com/charmbracelet/x/ansi"
@@ -29,17 +30,31 @@ var SessionsCmd = &cobra.Command{
 }
 
 var (
-	createSessionViaDaemon  = daemon.CreateSession
-	killSessionViaDaemon    = daemon.KillSession
-	archiveSessionViaDaemon = daemon.ArchiveSession
-	restoreSessionViaDaemon = daemon.RestoreSession
+	createSessionViaDaemon  = routedCreateSession
+	killSessionViaDaemon    = routedKillSession
+	archiveSessionViaDaemon = routedArchiveSession
+	restoreSessionViaDaemon = routedRestoreSession
+	pruneSessionsViaDaemon  = func(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
+		// A remote --daemon-url/AF_DAEMON_URL target must receive the prune —
+		// the local control socket would report THIS host's archives for a
+		// command the operator aimed elsewhere (#5136 review).
+		if !apiclient.IsRemoteTarget() {
+			return daemon.PruneSessions(req)
+		}
+		client, err := apiclient.NewTargeted()
+		if err != nil {
+			return daemon.PruneSessionsResponse{}, err
+		}
+		return client.PruneSessions(req)
+	}
 	sessionsArchiveSelf     bool
-	sendPromptViaDaemon     = daemon.SendPromptWithStatus
+	sessionsArchivePush     bool
+	sendPromptViaDaemon     = routedSendPrompt
 	deliverPromptViaDaemon  = daemon.DeliverPromptWithStatus
-	createTabViaDaemon      = daemon.CreateTab
-	closeTabViaDaemon       = daemon.CloseTab
-	renameTabViaDaemon      = daemon.RenameTab
-	reorderTabViaDaemon     = daemon.ReorderTab
+	createTabViaDaemon      = routedCreateTab
+	closeTabViaDaemon       = routedCloseTab
+	renameTabViaDaemon      = routedRenameTab
+	reorderTabViaDaemon     = routedReorderTab
 	previewSessionViaDaemon = func(req daemon.PreviewRequest) (daemon.PreviewResponse, error) {
 		if !apiclient.IsRemoteTarget() {
 			return daemon.PreviewSessionSnapshot(req)
@@ -107,9 +122,14 @@ func listSessionsRequest(req daemon.SnapshotRequest) ([]session.InstanceData, er
 // getSessionByTitle returns the single session matching title across ALL repos,
 // preferring the daemon's live snapshot and falling back to the disk scan when no
 // daemon is reachable (#1029 PR 2). When a live snapshot is available the daemon
-// is authoritative: a miss returns not-found without re-reading disk — UNLESS the
-// daemon dropped a repo at startup due to a corrupted instances.json (#603), in
-// which case a miss caveats naming the dropped repos the same way
+// is authoritative for LIVE state — but a snapshot MISS is not yet "held by no
+// project": persisted rows refresh cannot restore never reach the snapshot, and
+// a startup rows-failed-to-load skip is withheld from the wire skipped set
+// entirely (daemon/snapshot.go). So a local miss asks the disk before answering
+// (#6882), resolving a persisted row or reporting the cross-project ambiguity it
+// finds; only a miss the disk confirms is reported as held by no project.
+// When the daemon dropped a repo at startup due to a corrupted instances.json
+// (#603), a miss caveats naming the dropped repos the same way
 // findInstanceByTitle does on the disk path (#730), so a session hidden behind a
 // corrupted file is not reported as a clean not-found.
 //
@@ -152,13 +172,58 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 			// rows); the destructive paths already resolve through findSession.
 			var notice string
 			if !apiclient.IsRemoteTarget() {
-				extra, gaps, err := diskRepoPathsForTitle(title, paths)
-				if err == nil && len(extra) > 1 {
-					return nil, "", session.AmbiguousTitleError(title, extra)
+				// Count distinct PROJECTS by repoID (the storage map key,
+				// never empty), not by Path: the snapshot carries no repoID,
+				// so its primary check above keys on Path and DedupeSorted
+				// drops an empty-Path row, collapsing two distinct repos to
+				// zero and silently returning one of them. The widening
+				// reads the repoID-keyed storage map and so recovers what the
+				// snapshot dropped. The error message keeps the
+				// human-readable repo Paths the user passes to --repo.
+				repoIDs, repoPaths, unreadable, corrupted, err := diskRepoPathsForTitle(title, paths)
+				if err == nil && len(repoIDs) > 1 {
+					return nil, "", session.AmbiguousTitleError(title, repoPaths)
 				}
-				notice = warnIncompleteTitleWidening(title, gaps, err)
+				notice = warnIncompleteTitleWidening(title, unreadable, corrupted, err)
 			}
 			return &matches[0], notice, nil
+		}
+		// No snapshot match. That only proves the daemon's LIVE projection
+		// lacks the row: refresh-skipped persisted rows never reach it, and a
+		// startup rows-failed-to-load skip is withheld from the wire skipped
+		// set entirely (daemon/snapshot.go), so neither `data` nor `skipped`
+		// can see them. Before claiming no project holds the title, ask the
+		// disk the same question the match branch's widening asks (#6882) — a
+		// persisted row resolves, several report the collision, and a
+		// gap-tainted miss names the files that may be hiding it. Remote has
+		// no local disk worth asking; its snapshot miss is the whole answer.
+		if !apiclient.IsRemoteTarget() {
+			got, _, derr := findInstanceByTitle(title)
+			switch {
+			case derr == nil:
+				// A positive disk resolution is not proof of uniqueness: the
+				// scan skipped corrupted/unreadable repos whose files may also
+				// hold this title, and findInstanceByTitle returns only the
+				// matched row — its per-repo skip channel is logged to the
+				// rotating log file, not surfaced to the caller. Re-read the
+				// same gaps the match branch's widening does (#6882) and caveat
+				// the result so a bare `sessions get foo` does not read as
+				// exhaustive when a second project may hold the title behind a
+				// corrupted record (#3479/#3511). Reported rather than refused
+				// — a presence this scan can see is not weakened by a file it
+				// could not read (#3507). findInstanceByTitle already checked
+				// cross-project ambiguity; the guard below is a TOCTOU safety
+				// net mirroring the match branch.
+				repoIDs, repoPaths, unreadable, corrupted, werr := diskRepoPathsForTitle(title, nil)
+				if werr == nil && len(repoIDs) > 1 {
+					return nil, "", session.AmbiguousTitleError(title, repoPaths)
+				}
+				notice := warnIncompleteTitleWidening(title, unreadable, corrupted, werr)
+				view := unconfirmedLiveProjection(got.ForClientRead())
+				return &view, notice, nil
+			case !errors.Is(derr, errTitleNotFound):
+				return nil, "", derr
+			}
 		}
 		// Mirror findInstanceByTitle's miss: a clean miss (no repo was dropped)
 		// returns errTitleNotFound; a miss with a corrupted repo that may be
@@ -167,7 +232,7 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 		if len(skipped) > 0 {
 			return nil, "", fmt.Errorf("session %q not found; %s", title, skippedReposSuffix(skipped))
 		}
-		return nil, "", fmt.Errorf("session %q %w", title, errTitleNotFound)
+		return nil, "", unscopedTitleMiss(title)
 	}
 	// Remote target: no local disk fallback; surface the error (see snapshotRead).
 	if !fallBack {
@@ -179,48 +244,6 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 	}
 	view := got.ForClientRead()
 	return &view, "", nil
-}
-
-// whoamiSession returns the session whose TmuxName matches tmuxName, preferring
-// the daemon's live snapshot and falling back to the disk scan when no daemon is
-// reachable (#1029 PR 2). When the daemon dropped a repo at startup due to a
-// corrupted instances.json (#603), a no-match caveats naming the dropped repos
-// rather than reporting a clean "not found", mirroring diskWhoami (#730).
-func whoamiSession(tmuxName string) (*session.InstanceData, error) {
-	data, skipped, fallBack, err := snapshotRead(daemon.SnapshotRequest{})
-	if err == nil {
-		for i := range data {
-			if data[i].TmuxName == tmuxName {
-				return &data[i], nil
-			}
-		}
-		// A match short-circuits above, so nothing here weakens a found session.
-		// The absence claim caveats when the daemon dropped a repo at startup —
-		// a corrupted file may be hiding the matching session — mirroring
-		// diskWhoami's not-found-with-corruption behavior.
-		if len(skipped) > 0 {
-			return nil, fmt.Errorf("no Agent Factory session found for tmux session %q; %s", tmuxName, skippedReposSuffix(skipped))
-		}
-		return nil, fmt.Errorf("no Agent Factory session found for tmux session %q", tmuxName)
-	}
-	// Remote target: no local disk fallback; surface the daemon error (e.g. a 401
-	// from a bad token) instead of masking it with a same-machine disk scan (#1681).
-	if !fallBack {
-		return nil, err
-	}
-	return diskWhoami(tmuxName)
-}
-
-// resolveSelfSession identifies the caller's own af session the same way
-// `af sessions whoami` does: match the current tmux session name against the
-// stored instances. Shared by the whoami command and `sessions archive --self`
-// so the two cannot drift.
-func resolveSelfSession() (*session.InstanceData, error) {
-	tmuxName, err := currentTmuxName()
-	if err != nil {
-		return nil, err
-	}
-	return whoamiSession(tmuxName)
 }
 
 var (
@@ -238,7 +261,10 @@ var sessionsListCmd = &cobra.Command{
 		"Scope follows the shared project-context contract: --repo names a project, " +
 		"otherwise the current directory's project is used, and --all spans every " +
 		"project. Run from outside a git repository with no --repo, there is no " +
-		"project context and every project's sessions are listed. Lifecycle, age, " +
+		"project context and every project's sessions are listed — one stderr line " +
+		"says so, so an empty list cannot be misread as an empty fleet. An empty list " +
+		"scoped by the current directory likewise prints one stderr line naming that " +
+		"project. Under --json neither line is printed. Lifecycle, age, " +
 		"and limit filters compose and are applied by the daemon before transfer. " +
 		"With no filter flags, the complete list and its existing order are unchanged.\n\n" +
 		"Every row names its own integers. liveness_name is the one --status matches, " +
@@ -254,17 +280,17 @@ var sessionsListCmd = &cobra.Command{
 
 		// Snapshot-based read: it follows --daemon-url to the remote, so it uses
 		// the lookup resolver (which ignores the client's cwd against a remote).
-		repoID := ""
+		var scope lookupScope
 		if !sessionsListAllFlag {
 			var err error
-			repoID, err = resolveRepoIDForLookup()
+			scope, err = resolveLookupScope()
 			if err != nil {
 				return jsonError(err)
 			}
 		}
 
 		req := daemon.SnapshotRequest{
-			RepoID:   repoID,
+			RepoID:   scope.RepoID,
 			Live:     sessionsListLiveFlag,
 			Statuses: append([]string(nil), sessionsListStatusesFlag...),
 		}
@@ -291,6 +317,26 @@ var sessionsListCmd = &cobra.Command{
 			return jsonError(err)
 		}
 
+		// With no project context the answer spans every project — honest
+		// breadth, but a silent `[]` reads as "all your sessions are gone" to
+		// a user standing in the wrong directory (#6882). One stderr line names
+		// the scope and the flags that change it; stdout's JSON is untouched.
+		// The cwd-scoped twin (#7092): a project the current directory picked
+		// that comes back empty names that project, since `[]` from the wrong
+		// checkout reads exactly the same. An explicit --repo or --all chose
+		// the scope on purpose, so neither needs saying. Under --json stderr
+		// carries the envelope, so both notices wait for #3511's structural
+		// channel like every other caveat.
+		if !sessionsListAllFlag && !envelopeOutput {
+			switch {
+			case scope.RepoID == "":
+				fmt.Fprintln(warnWriter, unscopedListNotice())
+			case scope.FromCwd && len(allData) == 0:
+				filtered := req.Live || len(req.Statuses) > 0 || !req.CreatedAfter.IsZero()
+				fmt.Fprintln(warnWriter, emptyScopedListNotice(scope.Project, filtered))
+			}
+		}
+
 		if allData == nil {
 			allData = []session.InstanceData{}
 		}
@@ -307,7 +353,10 @@ name can exist in several repos. The title resolves inside the repo given by
 
 With no repo context, a title held by exactly one session still resolves; one
 held by sessions in several projects is ambiguous and reports an error naming
-those projects instead of guessing between them.`,
+those projects instead of guessing between them. A title no project holds
+reports that no project holds it, with the ways to scope the lookup. A miss
+inside a project names that project, and whether --repo or the current
+directory chose it.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
@@ -318,13 +367,13 @@ those projects instead of guessing between them.`,
 		// whichever same-titled session the map walk hit first. This read is
 		// served by the TARGETED daemon, so it uses the lookup resolver (which
 		// ignores the client's cwd against a remote).
-		repoID, err := resolveRepoIDForLookup()
+		scope, err := resolveLookupScope()
 		if err != nil {
 			return jsonError(err)
 		}
-		data, notice, err := getSessionByTitleInScope(repoID, args[0])
+		data, notice, err := getSessionByTitleInScope(scope.RepoID, args[0])
 		if err != nil {
-			return jsonError(err)
+			return jsonError(scope.nameMiss(args[0], err))
 		}
 		// Bare payload stays byte-identical to before #1029 (#3511).
 		if envelopeOutput {
@@ -345,6 +394,7 @@ var (
 	createHereFlag    bool
 	createInPlaceFlag bool
 	createBackendFlag string
+	createHostFlag    string
 )
 
 func resolveCreateTitle(args []string, nameFlag string) (string, error) {
@@ -395,111 +445,40 @@ pointing at one).`,
 			return jsonError(err)
 		}
 
+		// Trim the account flag so what is sent, what the daemon stores, and the
+		// skew check below all agree. A whitespace-only --account is "" (ambient),
+		// not a raw string the daemon's gates treat as absent while the record
+		// treats as present. Mirrors the Program normalization (#5123).
+		account := strings.TrimSpace(createAccountFlag)
+
 		inPlace := createHereFlag || createInPlaceFlag
 
-		// resolveRepo already differentiates "--repo is required" (absent) from a
-		// provided-but-invalid path and names the offending path (#892), so
-		// surface its error verbatim instead of relabeling every failure as
-		// "required".
-		repo, err := resolveRepo()
-		if err != nil {
-			if inPlace {
-				return jsonError(fmt.Errorf("--here requires a git repository to attach to: %w", err))
-			}
-			return jsonError(err)
+		var workspace, program string
+		if apiclient.IsRemoteTarget() {
+			workspace, program, err = remoteCreateInputs(inPlace)
+		} else {
+			workspace, program, err = localCreateInputs(createTitle, inPlace)
 		}
-		workspace := repo.WorkspacePath()
-
-		if err := requireGitRepoWorkspace(workspace); err != nil {
-			return jsonError(err)
-		}
-
-		// Fail fast on the reserved root-agent title (#1106) before any daemon
-		// round trip, through the daemon's own refusal rather than a copy of its
-		// message: what is reserved is the derived tmux name, not the spelling (#3732).
-		if err := session.ReservedTitleRefusalFor(createTitle, workspace); err != nil {
-			return jsonError(err)
-		}
-
-		// Best-effort per-repo pre-check to fail fast on duplicate titles
-		// before we spend time creating a tmux session and git worktree we'd
-		// just have to tear down. The authoritative race-safe check still
-		// happens inside the daemon under the per-repo file lock.
-		// repoHasLiveInstanceTitle skips archived rows so a create targeting
-		// a title held only by an archived session reaches the daemon, which
-		// reclaims the title (renameArchivedForReuseLocked).
-		exists, err := repoHasLiveInstanceTitle(repo.ID, createTitle)
-		if err != nil {
-			return jsonError(err)
-		}
-		if exists {
-			return jsonError(fmt.Errorf("session with title %q already exists", createTitle))
-		}
-
-		cfg, err := config.ResolveConfigForRepo(repo)
 		if err != nil {
 			return jsonError(err)
 		}
 
-		program := createProgramFlag
-		if program == "" {
-			program = cfg.DefaultProgram
-		} else if err := config.ValidateProgramEnum("--program flag", "--program flag", program, ""); err != nil {
-			return jsonError(err)
-		}
-		// Validate --backend up front so a typo fails on the client with a clear
-		// message rather than after a daemon round trip (#1592 Phase 4 PR3). An
-		// empty flag defers to the repo's `backend` config key.
-		if _, err := session.ParseBackendKind(createBackendFlag); err != nil {
-			return jsonError(err)
-		}
-		if inPlace && createBackendFlag != "" && createBackendFlag != config.BackendLocal {
-			return jsonError(fmt.Errorf("--here runs in the local working tree and is incompatible with --backend %s", createBackendFlag))
-		}
-
-		// Backend resolution now runs BEFORE preflight, because it decides
-		// whether preflight applies at all (#2592): a docker/ssh/hook session
-		// runs tmux and the agent inside the sandbox, so refusing the create
-		// for a missing local `claude` blocks a session that would have
-		// worked. The RAW flag goes in, not the parsed kind —
-		// ParseBackendKind turns "" into BackendLocal, and passing that
-		// through would override the repo's `backend` key with a default the
-		// user never typed.
-		local, err := session.LocalPrereqsRequired(session.InstanceOptions{
-			Backend: session.BackendKind(createBackendFlag),
-		}, workspace)
-		if err != nil {
-			return jsonError(err)
-		}
-		if local {
-			if err := preflightLocalSession(&cfg.Config, program); err != nil {
+		if createHostFlag != "" {
+			if err := requireHostPickSupport(createHostFlag); err != nil {
 				return jsonError(err)
 			}
 		}
-
-		// Validate the account BEFORE the daemon makes a worktree and starts tmux.
-		// The shim lookup stays as the fail-closed final check, but it runs in the
-		// pane and deliberately prints only a generic message, so a typo'd account
-		// would otherwise fail after mutation with nothing naming the cause or the
-		// fix (#3051 review).
-		if createAccountFlag != "" {
-			home, herr := config.GetConfigDir()
-			if herr != nil {
-				return jsonError(herr)
-			}
-			if _, aerr := agentaccount.Selected(home, sessionenv.AgentForCommand(program), createAccountFlag); aerr != nil {
-				return jsonError(aerr)
-			}
-		}
-
 		data, err := createSessionViaDaemon(daemon.CreateSessionRequest{
 			Title:    createTitle,
 			RepoPath: workspace,
 			Program:  program,
-			Account:  createAccountFlag,
+			Account:  account,
 			Prompt:   createPromptFlag,
 			InPlace:  inPlace,
 			Backend:  createBackendFlag,
+			// A remote daemon owns the account and preflight answers (#5744).
+			ValidateFirst: apiclient.IsRemoteTarget(),
+			Host:          createHostFlag,
 		})
 		if err != nil {
 			return jsonError(err)
@@ -515,13 +494,13 @@ pointing at one).`,
 		// BACK rather than what was sent. Reported as a failure, and it names the
 		// session, because one now exists that must be removed rather than used
 		// (#3075 review).
-		if createAccountFlag != "" && data.Account != createAccountFlag {
+		if account != "" && data.Account != account {
 			return jsonError(fmt.Errorf(
 				"session %q was created but the daemon did not apply account %q — it is running on the ambient "+
 					"identity, not that account. The running daemon predates account support; upgrade it "+
 					"(af daemon restart after an upgrade) and recreate. Remove the unscoped session with "+
 					"`%s`",
-				data.Title, createAccountFlag,
+				data.Title, account,
 				// Through the shellsuggest seam, not %s: a title may contain a space or a
 				// shell metacharacter (validation rejects only whitespace-only titles and
 				// control characters), so `af sessions kill my session` fails with "too many
@@ -534,6 +513,18 @@ pointing at one).`,
 				// parsing: `--name=-worker` is a valid title, and `af sessions kill
 				// '-worker'` still exits "unknown shorthand flag". The terminator lives in
 				// that helper so no call site has to remember it (#3432).
+				shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, data.Title)))
+		}
+		// The same check for the host pick, on what came BACK: the capability probe
+		// above is the primary guard, but a proxy can route the create to a
+		// different daemon than the one that answered Ping, and a row that does not
+		// carry the picked host was not placed on it.
+		if createHostFlag != "" && data.Host != createHostFlag {
+			return jsonError(fmt.Errorf(
+				"session %q was created but the daemon did not record host %q — it was not placed on that host. "+
+					"The running daemon predates host picks; upgrade it (af daemon restart after an upgrade) and recreate. "+
+					"Remove the misplaced session with `%s`",
+				data.Title, createHostFlag,
 				shellsuggest.PositionalCommand("af", []string{"sessions", "kill"}, data.Title)))
 		}
 
@@ -579,6 +570,28 @@ func previewTabMissErr() error {
 	return fmt.Errorf("--tab %d is not a slot in this session", previewTabFlag)
 }
 
+// previewGoneErr words a Gone preview. A tab whose own pane is gone while the
+// session lives (TabPaneGone, #4647) must name the tab and say the session is
+// still running; only a plain Gone — the session's own runtime — says it stopped.
+func previewGoneErr(title string, snapshot daemon.PreviewResponse) error {
+	if !snapshot.TabPaneGone {
+		return fmt.Errorf("session %q is no longer running", title)
+	}
+	var tab string
+	switch {
+	case previewTabIDFlag != "":
+		tab = fmt.Sprintf("%q", previewTabIDFlag)
+	case previewTabNameFlag != "":
+		tab = fmt.Sprintf("%q", previewTabNameFlag)
+	default:
+		tab = fmt.Sprintf("tab %d", previewTabFlag)
+	}
+	if previewTabIDFlag != "" || previewTabNameFlag != "" {
+		tab = "tab " + tab
+	}
+	return fmt.Errorf("%s of session %q has no pane — its tmux session is gone; the session itself is still running", tab, title)
+}
+
 var sessionsPreviewCmd = &cobra.Command{
 	Use:   "preview <title>",
 	Short: "Preview a session's terminal content",
@@ -615,7 +628,7 @@ parse it rather than render it.`,
 		// --repo is accepted on this command; it used to be parsed and then
 		// silently dropped. That was worse here than on `get`: resolving the
 		// wrong repo's session does not just read it, it restores/starts it.
-		repoID, err := resolveRepoIDForLookup()
+		scope, err := resolveLookupScope()
 		if err != nil {
 			return jsonError(err)
 		}
@@ -628,14 +641,14 @@ parse it rather than render it.`,
 		// there unresolved and are applied atomically against its current tab roster.
 		snapshot, err := previewSessionViaDaemon(daemon.PreviewRequest{
 			Title:   args[0],
-			RepoID:  repoID,
+			RepoID:  scope.RepoID,
 			Tab:     previewTabFlag,
 			TabName: previewTabNameFlag,
 			TabID:   previewTabIDFlag,
 			Full:    previewFullFlag,
 		})
 		if err != nil {
-			return jsonError(err)
+			return jsonError(scope.nameMiss(args[0], err))
 		}
 		// A tab-level miss is NOT a dead session. Reporting one as the other
 		// tells the user their running session ended because they mistyped a
@@ -644,7 +657,7 @@ parse it rather than render it.`,
 			return jsonError(previewTabMissErr())
 		}
 		if snapshot.Gone {
-			return jsonError(fmt.Errorf("session %q is no longer running", args[0]))
+			return jsonError(previewGoneErr(args[0], snapshot))
 		}
 		content := snapshot.Content
 		if previewPlainFlag {
@@ -696,42 +709,17 @@ parse it rather than render it.`,
 	},
 }
 
-// resolveAttachTarget resolves the {title, repoID} pair `sessions attach` hands
-// to the daemon's WS PTY stream.
-//
-// --repo scoping is honored (#891, same class as #761/#776): an empty repoID
-// preserves the all-repo search, a non-empty one confines the attach to that
-// repo so `attach <title> --repo <other>` can never connect the terminal to a
-// same-titled session in a different repo.
-//
-// The remote branch is #1974. Attach runs over the apiclient transport, so it
-// follows --daemon-url to another machine — but it was resolving the session on
-// THIS machine's disk first (resolveRepoID + findLiveInstanceByTitleInScope),
-// which fails "session not found" before any remote call for a session that
-// only exists on the daemon. Both halves were wrong against a remote: the repo
-// ID hashes the CLIENT's cwd, naming a repo the daemon has never heard of, and
-// the instances.json read has no bearing on what the remote holds. So a remote
-// target hands the bare title to the daemon, which resolves it on its own side
-// (by id from memory, then by title from its own disk) — mirroring the preview
-// command's remote branch above, the other apiclient-transport read.
-//
-// The LOCAL path is deliberately unchanged: resolveRepoIDForLookup is identical
-// to resolveRepoID when no remote target is set, and the disk lookup still
-// restores the instance, which is what gives the local daemon a session to
-// attach to.
-func resolveAttachTarget(title string) (string, string, error) {
-	repoID, err := resolveRepoIDForLookup()
-	if err != nil {
-		return "", "", err
+// closeLogForOutputMode is the deferred close for commands whose success path
+// returns nil without going through jsonOut (attach hands the terminal over, so
+// it writes no envelope). Under --json stderr must stay empty on success, so the
+// free-form "wrote logs to ..." note is suppressed; the bare path still prints it
+// (#5649).
+func closeLogForOutputMode() {
+	if envelopeOutput {
+		log.CloseQuiet()
+		return
 	}
-	if apiclient.IsRemoteTarget() {
-		return title, repoID, nil
-	}
-	instance, _, err := findLiveInstanceByTitleInScope(repoID, title)
-	if err != nil {
-		return "", "", err
-	}
-	return instance.Title, repoID, nil
+	log.Close()
 }
 
 var sessionsAttachCmd = &cobra.Command{
@@ -741,11 +729,33 @@ var sessionsAttachCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
-		defer log.Close()
+		defer closeLogForOutputMode()
 
 		title, repoID, err := resolveAttachTarget(args[0])
 		if err != nil {
 			return jsonError(err)
+		}
+
+		// Apply the configured detach key BEFORE the attach dials. `af sessions
+		// attach` recognizes the detach key CLIENT-side in this process —
+		// apiclient's stdin pump matches tmux.DetachKeyByte live (see
+		// apiclient/trailingDetachKeyLen) — so the global must be armed from
+		// the user's config here, exactly what the TUI does at startup
+		// (app's newHome). Without this, the matcher ran with the hardcoded
+		// default ctrl+w regardless of detach_keys, so a user who customized
+		// the key could not detach with it (ctrl+w tore them out instead),
+		// even though this command's Long help promises "the configured detach
+		// key". config.ApplyConfiguredDetachKey is the shared wiring site so
+		// the CLI and TUI paths cannot drift apart again.
+		//
+		// A config load failure is warned, not fatal: attach only needs the
+		// detach key from config, and the global already defaults to ctrl+w,
+		// so the user can still attach (with the documented default detach)
+		// while a broken config is surfaced rather than silently ignored.
+		if appConfig, cfgErr := config.LoadConfig(); cfgErr != nil {
+			log.WarningLog.Printf("failed to load config for detach key: %v; using default detach key", cfgErr)
+		} else {
+			config.ApplyConfiguredDetachKey(appConfig.DetachKeys)
 		}
 
 		// EVERY session — local or remote — attaches CLIENT-side over the daemon's
@@ -773,7 +783,7 @@ var sessionsAttachCmd = &cobra.Command{
 		// The CLI attaches the agent tab (index 0), which is structurally always
 		// first and never shifts, so a positional address is unambiguous — no stable
 		// tab id needed here (#1738).
-		detached, err := client.AttachStream(cmd.Context(), title, repoID, "", 0)
+		detached, err := client.AttachStream(cmd.Context(), apiclient.StreamSession{Title: title, RepoID: repoID}, "", 0)
 		if err != nil {
 			return jsonError(fmt.Errorf("failed to attach: %w", err))
 		}
@@ -785,13 +795,16 @@ var sessionsAttachCmd = &cobra.Command{
 var sessionsWhoamiCmd = &cobra.Command{
 	Use:   "whoami",
 	Short: "Identify the current Agent Factory session",
-	Long: "Returns the session info for the current tmux session by matching the tmux session name against stored sessions.\n\n" +
-		"Requires TMUX and TMUX_PANE. Queries that pane on the inherited tmux socket. " +
+	Long: "Returns the session info for the current session. With a session-bound daemon credential (a sandbox credential, supplied as AF_DAEMON_TOKEN or --token), the daemon reports the session that credential is bound to — the narrowed projection a sandbox receives withholds the tmux name and the repository paths. An ordinary operator token (including the output of 'af token show') is bound to no session, so it resolves nothing by itself: whoami then falls back to the tmux path. Otherwise it matches the current tmux session name against stored sessions.\n\n" +
+		"The tmux path requires TMUX and TMUX_PANE. Queries that pane on the inherited tmux socket. " +
 		"When tmux supports session environment stamping (3.2+), AF_SESSION must match the pane; " +
-		"otherwise inherited markers are ignored. Missing context or a stamped identity mismatch is an error.\n\n" +
+		"otherwise inherited markers are ignored. Missing context or a stamped identity mismatch is an error on that path.\n\n" +
 		"Identity is not scoped: you are the session you are, in whatever project it " +
 		"belongs to. --repo therefore acts as an assertion — it checks that the " +
-		"resolved session really is in that project, and errors if it is not.",
+		"resolved session really is in that project, and errors if it is not. The " +
+		"assertion needs the session's recorded repository: a session-bound credential " +
+		"receives a projection without it, so there --repo is validated as a project " +
+		"but is not compared — a success does not verify the project.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()
@@ -837,4 +850,120 @@ var sessionsWhoamiCmd = &cobra.Command{
 		}
 		return jsonOut(*data)
 	},
+}
+
+// localCreateInputs is the client-side half of a LOCAL create: it resolves the
+// repo against this machine's disk and runs every pre-check that fails faster
+// here than after a daemon round trip. Returns the workspace path and program.
+func localCreateInputs(createTitle string, inPlace bool) (string, string, error) {
+	// resolveRepo already differentiates "--repo is required" (absent) from a
+	// provided-but-invalid path and names the offending path (#892), so
+	// surface its error verbatim instead of relabeling every failure as
+	// "required".
+	repo, err := resolveRepo()
+	if err != nil {
+		if inPlace {
+			return "", "", fmt.Errorf("--here requires a git repository to attach to: %w", err)
+		}
+		return "", "", err
+	}
+	workspace := repo.WorkspacePath()
+
+	if err := requireGitRepoWorkspace(workspace); err != nil {
+		return "", "", err
+	}
+
+	// Fail fast on the reserved root-agent title (#1106) before any daemon
+	// round trip, through the daemon's own refusal rather than a copy of its
+	// message: what is reserved is the derived tmux name, not the spelling (#3732).
+	if err := session.ReservedTitleRefusalFor(createTitle, workspace); err != nil {
+		return "", "", err
+	}
+
+	// Best-effort per-repo pre-check to fail fast on duplicate titles
+	// before we spend time creating a tmux session and git worktree we'd
+	// just have to tear down. The authoritative race-safe check still
+	// happens inside the daemon under the per-repo file lock.
+	// repoHasLiveInstanceTitle skips archived rows so a create targeting
+	// a title held only by an archived session reaches the daemon, which
+	// reclaims the title (renameArchivedForReuseLocked).
+	exists, err := repoHasLiveInstanceTitle(repo.ID, createTitle)
+	if err != nil {
+		return "", "", err
+	}
+	if exists {
+		return "", "", (fmt.Errorf("session with title %q already exists", createTitle))
+	}
+
+	cfg, err := config.ResolveConfigForRepo(repo)
+	if err != nil {
+		return "", "", err
+	}
+
+	program := createProgramFlag
+	if program == "" {
+		program = cfg.DefaultProgram
+	} else if err := config.ValidateProgramEnum("--program flag", "--program flag", program, ""); err != nil {
+		return "", "", err
+	}
+	// Validate --backend up front so a typo fails on the client with a clear
+	// message rather than after a daemon round trip (#1592 Phase 4 PR3). An
+	// empty flag defers to the repo's `backend` config key.
+	if _, err := session.ParseBackendKind(createBackendFlag); err != nil {
+		return "", "", err
+	}
+	if createHostFlag != "" && createBackendFlag != "" && createBackendFlag != config.BackendSSH {
+		return "", "", fmt.Errorf("--host places the session on a listed host over ssh and is incompatible with --backend %s; drop one of them", createBackendFlag)
+	}
+	if createHostFlag != "" {
+		// The same refusal every pick surface gives, before the daemon reserves
+		// anything. This machine's global list is the daemon's (a local create).
+		if err := config.ValidateHostPick(cfg.Hosts, createHostFlag); err != nil {
+			return "", "", err
+		}
+	}
+	if inPlace && createHostFlag != "" {
+		return "", "", fmt.Errorf("--here runs in the local working tree and is incompatible with --host")
+	}
+	if inPlace && createBackendFlag != "" && createBackendFlag != config.BackendLocal {
+		return "", "", (fmt.Errorf("--here runs in the local working tree and is incompatible with --backend %s", createBackendFlag))
+	}
+
+	// Backend resolution now runs BEFORE preflight, because it decides
+	// whether preflight applies at all (#2592): a docker/ssh/hook session
+	// runs tmux and the agent inside the sandbox, so refusing the create
+	// for a missing local `claude` blocks a session that would have
+	// worked. The RAW flag goes in, not the parsed kind —
+	// ParseBackendKind turns "" into BackendLocal, and passing that
+	// through would override the repo's `backend` key with a default the
+	// user never typed.
+	local, err := session.LocalPrereqsRequired(session.InstanceOptions{
+		Backend: session.BackendKind(createBackendFlag),
+		Host:    createHostFlag,
+	}, workspace)
+	if err != nil {
+		return "", "", err
+	}
+	if local {
+		if err := preflightLocalSession(&cfg.Config, program); err != nil {
+			return "", "", err
+		}
+	}
+
+	// Validate the account BEFORE the daemon makes a worktree and starts tmux.
+	// The shim lookup stays as the fail-closed final check, but it runs in the
+	// pane and deliberately prints only a generic message, so a typo'd account
+	// would otherwise fail after mutation with nothing naming the cause or the
+	// fix (#3051 review). Trim so a whitespace-only value is treated as absent
+	// here too, not silently by agentaccount.Selected's internal trim.
+	if account := strings.TrimSpace(createAccountFlag); account != "" {
+		home, herr := config.GetConfigDir()
+		if herr != nil {
+			return "", "", herr
+		}
+		if _, aerr := agentaccount.Selected(home, sessionenv.AgentForCommand(program), account); aerr != nil {
+			return "", "", aerr
+		}
+	}
+	return workspace, program, nil
 }

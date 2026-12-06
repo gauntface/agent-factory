@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -70,6 +72,26 @@ type BackendOption struct {
 	// from the session package's precondition checks. It names what to fix ("set
 	// docker.image in …"), never merely "unavailable". Empty when available.
 	Reason string `json:"reason,omitempty"`
+	// CallbackUnavailableReason says a create on this backend will succeed but
+	// the session will have NO af callback — the daemon cannot mint a credential
+	// while its dedicated sandbox callback endpoint is not running (#5571 W3.1;
+	// network.listen_addr and network.require_token do not decide it). It is advisory, not
+	// a precondition: the backend stays available because a callback-less
+	// session still works, and the text is the SAME refusal the create path
+	// degrades with (one shared check in daemon/sandbox_token.go), so picker and
+	// create cannot disagree. Set only on kinds that inject a callback; empty
+	// when a callback would be delivered.
+	CallbackUnavailableReason string `json:"callback_unavailable_reason,omitempty"`
+	// Readiness and Note describe what af last learned about the REMOTE host
+	// behind a sandbox backend (#5571 W2.3): "ready", "stale", "unprobed" or
+	// "blocked". They come from the verdict cached by af's last real contact
+	// with the host, so this RPC still dials nothing. A stale or unprobed host
+	// stays selectable (a create re-runs the live check, and blocking would make
+	// the first contact impossible) but is never presented as plain available:
+	// clients render Note beside the backend. Empty for backends with no remote
+	// host.
+	Readiness string `json:"readiness,omitempty"`
+	Note      string `json:"note,omitempty"`
 }
 
 // ListBackendsResponse is the catalog for one repo.
@@ -84,10 +106,11 @@ type ListBackendsResponse struct {
 	// send NO backend to get it, not this value echoed back: sending it explicitly
 	// would freeze today's default into the request and ignore a later config change.
 	//
-	// EMPTY when the repo's `backend` key names something unrecognized — there is no
-	// default to report then, because such a create does not fall back to local, it
-	// FAILS (session.resolveBackendKind: "misconfiguration should fail the create,
-	// not silently run local"). DefaultStatus/DefaultReason carry the misconfiguration.
+	// EMPTY when the repo's `backend` key names something unrecognized, or its
+	// effective configuration cannot be resolved — there is no default to
+	// report then, because such a create does not fall back to local, it FAILS
+	// (session.resolveBackendKind: "misconfiguration should fail the create, not
+	// silently run local"). DefaultStatus/DefaultReason carry the misconfiguration.
 	Default string `json:"default"`
 	// DefaultStatus is the checked answer for the repo-default choice itself, so a
 	// client can block a default it knows will fail instead of discovering it at
@@ -96,21 +119,133 @@ type ListBackendsResponse struct {
 	// DefaultReason explains a DefaultStatus that is not available, naming the
 	// offending value and the file it is in.
 	DefaultReason string `json:"default_reason,omitempty"`
+	// Hosts is every host in the operator's global host list, sorted by name, with
+	// whether a create picking it (CreateSessionRequest.Host) would work right now
+	// (W6.3). Absent when no hosts are configured. Reason follows the same rule as
+	// BackendOption.Reason.
+	Hosts []HostOption `json:"hosts,omitempty"`
+	// DefaultHost is the configured default_host, which applies when a create picks
+	// no host and resolves to the ssh backend with no repo [ssh] host. Empty when unset.
+	DefaultHost string `json:"default_host,omitempty"`
+}
+
+// HostOption is one listed host and whether this repo can place a session on it.
+type HostOption struct {
+	// Name is what a client sends back as CreateSessionRequest.Host.
+	Name string `json:"name"`
+	// Address is the host's ssh destination, shown for orientation only.
+	Address string              `json:"address"`
+	Status  BackendAvailability `json:"status"`
+	Reason  string              `json:"reason,omitempty"`
+	// Readiness is af's last probe of this host: ready | blocked | stale |
+	// unprobed (CheckHost, a create, or the supervisor's refresh).
+	Readiness string `json:"readiness,omitempty"`
+	// Note is advisory text beside a host that is stale or not yet probed — never
+	// a block (a create re-checks the host live).
+	Note string `json:"note,omitempty"`
+}
+
+// hostCatalog answers for the operator's host list. An unreadable config is
+// reported as unknown per host rather than by omitting them.
+//
+// Hosts (and default_host) are global-only configuration: a broken in-repo
+// config can stop ResolveConfigForRepo from returning a resolved cfg, but the
+// host NAMES remain independently readable via config.LoadConfig. So when the
+// repo layer failed we still emit one HostOption per globally listed host with
+// Status=unknown and a reason naming the source ResolveConfigForRepo actually
+// failed on — carried by cfgErr, so it points at the in-repo file, the legacy
+// per-repo config, or a personal project layer as appropriate rather than
+// unconditionally naming the in-repo file. We only omit hosts when the
+// GLOBAL config itself is unreadable or defines none, which is the one
+// situation where an absent Hosts key is an honest "no hosts configured".
+//
+// The global config is passed in by the caller (which already loaded it for
+// DefaultHost) so a single read fixes both halves consistently: a config edit
+// between two loads could otherwise give hosts from one snapshot and a default
+// from another.
+func hostCatalog(cfg *config.ResolvedConfig, cfgErr error, global *config.Config, globalErr error, repoRoot string) []HostOption {
+	if cfgErr != nil || cfg == nil {
+		if global == nil || globalErr != nil || len(global.Hosts) == 0 {
+			return nil
+		}
+		names := make([]string, 0, len(global.Hosts))
+		for name := range global.Hosts {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		out := make([]HostOption, 0, len(names))
+		for _, name := range names {
+			out = append(out, HostOption{
+				Name:    name,
+				Address: global.Hosts[name].Host,
+				Status:  BackendUnknown,
+				Reason:  fmt.Sprintf("cannot tell whether this repo can place a session on host=%s: its repo configuration could not be read (%v). The error names the source that actually failed (the in-repo file, the legacy per-repo config, or a personal project layer) — fix that source to get a definite answer.", name, cfgErr),
+			})
+		}
+		return out
+	}
+	if len(cfg.Hosts) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.Hosts))
+	for name := range cfg.Hosts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]HostOption, 0, len(names))
+	for _, name := range names {
+		opt := HostOption{Name: name, Address: cfg.Hosts[name].Host, Status: BackendAvailable}
+		if err := session.HostUnusableReason(name, cfg, repoRoot); err != nil {
+			opt.Status, opt.Reason = BackendUnavailable, err.Error()
+		} else {
+			applyListedHostReadiness(&opt)
+		}
+		out = append(out, opt)
+	}
+	return out
 }
 
 // ListBackends reports the selectable runtimes for a repo, and which backend an
 // unspecified create resolves to. It is read-only: it provisions nothing, starts
 // nothing, dials nothing, and touches no session state.
 func (s *controlServer) ListBackends(req ListBackendsRequest, resp *ListBackendsResponse) error {
-	repo, err := config.RepoFromPath(req.RepoPath)
+	// A remote client sends the path as typed; expand ~ against THIS (the
+	// daemon's) home, never the caller's.
+	repo, err := config.RepoFromPath(config.ExpandTilde(strings.TrimSpace(req.RepoPath)))
 	if err != nil {
 		return err
 	}
 
 	workspace := repo.WorkspacePath()
 	cfg, cfgErr := config.ResolveConfigForRepo(repo)
-	resp.Backends = backendCatalog(config.SupportedBackends, cfg, cfgErr, workspace)
+	// The callback check reads the LIVE global config — the same input the mint
+	// reads — never the repo-resolved cfg: callback availability is a daemon
+	// property (listener + auth posture), not a project property. A bare
+	// controlServer (some tests) has no manager; "" then means "cannot say",
+	// which renders as no advisory rather than a fabricated finding.
+	callbackReason := ""
+	if s.manager != nil {
+		callbackReason = s.manager.callbackUnavailableReason()
+	}
+	resp.Backends = backendCatalog(config.SupportedBackends, cfg, cfgErr, workspace, callbackReason)
 	resp.Default, resp.DefaultStatus, resp.DefaultReason = defaultFor(resp.Backends, cfg, cfgErr, workspace)
+	// default_host and the host list are both global-only, so they survive a
+	// broken repo layer. Load the global config once for both halves: when the
+	// repo layer is unreadable we still report each listed host as unknown
+	// (hostCatalog) and keep the global default honest, rather than hiding both
+	// exactly when the user most needs to see them.
+	var global *config.Config
+	var globalErr error
+	if cfgErr != nil || cfg == nil {
+		global, globalErr = config.LoadConfig()
+	}
+	resp.Hosts = hostCatalog(cfg, cfgErr, global, globalErr, workspace)
+	switch {
+	case cfgErr == nil && cfg != nil:
+		resp.DefaultHost = cfg.DefaultHost
+	case global != nil && globalErr == nil:
+		resp.DefaultHost = global.DefaultHost
+	}
 	return nil
 }
 
@@ -129,10 +264,10 @@ func (s *controlServer) ListBackends(req ListBackendsRequest, resp *ListBackends
 // — is what `go test -race` failed on in #1970, and this one had simply not been
 // unlucky yet. Neither enum is ever written in production; both are read-only
 // after init, which is precisely why their read paths need no lock.
-func backendCatalog(names []string, cfg *config.ResolvedConfig, cfgErr error, repoRoot string) []BackendOption {
+func backendCatalog(names []string, cfg *config.ResolvedConfig, cfgErr error, repoRoot string, callbackReason string) []BackendOption {
 	out := make([]BackendOption, 0, len(names))
 	for _, name := range names {
-		out = append(out, backendOptionFor(session.BackendKind(name), cfg, cfgErr, repoRoot))
+		out = append(out, backendOptionFor(session.BackendKind(name), cfg, cfgErr, repoRoot, callbackReason))
 	}
 	return out
 }
@@ -143,8 +278,14 @@ func backendCatalog(names []string, cfg *config.ResolvedConfig, cfgErr error, re
 // requires docker.image" for a repo whose config we could not parse would be a
 // fabricated finding: docker.image might be set perfectly well in a file with a
 // stray comma elsewhere. The user needs to hear about the comma.
-func backendOptionFor(kind session.BackendKind, cfg *config.ResolvedConfig, cfgErr error, repoRoot string) BackendOption {
+func backendOptionFor(kind session.BackendKind, cfg *config.ResolvedConfig, cfgErr error, repoRoot string, callbackReason string) BackendOption {
 	opt := BackendOption{Name: string(kind), Label: backendLabel(kind, cfg)}
+	// The callback advisory is set BEFORE the early returns below so it renders
+	// on every status — an "unknown" or "unavailable" backend still deserves the
+	// same answer the create path would degrade with.
+	if kind.InjectsSandboxCallback() {
+		opt.CallbackUnavailableReason = callbackReason
+	}
 
 	if cfgErr != nil {
 		// local is the one backend that reads nothing from the repo config, so an
@@ -170,7 +311,44 @@ func backendOptionFor(kind session.BackendKind, cfg *config.ResolvedConfig, cfgE
 		return opt
 	}
 	opt.Status = BackendAvailable
+	applyHostReadiness(&opt, kind, cfg)
 	return opt
+}
+
+// applyListedHostReadiness folds the cached probe verdict for a listed host into
+// its option, by the same rule applyHostReadiness applies to sandbox.ssh: only a
+// fresh blocking verdict makes it unavailable.
+func applyListedHostReadiness(opt *HostOption) {
+	r := session.ReadHostReadiness(session.HostReadinessKey(opt.Name))
+	opt.Readiness = string(r.State)
+	switch r.State {
+	case session.HostReadinessBlocked:
+		opt.Status = BackendUnavailable
+		opt.Reason = r.Reason + " (" + r.Describe() + "; a create re-checks the host)"
+	case session.HostReadinessReady:
+	default:
+		opt.Note = r.Describe()
+	}
+}
+
+// applyHostReadiness folds the cached remote-host verdict into a sandbox
+// option. Only a FRESH blocking verdict makes the backend unavailable — the
+// reason is the same text a create would fail with.
+func applyHostReadiness(opt *BackendOption, kind session.BackendKind, cfg *config.ResolvedConfig) {
+	if kind != session.BackendSandbox || cfg == nil {
+		return
+	}
+	r := session.ReadHostReadiness(cfg.SandboxSSH)
+	opt.Readiness = string(r.State)
+	switch r.State {
+	case session.HostReadinessBlocked:
+		opt.Status = BackendUnavailable
+		opt.Reason = r.Reason + " (" + r.Describe() + "; a create re-checks the host)"
+	case session.HostReadinessReady:
+		// plain available
+	default:
+		opt.Note = r.Describe()
+	}
 }
 
 // backendLabel turns the daemon's resolved repo config into presentation text so
@@ -202,6 +380,28 @@ func backendLabel(kind session.BackendKind, cfg *config.ResolvedConfig) string {
 // their sessions would land on a backend they never chose.
 func defaultFor(backends []BackendOption, cfg *config.ResolvedConfig, cfgErr error, repoRoot string) (string, BackendAvailability, string) {
 	kind, kerr := session.BackendKindFor(session.InstanceOptions{}, repoRoot)
+	// BackendKindFor re-reads the project config independently of the daemon's own
+	// resolve (cfgErr). After #7078 that re-read can fail transiently — every git
+	// probe unanswered under load — and return a wrapped *ProjectConfigUnknownError
+	// even when the daemon's own resolve succeeded (cfgErr == nil). That is "could
+	// not be evaluated" (BackendUnknown, retry-oriented), not "the config named an
+	// unrecognized backend" (BackendUnavailable, fix-the-key): the branch below
+	// would fabricate an "unknown backend" claim about a config that is perfectly
+	// valid. Classify the unknown outcome before the branches whose contracts
+	// assume BackendKindFor only fails on the backend VALUE — the audit #7078
+	// performed over the launch/configure callers but missed this read-only catalog.
+	var unknown *session.ProjectConfigUnknownError
+	if errors.As(kerr, &unknown) {
+		return "", BackendUnknown, kerr.Error()
+	}
+	if kerr != nil && cfgErr != nil {
+		// The repo's config exists but could not be resolved, so a create with no
+		// explicit backend REFUSES (#5801) rather than guessing local. That is not
+		// "unavailable" (a checked precondition that failed) but "could not be
+		// evaluated", like the per-backend rows, and the user can still choose a
+		// backend explicitly (local reads no repo config) while they fix the file.
+		return "", BackendUnknown, kerr.Error()
+	}
 	if kerr != nil {
 		// Reached only when the config LOADED and named a backend we do not
 		// recognize (BackendKindFor falls back to local on a resolve failure). Name

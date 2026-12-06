@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -189,8 +190,13 @@ type accountRegistryMsg struct {
 type accountDefaultMsg struct {
 	naming *session.Instance
 	agent  string
-	resp   daemon.ListAccountsResponse
-	err    error
+	// seq is the fetch's place in the per-model issuance order: a second fetch
+	// (a program change, a failed-create restore) invalidates every earlier
+	// reply, and the oldest of two in-flight answers must not arrive last and
+	// overwrite the newer preselection (#4889 review).
+	seq  int64
+	resp daemon.ListAccountsResponse
+	err  error
 }
 
 // listAccountsThroughDaemon is the fetch seam, mirroring listBackendsThroughDaemon:
@@ -244,6 +250,12 @@ func (m *home) openAccountPicker() (tea.Model, tea.Cmd) {
 	// `af sessions create --account` validates against (api/sessions.go), so the
 	// picker and the create cannot disagree about which registry a program uses.
 	agent := sessionenv.AgentForCommand(m.pendingProgram)
+	if strings.TrimSpace(m.pendingProgram) == "" {
+		// The project's default could not be read yet (#7079): there is no
+		// program to name, and quoting "" would read as a bug (#7084).
+		return m, m.handleNotice(errors.New(
+			"this project's default program is not known yet, so there is no account registry to offer — pick a program first, or try again in a moment"))
+	}
 	if agent == "" {
 		return m, m.handleNotice(fmt.Errorf(
 			"af cannot tell which agent %q runs as, so it has no account registry to offer for it",
@@ -283,11 +295,13 @@ func (m *home) fetchAccountDefault(naming *session.Instance, agent string) tea.C
 	if _, ok := sessionenv.SupportsAccounts(agent); !ok {
 		return nil
 	}
+	m.accountDefaultSeq++
+	seq := m.accountDefaultSeq
 	fetch := listAccountsThroughDaemon
 	repoPath := m.repoRoot
 	return func() tea.Msg {
 		resp, err := fetch("", repoPath)
-		return accountDefaultMsg{naming: naming, agent: agent, resp: resp, err: err}
+		return accountDefaultMsg{naming: naming, agent: agent, seq: seq, resp: resp, err: err}
 	}
 }
 
@@ -316,6 +330,12 @@ func (m *home) handleAccountDefault(msg accountDefaultMsg) (tea.Model, tea.Cmd) 
 	if m.namingInstance == nil || m.namingInstance != msg.naming {
 		return m, nil
 	}
+	if msg.seq != 0 && msg.seq != m.accountDefaultSeq {
+		// A newer fetch (a program change, a restore-time refetch) already
+		// superseded this reply — the older answer arriving last must not
+		// overwrite the fresher preselection (#4889 review).
+		return m, nil
+	}
 	if sessionenv.AgentForCommand(m.pendingProgram) != msg.agent {
 		return m, nil
 	}
@@ -328,6 +348,13 @@ func (m *home) handleAccountDefault(msg accountDefaultMsg) (tea.Model, tea.Cmd) 
 	// time one of them was refreshed and the other was not.
 	preselect := msg.resp.Defaults[msg.agent]
 	if preselect == ambientAccount {
+		// An empty fresh answer must clear an unchosen preselect an earlier
+		// reply (or a restored draft's wire value) left behind — otherwise the
+		// field displays a name the retry would silently send (#4889 review).
+		if m.pendingAccount != ambientAccount {
+			m.pendingAccount = ambientAccount
+			m.menu.SetNamingAccount(false)
+		}
 		return m, nil
 	}
 	m.pendingAccount = preselect

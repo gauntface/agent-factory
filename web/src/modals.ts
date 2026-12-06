@@ -1,4 +1,4 @@
-import { handoffAccountChoices } from "./handoff_accounts.js";
+import { handoffAccountChoices, handoffLoadError } from "./handoff_accounts.js";
 // The web client's modal overlays (#1592 Phase 5 PR5): the new-session form, the
 // send-prompt box, and the kill/archive confirms — the write surface that
 // completes the v1 loop (list → attach → type → create/kill). They mirror the
@@ -21,6 +21,7 @@ import { AccountSelection } from "./account_selection.js";
 import type { CreateSessionInput, DirectoryListing } from "./api.js";
 import {
   type AccountChoice,
+  AMBIENT_ACCOUNT,
   accountAgentFor,
   accountAgentSupported,
   accountChoices,
@@ -32,6 +33,7 @@ import { type BackendCatalog, type BackendChoice, REPO_DEFAULT, backendChoices, 
 import { type DirectoryPickerHandle, directoryPicker } from "./dirpicker.js";
 import { h } from "./dom.js";
 import { PROGRAM_REPO_DEFAULT, type ProgramCatalog, type ProgramChoice, handoffAgentChoices, programChoices } from "./programs.js";
+import type { DeleteProjectStatement } from "./project.js";
 import type { AccountsResponse } from "./types.js";
 
 import { modalChrome, field, defaultsDisclosure, type ModalHandle } from "./components.js";
@@ -186,6 +188,10 @@ export function newSessionModal(
     accountHint.textContent = accountNotice(accountRows, accountSelect.value);
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
+    } else if (accountSelection.namedChoicePending && !programsPending
+      && accounts !== null && !accountsFailed && programCatalog !== null
+      && !accountAgentFor(programSelect.value, programCatalog)) {
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select: HTMLSelectElement) => (select.selectedOptions[0]?.textContent ?? "Loading…")
       .replace(/^Repo default \((.*)\)$/, "$1 (default)")
@@ -421,7 +427,11 @@ export function newSessionModal(
       backend: backendSelect.value,
       // AMBIENT_ACCOUNT ("") when the user did not choose — createSession then omits
       // `account` entirely and the daemon applies its default, if any (#3844).
-      account: accountSelect.value,
+      // The select DISPLAYS that default once the registry lands, but a
+      // preselect is not a choice: only a deliberate pick may travel as an
+      // explicit account, or off-box backends see the default as a user
+      // request and refuse the create outright (#6695).
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT,
     });
   });
 
@@ -529,6 +539,10 @@ export function handoffModal(
   confirmBtn.disabled = true;
 
   let catalogChoices: ProgramChoice[] | null = null;
+  let catalogFailed = false;
+  // Offerable targets once both loads have settled (refreshAgentChoices).
+  let targetCount: number | null = null;
+  let loadError: string | null = null;
   const renderChoices = (choices: ProgramChoice[]): void => {
     agentSelect.replaceChildren();
     for (const choice of choices) {
@@ -569,9 +583,18 @@ export function handoffModal(
     renderChoices(choices);
     if (choices.some(choice => choice.value === previous)) agentSelect.value = previous;
     refreshAccounts();
-    if (accountsLoaded) handle.setError(choices.length === 0
-      ? (callbacks.currentAccount ? "No registered target account is available to hand off to." : "No other agent is available to hand off to.")
-      : null);
+    targetCount = choices.length;
+  };
+  // Every load reply ends here. The error line is derived from all the load
+  // facts at once, never written by whichever reply happens to land last: an
+  // agent list arriving after a registry failure used to clear it (#7102).
+  const settle = (): void => {
+    refreshAgentChoices();
+    const next = handoffLoadError({ catalogFailed, accountsFailed, scoped: !!callbacks.currentAccount, targets: targetCount });
+    // An unchanged message is not rewritten, so its role="alert" line is not
+    // announced again for every reply.
+    if (next !== loadError) handle.setError(next);
+    loadError = next;
   };
 
   body.append(
@@ -593,28 +616,26 @@ export function handoffModal(
       // whose name equals currentAgent can still resolve to a different
       // agent and must stay offerable (#4430 review).
       catalogChoices = handoffAgentChoices(catalog, "");
-      refreshAgentChoices();
+      settle();
     })
     .catch(() => {
       // A handoff needs a concrete target and the web cannot read the enum itself —
       // that is the whole reason ListPrograms is served — so an unreachable catalog
       // means the picker can't be offered. Say so rather than submit an empty `to`.
+      catalogFailed = true;
       renderChoices([]);
-      handle.setError("Could not load the agent list. Try again.");
+      settle();
     });
 
   agentSelect.addEventListener("change", refreshAccounts);
   accountSelect.addEventListener("change", syncAccountSelection);
   if (callbacks.loadAccounts) {
     void callbacks.loadAccounts().then((result) => {
-      accounts = result; accountsLoaded = true; refreshAgentChoices();
+      accounts = result; accountsLoaded = true; settle();
     }).catch(() => {
       accountsLoaded = true;
       accountsFailed = true;
-      refreshAgentChoices();
-      handle.setError(callbacks.currentAccount
-        ? "Could not load accounts. Try again to choose a registered target account."
-        : "Could not load accounts. You can still hand off to another agent using its ambient identity.");
+      settle();
     });
   }
   const card = handle.el.firstElementChild as HTMLElement;
@@ -677,7 +698,26 @@ export function handoffSameAgentTarget(
   return resolvedAgents === undefined ? currentAgent : undefined;
 }
 
+/** A branch af does not own that a delete leaves in the repo, read from the
+ *  worktree's HEAD when the confirm opens (#6233). */
+export interface KeptBranch {
+  name?: string;
+  unreadable?: boolean;
+}
+
+/** Sentence for a kept branch; mirrors session.KeptBranch.Note on the Go side. */
+export function keptBranchNote(kept: KeptBranch | undefined): string {
+  if (kept?.name) {
+    return `Branch '${kept.name}' is checked out in the worktree and af does not own it · the branch and its commits are kept in the repo.`;
+  }
+  if (kept?.unreadable) {
+    return "Could not read the worktree's current branch · a branch you created there, and its commits, would be kept in the repo.";
+  }
+  return "";
+}
+
 export interface DeletionWorkspace {
+  keptBranch?: KeptBranch;
   archived: boolean;
   offBox: boolean;
   externalWorktree: boolean;
@@ -686,6 +726,12 @@ export interface DeletionWorkspace {
 
 /** Deletion consequences, selected from the same workspace ownership facts as teardown. */
 export function deletionConfirmationBody(opts: DeletionWorkspace): string {
+  const base = deletionBaseBody(opts);
+  const kept = opts.offBox || opts.externalWorktree ? "" : keptBranchNote(opts.keptBranch);
+  return kept ? `${base} ${kept}` : base;
+}
+
+function deletionBaseBody(opts: DeletionWorkspace): string {
   if (opts.archived && opts.offBox) {
     return "Permanently deletes the session record. Its branch stays published from the archive. Restore instead to use the session again.";
   }
@@ -708,7 +754,7 @@ export function deletionConfirmationBody(opts: DeletionWorkspace): string {
 /** A session-lifecycle confirm modal (kill, archive, or restore). Kill is
  *  destructive; archive/restore are the reversible pair (#1932). */
 export function confirmModal(
-  opts: { action: "kill" | "archive" | "restore"; sessionTitle: string; immediateRestore?: boolean; isRoot?: boolean; archived: boolean; offBox: boolean; externalWorktree: boolean; branchCreatedByUs: boolean; onConfirm: () => void; onCancel: () => void },
+  opts: { action: "kill" | "archive" | "restore"; sessionTitle: string; immediateRestore?: boolean; isRoot?: boolean; archived: boolean; offBox: boolean; externalWorktree: boolean; branchCreatedByUs: boolean; keptBranch?: KeptBranch; onConfirm: () => void; onCancel: () => void },
 ): ModalHandle {
   // Restore is the reverse of archive (#1932): non-destructive, so it reads as a
   // primary (not danger) confirm, mirroring archive's own class. The web routes it
@@ -726,7 +772,7 @@ export function confirmModal(
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime.",
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime.",
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
@@ -807,36 +853,49 @@ export function confirmModal(
   return handle;
 }
 
+/** The delete-project confirmation's message. Counts appear only in a checked
+ *  statement; an unchecked one says why the live sessions could not be checked
+ *  and states no count at all — least of all "No live sessions" (#7201). */
+export function deleteProjectMessage(statement: DeleteProjectStatement): string {
+  if (!statement.checked) {
+    return `Could not check live sessions — ${statement.reason}. You can delete once the session counts are current.`;
+  }
+  const { sessionCount, inPlaceCount } = statement;
+  const word = sessionCount === 1 ? "session" : "sessions";
+  let message = sessionCount === 0
+    ? "No live sessions to archive. Remove the project; the repo stays and you can add it again."
+    : `Archive ${sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
+  if (inPlaceCount > 0) {
+    const inPlaceWord = inPlaceCount === 1 ? "session is" : "sessions are";
+    message = `${inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
+    if (sessionCount > 0) message += ` Archive ${sessionCount} regular ${word}; restore those sessions anytime.`;
+    message += " Remove the project; the repo stays.";
+  }
+  if (sessionCount === 0 && inPlaceCount === 0) {
+    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
+  }
+  return message;
+}
+
 /** Delete-project confirmation (#1735): archived sessions remain restorable and
  *  the real git repo is untouched, while the durable project registration is
- *  removed. */
+ *  removed. An unchecked statement (#7201) disables Delete project, and the form
+ *  never submits it. */
 export function confirmDeleteProjectModal(
-  opts: { projectLabel: string; sessionCount: number; inPlaceCount: number; onConfirm: () => void; onCancel: () => void },
+  opts: { projectLabel: string; statement: DeleteProjectStatement; onConfirm: () => void; onCancel: () => void },
 ): ModalHandle {
-  const word = opts.sessionCount === 1 ? "session" : "sessions";
-  const { handle, body } = modalChrome({
+  const { handle, body, confirmBtn } = modalChrome({
     title: `Delete project ${opts.projectLabel}?`,
     confirmLabel: "Delete project",
     confirmClass: "af-primary",
     onCancel: opts.onCancel,
   });
-
-  let message = opts.sessionCount === 0
-    ? "No live sessions to archive. Remove the project; the repo stays and you can add it again."
-    : `Archive ${opts.sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
-  if (opts.inPlaceCount > 0) {
-    const inPlaceWord = opts.inPlaceCount === 1 ? "session is" : "sessions are";
-    message = `${opts.inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
-    if (opts.sessionCount > 0) message += ` Archive ${opts.sessionCount} regular ${word}; restore those sessions anytime.`;
-    message += " Remove the project; the repo stays.";
-  }
-  if (opts.sessionCount === 0 && opts.inPlaceCount === 0) {
-    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
-  }
-  body.append(h("p", { class: "af-modal-text" }, message));
+  body.append(h("p", { class: "af-modal-text" }, deleteProjectMessage(opts.statement)));
+  confirmBtn.disabled = !opts.statement.checked;
 
   const card = handle.el.firstElementChild as HTMLElement;
   asForm(card, () => {
+    if (!opts.statement.checked) return;
     handle.setError(null);
     opts.onConfirm();
   });
@@ -845,13 +904,21 @@ export function confirmDeleteProjectModal(
 }
 
 /** The add-project modal (#2456): registers a git checkout as a durable,
- *  sessionless project through the RegisterProject RPC. The path names a
- *  directory ON THE DAEMON HOST (absolute, or ~-prefixed which the daemon
- *  expands) — a browser has no shared cwd to resolve a relative path against, so
- *  the daemon owns resolution and validation. A non-git or unreadable path comes
- *  back as the daemon's actionable error, shown inline; on success the modal
- *  closes and the repo appears in the switcher immediately (the #2456 union: the
- *  derived project list ∪ the daemon's registry), no session required.
+ *  sessionless project through the RegisterProject RPC. The field takes EITHER
+ *  half of the request, like `af projects add <path-or-git-url>`:
+ *
+ *  - a PATH names a directory ON THE DAEMON HOST (absolute, or ~-prefixed which
+ *    the daemon expands) — a browser has no shared cwd to resolve a relative
+ *    path against, so the daemon owns resolution and validation. A non-git or
+ *    unreadable path comes back as the daemon's actionable error, shown inline;
+ *  - a git URL (W9.10) is cloned ON THE DAEMON HOST with its credentials under
+ *    its projects_root, then registered. The clone runs inside the request, so
+ *    index.ts closes the modal and reports the outcome the way a session create
+ *    does rather than holding the form open for it; a refusal remounts this
+ *    form with the daemon's message and the typed value intact.
+ *
+ *  On success the repo appears in the switcher immediately (the #2456 union:
+ *  the derived project list ∪ the daemon's registry), no session required.
  *
  *  #2788 adds a minimal directory picker above the field, because on a phone (or
  *  any browser away from the daemon host) a typed absolute path is close to
@@ -875,7 +942,9 @@ export function addProjectModal(callbacks: {
   return checkoutPathModal({
     title: "Add project",
     confirmLabel: "Add project",
-    hint: "Enter an absolute repo path on the daemon host (~ works).",
+    fieldLabel: "Repository path or git URL",
+    placeholder: "/path/to/repo  ·  ~/repo  ·  https://host/owner/repo",
+    hint: "An absolute repo path on the daemon host (~ works), or a git URL for the daemon to clone and register: https://host/owner/repo, ssh://host/owner/repo, or git@host:owner/repo.",
     ...callbacks,
   });
 }
@@ -904,11 +973,14 @@ export function rebindProjectModal(opts: {
 
 /** The shared body of the add/rebind project modals: a daemon-host path field
  *  with the #2788 directory browser above it. Both are one path input + a
- *  submit; what differs is the copy (title, confirm label, hint). */
+ *  submit; what differs is the copy (title, confirm label, field label,
+ *  placeholder, hint). */
 function checkoutPathModal(opts: {
   title: string;
   confirmLabel: string;
   hint: string;
+  fieldLabel?: string;
+  placeholder?: string;
   onSubmit: (path: string) => void;
   onCancel: () => void;
   loadDirectory?: (path: string) => Promise<DirectoryListing>;
@@ -921,13 +993,14 @@ function checkoutPathModal(opts: {
     onCancel: opts.onCancel,
   });
 
+  const fieldLabel = opts.fieldLabel ?? "Repository path";
   const pathInput = h("input", {
     type: "text",
     class: "af-input",
-    placeholder: "/path/to/repo  or  ~/repo",
+    placeholder: opts.placeholder ?? "/path/to/repo  or  ~/repo",
     autocomplete: "off",
   });
-  pathInput.setAttribute("aria-label", "Repository path");
+  pathInput.setAttribute("aria-label", fieldLabel);
 
   const { loadDirectory, errorText } = opts;
   let picker: DirectoryPickerHandle | null = null;
@@ -958,7 +1031,7 @@ function checkoutPathModal(opts: {
   }
 
   body.append(
-    field("Repository path", pathInput),
+    field(fieldLabel, pathInput),
     h(
       "p",
       { class: "af-modal-hint" },

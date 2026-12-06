@@ -13,7 +13,20 @@ lost sessions as recoverable until proven otherwise.
 
 1. **Classify before acting** — a `LOST` session is recoverable, not terminal.
    `Instance.Recover` re-spawns the agent and resumes it with the backend's
-   continuation command, such as `codex resume --last` or `claude --continue`.
+   exact continuation command (the recorded conversation id), such as
+   `codex resume <id>` or `claude --continue`, when that id is still provably
+   current. A Codex or Amp session whose id was never captured starts fresh
+   instead — af no longer resumes the account-wide "latest", which could name
+   a sibling's conversation. A Claude session whose recorded id is no longer
+   the newest one in a worktree af created for it (after a `/clear`), or a
+   Codex session af didn't see switch threads (af follows a Codex `/new` it
+   saw, so the recorded id stays current then), also starts fresh, rather
+   than continuing the wrong thread; in your own checkout
+   (`--here`, or the root agent) your own agent files conversations there
+   too, so a newer one says nothing and the recorded conversation resumes
+   regardless. A Codex session whose recorded id is missing or cannot be
+   confirmed also starts fresh. Amp still resumes its recorded id via
+   `threads continue <id>` without this guard.
 
 2. **Recover vanished worktrees** — if the worktree is gone but the branch is
    alive, re-add the worktree and then let lost-restore resume the session:
@@ -38,8 +51,9 @@ lost sessions as recoverable until proven otherwise.
    not kill the real daemon by process name.
 
 6. **Never use broad host kills**:
-   - Never run bare `tmux kill-server`; sandbox tmux work needs a private
-     `TMUX` or `TMUX_TMPDIR`.
+   - Never run bare `tmux kill-server`; sandbox tmux teardown must name an
+     isolated socket with `-L`/`-S` (`TMUX_TMPDIR` alone is not isolation;
+     see CLAUDE.md).
    - Never run bare `go test ./...` on the host, and never `./daemon/...` or
      `./app/...` — they spawn real af daemons and drive real tmux beside live
      sessions. Test one non-daemon package, or let CI run the matrix.

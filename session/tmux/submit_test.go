@@ -320,8 +320,20 @@ func TestSuccessfulPasteSuppliesProvenanceForTheNextClear(t *testing.T) {
 			}
 			return nil
 		},
-		OutputFunc: func(*exec.Cmd) ([]byte, error) {
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
 			if pasted {
+				joined := strings.Join(c.Args, " ")
+				if isDeliveryBoundaryCommand(c) {
+					return []byte(deliveryBoundarySentinel + "\n" + loaded), nil
+				}
+				// capturePaneAndCursorState (the #4200 grace read) sends
+				// display-message + capture-pane in one command list. Model
+				// a cursor-state line over the pane so the snapshot succeeds:
+				// the pane has no composer glyph, so the draft reads as left
+				// the composer and the standing observation (landed) is kept.
+				if strings.Contains(joined, "display-message") && strings.Contains(joined, "capture-pane") {
+					return []byte("0 0 1\n" + loaded), nil
+				}
 				return []byte(loaded), nil
 			}
 			return []byte("❯\n────────────────"), nil
@@ -527,7 +539,7 @@ func TestBashWrappedSubmitDoesNotDuplicateCommandPrefix(t *testing.T) {
 		require.NoError(t, closeErrX)
 	})
 
-	resizeCmd := exec.Command("tmux", "resize-window", "-t", exactTarget(session.sanitizedName), "-x", "24", "-y", "10")
+	resizeCmd := exec.Command("tmux", "resize-window", "-t", ExactTarget(session.sanitizedName), "-x", "24", "-y", "10")
 	require.NoError(t, session.cmdExec.Run(resizeCmd))
 
 	requireBashAdoptedWidth(t, session, 24)
@@ -589,7 +601,7 @@ func settledPane(t *testing.T, session *TmuxSession, want string) string {
 // precondition, and $COLUMNS only updates once bash has handled SIGWINCH.
 func requireBashAdoptedWidth(t *testing.T, session *TmuxSession, width int) {
 	t.Helper()
-	target := exactTarget(session.sanitizedName)
+	target := ExactTarget(session.sanitizedName)
 	sendKeys := func(text string) {
 		t.Helper()
 		require.NoError(t, session.cmdExec.Run(
@@ -1293,7 +1305,7 @@ func TestPriorVisibleDeliveryDoesNotAuthorizeALaterNegative(t *testing.T) {
 }
 
 func captureRawPane(session *TmuxSession) (string, error) {
-	cmd := exec.Command("tmux", "capture-pane", "-p", "-t", exactTarget(session.sanitizedName))
+	cmd := exec.Command("tmux", "capture-pane", "-p", "-t", ExactTarget(session.sanitizedName))
 	out, err := session.cmdExec.Output(cmd)
 	if err != nil {
 		return "", err
@@ -1313,12 +1325,16 @@ const paneLivenessBound = 30 * time.Second
 // withPasteDeliveryTiming overrides the delivery-poll knobs for a test and
 // returns a restore func for defer. It also shrinks the #3293 redelivery delay
 // to the poll interval so an observed-absent fixture retries immediately
-// instead of sleeping the production seconds-scale wait.
+// instead of sleeping the production seconds-scale wait, and the #4200
+// staged-draft waits to the same scale.
 func withPasteDeliveryTiming(maxWait, poll time.Duration) func() {
 	savedMax, savedPoll, savedRedeliver := pasteDeliveryMaxWait, pasteDeliveryPollInterval, redeliverAfterAbsentDelay
+	savedGrace, savedSettle := strandedSubmitGrace, strandedSubmitSettle
 	pasteDeliveryMaxWait, pasteDeliveryPollInterval, redeliverAfterAbsentDelay = maxWait, poll, poll
+	strandedSubmitGrace, strandedSubmitSettle = poll, poll
 	return func() {
 		pasteDeliveryMaxWait, pasteDeliveryPollInterval, redeliverAfterAbsentDelay = savedMax, savedPoll, savedRedeliver
+		strandedSubmitGrace, strandedSubmitSettle = savedGrace, savedSettle
 	}
 }
 

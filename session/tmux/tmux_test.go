@@ -16,7 +16,6 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
-	"github.com/sachiniyer/agent-factory/internal/testsleeper"
 	aflog "github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/log/logtest"
 
@@ -27,7 +26,7 @@ import (
 // InfoLog/ErrorLog (e.g. Restore's re-spawn fallback) do not nil-deref.
 func TestMain(m *testing.M) {
 	handleMarkedEscapeeExec()
-	testsleeper.Handle()
+	handleDaemonFixtureExec()
 	// Match main's account lookup before the internal pane shim can consume this
 	// test binary. Real-pane account tests then exercise the same registry-backed
 	// child boundary as the shipped executable rather than a test-only shortcut.
@@ -231,7 +230,7 @@ func TestRestoreRespawnsWhenSessionMissing(t *testing.T) {
 	// Re-spawn must include the resume-most-recent flag so the prior
 	// conversation isn't lost on lazy respawn after a reboot (#595).
 	require.Equal(t,
-		fmt.Sprintf("tmux new-session -d -s af_missing -c %s %s", workdir,
+		fmt.Sprintf("tmux new-session -d -s af_missing -c %s %s ; set-option -w -q -t =af_missing: window-size manual", workdir,
 			wrappedProgramForTest(t, "/test/af", "claude --continue")),
 		strings.Join(ptyFactory.cmds[0].Args, " "))
 }
@@ -296,7 +295,7 @@ func TestStartTmuxSession(t *testing.T) {
 	// Only the new-session PTY command now: the internal Restore("") opens no
 	// attach-session client (#1592 Phase 2 PR7).
 	require.Equal(t, 1, len(ptyFactory.cmds))
-	require.Equal(t, fmt.Sprintf("tmux new-session -d -s af_test-session -c %s %s", workdir,
+	require.Equal(t, fmt.Sprintf("tmux new-session -d -s af_test-session -c %s %s ; set-option -w -q -t =af_test-session: window-size manual", workdir,
 		wrappedProgramForTest(t, "/test/af", "claude")),
 		strings.Join(ptyFactory.cmds[0].Args, " "))
 
@@ -583,6 +582,32 @@ func TestHasUpdatedReattachResetsDeadAndBaselinesCapture(t *testing.T) {
 	updated, _, _, baseline = session.HasUpdatedWithBaseline()
 	require.False(t, updated, "unchanged second capture must remain unchanged")
 	require.False(t, baseline, "the reattach baseline must be reported exactly once")
+}
+
+// ReattachInert rebinds persisted state with no directory to name (#5102), so
+// its monitor must baseline exactly like Restore(workDir)'s: a daemon restart
+// is not pane churn. Restore("") — Start's fresh-process path — keeps reporting
+// first output as an update.
+func TestReattachInertBaselinesCapture(t *testing.T) {
+	var captureOK, sessionAlive atomic.Bool
+	session, _, _ := makeAttachedSession(t, &captureOK, &sessionAlive)
+	_ = captureErrorLog(t)
+	sessionAlive.Store(true)
+	captureOK.Store(true)
+
+	require.NoError(t, session.ReattachInert())
+	require.NotNil(t, session.monitor)
+	updated, _, _, baseline := session.HasUpdatedWithBaseline()
+	require.False(t, updated, "first capture after an inert reattach must only establish a baseline")
+	require.True(t, baseline, "the caller must distinguish a baseline from observed idleness")
+	updated, _, _, baseline = session.HasUpdatedWithBaseline()
+	require.False(t, updated)
+	require.False(t, baseline, "the baseline must be reported exactly once")
+
+	require.NoError(t, session.Restore(""))
+	updated, _, _, baseline = session.HasUpdatedWithBaseline()
+	require.True(t, updated, "control: a fresh-process rebind reports first output")
+	require.False(t, baseline)
 }
 
 func TestSeedDeliveryBaselineComparesTheNextCapture(t *testing.T) {

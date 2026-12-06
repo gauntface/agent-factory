@@ -1,6 +1,6 @@
 name: Auto Preview Release
 
-# Cuts a preview release (vX.Y.Z-preview-N, GitHub prerelease) off master
+# Cuts a preview release (vX.Y.Z-preview-N, GitHub prerelease) off main
 # every 3 hours when there are new commits. Stable releases are cut manually
 # via stable-release.yml. See docs/dev/release-process.md (#1041).
 #
@@ -20,18 +20,24 @@ on:
 # One run at a time, never cancelled: two concurrent runs can compute the same
 # version, and cancelling mid-publish is exactly how drafts and tags get
 # stranded (#5159). Queued runs coalesce — the pending one releases the newest
-# master anyway.
+# main anyway.
 concurrency:
   group: auto-release
   cancel-in-progress: false
 
+# Read-only for every job but the one that publishes (#7200). The preflight and
+# the builds run the release commit's code, and contents: write alone can merge
+# a pull request (PUT /pulls/N/merge) or rewrite a published release, so a
+# merged PR's code holding it could land a change held for a hand merge.
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 jobs:
   check:
     name: Check for changes and compute version
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 until #6281 (26.04 compatibility) lands.
+    runs-on: ubuntu-24.04
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       new_version: ${{ steps.compute.outputs.new_version }}
@@ -39,12 +45,16 @@ jobs:
     - uses: actions/checkout@v6
       with:
         fetch-depth: 0
+        persist-credentials: false
 
+    # No cache, restored or saved (#7194, #7200): this job's output and
+    # artifacts reach the release, and a cache Build saved could carry code
+    # that has since been reverted. scripts/release_path_test.go pins it.
     - name: Set up Go
       uses: actions/setup-go@v6
       with:
         go-version: '1.25'
-        cache: true
+        cache: false
 
     # Release state, not tag state, decides what "latest" means: a tag pushed
     # without its release (a cancelled run under the pre-#5159 scheme, or any
@@ -85,6 +95,7 @@ jobs:
     # release must not be blocked by a repository it never installs from.
     - name: Install zsh
       if: steps.check.outputs.should_release == 'true'
+      timeout-minutes: 25
       run: scripts/ci-apt-install.sh zsh
 
     - name: Release preflight
@@ -115,6 +126,12 @@ jobs:
       if: steps.check.outputs.should_release == 'true'
       run: |
         NEW_VERSION=$(.github/scripts/next-preview-version.sh < "$RUNNER_TEMP/released-tags.txt")
+        # It becomes a tag, archive names and a linker flag downstream, so
+        # anything but a preview version stops the release here (#7200).
+        if ! [[ $NEW_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview-[0-9]+$ ]]; then
+          echo "::error::next-preview-version.sh did not print a preview version (X.Y.Z-preview-N)"
+          exit 1
+        fi
         echo "New preview version: $NEW_VERSION"
         echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
 
@@ -122,7 +139,7 @@ jobs:
     name: Build
     needs: check
     if: needs.check.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         goos: [linux, darwin]
@@ -133,46 +150,105 @@ jobs:
     - uses: actions/checkout@v6
       with:
         ref: ${{ github.sha }}
+        persist-credentials: false
 
+    # No cache, restored or saved (#7194). Build runs the merged tree's tests
+    # with setup-go's cache on this runner image and Go version, so it saves a
+    # cache under the key this step would restore, and any job's code can write
+    # a missing key: code merged and then reverted would keep reaching release
+    # binaries through it. scripts/release_path_test.go pins this.
     - name: Set up Go
       uses: actions/setup-go@v6
       with:
         go-version: '1.25'
-        cache: true
+        cache: false
 
     - name: Build
       env:
         GOOS: ${{ matrix.goos }}
         GOARCH: ${{ matrix.goarch }}
+        VERSION: ${{ needs.check.outputs.new_version }}
       run: |
-        VERSION="${{ needs.check.outputs.new_version }}"
         ARCHIVE_NAME=agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}
         mkdir -p dist
         go build -v -ldflags "-X main.version=${VERSION}" -o dist/agent-factory
         cd dist
         tar czf ../${ARCHIVE_NAME}.tar.gz agent-factory
 
+    # The sandbox/ssh transports STREAM an af release binary onto the remote
+    # host and exec it there (#5571 W2.2). A remote linux host's libc is
+    # whatever its image ships — musl, an older glibc, or none — so the
+    # streamed binary is a separate CGO_ENABLED=0 build published alongside as
+    # agent-factory-linux-<arch>-static.tar.gz. The installed artifacts stay
+    # DYNAMIC on purpose: CGO off switches the daemon's own resolver to pure
+    # Go, which cannot honour NSS hosts modules (mDNS/LDAP/SSSD ordered ahead
+    # of DNS), and the ssh dial-pin would then pin a different address than
+    # ssh resolves for the same name.
+    - name: Build the static sandbox-host binary
+      if: matrix.goos == 'linux'
+      env:
+        GOOS: linux
+        GOARCH: ${{ matrix.goarch }}
+        CGO_ENABLED: "0"
+        VERSION: ${{ needs.check.outputs.new_version }}
+      run: |
+        ARCHIVE_NAME=agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}-static
+        mkdir -p dist-static
+        go build -v -ldflags "-X main.version=${VERSION}" -o dist-static/agent-factory
+        cd dist-static
+        tar czf ../${ARCHIVE_NAME}.tar.gz agent-factory
+
+    # The daemon untars this archive onto a sandbox host and runs `af version`
+    # there — do exactly that against the just-built artifact so a binary that
+    # cannot execute on a bare host fails here, not on a user's machine. Both
+    # linux legs must be statically linked; only the native amd64 leg can also
+    # exec it for `version`, and that run must print the RELEASE version, not
+    # merely exit 0 — an unstamped build prints "dev" and exits 0 (#5666). The
+    # arm64 leg is this same step on another GOARCH, so that it is stamped is
+    # pinned by scripts/release_version_stamp_test.go rather than executed.
+    - name: Smoke-test the static sandbox-host artifact
+      if: matrix.goos == 'linux'
+      env:
+        VERSION: ${{ needs.check.outputs.new_version }}
+      run: |
+        tmp="$(mktemp -d)"
+        tar xzf "agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}-static.tar.gz" -C "$tmp"
+        file "$tmp/agent-factory" | grep -q "statically linked"
+        if [ "${{ matrix.goarch }}" = amd64 ]; then
+          .github/scripts/assert-binary-version.sh "$tmp/agent-factory" "$VERSION"
+        fi
+
     - name: Upload build artifact
       uses: actions/upload-artifact@v7
       with:
         name: agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}
-        path: agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
-        if-no-files-found: error
+        path: |
+          agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
+          agent-factory-${{ matrix.goos }}-${{ matrix.goarch }}-static.tar.gz
+        if-no-files-found: warn
         retention-days: 1
 
   release:
     name: Release
     needs: [check, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    # The only job that writes (#7200). It runs no repository code but the
+    # .github/scripts/ release scripts, which change only by hand merge.
+    permissions:
+      contents: write
     steps:
     - uses: actions/checkout@v6
       with:
         ref: ${{ github.sha }}
+        persist-credentials: false
 
+    # Only the build jobs' archives: an artifact any other job of the run
+    # uploaded is not downloaded into the release (#7200).
     - name: Download build artifacts
       uses: actions/download-artifact@v7
       with:
         path: dist
+        pattern: agent-factory-*
         merge-multiple: true
 
     - name: Generate checksum manifest

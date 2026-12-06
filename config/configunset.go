@@ -25,8 +25,8 @@ func UnsetProjectConfigValue(selector, key string) (*UnsetResult, error) {
 	if err := RetiredThemeKeyError(key); err != nil {
 		return nil, err
 	}
-	if key == "auto_yes" {
-		return nil, RemovedAutoYesError()
+	if err := removedKeyError(key); err != nil {
+		return nil, err
 	}
 	project, err := ResolveProjectSelector(selector)
 	if err != nil {
@@ -107,6 +107,15 @@ func applyProjectUnset(path, prettyPath, section, leaf, key string, structured b
 	if drift := projectRewriteDrift(before, resulting, key); drift != "" {
 		return nil, fmt.Errorf("internal error: unsetting %s in %s would change %s (no changes written)", key, prettyPath, drift)
 	}
+	// Same gate as the set path: removing a personal account_handoff leaf can
+	// also flip the merged ordering (the revealed global value may conflict
+	// with a sibling personal leaf), so the effective table is re-checked
+	// before the write commits.
+	if IsAccountHandoffKey(key) {
+		if err := validatePersonalAccountHandoffMerge(resulting); err != nil {
+			return nil, err
+		}
+	}
 	if err := AtomicWriteFile(path, []byte(updated), 0o644); err != nil {
 		return nil, err
 	}
@@ -141,8 +150,8 @@ func UnsetGlobalConfigValueWithDigest(key string) (*UnsetResult, ConfigDigest, e
 	if err := RetiredThemeKeyError(key); err != nil {
 		return nil, ConfigDigest{}, err
 	}
-	if key == "auto_yes" {
-		return nil, ConfigDigest{}, RemovedAutoYesError()
+	if err := removedKeyError(key); err != nil {
+		return nil, ConfigDigest{}, err
 	}
 	canonicalKey := canonicalConfigKey(key)
 	alias, ok := configAliasForCanonical(canonicalKey)
@@ -241,6 +250,17 @@ func applyGlobalUnset(locked lockedTarget, prettyPath, canonicalKey string, alia
 	// rewrite may move.
 	if drift := configRewriteDrift(before, resulting, canonicalKey, SchemaVersionField); drift != "" {
 		return nil, ConfigDigest{}, fmt.Errorf("internal error: unsetting %s in %s would change %s (no changes written)", canonicalKey, prettyPath, drift)
+	}
+	// The #5137 refusal the set path enforces applies here too: unsetting
+	// network.require_token can leave exactly the posture the daemon refuses
+	// to bind, so the same resulting-config judgment runs before the file is
+	// written. Unsetting network.listen_addr falls back to the loopback
+	// default and is always safe — and unsetting
+	// network.allow_unauthenticated_network is the opt-in REVOCATION, which
+	// must land so the listener can be retired (see listenerWriteRefusal for
+	// why that key is exempt).
+	if refusal := listenerWriteRefusal(canonicalKey, resulting); refusal != "" {
+		return nil, ConfigDigest{}, fmt.Errorf("refusing to write: %s", refusal)
 	}
 	if err := locked.write([]byte(updated), 0o644); err != nil {
 		return nil, ConfigDigest{}, err

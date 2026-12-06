@@ -23,6 +23,8 @@ type SaveResult struct {
 	Merged bool   `json:"merged"`
 	// saved is true when the save made a human commit.
 	saved bool
+	// snapshotted is true when the save first committed an external edit.
+	snapshotted bool
 }
 
 // ConflictData is what a conflicting save sends back: the three versions and
@@ -35,11 +37,14 @@ type ConflictData struct {
 }
 
 // ConflictError means the doc changed since the save's base and git merge-file
-// could not merge the two edits. Nothing was committed.
+// could not merge the two edits. The save commits nothing, but an external
+// edit on disk may have been committed first; then snapshotted is true and
+// Versions.Head is that commit.
 type ConflictError struct {
-	File     string
-	BaseRef  string
-	Versions ConflictData
+	File        string
+	BaseRef     string
+	Versions    ConflictData
+	snapshotted bool
 }
 
 func (e *ConflictError) Error() string {
@@ -63,6 +68,13 @@ func shortCommit(c string) string {
 // three-way merge: a clean merge commits the merged text, and a conflict
 // commits nothing and returns a *ConflictError.
 func (s *Store) Save(slug, doc, text, base string) (*SaveResult, error) {
+	return s.SaveGuarded(slug, doc, text, base, nil)
+}
+
+// SaveGuarded is Save held to guard (nil for none): guard.Admit runs under the store's lock
+// before anything is written, and guard.Committed runs under the same lock once the save has
+// succeeded.
+func (s *Store) SaveGuarded(slug, doc, text, base string, guard SaveGuard) (*SaveResult, error) {
 	if strings.TrimSpace(base) == "" {
 		return nil, errors.New("base is required: send the commit from the last read or save of this doc")
 	}
@@ -71,7 +83,12 @@ func (s *Store) Save(slug, doc, text, base string) (*SaveResult, error) {
 	}
 	var res *SaveResult
 	err := s.withLock(func() error {
-		path, file, err := s.docPath(slug, doc)
+		if guard != nil {
+			if err := guard.Admit(); err != nil {
+				return err
+			}
+		}
+		_, file, err := s.docPath(slug, doc)
 		if err != nil {
 			return err
 		}
@@ -80,7 +97,8 @@ func (s *Store) Save(slug, doc, text, base string) (*SaveResult, error) {
 		if err != nil {
 			return fmt.Errorf("unknown base commit %q: read the doc again", base)
 		}
-		if _, err := s.commitPaths("snapshot external edits", AuthorExternal, "", rel); err != nil {
+		snap, err := s.commitPaths("snapshot external edits", AuthorExternal, "", rel)
+		if err != nil {
 			return err
 		}
 		head, err := s.head()
@@ -91,11 +109,11 @@ func (s *Store) Save(slug, doc, text, base string) (*SaveResult, error) {
 		if err != nil {
 			return err
 		}
-		data, err := os.ReadFile(path)
+		theirs, err := s.fileAt(head, rel)
 		if err != nil {
 			return err
 		}
-		theirs := string(data)
+		data := []byte(theirs)
 		next, merged := text, false
 		if theirs != baseText && theirs != text {
 			out, clean, err := s.mergeFile(text, baseText, theirs)
@@ -105,24 +123,27 @@ func (s *Store) Save(slug, doc, text, base string) (*SaveResult, error) {
 			if !clean {
 				return &ConflictError{File: file, BaseRef: baseCommit, Versions: ConflictData{
 					Ours: text, Theirs: theirs, Base: baseText, Head: head,
-				}}
+				}, snapshotted: snap != ""}
 			}
 			next, merged = out, true
 		}
 		commit := head
 		if next != theirs {
-			if err := writeFileAtomic(path, []byte(next)); err != nil {
+			if err := s.writeDoc(slug, file, []byte(next)); err != nil {
 				return err
 			}
 			c, err := s.commitPaths("save "+rel, AuthorHuman, "", rel)
 			if err != nil {
-				return err
+				return s.restoreDoc(slug, file, data, err)
 			}
 			if c != "" {
 				commit = c
 			}
 		}
-		res = &SaveResult{Text: next, Commit: commit, Merged: merged, saved: commit != head}
+		res = &SaveResult{Text: next, Commit: commit, Merged: merged, saved: commit != head, snapshotted: snap != ""}
+		if guard != nil {
+			guard.Committed()
+		}
 		return nil
 	})
 	return res, err
@@ -137,7 +158,7 @@ func (s *Store) fileAt(commit, rel string) (string, error) {
 	if out == "" {
 		return "", nil
 	}
-	return s.git(nil, "show", commit+":"+rel)
+	return s.git(nil, "cat-file", "blob", commit+":"+rel)
 }
 
 // mergeFile runs git merge-file on the three texts. clean is false when the

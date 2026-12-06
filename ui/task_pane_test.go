@@ -310,10 +310,19 @@ func TestTaskPaneWatchTaskEditFooterOmitsRunNow(t *testing.T) {
 	assert.NotContains(t, out, "r run",
 		"watch-task editor must not advertise a manual run that always fails")
 
-	// Pressing r inside the editor surfaces the reason inline rather than
-	// queuing a doomed run.
+	// At the focused Name field r TYPES (a watch task's run is unreachable
+	// from a text field, and the footer already omits "r run"); it neither
+	// queues a doomed run nor surfaces the refusal.
 	assert.True(t, tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")}))
 	assert.False(t, tp.HasPendingTrigger())
+	assert.Contains(t, tp.editName.Value(), "r")
+
+	// r as a verb — at a selector stop — refuses the doomed manual run
+	// inline rather than queuing it.
+	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyTab}) // Name -> Trigger
+	assert.True(t, tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")}))
+	assert.False(t, tp.HasPendingTrigger(),
+		"watch tasks must not queue a manual run")
 	assert.Contains(t, tp.String(), "not manually",
 		"r on a watch task must explain why manual run is unavailable")
 }
@@ -581,47 +590,8 @@ func TestTaskPaneEnterEditSelectedThenEscLeavesNoDirty(t *testing.T) {
 	assert.Empty(t, tp.ConsumeDirty(), "no task should be persisted after a no-op open")
 }
 
-// TestTaskPaneEditModeKeepsListActionsReachable is the #1288 guard: the
-// #1249 one-step edit flow must not hide the documented list verbs. Opening a
-// selected task directly into edit mode still lets the user run, toggle, or
-// delete that selected task without first knowing to press Esc.
-func TestTaskPaneEditModeKeepsListActionsReachable(t *testing.T) {
-	tp := NewTaskPane()
-	tp.SetTasks([]task.Task{{
-		ID:          "abc",
-		Name:        "nightly",
-		Prompt:      "do it",
-		CronExpr:    "* * * * *",
-		ProjectPath: newGitRepo(t),
-		Program:     "claude",
-		Enabled:     true,
-	}})
-	tp.SetFocus(true)
-	tp.EnterEditSelected()
-	require.True(t, tp.IsEditing())
-
-	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
-	require.True(t, tp.HasPendingTrigger(), "r must remain reachable from edit mode")
-	pending := tp.ConsumePendingTrigger()
-	require.NotNil(t, pending)
-	assert.Equal(t, "abc", pending.ID)
-	assert.True(t, tp.IsEditing(), "run-now leaves the edit form in place until the app consumes it")
-
-	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
-	require.True(t, tp.IsEditing(), "toggle should not kick the user out of edit")
-	require.True(t, tp.IsDirty(), "toggle from edit mode marks the task dirty")
-	assert.False(t, tp.GetTasks()[0].Enabled)
-	dirty := tp.ConsumeDirty()
-	require.Len(t, dirty, 1)
-	assert.Equal(t, "abc", dirty[0].ID)
-
-	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("D")})
-	assert.False(t, tp.IsEditing(), "deleting the task being edited returns to list mode")
-	assert.Empty(t, tp.GetTasks())
-	deleted := tp.ConsumeDeleted()
-	require.Len(t, deleted, 1)
-	assert.Equal(t, "abc", deleted[0].ID)
-}
+// TestTaskPaneEditModeKeepsListActionsReachable moved to
+// task_pane_edit_verbs_test.go alongside the edit-mode verb/typing coverage.
 
 // TestTaskPaneEditModeCtrlCCancels is the regression guard for #526: Ctrl+C
 // inside the edit form must cancel the edit (matching Esc) instead of being
@@ -1323,30 +1293,26 @@ func TestTaskPaneCreateModeEnterInPromptInsertsNewline(t *testing.T) {
 		"enter in the prompt must insert a newline")
 }
 
-func TestTaskPaneCreateModeCompactFooterShowsQuitKey(t *testing.T) {
-	require.NoError(t, keys.ApplyOverrides(nil))
-	t.Cleanup(func() { require.NoError(t, keys.ApplyOverrides(nil)) })
+// TestTaskPaneCreateModeFooterNeverAdvertisesQuit pins the create form to the
+// keys that fire in it (#6400). The quit key is gated on !IsCreating in
+// handleStateTasks (#1961), so in this form it types into the focused field
+// and does nothing elsewhere. The footer used to offer "q quit" anyway, the
+// same trap as the editor's "r run now" on Name. That holds for a rebound
+// quit key too.
+func TestTaskPaneCreateModeFooterNeverAdvertisesQuit(t *testing.T) {
+	for _, quit := range []string{"q", "Q"} {
+		require.NoError(t, keys.ApplyOverrides(map[string][]string{"quit": {quit}}))
+		t.Cleanup(func() { require.NoError(t, keys.ApplyOverrides(nil)) })
 
-	tp := NewTaskPane()
-	tp.SetSize(40, 10)
-	tp.EnterCreateMode(newGitRepo(t))
+		tp := NewTaskPane()
+		tp.SetSize(40, 10)
+		tp.EnterCreateMode(newGitRepo(t))
 
-	lines := strings.Split(tp.String(), "\n")
-	assert.Contains(t, lines[len(lines)-1], "esc cancel", "cancel remains visible")
-	assert.Contains(t, lines[len(lines)-1], "q quit", "configured quit key stays visible in the compact form footer")
-}
-
-func TestTaskPaneCreateModeFooterUsesReboundQuitKey(t *testing.T) {
-	require.NoError(t, keys.ApplyOverrides(map[string][]string{"quit": {"Q"}}))
-	t.Cleanup(func() { require.NoError(t, keys.ApplyOverrides(nil)) })
-
-	tp := NewTaskPane()
-	tp.SetSize(40, 10)
-	tp.EnterCreateMode(newGitRepo(t))
-
-	lines := strings.Split(tp.String(), "\n")
-	assert.Contains(t, lines[len(lines)-1], "Q quit", "form footer must derive the quit hint from the keymap")
-	assert.NotContains(t, lines[len(lines)-1], "q quit", "the old default quit key must not be advertised after rebinding")
+		lines := strings.Split(tp.String(), "\n")
+		footer := lines[len(lines)-1]
+		assert.Contains(t, footer, "esc cancel", "cancel remains visible")
+		assert.NotContainsf(t, footer, "quit", "quit key %q types into the form, so it is never offered: %q", quit, footer)
+	}
 }
 
 func TestTaskPaneListCompactFooterShowsRunNow(t *testing.T) {
@@ -1368,7 +1334,13 @@ func TestTaskPaneListCompactFooterShowsRunNow(t *testing.T) {
 		"compact task-list footer must keep the documented run-now affordance discoverable")
 }
 
-func TestTaskPaneEditModeCompactActionFooterShowsQuitKey(t *testing.T) {
+// TestTaskPaneEditModeCompactActionFooterKeepsLiveKeys pins the compact edit
+// footer to the keys that actually fire there (#5538, #6400). A text stop
+// lists no verb, since the glyphs type into the field (#4838). It names
+// typing, tab and esc's destination, the list. The quit key is gated on
+// !IsEditing (#1961). A selector stop advertises the abbreviated verbs
+// directly.
+func TestTaskPaneEditModeCompactActionFooterKeepsLiveKeys(t *testing.T) {
 	require.NoError(t, keys.ApplyOverrides(nil))
 	t.Cleanup(func() { require.NoError(t, keys.ApplyOverrides(nil)) })
 
@@ -1386,9 +1358,17 @@ func TestTaskPaneEditModeCompactActionFooterShowsQuitKey(t *testing.T) {
 	tp.SetFocus(true)
 	tp.EnterEditSelected()
 
-	lines := strings.Split(tp.String(), "\n")
-	assert.Contains(t, lines[len(lines)-1], "esc", "list escape remains visible")
-	assert.Contains(t, lines[len(lines)-1], "q quit", "quit key stays visible on the pinned edit action footer")
+	lastLine := func() string {
+		lines := strings.Split(stripANSI(tp.String()), "\n")
+		return lines[len(lines)-1]
+	}
+	assert.Equal(t, "type to edit · tab next · esc list", strings.TrimSpace(lastLine()),
+		"a text stop names what works in the field and keeps esc's label")
+	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyTab}) // Name -> Trigger selector
+	row := lastLine()
+	assert.Contains(t, row, "esc list", "list escape remains visible on the compact verb row")
+	assert.Contains(t, row, "x toggle", "live verbs stay advertised where they fire")
+	assert.NotContains(t, row, "quit", "the quit key never fires inside the form (#1961)")
 }
 
 // TestTaskPaneEditFormClampsToHeightWithFocusInView pins #1098 finding 1: at
@@ -1431,16 +1411,16 @@ func TestTaskPaneEditFormClampsToHeightWithFocusInView(t *testing.T) {
 // TestTaskPaneEditFormUnclampedWhenItFits: at normal sizes the form renders
 // unchanged — no window, no more-markers.
 //
-// 25, measured, not guessed: the On-done row (#2595) added a line to the form,
-// which moved the unclamped floor for this pane from 23 to 25. The two-row jump
-// is the prompt textarea, sized at height/4, crossing its own step at the same
-// time. A pane 25 tall is the task pane's share of a ~42-row terminal, and every
-// height below it still renders — clamped and scrolled, which is what #1098
-// built the window for.
+// 27, measured, not guessed: the Max-runs row (#4180) moved the unclamped floor
+// from 26 (itself moved from 25 by the Host row, #5571 W6.3, and from 23 by the
+// On-done row, #2595, whose two-row jump was the prompt textarea, sized at
+// height/4, crossing its own step at the same time) to 27. A pane 26 tall is
+// the task pane's share of a ~42-row terminal, and every height below it still
+// renders — clamped and scrolled, which is what #1098 built the window for.
 func TestTaskPaneEditFormUnclampedWhenItFits(t *testing.T) {
 	repo := newGitRepo(t)
 	tp := NewTaskPane()
-	tp.SetSize(80, 25)
+	tp.SetSize(80, 27)
 	tp.EnterCreateMode(repo)
 
 	out := tp.String()

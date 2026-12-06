@@ -54,6 +54,24 @@ func SetTrustPromptTimingForTest(retryDelay time.Duration) func() {
 	}
 }
 
+// SetWaitForReadyTimingForTest compresses the readiness wait's timing — its
+// overall timeout and, when non-zero, its poll interval — so a test outside this
+// package can exercise a readiness burn without sleeping through the full 60s
+// budget. Returns a restore func, matching SetTrustPromptTimingForTest. A
+// regression that re-admitted a row into a readiness burn would then burn this
+// short budget rather than a minute, keeping the assertion that proves the burn
+// never started fast. Test-only.
+func SetWaitForReadyTimingForTest(timeout, poll time.Duration) func() {
+	oldTimeout, oldPoll := waitForReadyTimeout, waitForReadyPollInterval
+	waitForReadyTimeout = timeout
+	if poll > 0 {
+		waitForReadyPollInterval = poll
+	}
+	return func() {
+		waitForReadyTimeout, waitForReadyPollInterval = oldTimeout, oldPoll
+	}
+}
+
 // TrustPromptTarget is a ReadinessTarget that can also dismiss its own first-run
 // trust dialog — the narrow contract DismissTrustPrompt drives, implemented both
 // by a full session.Instance and by the daemon's bare tmux config agent.
@@ -80,7 +98,7 @@ func DismissTrustPrompt(ctx context.Context, target TrustPromptTarget) error {
 	}
 	for attempts := 0; target.CheckAndHandleTrustPrompt(); attempts++ {
 		if attempts+1 >= MaxTrustPromptAttempts {
-			return fmt.Errorf("trust prompt did not dismiss after %d attempts", MaxTrustPromptAttempts)
+			return trustPromptBudgetError(target)
 		}
 		// Honor cancellation while backing off between trust-prompt retries so an
 		// abandoned create doesn't sit here sleeping and re-waiting.
@@ -96,6 +114,29 @@ func DismissTrustPrompt(ctx context.Context, target TrustPromptTarget) error {
 	return nil
 }
 
+// TrustPromptHoldReporter is a TrustPromptTarget that can say what its trust
+// gate is holding: a dialog it will not answer, on a pane unchanged past the
+// gate's settle time (#7635). The empty string means no settled hold.
+type TrustPromptHoldReporter interface {
+	// TrustPromptHold names the held dialog and the pane size, for example "a
+	// folder-trust dialog it can't read (pane 60×12)".
+	TrustPromptHold() string
+}
+
+// trustPromptBudgetError is the error for a spent dismissal budget. When the
+// target's gate reports a settled hold, the error names it. The caller tears
+// the pane down on this error, so the advice is to retry in a wider pane —
+// never to answer the dialog, which is gone by the time this is read.
+func trustPromptBudgetError(target TrustPromptTarget) error {
+	if reporter, ok := target.(TrustPromptHoldReporter); ok {
+		if held := reporter.TrustPromptHold(); held != "" {
+			return fmt.Errorf("trust prompt did not dismiss after %d attempts: af was waiting on %s — widen the pane or window and retry",
+				MaxTrustPromptAttempts, held)
+		}
+	}
+	return fmt.Errorf("trust prompt did not dismiss after %d attempts", MaxTrustPromptAttempts)
+}
+
 // instanceTrustTarget adapts a full session.Instance to TrustPromptTarget,
 // reusing the readiness adapter so the trust loop polls the same way
 // WaitForReady does.
@@ -103,6 +144,13 @@ type instanceTrustTarget struct{ instanceReadinessTarget }
 
 func (t instanceTrustTarget) CheckAndHandleTrustPrompt() bool {
 	return t.inst.CheckAndHandleTrustPrompt()
+}
+
+func (t instanceTrustTarget) TrustPromptHold() string {
+	if hold := t.inst.DialogHold(); hold != nil {
+		return hold.Subject()
+	}
+	return ""
 }
 
 // StartAndSendPromptWithConversationCapture is the canonical way to start an
@@ -161,7 +209,10 @@ func StartAndSendPromptWithConversationCapture(
 // pane-poll instead of spinning to the timeout (see WaitForReady). A nil ctx is
 // treated as context.Background().
 func WaitForReadyAndSendPrompt(ctx context.Context, instance *session.Instance, prompt string) error {
-	_, err := WaitForReadyAndSendPromptWithStatus(ctx, instance, prompt)
+	// The launch path always waits against a pane it just spawned: a
+	// lookalike limit banner there is the fresh runtime's own wall, never
+	// the residue of a wall a prior runtime recorded (#6972).
+	_, err := WaitForReadyAndSendPromptWithStatus(ctx, instance, prompt, true)
 	return err
 }
 
@@ -173,8 +224,9 @@ func WaitForReadyAndSendPromptWithStatus(
 	ctx context.Context,
 	instance *session.Instance,
 	prompt string,
+	freshRuntime bool,
 ) (session.PromptDeliveryStatus, error) {
-	return WaitForReadyAndSubmitPrompt(ctx, instance, prompt, nil)
+	return WaitForReadyAndSubmitPrompt(ctx, instance, prompt, nil, freshRuntime)
 }
 
 // WaitForReadyAndSubmitPrompt is WaitForReadyAndSendPromptWithStatus with a
@@ -188,11 +240,17 @@ func WaitForReadyAndSendPromptWithStatus(
 // If beforeSubmit fails, nothing is sent: the result is PromptNotDelivered with
 // beforeSubmit's own error, wrapped by neither ErrAgentReadiness nor
 // ErrPromptDelivery. A nil beforeSubmit, or an empty prompt, skips it.
+//
+// freshRuntime is the caller's knowledge that the wait is running against a
+// pane it just launched: a just-launched pane can never prove limit residue,
+// so a lookalike banner there stays a wall rather than being sent past
+// (#6972).
 func WaitForReadyAndSubmitPrompt(
 	ctx context.Context,
 	instance *session.Instance,
 	prompt string,
 	beforeSubmit func() error,
+	freshRuntime bool,
 ) (session.PromptDeliveryStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -214,7 +272,7 @@ func WaitForReadyAndSubmitPrompt(
 		return session.PromptDelivered, nil
 	}
 
-	if err := WaitForReady(ctx, instance); err != nil {
+	if err := waitForReadyOn(ctx, instanceReadinessTarget{inst: instance}, wallReadinessClock, freshRuntime); err != nil {
 		return session.PromptCouldNotConfirm, fmt.Errorf("%w: %w", ErrAgentReadiness, err)
 	}
 
@@ -245,7 +303,7 @@ func WaitForReadyAndSubmitPrompt(
 		// they skip the watch as well.
 		if turnSignaturedAgent(instance.ResolvedAgent()) &&
 			(status == session.PromptSentUnverified ||
-				(status == session.PromptDelivered && instance.TaskRunActive())) &&
+				(status == session.PromptDelivered && instance.RunGateActive())) &&
 			submittedTurnVisible(ctx, instanceReadinessTarget{inst: instance}) {
 			instance.RecordTaskRunTurn(time.Now())
 			if status == session.PromptSentUnverified {

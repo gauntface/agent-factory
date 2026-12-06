@@ -38,9 +38,9 @@ func captureLog(t *testing.T, logger **stdlog.Logger) *logtest.Buffer {
 	resetConfigAliasWarnings()
 	resetShellValueWarnings()
 	resetUnknownTableLeafWarnings()
-	resetRemovedBacklogWarnings()
 	resetProjectBranchPrefixWarnings()
 	resetRetainedLegacyBareRepoConfigWarnings()
+	resetDeadShiftRuneWarnings()
 	var buf logtest.Buffer
 	old := *logger
 	*logger = stdlog.New(&buf, "", 0)

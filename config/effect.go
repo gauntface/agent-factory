@@ -68,7 +68,10 @@ var keyEffectClasses = map[string]EffectClass{
 	"default_accounts":               EffectAppliedLive,
 	"session_env_passthrough":        EffectAppliedLive,
 	"on_archive_command":             EffectAppliedLive,
+	"move_cmd":                       EffectAppliedLive,
+	"sandbox_agent_config":           EffectAppliedLive,
 	"worktree_root":                  EffectAppliedLive,
+	"projects_root":                  EffectAppliedLive,
 	"vscode_server_binary":           EffectAppliedLive,
 	"daemon_poll_interval":           EffectAppliedLive,
 	"log_max_size_mb":                EffectAppliedLive,
@@ -82,17 +85,40 @@ var keyEffectClasses = map[string]EffectClass{
 	"docker.mount_agent_credentials": EffectAppliedLive,
 	"ssh.host_key_verification":      EffectAppliedLive,
 	"sandbox.ssh":                    EffectAppliedLive,
+	"sandbox.binary":                 EffectAppliedLive,
+	"hosts":                          EffectAppliedLive,
+	"default_host":                   EffectAppliedLive,
 	// The network listener keys apply live since #2480 PR2: require_token /
 	// require_loopback_token / cors_allowed_origins are read per request
 	// (livePosture), and listen_addr / preview_listen_addr rebind in place
 	// (bind-new-before-close). A listen_addr rebind that FAILS is surfaced as a
 	// warning and reported as deferred to the next daemon start — the class here is
 	// the success case; the runtime outcome overrides the notice on failure.
-	"network.listen_addr":            EffectAppliedLive,
-	"network.preview_listen_addr":    EffectAppliedLive,
+	"network.listen_addr":         EffectAppliedLive,
+	"network.preview_listen_addr": EffectAppliedLive,
+	// The editor-origin pool is read when a session's editor origin is first
+	// allocated and its listener bound; listeners already up keep serving.
+	"network.editor_origin_ports":    EffectNextDaemonStart,
 	"network.require_token":          EffectAppliedLive,
 	"network.require_loopback_token": EffectAppliedLive,
-	"network.cors_allowed_origins":   EffectAppliedLive,
+	// The #5137 opt-in is posture, not an address, but reconcile consults it on
+	// every apply: flipping it true lets a refused non-loopback listen_addr bind
+	// in place, and withdrawing it retires a serving one — so live, like the
+	// other auth-posture keys.
+	"network.allow_unauthenticated_network": EffectAppliedLive,
+	"network.cors_allowed_origins":          EffectAppliedLive,
+	// Read per request with the rest of the listener posture, like
+	// cors_allowed_origins, so it needs no rebind.
+	"network.allowed_hosts": EffectAppliedLive,
+	// The account-handoff engine (#6776) reads this table live on both of its
+	// paths (#7044). ApplyConfig reruns its opt-in discovery after the swap
+	// (daemon/config_apply.go), so a global off↔shadow takes effect on the save;
+	// and every engine pass re-resolves each session's config against the live
+	// global snapshot (daemon/account_handoff.go), so any other leaf applies on
+	// the next pass. This class describes the GLOBAL save surfaces only: a
+	// --project write never reaches the daemon, and its notice says what happens
+	// instead (projectConfigEffectNotice in commands/configcmd.go).
+	"account_handoff": EffectAppliedLive,
 	// Next daemon start — the daemon reads these once, at startup.
 	"root_agents":   EffectNextDaemonStart,
 	"root_agent":    EffectNextDaemonStart,
@@ -114,8 +140,12 @@ var keyEffectClasses = map[string]EffectClass{
 	// by the daemon from its live config on each activation — so a save is in
 	// force for the next upgrade either path tries, with nothing to restart.
 	"upgrade_clear_unverifiable_artifacts": EffectAppliedLive,
-	"keys":                                 EffectNextAfLaunch,
-	"detach_keys":                          EffectNextAfLaunch,
+	// The daemon serves GetConfig from a fresh config.toml read on every RPC, so
+	// a saved [web] value is what the running daemon answers the very next read —
+	// and the writing browser has already applied it locally (#5500).
+	"web":         EffectAppliedLive,
+	"keys":        EffectNextAfLaunch,
+	"detach_keys": EffectNextAfLaunch,
 }
 
 // AllEffectClassifiedKeys returns the canonical name of every key in

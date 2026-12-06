@@ -6206,14 +6206,18 @@ function currentMode() {
     return "dark";
   }
 }
-function surface(mode) {
+function surface(mode, token2 = "--af-surface") {
   const probe = document.createElement("span");
   probe.dataset.afTheme = mode;
   probe.hidden = true;
   document.documentElement.append(probe);
-  const color = getComputedStyle(probe).getPropertyValue("--af-surface").trim();
+  const color = getComputedStyle(probe).getPropertyValue(token2).trim();
   probe.remove();
   return color;
+}
+function themeSurfaces() {
+  const both = (mode) => [surface(mode), surface(mode, "--af-surface-raised")];
+  return { light: both("light"), dark: both("dark") };
 }
 function themeColorMetaContents(choice) {
   return { light: surface(choice === "system" ? "light" : choice), dark: surface(choice === "system" ? "dark" : choice) };
@@ -6453,6 +6457,522 @@ async function copyText(text) {
   }
 }
 
+// src/types.ts
+var Liveness = {
+  Unset: 0,
+  Running: 1,
+  Ready: 2,
+  Lost: 3,
+  Dead: 4,
+  Archived: 5,
+  LimitReached: 6
+};
+var TabKind = {
+  Agent: 0,
+  Shell: 1,
+  Process: 2,
+  /** A URL/iframe tab (no PTY): rendered as an iframe, not an xterm. A loopback
+   *  target is reverse-proxied by the daemon (/v1/webtab/...); an external URL is
+   *  iframed directly. Mirrors session.TabKindWeb (session/tab.go). */
+  Web: 3,
+  /** A VS Code editor tab (no PTY, and no URL either): a daemon-managed
+   *  per-session code-server rooted at the session's worktree, reachable only
+   *  through the daemon proxy (/v1/webtab/...). Mirrors session.TabKindVSCode
+   *  (session/tab.go) — the kind travels as a bare int, so this MUST stay in
+   *  lockstep with the Go enum. */
+  VSCode: 4,
+  /** A proposal Docs tab (no PTY, no URL): the proposal named by `proposal`.
+   *  Mirrors session.TabKindDocs (session/tab.go). */
+  Docs: 5
+};
+var InFlightOp = {
+  None: 0,
+  Creating: 1,
+  Killing: 2,
+  Archiving: 3,
+  Restoring: 4,
+  Replacing: 5,
+  Respawning: 6
+};
+var Status = {
+  Running: 0,
+  Ready: 1,
+  Loading: 2,
+  Deleting: 3,
+  Dead: 4,
+  Lost: 5,
+  Archived: 6
+};
+
+// src/time.ts
+function formatDuration(ms) {
+  const age = Math.max(0, ms);
+  const minute = 6e4, hour = 60 * minute, day = 24 * hour;
+  if (age < minute) return "<1m";
+  if (age < hour) return `${Math.floor(age / minute)}m`;
+  if (age < day) return `${Math.floor(age / hour)}h`;
+  return `${Math.floor(age / day)}d`;
+}
+function formatTime(value, now = /* @__PURE__ */ new Date()) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Unknown time";
+  const delta = date.getTime() - now.getTime();
+  if (Math.abs(delta) < 24 * 60 * 6e4) {
+    const duration = formatDuration(Math.abs(delta));
+    return delta >= 0 ? `in ${duration}` : `${duration} ago`;
+  }
+  return date.toLocaleString(void 0, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+// src/status.ts
+var OPERATOR_KIND_LABELS = {
+  attention: "Needs attention",
+  "needs-you": "Idle",
+  working: "Working",
+  "waiting-limit": "Waiting on a limit",
+  broken: "Broken",
+  archived: "Archived"
+};
+var ROW_KIND_LABELS = {
+  ready: "Ready",
+  working: "Working",
+  lost: "Lost",
+  dead: "Dead",
+  limit: "Limit reached",
+  archived: "Archived"
+};
+var IDLE_REASON_LABELS = {
+  "usage-limit": "usage limit",
+  "process-exited": "process exited",
+  "restore-gave-up": "restore gave up",
+  "restore-waiting-on-environment": "restore waiting on environment",
+  "recreate-pending": "recreate notice pending",
+  "prompt-not-delivered": "prompt not delivered",
+  "delivery-unconfirmed": "delivery unknown",
+  "no-pane-change-since-delivery": "no change after delivery",
+  "settled-after-pane-change": "pane changed"
+};
+function idleReasonDetail(s, now = /* @__PURE__ */ new Date()) {
+  const label = idleReasonLabel(s.idle_reason);
+  if (!label) {
+    return "";
+  }
+  let detail = label;
+  if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
+    const { attempts, error, kind } = s.lost_restore_failure;
+    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
+      if (kind === "archive-did-not-finish") {
+        detail = error;
+      } else {
+        const noun = attempts === 1 ? "attempt" : "attempts";
+        detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      }
+    }
+  }
+  if (s.idle_reason === "restore-waiting-on-environment" && s.lost_restore_wait) {
+    const { attempts, error } = s.lost_restore_wait;
+    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
+      const noun = attempts === 1 ? "environmental failure" : "environmental failures";
+      detail = `restore is waiting on the environment (${attempts} ${noun}): ${error}`;
+    }
+  }
+  if (s.last_pane_churn_at) {
+    const churn = new Date(s.last_pane_churn_at);
+    if (!Number.isNaN(churn.getTime())) {
+      const age = `${formatPaneChurnAge(churn, now)} ago`;
+      detail += s.idle_reason === "settled-after-pane-change" ? ` \xB7 ${age}` : ` \xB7 pane changed ${age}`;
+    }
+  }
+  return detail;
+}
+function idleReasonLabel(reason) {
+  return reason ? IDLE_REASON_LABELS[reason] ?? "" : "";
+}
+function unreachableDetail(s, now = /* @__PURE__ */ new Date()) {
+  const u = s.unreachable;
+  if (!u?.since || !u.error) {
+    return "";
+  }
+  const since = new Date(u.since);
+  if (Number.isNaN(since.getTime())) {
+    return "";
+  }
+  return `unreachable ${formatPaneChurnAge(since, now)} ago \xB7 ${u.error}`;
+}
+function formatPaneChurnAge(churn, now) {
+  return formatDuration(now.getTime() - churn.getTime());
+}
+var DEAD_ICON = "circle";
+var LOST_ICON = "circle-dashed";
+var ARCHIVED_ICON = "archive";
+var LIMIT_ICON = "diamond";
+var WORKING = { icon: "loader-circle", kind: "working", label: ROW_KIND_LABELS.working };
+function rowStatus(s) {
+  const op = s.in_flight_op ?? InFlightOp.None;
+  if (op !== InFlightOp.None) {
+    return WORKING;
+  }
+  return dotForLiveness(livenessOf(s));
+}
+function isWorking(s) {
+  return rowStatus(s).kind === "working";
+}
+function hasInFlightOp(s) {
+  return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
+}
+function isRestoringLiveSession(s) {
+  const lv = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring && (lv === Liveness.Lost || lv === Liveness.Dead);
+}
+function isCreating(s) {
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
+}
+function rowKind(s) {
+  return rowStatus(s).kind;
+}
+function operatorKind(s) {
+  const displayed = rowKind(s);
+  if (hasAttention(s)) {
+    return "attention";
+  }
+  if (displayed === "working") {
+    return "working";
+  }
+  if (displayed === "archived") {
+    return "archived";
+  }
+  if (displayed === "limit" || s.idle_reason === "usage-limit") {
+    return "waiting-limit";
+  }
+  if (displayed === "lost" || displayed === "dead" || s.idle_reason === "process-exited" || s.idle_reason === "prompt-not-delivered") {
+    return "broken";
+  }
+  return "needs-you";
+}
+function hasAttention(s) {
+  if (!s.attention) {
+    return false;
+  }
+  const kind = rowKind(s);
+  return kind === "ready" || kind === "working";
+}
+function otherAttentionCount(sessions, selectedId) {
+  return sessions.filter((s) => s.id !== selectedId && hasAttention(s)).length;
+}
+function attentionWords(count) {
+  if (count <= 0) return "";
+  return count === 1 ? "1 session needs attention" : `${count} sessions need attention`;
+}
+function attentionReason(s) {
+  return hasAttention(s) ? (s.attention?.reason ?? "").trim() : "";
+}
+function rowDot(s) {
+  if (hasAttention(s)) {
+    return { icon: "circle", kind: "attention" };
+  }
+  const status = rowStatus(s);
+  if (status.kind !== "ready") {
+    return status.icon ? { icon: status.icon, kind: status.kind } : null;
+  }
+  switch (operatorKind(s)) {
+    case "broken":
+      return { icon: DEAD_ICON, kind: "dead" };
+    case "waiting-limit":
+      return { icon: LIMIT_ICON, kind: "limit" };
+    default:
+      return null;
+  }
+}
+function livenessOf(s) {
+  const lv = s.liveness ?? Liveness.Unset;
+  if (lv !== Liveness.Unset) {
+    return lv;
+  }
+  switch (s.status) {
+    case Status.Ready:
+      return Liveness.Ready;
+    case Status.Dead:
+      return Liveness.Dead;
+    case Status.Lost:
+      return Liveness.Lost;
+    case Status.Archived:
+      return Liveness.Archived;
+    // Running and the transient values (Loading/Deleting, which never persist)
+    // fall through to the working dot, matching render.go's LivenessUnset arm.
+    default:
+      return Liveness.Running;
+  }
+}
+function dotForLiveness(lv) {
+  switch (lv) {
+    case Liveness.Ready:
+      return { icon: null, kind: "ready", label: ROW_KIND_LABELS.ready };
+    case Liveness.Lost:
+      return { icon: LOST_ICON, kind: "lost", label: ROW_KIND_LABELS.lost };
+    case Liveness.Dead:
+      return { icon: DEAD_ICON, kind: "dead", label: ROW_KIND_LABELS.dead };
+    case Liveness.Archived:
+      return { icon: ARCHIVED_ICON, kind: "archived", label: ROW_KIND_LABELS.archived };
+    case Liveness.LimitReached:
+      return { icon: LIMIT_ICON, kind: "limit", label: ROW_KIND_LABELS.limit };
+    // LiveRunning and LivenessUnset both render as working (render.go:285, 297).
+    case Liveness.Running:
+    case Liveness.Unset:
+    default:
+      return WORKING;
+  }
+}
+function isArchived(s) {
+  return livenessOf(s) === Liveness.Archived;
+}
+function isLimitReached(s) {
+  return livenessOf(s) === Liveness.LimitReached && (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None;
+}
+function hasLimitWallLiveness(s) {
+  return livenessOf(s) === Liveness.LimitReached;
+}
+function isPendingManualHandoffDeliveryUnconfirmed(s) {
+  const pending = s.pending_account_swap;
+  const liveness = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None && s.user_killed !== true && (liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached) && pending?.manual === true && pending.replacement_panes_started === true && pending.mission_delivery_status !== void 0 && pending.mission_delivery_status !== "not-delivered";
+}
+function ambiguousHandoffDelivery(status) {
+  return status === "sent-unverified" || status === "could-not-confirm";
+}
+function confirmableHandoffDelivery(status) {
+  return ambiguousHandoffDelivery(status) || status === "delivered";
+}
+function isPendingAgentHandoffDeliveryUnconfirmed(s) {
+  const liveness = livenessOf(s);
+  const status = s.pending_handoff_delivery_status;
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
+  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && ambiguousHandoffDelivery(status) && s.user_killed !== true && !dead && // Mirrors CanRetryPendingHandoffMissionDelivery: ADMISSION, not
+  // presentation — the daemon routes on this shape, and its limit arm
+  // transfers a startup-unknown-at-the-wall mission to scheduled retry
+  // rather than refusing it (#6928 review). The resend-vs-resume label
+  // split lives in the TUI picker; the web offers the retry the daemon
+  // admits.
+  (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) && (op === InFlightOp.None || op === InFlightOp.Replacing);
+}
+function isPendingAgentHandoffDeliveryConfirmable(s) {
+  const liveness = livenessOf(s);
+  const status = s.pending_handoff_delivery_status;
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
+  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Replacing) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
+}
+function isPendingSwapDeliveryConfirmable(s) {
+  const pending = s.pending_account_swap;
+  const liveness = livenessOf(s);
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
+  const status = pending?.mission_delivery_status;
+  return pending !== void 0 && pending !== null && pending.replacement_panes_started === true && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Respawning) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
+}
+function canHandoff(s) {
+  return s.can_handoff === true;
+}
+function canProposal(s) {
+  return !isArchived(s) && !isOffBoxWorkspace(s);
+}
+function isRootSession(s) {
+  return s.is_root === true;
+}
+function compareSessionsForRail(a, b) {
+  const aArchived = isArchived(a);
+  const aa = aArchived ? 1 : 0;
+  const bb = isArchived(b) ? 1 : 0;
+  if (aa !== bb) {
+    return aa - bb;
+  }
+  const ar = isRootSession(a) ? 0 : 1;
+  const br = isRootSession(b) ? 0 : 1;
+  if (ar !== br) {
+    return ar - br;
+  }
+  const at = a.created_at ?? "";
+  const bt = b.created_at ?? "";
+  if (at !== bt) {
+    const asc = at < bt ? -1 : 1;
+    return aArchived ? -asc : asc;
+  }
+  return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
+}
+var OFF_BOX_BACKENDS = /* @__PURE__ */ new Set(["docker", "ssh", "sandbox", "remote"]);
+function isOffBoxWorkspace(s) {
+  return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
+}
+function rowTitle(s) {
+  const lv = livenessOf(s);
+  const op = s.in_flight_op ?? InFlightOp.None;
+  let title = s.title;
+  if (isOffBoxWorkspace(s)) {
+    title = "[remote] " + title;
+  }
+  if (lv === Liveness.Lost) {
+    title = "[lost] " + title;
+  }
+  if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
+    title = "[deleting] " + title;
+  }
+  if (lv === Liveness.LimitReached) {
+    title = limitBadgePrefix(s) + title;
+  }
+  const recreate = rootRecreateNote(s);
+  if (recreate) {
+    title = `[${recreate}] ` + title;
+  }
+  if (archiveWarningText(s) !== "") {
+    title = "[archive incomplete] " + title;
+  }
+  if (s.unreachable?.since && s.unreachable?.error) {
+    title = "[unreachable] " + title;
+  }
+  if (s.model_change) {
+    title = "[model changed] " + title;
+  }
+  return title;
+}
+function archiveWarningText(s) {
+  return s.archive_warning?.trim() ?? "";
+}
+var CALLBACK_UNAVAILABLE_PREFIX = "af callback unavailable: ";
+function callbackUnavailableText(s) {
+  const reason = s.callback_unavailable?.trim() ?? "";
+  return reason === "" ? "" : CALLBACK_UNAVAILABLE_PREFIX + reason;
+}
+var AGENT_CONFIG_SKIPPED_PREFIX = "af agent config skipped: ";
+function agentConfigSkippedText(s) {
+  const entries = (s.agent_config_skipped ?? []).map((entry) => entry.trim()).filter((entry) => entry !== "");
+  return entries.length === 0 ? "" : AGENT_CONFIG_SKIPPED_PREFIX + entries.join("; ");
+}
+var SETUP_HOOK_FAILED_PREFIX = "af setup hook failed: ";
+function setupHookFailedText(s) {
+  const note = s.setup_hook_failed?.trim() ?? "";
+  return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
+}
+function sessionWarningText(s) {
+  return [
+    archiveWarningText(s),
+    callbackUnavailableText(s),
+    agentConfigSkippedText(s),
+    setupHookFailedText(s)
+  ].filter((t) => t !== "").join(" \xB7 ");
+}
+function rootRecreateNote(s) {
+  switch (s.root_recreate_context) {
+    case "fresh":
+      return "fresh context";
+    case "unknown":
+      return "context unknown";
+    default:
+      return "";
+  }
+}
+function limitBadgePrefix(s) {
+  if (!s.limit_reset_at) {
+    return "[limit] ";
+  }
+  const reset = new Date(s.limit_reset_at);
+  if (Number.isNaN(reset.getTime())) {
+    return "[limit] ";
+  }
+  return `[limit] resets ${formatLimitReset(reset, /* @__PURE__ */ new Date())} `;
+}
+function formatLimitReset(reset, now) {
+  const h12 = (reset.getHours() + 11) % 12 + 1;
+  const ampm = reset.getHours() < 12 ? "am" : "pm";
+  const min = reset.getMinutes();
+  const clock = min === 0 ? `${h12}${ampm}` : `${h12}:${String(min).padStart(2, "0")}${ampm}`;
+  const sameDay = reset.getFullYear() === now.getFullYear() && reset.getMonth() === now.getMonth() && reset.getDate() === now.getDate();
+  if (sameDay) {
+    return clock;
+  }
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[reset.getMonth()]} ${reset.getDate()} ${clock}`;
+}
+function placementShort(s) {
+  const p = s.placement;
+  if (!p || p.kind !== "remote") return "";
+  return p.host || p.backend || "";
+}
+function placementDetail(s) {
+  const p = s.placement;
+  if (!p) return "";
+  const parts = [];
+  if (p.kind === "remote") {
+    parts.push(placementShort(s));
+    if (p.host && p.backend) parts.push(p.backend);
+  } else {
+    parts.push("local");
+  }
+  if (p.location) parts.push(p.location);
+  return parts.filter(Boolean).join(" \xB7 ");
+}
+
+// src/backends.ts
+var HOST_VALUE_PREFIX = "host:";
+function hostFromChoiceValue(value) {
+  return value.startsWith(HOST_VALUE_PREFIX) ? value.slice(HOST_VALUE_PREFIX.length) : "";
+}
+var REPO_DEFAULT = "";
+function backendChoices(catalog) {
+  if (catalog === null) {
+    return [{ value: REPO_DEFAULT, label: "Repo default", status: "available", reason: "" }];
+  }
+  const callbackAdvisory = (opt) => {
+    if (opt?.status !== "available") return "";
+    const parts = [];
+    if (opt.note) parts.push(`Host ${opt.note}`);
+    if (opt.callback_unavailable_reason) parts.push(CALLBACK_UNAVAILABLE_PREFIX + opt.callback_unavailable_reason);
+    return parts.join(" \xB7 ");
+  };
+  const resolvedDefault = catalog.backends.find((opt) => opt.name === catalog.default);
+  const choices = [
+    {
+      value: REPO_DEFAULT,
+      // "Repo default" with no parenthetical when the daemon reports no default:
+      // that is the misconfigured case, where naming a backend would be inventing
+      // one. The reason says what is wrong with the key.
+      label: catalog.default === "" ? "Repo default" : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+      // Taken from the daemon, not inferred here. A repo whose declared default is
+      // broken resolves to that broken backend and FAILS — it does not quietly run
+      // local — so the default is not automatically a safe harbour.
+      status: catalog.default_status,
+      reason: catalog.default_status === "available" ? callbackAdvisory(resolvedDefault) : catalog.default_reason ?? ""
+    }
+  ];
+  for (const opt of catalog.backends) {
+    choices.push({
+      value: opt.name,
+      label: opt.label,
+      status: opt.status,
+      reason: opt.status === "available" ? callbackAdvisory(opt) : opt.reason ?? ""
+    });
+  }
+  for (const h2 of catalog.hosts ?? []) {
+    const parts = [`host: ${h2.name}`];
+    if (h2.address) parts[0] += ` (${h2.address})`;
+    if (h2.name === catalog.default_host) parts[0] += " \xB7 default";
+    choices.push({
+      value: HOST_VALUE_PREFIX + h2.name,
+      label: parts[0],
+      status: h2.status,
+      reason: h2.status === "available" ? "" : h2.reason ?? ""
+    });
+  }
+  return choices;
+}
+function backendNotice(choices, selected) {
+  const choice = choices.find((c) => c.value === selected);
+  return choice === void 0 ? "" : choice.reason;
+}
+function backendSelectable(choices, selected) {
+  const choice = choices.find((c) => c.value === selected);
+  return choice === void 0 || choice.status === "available";
+}
+
 // src/api.ts
 var TOKEN_KEY = "af.token";
 function loadToken() {
@@ -6528,6 +7048,7 @@ function isDaemonRejection(err, status) {
   return err?.daemon_rejected === true && status !== 502 && status !== 504 && envelopeErrorCode(err) !== MUTATION_COMMITTED_ERROR_CODE;
 }
 var MUTATION_COMMITTED_ERROR_CODE = "mutation_committed";
+var PROJECT_REBOUND_ERROR_CODE = "project_rebound";
 var ApiError = class extends Error {
   status;
   code;
@@ -6544,11 +7065,19 @@ var ApiError = class extends Error {
 function isMutationCommittedError(e) {
   return e instanceof ApiError && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
 }
+function isProjectReboundError(e) {
+  return e instanceof ApiError && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
+}
 function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
-async function af(method, body, token2) {
-  const headers = { "Content-Type": "application/json" };
+var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
+var CLIENT_VERSION = "182c720d4508";
+async function af(method, body, token2, signal) {
+  const headers = {
+    "Content-Type": "application/json",
+    [CLIENT_VERSION_HEADER]: CLIENT_VERSION
+  };
   if (token2 !== "") {
     headers.Authorization = `Bearer ${token2}`;
   }
@@ -6557,7 +7086,8 @@ async function af(method, body, token2) {
     resp = await fetch(`/v1/${method}`, {
       method: "POST",
       headers,
-      body: JSON.stringify(body ?? {})
+      body: JSON.stringify(body ?? {}),
+      signal: signal ?? null
     });
   } catch (e) {
     throw new ApiError(0, `cannot reach the daemon: ${errorText(e)}`);
@@ -6577,14 +7107,33 @@ async function af(method, body, token2) {
   }
   return env?.data;
 }
+var ARCHIVED_PAGE_SIZE = 50;
 async function fetchSessionSnapshot(token2) {
-  const resp = await af("Snapshot", { repo_id: "" }, token2);
+  const resp = await af("Snapshot", { repo_id: "", lazy_archive: true }, token2);
   return {
     sessions: resp.instances ?? [],
+    archived: resp.archived_total === void 0 ? void 0 : { total: resp.archived_total, byProject: resp.archived_by_project ?? {} },
     operationLockTimeoutMs: resp.operation_lock_timeout_ms,
     operationClockMs: resp.operation_clock_ms,
-    daemonBootId: resp.boot_id
+    daemonBootId: resp.boot_id,
+    skippedRepos: resp.skipped_repos
   };
+}
+async function fetchArchivedPage(token2, opts) {
+  const resp = await af("Snapshot", {
+    repo_id: "",
+    statuses: ["archived"],
+    newest_first: true,
+    limit: opts.limit ?? ARCHIVED_PAGE_SIZE,
+    ...opts.project ? { project_path: opts.project } : {},
+    ...opts.before ? { before: opts.before } : {}
+  }, token2);
+  return { sessions: resp.instances ?? [], next: resp.next_before ?? null };
+}
+async function fetchSessionsById(token2, ids) {
+  if (ids.length === 0) return [];
+  const resp = await af("Snapshot", { repo_id: "", ids }, token2);
+  return resp.instances ?? [];
 }
 async function probeAuthRequired() {
   let resp;
@@ -6621,7 +7170,10 @@ async function createSession(input, token2) {
     prompt: input.prompt
   };
   const backend = (input.backend ?? "").trim();
-  if (backend !== "") {
+  const host = hostFromChoiceValue(backend);
+  if (host !== "") {
+    body.host = host;
+  } else if (backend !== "") {
     body.backend = backend;
   }
   const account = (input.account ?? "").trim();
@@ -6643,8 +7195,16 @@ async function killSession(id, title, token2) {
     throw new ApiError(200, result.warning, MUTATION_COMMITTED_ERROR_CODE);
   }
 }
-async function clearAttention(id, token2) {
-  await af("SetAttention", { id, clear: true }, token2);
+async function fetchKeptBranch(id, title, token2) {
+  try {
+    const r = await af("WorkspaceFacts", { id, title, repo_id: "" }, token2);
+    return r.kept_branch ?? {};
+  } catch {
+    return { unreadable: true };
+  }
+}
+async function clearAttention(id, setAt, token2) {
+  await af("SetAttention", { id, clear: true, set_at: setAt }, token2);
 }
 async function archiveSession(id, title, token2) {
   const result = await af("ArchiveSession", { id, title, repo_id: "" }, token2);
@@ -6665,12 +7225,13 @@ async function restoreSession(id, title, token2, expectedDaemonBootId) {
 }
 async function resumeFromLimit(id, title, token2) {
   const result = await af("ResumeFromLimit", { id, title, repo_id: "" }, token2);
-  if (!result.ok) {
-    throw new Error(result.reason || "resume was not performed");
-  }
   if (result.warning) {
     throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);
   }
+  if (!result.ok) {
+    throw new Error(result.reason || "resume was not performed");
+  }
+  return result.reason ?? null;
 }
 var CONFIRM_HANDOFF_UNSUPPORTED = "daemon does not serve ConfirmHandoffDelivery (likely an older daemon \u2014 upgrade it); the pending mission was left untouched";
 async function confirmHandoffDelivery(id, title, token2) {
@@ -6724,16 +7285,48 @@ async function registerProject(path, token2) {
   const resp = await af("RegisterProject", { path }, token2);
   return resp.project;
 }
-async function rebindProject(id, path, token2) {
-  const resp = await af("RebindProject", { id, path }, token2);
+var SCP_LIKE_GIT_URL = /^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9._~/-]+$/;
+function looksLikeGitURL(value) {
+  const trimmed = value.trim();
+  return trimmed.includes("://") || SCP_LIKE_GIT_URL.test(trimmed);
+}
+async function registerProjectURL(url, token2) {
+  const resp = await af("RegisterProject", { url }, token2);
+  return resp.project;
+}
+var GUARDED_REBIND_UNSUPPORTED = "this daemon predates guarded rebinds \u2014 upgrade it, or rebind from the daemon host";
+async function rebindProject(id, path, token2, expectedRoot = null, expectedCheckoutID = null) {
+  const request = {
+    id,
+    path
+  };
+  if (expectedRoot !== null && expectedRoot !== "") {
+    request.expected_root = expectedRoot;
+  }
+  if (expectedCheckoutID !== null && expectedCheckoutID !== "") {
+    request.expected_checkout_id = expectedCheckoutID;
+  }
+  if (request.expected_root !== void 0 || request.expected_checkout_id !== void 0) {
+    let resp2;
+    try {
+      resp2 = await af("RebindProjectGuarded", request, token2);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404 && (e.daemonRejected || e.code === "" && e.message === 'unknown route "/v1/RebindProjectGuarded"')) {
+        throw new ApiError(404, GUARDED_REBIND_UNSUPPORTED, e.code, true);
+      }
+      throw e;
+    }
+    return resp2.project;
+  }
+  const resp = await af("RebindProject", request, token2);
   return resp.project;
 }
 async function setProjectColor(id, color, token2) {
   const resp = await af("SetProjectColor", { id, color }, token2);
   return resp.project;
 }
-async function listProjects(token2) {
-  const resp = await af("ListProjects", {}, token2);
+async function listProjects(token2, signal) {
+  const resp = await af("ListProjects", {}, token2, signal);
   return resp.projects ?? [];
 }
 async function listDirectory(path, token2) {
@@ -6807,6 +7400,26 @@ async function fetchPreviewOrigin(sessionId, tabId, token2) {
     return "";
   }
 }
+async function fetchEditorPortOrigin(sessionId, token2) {
+  const url = `/v1/editor-origin?session=${encodeURIComponent(sessionId)}`;
+  const headers = { "Content-Type": "application/json" };
+  if (token2 !== "") {
+    headers.Authorization = `Bearer ${token2}`;
+  }
+  try {
+    const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
+    if (!resp.ok) {
+      return null;
+    }
+    const env = await resp.json();
+    if (env?.error != null || !env?.data?.origin || !env?.data?.bootstrap_url) {
+      return null;
+    }
+    return { origin: env.data.origin, bootstrapUrl: env.data.bootstrap_url };
+  } catch {
+    return null;
+  }
+}
 async function probeWebTab(path, token2, timeoutMs) {
   const headers = {};
   if (token2 !== "") {
@@ -6849,41 +7462,82 @@ function requireTaskID(id, action) {
   }
 }
 async function addTask(task, token2) {
-  await af("AddTask", { task }, token2);
+  await af("AddTask", { task, validate_path: true }, token2);
 }
 function projectExpectation(task) {
   return { enforce: true, project_path: task.project_path ?? "" };
 }
 async function updateTask(task, update, token2) {
   requireTaskID(task.id, "update a task");
-  await af("UpdateTask", { id: task.id, update, expect: projectExpectation(task) }, token2);
+  await af("UpdateTask", { id: task.id, update, expect: projectExpectation(task), validate_path: true }, token2);
 }
 async function triggerTask(task, token2) {
   requireTaskID(task.id, "trigger a task");
-  await af("TriggerTask", { id: task.id, expect: projectExpectation(task) }, token2);
+  const result = await af("TriggerTask", { id: task.id, expect: projectExpectation(task) }, token2);
+  if (result.warning) {
+    throw new ApiError(200, result.warning, MUTATION_COMMITTED_ERROR_CODE);
+  }
 }
 async function removeTask(task, token2) {
   requireTaskID(task.id, "remove a task");
   await af("RemoveTask", { id: task.id, expect: projectExpectation(task) }, token2);
 }
-async function getConfig(token2) {
-  const resp = await af("GetConfig", {}, token2);
-  return { entries: resp?.entries ?? [], path: resp?.path ?? "" };
+async function getConfig(token2, repoPath = "") {
+  const body = {};
+  if (repoPath) body.repo_path = repoPath;
+  const resp = await af("GetConfig", body, token2);
+  return {
+    entries: resp?.entries ?? [],
+    path: resp?.path ?? "",
+    project_root: resp?.project_root ?? "",
+    project_error: resp?.project_error ?? ""
+  };
 }
 async function setConfigValue(key, value, token2) {
   return af("SetConfigValue", { key, value }, token2);
+}
+async function editHosts(edit, token2) {
+  return af(
+    "SetConfigValue",
+    { key: "hosts", hosts_edit: edit },
+    token2
+  );
+}
+async function checkHost(name, token2) {
+  return af("CheckHost", { host: name }, token2);
+}
+async function daemonHealth(token2) {
+  const headers = {
+    [CLIENT_VERSION_HEADER]: CLIENT_VERSION
+  };
+  if (token2 !== "") {
+    headers.Authorization = `Bearer ${token2}`;
+  }
+  try {
+    const resp = await fetch("/v1/health", { headers });
+    if (!resp.ok) return null;
+    const env = await resp.json();
+    return env?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+async function explainConfig(key, token2, repoPath) {
+  const body = { key };
+  if (repoPath) body.repo_path = repoPath;
+  return af("ExplainConfig", body, token2);
 }
 function spawnConfigAssistant(token2) {
   return af("config-assistant", {}, token2);
 }
 async function reapConfigAssistant(token2) {
-  const headers = {};
+  const headers = { "Content-Type": "application/json" };
   if (token2 !== "") {
     headers.Authorization = `Bearer ${token2}`;
   }
   let resp;
   try {
-    resp = await fetch("/v1/config-assistant", { method: "DELETE", headers });
+    resp = await fetch("/v1/config-assistant", { method: "DELETE", headers, body: "{}" });
   } catch (e) {
     throw new ApiError(0, `cannot reach the daemon: ${errorText(e)}`);
   }
@@ -6904,6 +7558,10 @@ async function listAccounts(token2, repoPath = "") {
   const body = repoPath === "" ? {} : { repo_path: repoPath };
   const resp = await af("ListAccounts", body, token2);
   return { entries: resp?.entries ?? [], agents: resp?.agents ?? [], defaults: resp?.defaults ?? {}, resolved_agents: resp?.resolved_agents ?? {} };
+}
+async function quotaReport(token2) {
+  const resp = await af("QuotaReport", {}, token2);
+  return { agents: resp?.agents ?? [], warnings: resp?.warnings ?? [], accounts: resp?.accounts ?? [], mover: resp?.mover ?? "" };
 }
 async function registerAccount(agent, name, token2) {
   return af("RegisterAccount", { agent, name }, token2);
@@ -6975,7 +7633,8 @@ function decideKey(key, ctx, mods = {}) {
       return { kind: "none" };
     }
     if (key === "t" || key === "T") {
-      const tabKind = key === "t" ? "shell" : "vscode";
+      if (mods.ctrl || mods.meta || mods.alt) return { kind: "none" };
+      const tabKind = mods.shift ?? key === "T" ? "vscode" : "shell";
       return ctx.newTabKinds.includes(tabKind) ? { kind: "newTab", tabKind } : { kind: "none" };
     }
     if (key === "w") {
@@ -7242,6 +7901,17 @@ var TriangleAlert = [
   ["path", { d: "M12 17h.01" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/wifi-off.mjs
+var WifiOff = [
+  ["path", { d: "M12 20h.01" }],
+  ["path", { d: "M8.5 16.429a5 5 0 0 1 7 0" }],
+  ["path", { d: "M5 12.859a10 10 0 0 1 5.17-2.69" }],
+  ["path", { d: "M19 12.859a10 10 0 0 0-2.007-1.523" }],
+  ["path", { d: "M2 8.82a15 15 0 0 1 4.177-2.643" }],
+  ["path", { d: "M22 8.82a15 15 0 0 0-11.288-3.764" }],
+  ["path", { d: "m2 2 20 20" }]
+];
+
 // node_modules/lucide/dist/esm/icons/x.mjs
 var X = [
   ["path", { d: "M18 6 6 18" }],
@@ -7259,6 +7929,7 @@ var ICONS = {
   "chevron-down": ChevronDown,
   circle: Circle,
   "circle-dashed": CircleDashed,
+  "wifi-off": WifiOff,
   "circle-question": CircleQuestionMark,
   diamond: Diamond,
   ellipsis: Ellipsis,
@@ -7267,9 +7938,9 @@ var ICONS = {
   folder: Folder,
   "folder-git": FolderGit2,
   funnel: Funnel,
+  "loader-circle": LoaderCircle,
   "git-branch": GitBranch,
   link: Link,
-  "loader-circle": LoaderCircle,
   menu: Menu,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
@@ -7353,18 +8024,19 @@ function placeMenu(trigger, panel) {
   for (let node = trigger.parentElement; node; node = node.parentElement) {
     const overflow = getComputedStyle(node).overflowY;
     if (overflow === "visible" || overflow === "") continue;
-    const box = node.getBoundingClientRect();
-    top = Math.max(top, box.top);
-    bottom = Math.min(bottom, box.bottom);
+    const clip = node.getBoundingClientRect();
+    top = Math.max(top, clip.top);
+    bottom = Math.min(bottom, clip.bottom);
   }
-  const needed = panel.getBoundingClientRect().height;
+  const box = panel.getBoundingClientRect();
+  const needed = box.height + Math.max(0, box.top - anchor.bottom);
   const below = bottom - anchor.bottom;
   const above = anchor.top - top;
   if (needed > below && above > below) panel.classList.add("af-menu-up");
 }
 function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"), beforeSync = () => {
 }, onDismiss = () => {
-}) {
+}, emptyFocus = () => null) {
   const menu = actionsDisclosure("More app controls", () => phone.matches, onDismiss);
   menu.el.className = "af-appbar-tools-wrap";
   menu.trigger.className = "af-appbar-more";
@@ -7378,8 +8050,11 @@ function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"
   const hasContent = () => Array.from(menu.panel.children).some((child) => !child.hidden);
   const syncTrigger = () => {
     const empty = !hasContent();
-    if (empty && menu.trigger.getAttribute("aria-expanded") === "true") menu.close();
+    const strand = empty && menu.trigger.getAttribute("aria-expanded") === "true";
+    const hadFocus = strand && menu.panel.contains(document.activeElement);
+    if (strand) menu.close();
     menu.trigger.hidden = !phone.matches || empty;
+    if (hadFocus) emptyFocus()?.focus();
   };
   const sync = () => {
     beforeSync();
@@ -7420,6 +8095,17 @@ function sessionFirstComposition(moves) {
     }
   } };
 }
+function applyTerminalTitle(el2, title) {
+  el2.textContent = title;
+  el2.title = title;
+  el2.setAttribute("aria-label", title);
+}
+function applyTerminalPlacement(el2, detail, remote) {
+  const shown = remote && detail !== "";
+  el2.hidden = !shown;
+  el2.textContent = shown ? detail : "";
+  el2.title = shown ? `Where this session runs: ${detail}` : "";
+}
 function terminalChrome(opts) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
@@ -7441,7 +8127,11 @@ function terminalChrome(opts) {
     );
     button.setAttribute("aria-label", name);
     button.hidden = true;
-    button.addEventListener("click", () => {
+    button.addEventListener("mousedown", (event) => {
+      if (event.detail > 1) event.preventDefault();
+    });
+    button.addEventListener("click", (event) => {
+      if (event.detail > 1) return;
       menu.close();
       button.blur();
       opts.newTab(kind);
@@ -7452,8 +8142,10 @@ function terminalChrome(opts) {
   const newVSCode = newTabButton("vscode", "VS Code", "panels", "New VS Code tab");
   const docsShortcuts2 = h("div", { class: "af-term-docs-group" });
   const newTabs = h("div", { class: "af-term-new-group" }, docsShortcuts2, newTerminal, newVSCode);
-  const title = h("span", { class: "af-term-title", title: opts.title }, opts.title);
-  title.setAttribute("aria-label", opts.title);
+  const title = h("span", { class: "af-term-title" });
+  applyTerminalTitle(title, opts.title);
+  const placement = h("span", { class: "af-term-placement" });
+  applyTerminalPlacement(placement, opts.placement?.detail ?? "", opts.placement?.remote ?? false);
   const titleBox = h("div", { class: "af-term-head-main" }, title, h("span", { class: "af-term-title-separator", ariaHidden: "true" }, " \xB7 "));
   const tabs = h("div", { class: "af-tabbar", role: "tablist" });
   tabs.setAttribute("aria-label", "Session tabs");
@@ -7466,16 +8158,25 @@ function terminalChrome(opts) {
   deliver.hidden = true;
   const handoff = action("Handoff", "", opts.handoff);
   handoff.title = "Continue this session under another agent or account";
+  const proposal = action("Proposal", "", opts.proposal);
+  proposal.title = "Start a proposal, attach the session to one, or detach it";
+  proposal.hidden = true;
   const copy = action("Copy link", "af-copy-link", opts.copyLink);
   copy.title = "Copy link to this session";
+  const fontDecrease = action("A\u2212", "af-term-zoom", () => opts.fontSizeStep?.(-1));
+  fontDecrease.title = "Decrease terminal text size";
+  fontDecrease.setAttribute("aria-label", "Decrease terminal text size");
+  const fontIncrease = action("A+", "af-term-zoom", () => opts.fontSizeStep?.(1));
+  fontIncrease.title = "Increase terminal text size";
+  fontIncrease.setAttribute("aria-label", "Increase terminal text size");
   const tabUnavailable = h("span", { class: "af-tab-new-unavailable" });
   tabUnavailable.hidden = true;
   const closePane = action("Hide pane", "af-phone-pane-close", () => opts.closePane?.());
   closePane.hidden = true;
-  menu.panel.append(tabUnavailable, copy, handoff, deliver, actions2, closePane);
+  menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
-  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, retry, menu.el);
-  return { head, title, tabs, attention, retry, deliver, handoff, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
+  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
+  return { head, title, placement, tabs, attention, retry, deliver, handoff, proposal, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -7491,7 +8192,10 @@ function attentionChip(onDismiss) {
   const patch = (on, reason) => {
     el2.hidden = !on;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
-    if (el2.title !== title) el2.title = title;
+    if (el2.title !== title) {
+      el2.title = title;
+      el2.setAttribute("aria-label", title);
+    }
   };
   return { el: el2, dismiss, patch };
 }
@@ -7533,6 +8237,7 @@ function viewNavigation(onSelect) {
   }
   return { el: el2, tabs };
 }
+var activeModalTrap = null;
 function modalChrome(opts) {
   const body = h("div", { class: "af-modal-body" });
   const errorLine = h("div", { class: "af-modal-error", role: "alert" });
@@ -7551,7 +8256,10 @@ function modalChrome(opts) {
   card.setAttribute("aria-modal", "true");
   card.setAttribute("aria-label", opts.title);
   card.tabIndex = -1;
-  card.addEventListener("keydown", (event) => {
+  const backdrop = h("div", { class: "af-modal-backdrop" }, card);
+  backdrop.addEventListener("click", () => opts.onCancel());
+  const trap = (event) => {
+    if (!backdrop.isConnected) return;
     if (event.key !== "Tab") return;
     const controls = [...card.querySelectorAll(
       "button, input, select, textarea, a[href], summary, [tabindex]"
@@ -7564,14 +8272,21 @@ function modalChrome(opts) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     }
-  });
+  };
+  const installTrap = () => {
+    if (activeModalTrap) document.removeEventListener("keydown", activeModalTrap, true);
+    document.addEventListener("keydown", trap, true);
+    activeModalTrap = trap;
+  };
+  installTrap();
   card.addEventListener("click", (e) => e.stopPropagation());
-  const backdrop = h("div", { class: "af-modal-backdrop" }, card);
-  backdrop.addEventListener("click", () => opts.onCancel());
   cancelBtn.addEventListener("click", () => opts.onCancel());
   const handle = {
     el: backdrop,
     setBusy(busy) {
+      if (busy && card.isConnected && (document.activeElement === confirmBtn || document.activeElement === cancelBtn)) {
+        card.focus();
+      }
       confirmBtn.disabled = busy;
       cancelBtn.disabled = busy;
       card.classList.toggle("af-modal-busy", busy);
@@ -7580,6 +8295,9 @@ function modalChrome(opts) {
       if (msg) {
         errorLine.replaceChildren(mutationNotice(`${opts.title} failed`, msg, `Check the error, then ${opts.confirmLabel.toLowerCase()} again.`));
         errorLine.hidden = false;
+        if (card.isConnected && !card.contains(document.activeElement)) {
+          card.focus();
+        }
       } else {
         errorLine.textContent = "";
         errorLine.hidden = true;
@@ -7587,6 +8305,9 @@ function modalChrome(opts) {
     },
     close() {
       backdrop.remove();
+    },
+    reactivate() {
+      installTrap();
     }
   };
   return { handle, body, confirmBtn, cancelBtn, errorLine };
@@ -7757,6 +8478,396 @@ function appendStatus(row, status, agent, name) {
   row.append(h("div", { class: "af-accounts-echo" }, status.message));
 }
 
+// src/quota.ts
+function emptyQuotaState() {
+  return { agents: [], warnings: [], accounts: [], mover: "", loaded: false, error: "" };
+}
+var QUOTA_NOTE = "Quota is what the provider reports \u2014 today \u201Cnot reported\u201D everywhere, af declining to guess a ceiling. Observed is what af\u2019s own sessions show. af quota prints the same report.";
+var QUOTA_ACCOUNTS_NOTE = "ACCOUNTS is what af recorded in each account\u2019s own rollout files \u2014 observed evidence, never a provider claim. It appears only when [account_handoff] mode is enabled (or its machinery left a state file), and is codex-only today: no other agent writes an equivalent record. mover: is the configured mode plus any halt the engine recorded.";
+function renderQuotaAccountsSection(state) {
+  if (state.accounts.length === 0 && state.mover === "") {
+    return null;
+  }
+  const block = h("div", { class: "af-quota-accounts" });
+  block.setAttribute("aria-label", "Account evidence");
+  block.append(h("div", { class: "af-quota-accounts-head" }, "Account evidence"));
+  if (state.accounts.length === 0) {
+    block.append(h("p", { class: "af-quota-accounts-empty" }, "(no codex accounts registered)"));
+  } else {
+    block.append(
+      h("div", { class: "af-quota-accounts-header" }, "ACCOUNT  OBSERVED  WINDOWS  DETAIL")
+    );
+    const list = h("div", { class: "af-quota-list" });
+    for (const acct of state.accounts) {
+      const row = h(
+        "div",
+        { class: "af-quota-row" },
+        h("span", { class: "af-quota-agent af-quota-account-agent" }, `${acct.agent}/${acct.name}`),
+        h("span", { class: "af-quota-cell" }, acct.observed),
+        h("span", { class: "af-quota-cell" }, acct.windows)
+      );
+      list.append(row, h("p", { class: "af-quota-detail" }, acct.detail));
+    }
+    block.append(list);
+  }
+  if (state.mover !== "") {
+    block.append(h("p", { class: "af-quota-note" }, `mover: ${state.mover}`));
+  }
+  block.append(h("p", { class: "af-quota-accounts-note" }, QUOTA_ACCOUNTS_NOTE));
+  return block;
+}
+function renderQuotaSection(state) {
+  const section = h("section", { class: "af-quota" });
+  section.setAttribute("aria-label", "Usage");
+  if (state.loaded === false && !state.error) {
+    section.append(h("p", {}, "Connecting\u2026"));
+    return section;
+  }
+  const head = h(
+    "div",
+    { class: "af-quota-head" },
+    h("span", { class: "af-quota-title" }, "Usage"),
+    h("span", { class: "af-view-count" }, String(state.agents.length))
+  );
+  section.append(head, h("p", { class: "af-quota-note" }, QUOTA_NOTE));
+  if (state.error !== "") {
+    section.append(
+      h("p", { class: "af-quota-error", role: "alert" }, `Usage limits could not be read: ${state.error}`)
+    );
+    return section;
+  }
+  for (const warning of state.warnings) {
+    section.append(h("p", { class: "af-quota-warning", role: "alert" }, warning));
+  }
+  if (state.agents.length === 0) {
+    section.append(
+      h("p", { class: "af-quota-empty" }, "No agent CLIs are configured, so there is nothing to report.")
+    );
+  } else {
+    const list = h("div", { class: "af-quota-list" });
+    for (const agent of state.agents) {
+      const row = h(
+        "div",
+        { class: "af-quota-row" },
+        h("span", { class: "af-quota-agent" }, agent.program),
+        h("span", { class: "af-quota-cell" }, agent.quota),
+        h(
+          "span",
+          { class: agent.limited_sessions > 0 ? "af-quota-cell af-quota-limited" : "af-quota-cell" },
+          agent.observed
+        )
+      );
+      list.append(row, h("p", { class: "af-quota-detail" }, agent.detail));
+    }
+    section.append(list);
+  }
+  const accounts = renderQuotaAccountsSection(state);
+  if (accounts !== null) {
+    section.append(accounts);
+  }
+  return section;
+}
+
+// src/hosts.ts
+function emptyHostsState() {
+  return { editable: null, checks: {}, status: null, busy: [] };
+}
+var HOST_INPUT_ATTR = "data-host-input";
+function hostRows(entries) {
+  let raw = "{}";
+  let defaultName = "";
+  for (const e of entries) {
+    if (e.key === "hosts") raw = e.value;
+    if (e.key === "default_host") defaultName = e.value;
+  }
+  let table;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { rows: [], defaultName, parseError: `hosts is ${raw}, not a table of entries` };
+    }
+    table = parsed;
+  } catch (err) {
+    return { rows: [], defaultName, parseError: `hosts could not be read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const rows = Object.keys(table).sort().map((name) => ({ name, entry: table[name], isDefault: name === defaultName }));
+  return { rows, defaultName, parseError: "" };
+}
+function hostKeyPostures(entries) {
+  for (const e of entries) {
+    if (e.key === "ssh.host_key_verification") {
+      return e.enum ?? [];
+    }
+  }
+  return [];
+}
+function describeHost(entry) {
+  let s = entry.host ?? "";
+  if (entry.user) s = `${entry.user}@${s}`;
+  if (entry.port) s = `${s}:${entry.port}`;
+  return s;
+}
+function effectiveHostKeyPosture(entry, entries) {
+  if (entry.use_ssh_config === true) {
+    return "";
+  }
+  if (entry.host_key_verification) {
+    return entry.host_key_verification;
+  }
+  for (const e of entries) {
+    if (e.key === "ssh.host_key_verification") {
+      return e.value === "" ? "strict" : e.value;
+    }
+  }
+  return "strict";
+}
+function sameHostEntry(a, b) {
+  if (a === void 0) {
+    return false;
+  }
+  return a.host === b.host && (a.user ?? "") === (b.user ?? "") && (a.port ?? 0) === (b.port ?? 0) && (a.identity_file ?? "") === (b.identity_file ?? "") && (a.workspace_root ?? "") === (b.workspace_root ?? "") && (a.host_key_verification ?? "") === (b.host_key_verification ?? "") && (a.use_ssh_config ?? false) === (b.use_ssh_config ?? false);
+}
+function hostCheckLines(r) {
+  const out = [];
+  if (!r.probed) {
+    out.push(`another probe is already running (cached state: ${r.readiness}); rerun in a moment`);
+  } else if (!r.reachable) {
+    out.push(`could not be probed${r.error ? `: ${r.error}` : ""}`);
+    out.push("fix: make ssh to it succeed from the daemon host \u2014 bring the tailnet or VPN up, load the key, trust the host key \u2014 then check it again. af opens no tunnel and edits no ssh config.");
+  } else if ((r.problems ?? []).length > 0) {
+    out.push("cannot run a session yet");
+    for (const p of r.problems ?? []) out.push(`fix: ${p}`);
+    out.push("then check it again");
+  } else if (!r.complete) {
+    out.push(`unknown: the host answered but not with a recognisable git, tmux and gh report${r.readiness ? `; cached state: ${r.readiness}` : ""}`);
+    out.push("fix: check that a non-interactive ssh prints no banner or extra output for a plain command, then check it again");
+  } else {
+    out.push("ready (git, tmux and gh answered)");
+  }
+  for (const w of r.warnings ?? []) out.push(`note: ${w}`);
+  return out;
+}
+function hostsEditRefusal(version) {
+  const v = version !== void 0 && version !== "" ? ` (${version})` : "";
+  return `the running daemon${v} cannot apply a host-list edit atomically; run \`af daemon restart\` to upgrade it, then retry (nothing was written)`;
+}
+function renderHostsSection(entries, state, actions2, disclosure = { open: false }) {
+  const section = h("section", { class: "af-hosts" });
+  section.setAttribute("aria-label", "Hosts");
+  const { rows, parseError } = hostRows(entries);
+  const busy = (name) => state.busy.includes(name) || state.busy.includes("");
+  const checkAllBtn = h(
+    "button",
+    { type: "button", class: "af-ghost af-hosts-check-all" },
+    "Check all"
+  );
+  checkAllBtn.disabled = state.busy.length > 0;
+  checkAllBtn.addEventListener("click", () => actions2.check(""));
+  const head = h(
+    "div",
+    { class: "af-hosts-head" },
+    h("span", { class: "af-hosts-title" }, "Hosts"),
+    h("span", { class: "af-view-count" }, String(rows.length)),
+    checkAllBtn
+  );
+  section.append(
+    head,
+    h(
+      "p",
+      { class: "af-hosts-note" },
+      "The ssh hosts a sandbox session can run on \xB7 you own connectivity \u2014 af opens no tunnel and edits no ssh config."
+    )
+  );
+  if (parseError !== "") {
+    section.append(
+      h("p", { class: "af-hosts-error", role: "alert" }, `The host table could not be read: ${parseError}`)
+    );
+    return section;
+  }
+  if (state.editable !== true) {
+    const reason = state.editable === false ? "This daemon is older than atomic host-list edits; adding or removing a host here is refused rather than risk writing an empty host table. `af hosts` on the host itself works, or upgrade the daemon." : "The daemon's capabilities could not be read; adding or removing a host here is refused until they can. Check the connection and reopen this view.";
+    section.append(h("p", { class: "af-hosts-notice" }, reason));
+  }
+  const list = h("div", { class: "af-hosts-list" });
+  for (const row of rows) {
+    list.append(renderHostRow(row, entries, state, actions2, busy(row.name)));
+  }
+  section.append(list);
+  if (state.editable === true) {
+    const add = h("details", { class: "af-host-disclosure" });
+    add.open = disclosure.open;
+    add.addEventListener("toggle", () => {
+      disclosure.open = add.open;
+    });
+    add.append(
+      h("summary", {}, "Add host"),
+      renderAddForm(entries, state.status, actions2)
+    );
+    section.append(add);
+    if (rows.length === 0 && !disclosure.open) {
+      add.hidden = true;
+      const empty = recoveryScreen({
+        condition: "No hosts saved",
+        action: "Add host",
+        run: () => {
+          empty.remove();
+          add.hidden = false;
+          add.open = true;
+          disclosure.open = true;
+          add.querySelector(`input[${HOST_INPUT_ATTR}="name"]`)?.focus();
+        }
+      });
+      section.prepend(empty);
+    }
+  } else if (rows.length === 0) {
+    section.append(h("p", { class: "af-hosts-empty" }, "No hosts saved."));
+  }
+  if (state.status !== null) {
+    const formShowsIt = state.status.name === "" && state.editable === true && disclosure.open;
+    const orphaned = state.status.name !== "" && !rows.some((r) => r.name === state.status.name);
+    if (orphaned || state.status.name === "" && !formShowsIt) {
+      section.append(statusBlock(state.status));
+    }
+  }
+  return section;
+}
+function renderHostRow(row, entries, state, actions2, isBusy) {
+  const el2 = h("div", { class: "af-hosts-row" });
+  el2.setAttribute("data-host", row.name);
+  el2.append(
+    h(
+      "div",
+      { class: "af-hosts-label" },
+      h("span", { class: "af-hosts-name" }, row.name),
+      h("span", { class: "af-hosts-desc" }, describeHost(row.entry)),
+      row.isDefault ? h("span", { class: "af-hosts-default" }, "default") : ""
+    )
+  );
+  const buttons = h("div", { class: "af-hosts-verbs" });
+  const checkBtn = h(
+    "button",
+    { type: "button", class: "af-ghost af-hosts-check" },
+    "Check"
+  );
+  checkBtn.disabled = isBusy;
+  checkBtn.addEventListener("click", () => actions2.check(row.name));
+  buttons.append(checkBtn);
+  if (state.editable === true) {
+    const removeBtn = h(
+      "button",
+      { type: "button", class: "af-ghost af-hosts-remove" },
+      row.isDefault ? "Remove and clear the default" : "Remove"
+    );
+    removeBtn.disabled = isBusy;
+    removeBtn.addEventListener("click", () => actions2.remove(row.name, row.isDefault));
+    buttons.append(removeBtn);
+  }
+  el2.append(buttons);
+  const check = state.checks[row.name];
+  if (check !== void 0 && sameHostEntry(check.entry, row.entry) && check.posture === effectiveHostKeyPosture(row.entry, entries)) {
+    el2.append(h("div", { class: "af-hosts-check-lines" }, ...hostCheckLines(check.result).map((line) => h("div", {}, line))));
+  }
+  if (state.status !== null && state.status.name === row.name) {
+    el2.append(statusBlock(state.status));
+  }
+  return el2;
+}
+function renderAddForm(entries, status, actions2) {
+  const form = h("div", { class: "af-hosts-row af-hosts-addform" });
+  const text = (key, label, placeholder, type = "text") => {
+    const input = h("input", { type, class: "af-input", placeholder });
+    input.setAttribute("aria-label", `New host ${label}`);
+    input.setAttribute(HOST_INPUT_ATTR, key);
+    return { el: field(label, input), input };
+  };
+  const name = text("name", "Name", "what --host takes");
+  const host = text("host", "Host", "hostname or address \u2014 no user@, no :port");
+  const user = text("user", "User", "ssh login, optional");
+  const port = text("port", "Port", "22");
+  const identityFile = text("identity_file", "Identity file", "absolute path, optional");
+  const workspaceRoot = text("workspace_root", "Workspace root", "absolute path, optional");
+  const postures = hostKeyPostures(entries);
+  let hkvControl;
+  let hkvValue;
+  if (postures.length > 0) {
+    const sel = h("select", { class: "af-input" });
+    sel.setAttribute("aria-label", "New host Host key verification");
+    sel.setAttribute(HOST_INPUT_ATTR, "host_key_verification");
+    sel.append(h("option", { value: "" }, "Global default"));
+    for (const p of postures) sel.append(h("option", { value: p }, p));
+    hkvControl = field("Host key verification", sel);
+    hkvValue = () => sel.value;
+  } else {
+    const t = text("host_key_verification", "Host key verification", "strict | accept-new | insecure, optional");
+    hkvControl = t.el;
+    hkvValue = () => t.input.value.trim();
+  }
+  const sshConfig = h("input", { type: "checkbox" });
+  sshConfig.setAttribute("aria-label", "New host Use ssh_config");
+  sshConfig.setAttribute(HOST_INPUT_ATTR, "use_ssh_config");
+  sshConfig.addEventListener("change", () => {
+    const overridden = hkvControl.querySelector("input, select");
+    if (overridden instanceof HTMLInputElement || overridden instanceof HTMLSelectElement) {
+      overridden.disabled = sshConfig.checked;
+    }
+  });
+  const sshConfigField = field("Use your ssh_config for this host", sshConfig);
+  const makeDefault = h("input", { type: "checkbox" });
+  makeDefault.setAttribute("aria-label", "New host Set as default");
+  makeDefault.setAttribute(HOST_INPUT_ATTR, "make_default");
+  const makeDefaultField = field("Make this the default host", makeDefault);
+  const submit = () => {
+    const draft = {
+      name: name.input.value.trim(),
+      host: host.input.value.trim(),
+      user: user.input.value.trim(),
+      port: port.input.value.trim(),
+      identityFile: identityFile.input.value.trim(),
+      workspaceRoot: workspaceRoot.input.value.trim(),
+      hostKeyVerification: sshConfig.checked ? "" : hkvValue(),
+      useSSHConfig: sshConfig.checked,
+      makeDefault: makeDefault.checked
+    };
+    if (draft.name === "" || draft.host === "") {
+      return;
+    }
+    actions2.add(draft);
+  };
+  const button = h("button", { type: "button", class: "af-ghost af-hosts-add" }, "Add host");
+  button.addEventListener("click", submit);
+  name.input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
+  });
+  host.input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
+  });
+  form.append(
+    name.el,
+    host.el,
+    user.el,
+    port.el,
+    identityFile.el,
+    workspaceRoot.el,
+    hkvControl,
+    sshConfigField,
+    makeDefaultField,
+    h("div", { class: "af-hosts-addrow" }, button)
+  );
+  if (status !== null && status.name === "") {
+    form.append(statusBlock(status));
+  }
+  return form;
+}
+function statusBlock(status) {
+  return status.error ? h("div", { class: "af-hosts-error", role: "alert" }, status.message) : h("div", { class: "af-hosts-echo" }, status.message);
+}
+
 // src/scrollkeep.ts
 function listToken(parts) {
   return parts.map((p) => p ?? "none").join("\0");
@@ -7807,12 +8918,42 @@ function controlKind(e) {
 function canCommit(shown, current) {
   return shown !== current;
 }
+var GLOBAL_CONFIG_SCOPE = { requested: "", root: "", error: "" };
+function editBaseline(e) {
+  return e.scope ? e.global_value ?? "" : e.value;
+}
+function scopeLine(e) {
+  if (!e.scope) {
+    return "";
+  }
+  if (e.scope === "personal-ignored") {
+    return "personal override \u2014 stored, not applied \xB7 this project uses the global value";
+  }
+  const label = e.scope === "project" ? "project override" : e.scope === "personal" ? "personal override" : e.scope === "project+personal" ? "project + personal overrides" : "project-scoped override";
+  const uses = e.value === "" ? "(unset)" : e.value;
+  return `${label} \xB7 this project uses: ${uses} \xB7 the field above edits the global value`;
+}
+function scopeBanner(scope) {
+  if (scope.requested === "") {
+    return "";
+  }
+  if (scope.error !== "") {
+    return `project values unavailable: ${scope.error} \u2014 showing global values`;
+  }
+  if (scope.root !== "") {
+    return `project ${scope.root} \xB7 values shown are what af uses there \xB7 edits write the global file`;
+  }
+  return "this daemon is too old to resolve project values \u2014 showing global values";
+}
 function shouldCloseSavedField(status, editing, statusIsNew) {
   return statusIsNew && status !== null && !status.error && status.key === editing;
 }
 function saveNotice(resp) {
   const parts = [];
-  const warnings = resp.warnings ?? [];
+  let warnings = resp.warnings ?? [];
+  if (warnings.length === 0) {
+    warnings = resp.result.warnings ?? [];
+  }
   if ((resp.result.requires_restart || warnings.length > 0) && resp.restart_notice !== "") {
     parts.push(resp.restart_notice);
   }
@@ -7822,6 +8963,50 @@ function saveNotice(resp) {
     parts.push(`Daemon now listening at ${addr}`);
   }
   return parts.join(" \xB7 ");
+}
+var COMMA_LIST_KEYS = /* @__PURE__ */ new Set([
+  "account_handoff.exclude_sessions",
+  "limit_account_candidates",
+  "network.allowed_hosts",
+  "network.cors_allowed_origins"
+]);
+function commaJoinStringList(value) {
+  if (!value.every((elem) => typeof elem === "string")) {
+    return null;
+  }
+  for (const s of value) {
+    if (s.includes(",") || /\p{Cc}/u.test(s)) {
+      return null;
+    }
+  }
+  const joined = value.join(",");
+  const roundTripped = joined.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  if (roundTripped.length !== value.length || roundTripped.some((s, i) => s !== value[i])) {
+    return null;
+  }
+  return joined;
+}
+function explainValueText(key, value) {
+  if (COMMA_LIST_KEYS.has(key) && Array.isArray(value)) {
+    const joined = commaJoinStringList(value);
+    if (joined !== null) {
+      return joined === "" ? '""' : joined;
+    }
+  }
+  if (typeof value === "string") {
+    return value === "" ? '""' : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (value === null || value === void 0) {
+    return "null";
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
 }
 function createKeyedQueue() {
   const tails = /* @__PURE__ */ new Map();
@@ -7843,22 +9028,66 @@ var ConfigPane = class {
     this.actions = actions2;
     this.el = h("section", { class: "af-config" });
     this.el.setAttribute("aria-label", "Config");
+    this.hostActions = {
+      ...actions2.hosts,
+      add: (draft) => {
+        this.committedHostAdds.set(draft.name, this.readHostDrafts());
+        actions2.hosts.add(draft);
+      }
+    };
+    this.accountActions = {
+      ...actions2.accounts,
+      register: (agent, name) => {
+        const pending = this.committedRegisters.get(agent) ?? [];
+        pending.push(name);
+        this.committedRegisters.set(agent, pending);
+        actions2.accounts.register(agent, name);
+      }
+    };
   }
   el;
   entries = [];
   registration = { open: false, agent: "" };
+  /** The Hosts section's add-form disclosure state (#5571 W10.5). */
+  hostDisclosure = { open: false };
   path = "";
   status = null;
   /** The Accounts section's data (#3385). It is rendered by this view but is not
    *  config: see accounts.ts. */
   accounts = emptyAccountsState();
+  /** The Hosts section's data (#5571 W10.5): the daemon's hosts-edit capability
+   *  bit, this view's probe results, and the last mutation's outcome. It
+   *  manages config keys (`hosts`, `default_host`) but is not itself a key, so
+   *  it rides beside `accounts` rather than inside `entries`. */
+  hosts = emptyHostsState();
+  /** The Usage section's data (#2983) — daemon's QuotaReport, rendered below
+   *  Accounts. Same "not config" rule: see quota.ts. */
+  quota = emptyQuotaState();
   theme = "system";
   showAdvanced = false;
-  /** The key whose field is open, if any. Only one row edits at a time: a config
-   *  write is per-key (like `af config set`), so a multi-row "save all" would
-   *  imply an atomicity across keys that the writer does not offer. */
+  /** The key whose field the focus machinery is tracking — the row
+   *  `editingInput` repoints to on each rebuild and `shouldCloseSavedField`
+   *  closes. Typing into a row marks it; only that row's own successful save
+   *  unmarks it, so it names where the user most recently typed, not the only
+   *  row holding a draft. */
   editing = null;
-  draft = "";
+  /** Every row's typed-but-unsaved text, keyed by config key. A rebuild repaints
+   *  from this map rather than from `editing`/`draft`, so a refresh never eats
+   *  a draft the user did not submit: the single-slot pair it replaced kept
+   *  only the most recently typed row and silently dropped every earlier one
+   *  (#6692). A key's own successful save deletes its entry — a committed draft
+   *  is done, and replaying it would show a saved value as unsaved — while a
+   *  refused save keeps it so the rejected text stays to be corrected. */
+  drafts = /* @__PURE__ */ new Map();
+  /** What each save carried, per key, in send order — the pane's only record of
+   *  what went out, since the returned status names only the key. Saves for one
+   *  key are serialized (queueConfigSave in index.ts), so a key's status edges
+   *  land in send order and the head of its queue is the send the next edge
+   *  answers. The edge consumes that send either way, but retires the draft
+   *  only when it still holds exactly what the send carried — text typed while
+   *  the save flew is the next edit's draft (#6949), the same guard
+   *  retireCommittedHostAdd applies field by field. */
+  committedSaves = /* @__PURE__ */ new Map();
   // The live controls a rebuild replaces, so focus can be handed back to whichever of
   // them had it (#2933). Null whenever that control is not currently rendered.
   editingInput = null;
@@ -7868,34 +9097,92 @@ var ConfigPane = class {
    *  and cleared around the single `this.render()` call). */
   restoreKey = null;
   advancedToggle = null;
+  // The open provenance trace (#4803): at most one row explains at a time, the
+  // same way at most one edits — two open traces would read as though the keys
+  // resolved together. `explainGeneration` drops a stale fetch that lands after
+  // the user opened a different row or closed this one.
+  explainKey = null;
+  explainResp = null;
+  explainError = "";
+  explainBusy = false;
+  explainGeneration = 0;
+  scope = GLOBAL_CONFIG_SCOPE;
+  lastScope = null;
   lastEntries = null;
   lastStatus = null;
   lastAccounts = null;
+  lastHosts = null;
+  lastQuota = null;
   lastTheme = null;
+  /** The Hosts add form exactly as it stood when each send went out — keyed by
+   *  HOST_INPUT_ATTR like readHostDrafts' map, and filed under the submitted
+   *  name so a success edge retires ITS OWN send's draft. Adds are not
+   *  serialized: a second "Add host" can go out while the first is still in
+   *  flight, and the answers may land in either order — one snapshot would
+   *  retire the wrong send's values. On the success edge each field still
+   *  holding what was sent is retired; one retyped since is the NEXT host's
+   *  draft, not a replay of the saved one (#6861). */
+  committedHostAdds = /* @__PURE__ */ new Map();
+  /** HostActions with `add` wrapped to snapshot the form at send time — the
+   *  only record of what was committed, since the returned status names no
+   *  draft. The other verbs pass straight through. */
+  hostActions;
+  /** The names each register send carried, per agent, in send order — the
+   *  pane's only record of what went out, since the register status names only
+   *  the agent (its `name` is always ""). Registers are NOT serialized, so the
+   *  success edge's message identifies its own send; when the name cannot be
+   *  matched the oldest pending send is the best available answer. */
+  committedRegisters = /* @__PURE__ */ new Map();
+  /** AccountActions with `register` wrapped to record what was sent at submit
+   *  time — the same "what was committed" record committedSaves keeps for
+   *  config rows. The other verbs pass straight through. */
+  accountActions;
   /** Feeds the pane fresh manifest rows. Re-rendering is skipped when nothing
    *  changed, matching the rest of the shell's patch-in-place model. */
-  update(entries, path, status, accounts, theme = this.theme) {
-    if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts && this.lastTheme === theme) {
+  update(entries, path, status, accounts, quota, theme = this.theme, hosts = this.hosts, scope = this.scope) {
+    if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts && this.lastQuota === quota && this.lastTheme === theme && this.lastHosts === hosts && this.lastScope === scope) {
       return;
     }
     const statusIsNew = status !== this.lastStatus;
+    const entriesAreNew = this.lastEntries !== entries;
     const registrationSucceeded = accounts.status !== this.accounts.status && accounts.status && accounts.status.name === "" && !accounts.status.error;
     if (registrationSucceeded) {
-      const submitted = this.accountInput(accounts.status.agent);
-      if (submitted) submitted.value = "";
+      this.retireCommittedRegister(accounts.status.agent, accounts.status.message);
+    }
+    const hostAddSucceeded = hosts.status !== this.hosts.status && hosts.status !== null && hosts.status.name === "" && !hosts.status.error && hosts.status.check !== true;
+    if (hostAddSucceeded) {
+      this.retireCommittedHostAdd(hosts.status.message);
     }
     this.lastEntries = entries;
     this.lastStatus = status;
     this.lastAccounts = accounts;
+    this.lastQuota = quota;
     this.lastTheme = theme;
+    this.lastHosts = hosts;
+    this.lastScope = scope;
+    this.scope = scope;
     this.theme = theme;
     this.entries = entries.filter((entry) => entry.key !== "theme" && !entry.key.startsWith("theme."));
     this.path = path;
     this.status = status;
     this.accounts = accounts;
+    this.quota = quota;
+    this.hosts = hosts;
     if (shouldCloseSavedField(status, this.editing, statusIsNew)) {
       this.editing = null;
-      this.draft = "";
+    }
+    if (statusIsNew && status !== null) {
+      const pending = this.committedSaves.get(status.key);
+      const sent = pending?.shift();
+      if (pending !== void 0 && pending.length === 0) {
+        this.committedSaves.delete(status.key);
+      }
+      if (status.error === "" && sent !== void 0 && this.drafts.get(status.key) === sent) {
+        this.drafts.delete(status.key);
+      }
+    }
+    if (entriesAreNew && this.explainKey !== null) {
+      this.requestExplain(this.explainKey);
     }
     this.rerenderKeepingUserState();
   }
@@ -7926,11 +9213,25 @@ var ConfigPane = class {
     const caretStart = wasEditing ? this.editingInput?.selectionStart ?? null : null;
     const caretEnd = wasEditing ? this.editingInput?.selectionEnd ?? null : null;
     const wasToggle = this.advancedToggle !== null && active === this.advancedToggle;
-    const wasTheme = active instanceof HTMLSelectElement && active.classList.contains("af-theme-select");
+    const explainFocusedKey = active instanceof HTMLElement && active.classList.contains("af-config-explain-trigger") ? active.getAttribute("data-key") : null;
+    const focusedConfigControlKey = active instanceof HTMLElement && active.closest(".af-config-list") !== null && (active instanceof HTMLSelectElement || active instanceof HTMLInputElement && (active.type === "checkbox" || active.type === "text")) ? active.getAttribute("aria-label") : null;
+    const focusedConfigTextCaret = focusedConfigControlKey !== null && active instanceof HTMLInputElement && active.type === "text" ? { start: active.selectionStart, end: active.selectionEnd } : null;
+    const saveFocusedKey = active instanceof HTMLButtonElement && active.closest(".af-config-list") !== null && active.classList.contains("af-config-save") ? active.closest(".af-config-control")?.querySelector("input")?.getAttribute("aria-label") ?? null : null;
+    const accountsLoginFocusedKey = active instanceof HTMLButtonElement && active.classList.contains("af-accounts-login") ? active.closest("[data-account]")?.getAttribute("data-account") ?? null : null;
+    const accountsAddFocusedAgent = active instanceof HTMLButtonElement && active.classList.contains("af-accounts-add") ? active.closest(".af-accounts-register")?.querySelector(`input[${ACCOUNT_INPUT_ATTR}]`)?.getAttribute(ACCOUNT_INPUT_ATTR) ?? null : null;
+    const hostDrafts = this.readHostDrafts();
+    const focusedHostField = active instanceof HTMLInputElement || active instanceof HTMLSelectElement ? active.getAttribute(HOST_INPUT_ATTR) : null;
+    const hostCaret = focusedHostField !== null && active instanceof HTMLInputElement && (active.type === "text" || active.type === "number") ? { start: active.selectionStart, end: active.selectionEnd } : null;
+    const hostSummaryFocused = active === this.el.querySelector(".af-host-disclosure summary");
+    const focusedHostButton = active instanceof HTMLButtonElement && (active.classList.contains("af-hosts-check") || active.classList.contains("af-hosts-remove") || active.classList.contains("af-hosts-add") || active.classList.contains("af-hosts-check-all")) ? {
+      cls: ["af-hosts-check", "af-hosts-remove", "af-hosts-add", "af-hosts-check-all"].find((c) => active.classList.contains(c)),
+      host: active.closest("[data-host]")?.getAttribute("data-host") ?? null
+    } : null;
     this.restoreKey = wasEditing ? this.editingInput?.getAttribute("aria-label") ?? null : null;
     rebuildKeepingScroll(this.el, CONFIG_LIST_TOKEN, CONFIG_LIST_TOKEN, () => this.render());
     this.restoreKey = null;
     this.restoreAccountDrafts(accountDrafts);
+    this.restoreHostDrafts(hostDrafts);
     if (wasEditing && this.editingInput) {
       this.editingInput.focus({ preventScroll: true });
       if (caretStart !== null) {
@@ -7938,8 +9239,23 @@ var ConfigPane = class {
       }
     } else if (wasToggle && this.advancedToggle) {
       this.advancedToggle.focus({ preventScroll: true });
-    } else if (wasTheme) {
-      this.el.querySelector(".af-theme-select")?.focus({ preventScroll: true });
+    } else if (explainFocusedKey !== null) {
+      this.el.querySelector(`.af-config-explain-trigger[data-key="${CSS.escape(explainFocusedKey)}"]`)?.focus({ preventScroll: true });
+    } else if (focusedConfigControlKey !== null) {
+      const restored = this.el.querySelector(
+        `.af-config-list [aria-label="${CSS.escape(focusedConfigControlKey)}"]`
+      );
+      restored?.focus({ preventScroll: true });
+      if (restored instanceof HTMLInputElement && restored.type === "text" && focusedConfigTextCaret?.start != null) {
+        restored.setSelectionRange(
+          focusedConfigTextCaret.start,
+          focusedConfigTextCaret.end ?? focusedConfigTextCaret.start
+        );
+      }
+    } else if (saveFocusedKey !== null) {
+      this.el.querySelector(
+        `.af-config-list [aria-label="${CSS.escape(saveFocusedKey)}"]`
+      )?.focus({ preventScroll: true });
     } else if (accountAgentFocused) {
       this.el.querySelector('[aria-label="Account agent"]')?.focus({ preventScroll: true });
     } else if (accountSummaryFocused) {
@@ -7950,6 +9266,23 @@ var ConfigPane = class {
       if (field2 && accountCaret?.start != null) {
         field2.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
       }
+    } else if (accountsLoginFocusedKey !== null) {
+      this.el.querySelector(
+        `.af-accounts-row[data-account="${CSS.escape(accountsLoginFocusedKey)}"] .af-accounts-login`
+      )?.focus({ preventScroll: true });
+    } else if (accountsAddFocusedAgent !== null) {
+      this.accountInput(accountsAddFocusedAgent)?.closest(".af-accounts-register")?.querySelector(".af-accounts-add")?.focus({ preventScroll: true });
+    } else if (hostSummaryFocused) {
+      this.el.querySelector(".af-host-disclosure summary")?.focus({ preventScroll: true });
+    } else if (focusedHostField !== null) {
+      const field2 = this.hostInput(focusedHostField);
+      field2?.focus({ preventScroll: true });
+      if (field2 instanceof HTMLInputElement && hostCaret?.start != null && (field2.type === "text" || field2.type === "number")) {
+        field2.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
+      }
+    } else if (focusedHostButton !== null) {
+      const scope = focusedHostButton.host !== null ? `[data-host="${CSS.escape(focusedHostButton.host)}"] ` : "";
+      this.el.querySelector(`${scope}button.${focusedHostButton.cls}`)?.focus({ preventScroll: true });
     }
   }
   /** Every register field's current text, keyed by agent. */
@@ -7979,6 +9312,110 @@ var ConfigPane = class {
       `input[${ACCOUNT_INPUT_ATTR}="${CSS.escape(agent)}"]`
     );
   }
+  /** Every add-form field's current value, keyed by HOST_INPUT_ATTR. Checkboxes
+   *  record their checked flag rather than a value; selects record the chosen
+   *  option. Skipping EMPTY text fields would lose a deliberate blank, so they
+   *  are recorded unconditionally — the restore re-applies "" harmlessly. */
+  readHostDrafts() {
+    const drafts = /* @__PURE__ */ new Map();
+    for (const field2 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
+      const key = field2.getAttribute(HOST_INPUT_ATTR);
+      if (key === null) continue;
+      const checked = field2 instanceof HTMLInputElement && field2.type === "checkbox" ? field2.checked : false;
+      drafts.set(key, { value: field2.value, checked });
+    }
+    return drafts;
+  }
+  /** Puts them back on the freshly rendered fields. A field that is gone — the
+   *  capability gate closed the form mid-draft — simply drops its draft. */
+  restoreHostDrafts(drafts) {
+    for (const [key, draft] of drafts) {
+      const field2 = this.hostInput(key);
+      if (field2 === null) continue;
+      if (field2 instanceof HTMLInputElement && field2.type === "checkbox") {
+        field2.checked = draft.checked;
+      } else {
+        field2.value = draft.value;
+      }
+    }
+  }
+  /** Retires the committed add-form draft field by field (#6861): a field
+   *  still holding exactly what was sent clears, while one retyped since keeps
+   *  its new text — that text is the NEXT host's draft, and clearing it would
+   *  be the same silent loss the draft mechanism exists to prevent. Runs before
+   *  readHostDrafts so retired values are never snapshotted for a replay.
+   *
+   *  `message` names the send this success answers (`saved host <name> (…)` —
+   *  host names carry no spaces or parens, config/hosts.go hostNameRE), so an
+   *  add landing while another is still in flight retires its own draft rather
+   *  than whichever send happened to be last. When the name cannot be matched
+   *  — the format drifting, or a send this pane never saw — the oldest pending
+   *  snapshot is the best available answer. */
+  retireCommittedHostAdd(message) {
+    const named = /^saved host ([a-z0-9-]+)/.exec(message)?.[1];
+    const key = named !== void 0 && this.committedHostAdds.has(named) ? named : this.committedHostAdds.keys().next().value;
+    if (key === void 0) {
+      return;
+    }
+    const committed = this.committedHostAdds.get(key);
+    this.committedHostAdds.delete(key);
+    for (const [field2, sent] of committed) {
+      const input = this.hostInput(field2);
+      if (input === null) {
+        continue;
+      }
+      if (input instanceof HTMLInputElement && input.type === "checkbox") {
+        if (input.checked === sent.checked) {
+          input.checked = false;
+        }
+      } else if (input.value === sent.value) {
+        input.value = "";
+      }
+    }
+  }
+  /** Retires a committed register-form draft (#6949): the field clears only
+   *  while it still holds exactly what the answered send carried — a name
+   *  typed while the register was in flight is the NEXT account's draft, and
+   *  clearing it would be the same silent loss the draft capture exists to
+   *  prevent. Runs before rerenderKeepingUserState's readAccountDrafts so a
+   *  retired value is never snapshotted for a replay.
+   *
+   *  `message` names the send this success answers (`Registered <agent>
+   *  account "<name>"`), so a register landing while another is still in
+   *  flight retires its own send's draft rather than whichever send happened
+   *  to be last — registers are not serialized. When the name cannot be
+   *  matched, the oldest pending send for the agent is the best available
+   *  answer, the same fallback retireCommittedHostAdd uses. */
+  retireCommittedRegister(agent, message) {
+    const pending = this.committedRegisters.get(agent);
+    if (pending === void 0 || pending.length === 0) {
+      return;
+    }
+    const named = /account "([^"]+)"/.exec(message)?.[1];
+    const at = named !== void 0 ? pending.indexOf(named) : -1;
+    const sent = at >= 0 ? pending.splice(at, 1)[0] : pending.shift();
+    if (pending.length === 0) {
+      this.committedRegisters.delete(agent);
+    }
+    const submitted = this.accountInput(agent);
+    if (submitted !== null && submitted.value.trim() === sent) {
+      submitted.value = "";
+    }
+  }
+  /** The one path every config-row commit goes through: records what was sent
+   *  for this key (send order) before delegating to the shell's serialized
+   *  save, so the settle edge can match the answer back to its own send. */
+  commitSave(key, value) {
+    const pending = this.committedSaves.get(key) ?? [];
+    pending.push(value);
+    this.committedSaves.set(key, pending);
+    this.actions.save(key, value);
+  }
+  hostInput(key) {
+    return this.el.querySelector(
+      `[${HOST_INPUT_ATTR}="${CSS.escape(key)}"]`
+    );
+  }
   render() {
     this.editingInput = null;
     this.advancedToggle = null;
@@ -7998,6 +9435,8 @@ var ConfigPane = class {
     );
     assistantBtn.addEventListener("click", () => this.actions.openAssistant());
     head.append(assistantBtn);
+    const bannerText = scopeBanner(this.scope);
+    const banner = bannerText === "" ? [] : [h("div", { class: "af-config-banner", role: "status" }, bannerText)];
     const sections = [];
     for (const { tier, name } of tiersInOrder(this.entries)) {
       const inTier = this.entries.filter((e) => e.tier === tier);
@@ -8036,8 +9475,11 @@ var ConfigPane = class {
     ];
     this.el.replaceChildren(
       head,
+      ...banner,
       h("div", { class: "af-config-list" }, ...this.renderBrowser(), ...content),
-      renderAccountsSection(this.accounts, this.actions.accounts, this.registration)
+      renderHostsSection(this.entries, this.hosts, this.hostActions, this.hostDisclosure),
+      renderAccountsSection(this.accounts, this.accountActions, this.registration),
+      renderQuotaSection(this.quota)
     );
   }
   /** Theme and the saved token live in this browser's localStorage, not in
@@ -8083,16 +9525,37 @@ var ConfigPane = class {
   renderRow(e) {
     const row = h("div", { class: "af-config-row" });
     row.setAttribute("data-key", e.key);
+    const open = this.explainKey === e.key;
+    const caret = h("span", { class: "af-config-explain-caret" }, open ? "\u25BE" : "\u25B8");
+    caret.setAttribute("aria-hidden", "true");
+    const trigger = h(
+      "button",
+      {
+        type: "button",
+        class: "af-config-key af-config-explain-trigger",
+        title: "Which config layer supplied this value"
+      },
+      caret,
+      e.key
+    );
+    trigger.setAttribute("aria-expanded", String(open));
+    trigger.setAttribute("aria-controls", `af-config-explain-${e.key}`);
+    trigger.setAttribute("data-key", e.key);
+    trigger.addEventListener("click", () => this.toggleExplain(e.key));
     const label = h(
       "div",
       { class: "af-config-label" },
-      h("span", { class: "af-config-key" }, e.key),
+      trigger,
       h("span", { class: "af-config-purpose" }, e.purpose)
     );
     row.append(label);
     row.append(this.renderControl(e));
+    const marker = scopeLine(e);
+    if (marker !== "") {
+      row.append(h("div", { class: "af-config-scope" }, marker));
+    }
     const status = this.status;
-    if (status && status.key === e.key) {
+    if (status && (status.key === e.key || status.key.startsWith(`${e.key}.`))) {
       if (status.error !== "") {
         row.append(h("div", { class: "af-config-error", role: "alert" }, status.error));
       } else {
@@ -8102,7 +9565,119 @@ var ConfigPane = class {
         }
       }
     }
+    if (open) {
+      row.append(this.renderExplainSection(e));
+    }
     return row;
+  }
+  /** The open provenance panel (#4803): the SAME candidate trace
+   *  `af config get --explain` prints — which on-disk layer won, and which were
+   *  shadowed, absent, or disallowed. The daemon computes the ResolvedValue;
+   *  this view only formats it, so the two surfaces cannot disagree about what
+   *  a layer did. Rendered only while the row's key trigger is open, so a closed
+   *  row carries no trace chrome. */
+  renderExplainSection(e) {
+    const section = h("div", { class: "af-config-explain", id: `af-config-explain-${e.key}` });
+    section.append(this.renderExplainBody());
+    return section;
+  }
+  toggleExplain(key) {
+    if (this.explainKey === key) {
+      this.explainKey = null;
+      this.explainResp = null;
+      this.explainError = "";
+      this.explainBusy = false;
+      this.rerenderKeepingUserState();
+      return;
+    }
+    this.explainKey = key;
+    this.explainResp = null;
+    this.explainError = "";
+    this.explainBusy = true;
+    const generation = ++this.explainGeneration;
+    this.rerenderKeepingUserState();
+    this.requestExplain(key, generation);
+  }
+  /** Fetches one key's trace into the open disclosure. update() calls this
+   *  without a generation when fresh manifest rows arrive (the trace re-resolves
+   *  in place); toggleExplain passes its own so a second open supersedes the
+   *  first. The settle check is the same either way: the answer paints only if
+   *  it is still the newest request for the row still open. */
+  requestExplain(key, generation) {
+    const gen = generation ?? ++this.explainGeneration;
+    void this.actions.explain(key).then((outcome) => {
+      if (gen !== this.explainGeneration || this.explainKey !== key) {
+        return;
+      }
+      this.explainBusy = false;
+      if (outcome.ok) {
+        this.explainResp = outcome.resp;
+        this.explainError = "";
+      } else {
+        this.explainResp = null;
+        this.explainError = outcome.error;
+      }
+      this.rerenderKeepingUserState();
+    });
+  }
+  /** The trace body for the open row: busy, refusal, or the ResolvedValue the
+   *  daemon answered — effective value, default, merge policy, then each
+   *  candidate's value, location, and verdict, plus per-leaf origins for
+   *  composite keys. */
+  renderExplainBody() {
+    const body = h("div", { class: "af-config-explain-body", role: "status" });
+    if (this.explainBusy) {
+      body.append(h("div", { class: "af-config-explain-line" }, "Resolving provenance\u2026"));
+      return body;
+    }
+    if (this.explainError !== "") {
+      body.append(h("div", { class: "af-config-error", role: "alert" }, this.explainError));
+      return body;
+    }
+    const v = this.explainResp?.explanation;
+    if (!v) {
+      body.append(h("div", { class: "af-config-error", role: "alert" }, "The daemon returned no explanation."));
+      return body;
+    }
+    body.append(
+      h("div", { class: "af-config-explain-effective" }, `${v.key} = ${explainValueText(v.key, v.value)}`),
+      h(
+        "div",
+        { class: "af-config-explain-line" },
+        v.default ? `default: ${v.default} \xB7 ` : "",
+        `policy: ${v.merge} \xB7 ${v.precedence.join(" < ")}`
+      )
+    );
+    for (const cand of v.candidates) {
+      const result = cand.reason !== "" ? `${cand.result} \xB7 ${cand.reason}` : cand.result;
+      const value = cand.present ? explainValueText(v.key, cand.value) : "\u2014";
+      const location2 = cand.path ? `${cand.path}:${cand.key_path}` : "compiled default";
+      body.append(
+        h(
+          "div",
+          { class: `af-config-explain-cand af-config-explain-${cand.result}` },
+          h("div", { class: "af-config-explain-layer" }, `${cand.layer}: ${result}`),
+          h("div", { class: "af-config-explain-src" }, `${value} \xB7 ${location2}`)
+        )
+      );
+    }
+    const origins = v.origins ?? {};
+    const leaves2 = Object.keys(origins).sort();
+    if (leaves2.length > 0) {
+      body.append(h("div", { class: "af-config-explain-line" }, "origins:"));
+      for (const leaf of leaves2) {
+        const origin = origins[leaf];
+        const location2 = origin.path ? `${origin.path}:${origin.key_path}` : "compiled default";
+        body.append(
+          h("div", { class: "af-config-explain-src" }, `${leaf}: ${origin.layer} \xB7 ${location2}`)
+        );
+      }
+    }
+    const projectScope = this.explainResp?.scope === "project" ? " \xB7 project scope" : "";
+    body.append(
+      h("div", { class: "af-config-explain-note" }, `On-disk sources \xB7 the running daemon's value was not checked${projectScope}.`)
+    );
+    return body;
   }
   /** The control for one key, chosen from the manifest's own description of it:
    *  a picker when the values are enumerated, a checkbox for a bool, and a text
@@ -8115,9 +9690,9 @@ var ConfigPane = class {
     const kind = controlKind(e);
     if (kind === "checkbox") {
       const box = h("input", { type: "checkbox", class: "af-config-check" });
-      box.checked = e.value === "true";
+      box.checked = editBaseline(e) === "true";
       box.setAttribute("aria-label", e.key);
-      box.addEventListener("change", () => this.actions.save(e.key, box.checked ? "true" : "false"));
+      box.addEventListener("change", () => this.commitSave(e.key, box.checked ? "true" : "false"));
       return h("div", { class: "af-config-control" }, box);
     }
     if (kind === "select") {
@@ -8125,16 +9700,16 @@ var ConfigPane = class {
       select.setAttribute("aria-label", e.key);
       for (const v of e.enum ?? []) {
         const opt = h("option", { value: v }, v);
-        if (v === e.value) {
+        if (v === editBaseline(e)) {
           opt.selected = true;
         }
         select.append(opt);
       }
-      select.addEventListener("change", () => this.actions.save(e.key, select.value));
+      select.addEventListener("change", () => this.commitSave(e.key, select.value));
       return h("div", { class: "af-config-control" }, select);
     }
     const input = h("input", { type: "text", class: "af-input af-config-input", autocomplete: "off" });
-    input.value = this.editing === e.key ? this.draft : e.value;
+    input.value = this.drafts.get(e.key) ?? editBaseline(e);
     if (this.editing === e.key) {
       this.editingInput = input;
     }
@@ -8145,18 +9720,18 @@ var ConfigPane = class {
     const save = h("button", { type: "button", class: "af-primary af-config-save" }, "Save");
     const dirty = h("span", { class: "af-config-dirty", role: "status" }, "Unsaved");
     const commit = () => {
-      if (!canCommit(input.value, e.value)) {
+      if (!canCommit(input.value, editBaseline(e))) {
         return;
       }
-      this.actions.save(e.key, input.value);
+      this.commitSave(e.key, input.value);
     };
     const syncSave = () => {
-      save.disabled = !canCommit(input.value, e.value);
+      save.disabled = !canCommit(input.value, editBaseline(e));
       dirty.hidden = save.disabled;
     };
     input.addEventListener("input", () => {
       this.editing = e.key;
-      this.draft = input.value;
+      this.drafts.set(e.key, input.value);
       this.editingInput = input;
       syncSave();
     });
@@ -8171,6 +9746,134 @@ var ConfigPane = class {
     return h("div", { class: "af-config-control" }, input, dirty, save);
   }
 };
+
+// src/terminal-font.ts
+var WEB_ENTRY = "web";
+var CONFIG_KEY_PHONE = "web.terminal_font_size_phone";
+var CONFIG_KEY_DESKTOP = "web.terminal_font_size_desktop";
+var TERMINAL_FONT_SIZE_MIN = 4;
+var TERMINAL_FONT_SIZE_MAX = 32;
+var TERMINAL_FONT_STEP_PHONE = 0.5;
+var TERMINAL_FONT_STEP_DESKTOP = 1;
+var TERMINAL_FONT_SIZE_PHONE_DEFAULT = 6.5;
+var TERMINAL_FONT_SIZE_DESKTOP_DEFAULT = 13;
+var PHONE_MEDIA_QUERY = "(max-width: 768px)";
+var PERSIST_DEBOUNCE_MS = 400;
+var sizes = {
+  phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT,
+  desktop: TERMINAL_FONT_SIZE_DESKTOP_DEFAULT
+};
+var listeners = /* @__PURE__ */ new Set();
+var persist = null;
+var persistTimers = /* @__PURE__ */ new Map();
+var pendingSaves = /* @__PURE__ */ new Map();
+function terminalFontSizeFor(phone) {
+  return phone ? sizes.phone : sizes.desktop;
+}
+function subscribeTerminalFontSizes(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function bindTerminalFontPersist(save) {
+  persist = save;
+}
+function terminalFontClassForKey(key) {
+  if (key === CONFIG_KEY_PHONE) return "phone";
+  if (key === CONFIG_KEY_DESKTOP) return "desktop";
+  return null;
+}
+function terminalFontSizesFromConfig(entries) {
+  const next = { phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT, desktop: TERMINAL_FONT_SIZE_DESKTOP_DEFAULT };
+  const entry = entries.find((e) => e.key === WEB_ENTRY);
+  if (entry === void 0) {
+    return next;
+  }
+  let table;
+  try {
+    const parsed = JSON.parse(entry.value);
+    if (typeof parsed !== "object" || parsed === null) {
+      return next;
+    }
+    table = parsed;
+  } catch {
+    return next;
+  }
+  const leaf = (name, fallback) => {
+    const value = table[name];
+    return typeof value === "number" && Number.isFinite(value) && value >= TERMINAL_FONT_SIZE_MIN && value <= TERMINAL_FONT_SIZE_MAX ? value : fallback;
+  };
+  return {
+    phone: leaf("terminal_font_size_phone", next.phone),
+    desktop: leaf("terminal_font_size_desktop", next.desktop)
+  };
+}
+function setTerminalFontSizes(next) {
+  let changed = false;
+  for (const cls of ["phone", "desktop"]) {
+    if (persistTimers.has(cls) || pendingSaves.has(cls) || next[cls] === sizes[cls]) {
+      continue;
+    }
+    sizes[cls] = next[cls];
+    changed = true;
+  }
+  if (changed) {
+    for (const listener of listeners) {
+      listener();
+    }
+  }
+}
+function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
+  const cls = phone ? "phone" : "desktop";
+  const step = phone ? TERMINAL_FONT_STEP_PHONE : TERMINAL_FONT_STEP_DESKTOP;
+  const next = clampTerminalFontSize(sizes[cls] + Math.sign(direction) * step);
+  if (next === sizes[cls]) {
+    return;
+  }
+  sizes[cls] = next;
+  for (const listener of listeners) {
+    listener();
+  }
+  schedulePersist(cls);
+}
+function currentDeviceIsPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+function clampTerminalFontSize(size) {
+  return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(size * 100) / 100));
+}
+function schedulePersist(cls) {
+  const prior = persistTimers.get(cls);
+  if (prior !== void 0) {
+    clearTimeout(prior);
+  }
+  persistTimers.set(cls, setTimeout(() => {
+    persistTimers.delete(cls);
+    const save = persist;
+    if (save === null) {
+      return;
+    }
+    pendingSaves.set(cls, (pendingSaves.get(cls) ?? 0) + 1);
+    const settle = () => {
+      const left = (pendingSaves.get(cls) ?? 1) - 1;
+      if (left > 0) {
+        pendingSaves.set(cls, left);
+      } else {
+        pendingSaves.delete(cls);
+      }
+    };
+    try {
+      void Promise.resolve(save(configKeyFor(cls), formatTerminalFontSize(sizes[cls]))).then(settle, settle);
+    } catch {
+      settle();
+    }
+  }, PERSIST_DEBOUNCE_MS));
+}
+function configKeyFor(cls) {
+  return cls === "phone" ? CONFIG_KEY_PHONE : CONFIG_KEY_DESKTOP;
+}
+function formatTerminalFontSize(size) {
+  return String(size);
+}
 
 // src/account_scope.ts
 var AMBIENT_ACCOUNT = "";
@@ -8729,7 +10432,11 @@ function keyBytes(key, ctrl = false, alt = false, applicationCursor = false) {
   const text = ctrl && key.length === 1 && key.charCodeAt(0) <= 127 ? ctrlModifiedEmission(key) ?? key : key;
   return (alt ? "\x1B" : "") + text;
 }
-var KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "\u2190", "\u2191", "\u2193", "\u2192"]];
+var KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "\u2190", "\u2191", "\u2193", "\u2192", "A\u2212", "A+"]];
+var FONT_ZOOM_LABELS = {
+  "A\u2212": { delta: -1, name: "Decrease terminal text size" },
+  "A+": { delta: 1, name: "Increase terminal text size" }
+};
 var SIGNAL_BYTES = /* @__PURE__ */ new Set(["", "", ""]);
 function userSequence(text) {
   if (text.length < 3 || text.charCodeAt(0) !== 27) return void 0;
@@ -8878,15 +10585,22 @@ var StickyModifiers = class {
 };
 function keybarPointerDown(event, act) {
   event.preventDefault();
-  act();
+  act?.();
+}
+function keybarClickIsPointerless(event) {
+  return event.detail === 0 && !event.pointerType;
+}
+function keybarSheetClickIsOpeningGesture(event, opening) {
+  return opening !== void 0;
 }
 var TerminalKeybar = class {
-  constructor(host, input, paste, refit, applicationCursor) {
+  constructor(host, input, paste, refit, applicationCursor, fontSizeStep) {
     this.host = host;
     this.input = input;
     this.paste = paste;
     this.refit = refit;
     this.applicationCursor = applicationCursor;
+    this.fontSizeStep = fontSizeStep;
     this.originalMaxHeight = host.style.maxHeight;
     this.textarea = host.querySelector(".xterm-helper-textarea");
     this.bar.className = "af-terminal-keybar";
@@ -8900,18 +10614,41 @@ var TerminalKeybar = class {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = key;
-        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : key);
-        const act = () => {
+        const zoom = FONT_ZOOM_LABELS[key];
+        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
+        const act = (event) => {
           if (!this.focused || !this.phone.matches) return;
           if (key === "Arrows" || key === "More keys") this.arrows = key === "Arrows";
+          else if (zoom) this.fontSizeStep(zoom.delta);
           else if (key === "Ctrl" || key === "Alt") this.modifiers.tap(key, performance.now());
-          else if (key === "Paste") void this.requestPaste();
+          else if (key === "Paste") void this.requestPaste(
+            event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : void 0
+          );
           else this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
           this.paint();
         };
-        button.addEventListener("pointerdown", (event) => keybarPointerDown(event, act));
+        const onRelease = key === "Paste";
+        let pressedId;
+        button.addEventListener("pointerdown", (event) => {
+          if (onRelease) pressedId = event.pointerId;
+          keybarPointerDown(event, onRelease ? void 0 : act);
+        });
+        if (onRelease) {
+          button.addEventListener("pointerup", (event) => {
+            if (event.pointerId !== pressedId) return;
+            pressedId = void 0;
+            const rect = button.getBoundingClientRect();
+            if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) act(event);
+          });
+          button.addEventListener("pointercancel", (event) => {
+            if (event.pointerId === pressedId) pressedId = void 0;
+          });
+          button.addEventListener("pointerleave", () => {
+            pressedId = void 0;
+          });
+        }
         button.addEventListener("click", (event) => {
-          if (event.detail === 0) act();
+          if (keybarClickIsPointerless(event)) act();
         });
         if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button);
         row.append(button);
@@ -8965,6 +10702,12 @@ var TerminalKeybar = class {
   suppressedKeydowns = /* @__PURE__ */ new WeakSet();
   pasteSheet;
   pasteSheetArea;
+  pasteSheetGesture;
+  // A pointerdown anywhere starts a NEW gesture — by definition later than the
+  // one whose trailing click the armed swallow exists for (#5428).
+  disarmPasteSheetGesture = () => {
+    this.pasteSheetGesture = void 0;
+  };
   disposed = false;
   setFocused(focused) {
     this.focused = focused;
@@ -9050,19 +10793,21 @@ var TerminalKeybar = class {
   }
   /**
    * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
-   * tap's synchronous stack so the request lands inside the browser's
-   * user-activation window — iOS Safari answers with its own paste bubble and
-   * Android Chrome may ask for clipboard permission once; both are fine.
+   * synchronous stack of the tap's activation-bearing event — pointerup, not
+   * pointerdown, which carries transient user activation for a mouse alone
+   * (#5426) — so the request lands inside the browser's user-activation window.
+   * iOS Safari answers with its own paste bubble and Android Chrome may ask
+   * for clipboard permission once; both are fine.
    *
    * Three failure shapes collapse into the one never-silent fallback: no
    * readText at all (Firefox, an insecure context), a rejection (permission
    * denied), and an empty read each open the paste sheet — the textarea route
    * is how paste works on browsers that block readText.
    */
-  async requestPaste() {
+  async requestPaste(gesture) {
     const clipboard = navigator.clipboard;
     if (!clipboard?.readText) {
-      this.openPasteSheet();
+      this.openPasteSheet(gesture);
       return;
     }
     try {
@@ -9074,7 +10819,7 @@ var TerminalKeybar = class {
       }
     } catch {
     }
-    if (!this.disposed && this.focused) this.openPasteSheet();
+    if (!this.disposed && this.focused) this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -9101,14 +10846,19 @@ var TerminalKeybar = class {
    * and Send routes the text through the same sendPaste path a direct
    * clipboard read would. The card reuses the app's modal chrome classes;
    * Escape, Cancel, and a backdrop tap all dismiss.
+   *
+   * `gesture` is the pointer that invoked Paste, when there was one: the sheet
+   * is appended while that gesture is still in flight, and the tap's own
+   * trailing click would otherwise hit-test the fresh backdrop and dismiss it
+   * inside the same gesture (#5428).
    */
-  openPasteSheet() {
+  openPasteSheet(gesture) {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;
     }
     if (this.disposed || !this.focused) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet())) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture))) return;
     const title = document.createElement("h2");
     title.className = "af-modal-title";
     title.textContent = "Paste";
@@ -9160,11 +10910,20 @@ var TerminalKeybar = class {
     const backdrop = document.createElement("div");
     backdrop.className = "af-modal-backdrop";
     backdrop.append(card);
-    backdrop.addEventListener("click", () => this.closePasteSheet(false));
+    backdrop.addEventListener("click", (event) => {
+      const opening = this.pasteSheetGesture;
+      if (keybarSheetClickIsOpeningGesture(event, opening)) {
+        this.pasteSheetGesture = void 0;
+        return;
+      }
+      this.closePasteSheet(false);
+    });
     cancel.addEventListener("click", () => this.closePasteSheet(false));
     send.addEventListener("click", () => this.closePasteSheet(true));
     this.pasteSheet = backdrop;
     this.pasteSheetArea = area;
+    this.pasteSheetGesture = gesture;
+    document.addEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     document.body.append(backdrop);
     area.focus();
   }
@@ -9173,6 +10932,8 @@ var TerminalKeybar = class {
     this.pasteSheet?.remove();
     this.pasteSheet = void 0;
     this.pasteSheetArea = void 0;
+    this.pasteSheetGesture = void 0;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     if (send && area?.value) this.sendPaste(area.value);
     this.textarea?.focus?.();
   }
@@ -9203,7 +10964,12 @@ var TerminalKeybar = class {
       this.bar.style.left = `${this.viewport?.offsetLeft ?? 0}px`;
       const width = this.viewport?.width ?? window.innerWidth;
       this.bar.style.width = `${width}px`;
-      this.bar.classList.toggle("af-keybar-narrow", width < 348);
+      const narrow = width < 348;
+      this.bar.classList.toggle("af-keybar-narrow", narrow);
+      for (const button of this.bar.querySelectorAll("button[aria-label='More keys']")) {
+        const text = narrow ? "More" : "More keys";
+        if (button.textContent !== text) button.textContent = text;
+      }
       this.bar.style.top = `${bottom - this.bar.getBoundingClientRect().height}px`;
       const height = Math.max(0, bottom - this.bar.getBoundingClientRect().height - this.host.getBoundingClientRect().top);
       this.host.style.maxHeight = `${height}px`;
@@ -9215,6 +10981,8 @@ var TerminalKeybar = class {
     this.pasteSheet?.remove();
     this.pasteSheet = void 0;
     this.pasteSheetArea = void 0;
+    this.pasteSheetGesture = void 0;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     this.host.removeEventListener("keydown", this.onKeyDown, true);
     this.host.removeEventListener("keyup", this.onKeyUp, true);
     this.softInput.dispose();
@@ -9779,25 +11547,40 @@ function terminalLinkHandler(open, setTooltip) {
 }
 
 // src/terminal.ts
+var termDiagSeq = 0;
+var TERM_DIAG_LIMIT = 4e3;
+function termDiagSite() {
+  const stack = new Error().stack ?? "";
+  return stack.split("\n").slice(3, 6).map((line) => line.trim().replace(/^at /, "").replace(/\s*\(.*$/, "")).join("<-");
+}
 function holdClockMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 var BACKOFF_BASE_MS = 500;
 var BACKOFF_MAX_MS = 1e4;
 var RESIZE_DEBOUNCE_MS = 120;
+var VISIBLE_FIT_TIMER_MS = 250;
+var VISIBLE_FIT_MAX_ATTEMPTS = 60;
+var FOREIGN_ECHO_YIELD_MS = 1500;
 var TOUCH_PRESS_MAX_ROWS = 32;
+function terminalFontSize(phone) {
+  return terminalFontSizeFor(phone);
+}
 var AttachTerminal = class {
   constructor(container, token2, endpoint, cb) {
     this.container = container;
     this.token = token2;
     this.endpoint = endpoint;
     this.cb = cb;
+    this.diag("ctor", { cls: container.className });
     this.mouseOverride = terminalMouseOverride(navigator.platform);
     this.term = new import_xterm.Terminal({
       allowProposedApi: true,
       cursorBlink: true,
       fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
-      fontSize: 13,
+      // Half the desktop pitch at phone width (#5492); the "change" listener
+      // below re-picks it if the viewport crosses the breakpoint.
+      fontSize: terminalFontSize(this.phone.matches),
       // Born in the active theme (theme.ts derives the xterm palette from the same
       // tokens as the CSS chrome); setTheme() re-applies live on a toggle.
       theme: terminalSurface(container, currentXtermTheme()),
@@ -9827,9 +11610,16 @@ var AttachTerminal = class {
       // block a desktop Ctrl+V produces — and the delivery hold reads the
       // PASTE_START wrapper as a draft (web/src/delivery_hold.ts).
       (data) => (this.stopCoast(), this.term.paste(data)),
-      () => this.scheduleVisibleFit(),
-      () => this.term.modes.applicationCursorKeysMode
+      () => {
+        this.diag("sig-keybar");
+        this.scheduleVisibleFit();
+      },
+      () => this.term.modes.applicationCursorKeysMode,
+      // The keybar's A−/A+ keys step the device class's shared size (#5500) —
+      // this terminal is one subscriber among the panes that pick it up.
+      stepTerminalFontSize
     );
+    this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
     this.mouseCaptureHint.className = "af-mouse-capture-hint";
     this.mouseCaptureHint.setAttribute("role", "status");
@@ -9883,10 +11673,16 @@ var AttachTerminal = class {
       if (!accepted) this.keybar.markKeydownSuppressed(ev);
       return accepted;
     });
-    this.ro = new ResizeObserver(() => this.scheduleFit());
+    this.ro = new ResizeObserver(() => {
+      this.diag("sig-ro");
+      this.parked = false;
+      this.scheduleFit();
+    });
     this.ro.observe(container);
     this.io = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.target === container && entry.isIntersecting)) {
+        this.diag("sig-io");
+        this.parked = false;
         this.scheduleVisibleFit();
       }
     });
@@ -9894,6 +11690,7 @@ var AttachTerminal = class {
     window.addEventListener("focus", this.onWindowFocus);
     window.addEventListener("blur", this.onWindowBlur);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.phone.addEventListener("change", this.onPhoneChange);
     container.addEventListener("pointerenter", this.onPointerEnter);
     container.addEventListener("wheel", this.onWheel, { capture: true, passive: true });
     container.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: true });
@@ -9921,6 +11718,11 @@ var AttachTerminal = class {
   midLineTimer = null;
   ro;
   io;
+  diagId = ++termDiagSeq;
+  // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
+  // appbarControls() hold the same query. It picks the halved default pitch
+  // (#5492) at construction, and its "change" listener re-fits across it.
+  phone = window.matchMedia("(max-width: 768px)");
   ws = null;
   stopped = false;
   everOpened = false;
@@ -9929,6 +11731,35 @@ var AttachTerminal = class {
   reconnectTimer = null;
   resizeTimer = null;
   visibleFitFrame = null;
+  visibleFitTimer = null;
+  visibleFitAttempts = 0;
+  /** Stamped into every armed fit delivery and advanced on each concession.
+   *  cancelVisibleFitFrame clears the armed handles, but a callback the browser
+   *  already dispatched — an rAF mid-flight, a debounce timer on its way to the
+   *  queue — cannot be recalled: it lands ~one frame after the yield and would
+   *  refit the emulator off the authoritative grid and write the conceded size
+   *  back out (#6964). A delivery stamped before the concession does nothing at
+   *  all: it must not even touch the pair's handles, which may already point at
+   *  newer work. */
+  fitEpoch = 0;
+  /** Whether this page is currently unpaintable, detected the only way the
+   *  platform exposes it: a scheduled fit whose armed rAF never ran and whose
+   *  250ms timer had to deliver instead. An occluded page keeps
+   *  visibilityState='visible' while its frames starve — document.hidden is
+   *  not a sufficient probe — so the starved frame IS the parked signal. A
+   *  parked page must never write the shared PTY grid: with no user present its
+   *  resizes cannot be activations, and a parked client stealing the grid is
+   *  the multi-window hazard the reclaim semantics exist to prevent. Cleared by
+   *  any genuinely page-coupled signal — a delivered frame, an observer
+   *  callback, window focus, or a TRUSTED input event.
+   *
+   *  Null until the first probe delivery classifies the page — UNKNOWN, not
+   *  "not parked": a socket that opens inside the probe window (the onopen
+   *  force-resize included) must not let a write through on the default, or a
+   *  terminal constructed on an occluded page would stamp its grid onto the
+   *  shared PTY before its frames had a chance to starve. Every signal that
+   *  writes a boolean here IS itself a classification. */
+  parked = null;
   viewportRestoreFrame = null;
   mouseOverride;
   mouseCaptureHint;
@@ -9999,32 +11830,106 @@ var AttachTerminal = class {
   // an authoritative echo that matches is a no-op.
   lastRows = 0;
   lastCols = 0;
+  // A force write that could not leave — dropped before the parked
+  // classification landed, or withheld by a parked/hidden page — is still owed
+  // as a CLAIM, not just as a size: the flush that eventually carries it is an
+  // ordinary deduped write, and applyEchoedSize credits lastRows/lastCols from
+  // every echo. When the subscribe replay carries the same grid the claim was
+  // about to assert (the pane's own fit already matched the authority), the
+  // credit lands first and the deferred write dedups to nothing — the claim
+  // evaporates without a frame ever reaching the broker (#6635, run
+  // 42361281090: B's subscribe claim never produced its echo). The flag rides
+  // onto the next write attempt and survives until ANY frame leaves, a yield
+  // concedes it, or a new socket starts the epoch over.
+  owedForceResize = false;
+  // When this pane last re-contested each foreign authoritative grid. A repeat
+  // of the same foreign grid inside FOREIGN_ECHO_YIELD_MS is an insistent
+  // writer and wins unchallenged; anything else gets one reclaim. The history
+  // is per-grid, not last-only: alternating peers (three visible clients
+  // fitting the shared PTY to different hosts) would otherwise overwrite each
+  // other's contest record and reclaim every echo — an indefinite resize
+  // ping-pong. Entries older than the window are pruned on each use.
+  contestedEchoes = /* @__PURE__ */ new Map();
+  // Whether this connection has consumed its subscribe admission — the FIRST
+  // delivered echo after (re)connect, divergent or not. The broker replays the
+  // current authority to every fresh subscriber, so that echo is the grid the
+  // world already had, not a contested answer to a claim this pane had not yet
+  // made. Recording it would let the peer's FIRST real answer to our claim read
+  // as a repeat inside the yield window — the activation would stand down to
+  // the grid it was meant to take (#6635, the #2347 recurrence). Spending it
+  // only on a divergent echo has the mirror defect: a pane that already owns
+  // the authority sees its replay as a no-op, so the peer's first real write
+  // takes the admission's pass instead, leaves the contest record un-seeded,
+  // and the peer's counter reads as a fresh sighting this pane re-claims —
+  // landing on the peer as the repeat it then yields to (#6635, the
+  // 2026-11-06 recurrence).
+  admittedEcho = false;
   // A peer resize can temporarily collapse this client's scrollback (for example,
   // 60 lines fit in a peer's 111-row grid). Anchor the actual visible buffer line,
   // not a one-time distance from the bottom: output can keep arriving while this
   // client is inactive. Null means no peer-owned grid is pending reconciliation.
   pendingViewport = null;
   exited = false;
+  unsubscribeFontSizes = null;
   // A peer is allowed to resize the one shared PTY and every client obeys that
   // authoritative echo. When this window becomes active again, its visible host
   // becomes the local writer: refit once instead of leaving a peer-sized emulator in
   // an unchanged container until the user physically resizes the window (#2347).
-  onWindowFocus = () => this.scheduleVisibleFit();
+  //
+  // A user-coupled activation does two things, not one: it un-parks the page
+  // AND starts a new contest epoch. contestedEchoes timestamps are wall-clock
+  // only, so a foreign grid echoed again inside FOREIGN_ECHO_YIELD_MS reads as
+  // an insistent writer no matter when the sighting was recorded — including
+  // sightings from BEFORE this activation, which are not answers to the claim
+  // it is about to produce but the previous contest's echoes arriving late.
+  // Counting them stands the fresh activation down to the very write it was
+  // meant to take (#6635, run 42370084465: the counter-echo landed ~16ms after
+  // the activation claim, ~820ms after the pre-claim sighting, and the yield
+  // branch stranded the pane on the peer's rows). Only signals the platform
+  // ties to a user qualify — trusted input, window focus, a real visibility
+  // or phone-boundary change. Observer and layout deliveries (Intersection-
+  // Observer, ResizeObserver, the scheduled-fit pair) wake a page without
+  // user intent and must not erase a concession another client just won.
+  noteActivation() {
+    this.diag("activate");
+    this.parked = false;
+    this.contestedEchoes.clear();
+  }
+  onWindowFocus = () => {
+    this.diag("sig-wfocus");
+    this.noteActivation();
+    this.scheduleVisibleFit();
+  };
   onWindowBlur = () => {
     this.mouseOverrideKeyHeld = false;
     this.endHandedOffDrag();
   };
   onVisibilityChange = () => {
     if (document.visibilityState === "visible") {
+      this.diag("sig-vis");
+      this.noteActivation();
       this.scheduleVisibleFit();
     } else {
       this.mouseOverrideKeyHeld = false;
     }
   };
+  // A crossing of the phone boundary re-picks the default pitch (#5492) —
+  // rotation past 768px, or a desktop window dragged narrow and back.
+  onPhoneChange = () => {
+    this.diag("sig-phone");
+    this.noteActivation();
+    this.applyDeviceFontSize();
+  };
   // Entering a pane is the earliest reliable activation signal for side-by-side
   // clients: reconcile before the wheel gesture arrives so xterm can consume that
   // first gesture rather than making the user scroll twice.
-  onPointerEnter = () => this.fitVisibleHost();
+  onPointerEnter = (event) => {
+    this.diag("sig-enter", { trusted: event.isTrusted });
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
+    this.fitVisibleHost();
+  };
   // A scroll can target an already-focused window after another client resized the
   // PTY without the pointer ever leaving this pane. Capture repairs that less-common
   // path; pointer entry above handles the ordinary first gesture. The pending-peer
@@ -10033,6 +11938,7 @@ var AttachTerminal = class {
     if (!event.isTrusted) {
       return;
     }
+    this.noteActivation();
     this.stopCoast();
     this.handleUserScroll("wheel");
     if (!terminalMouseOverrideHeld(event, this.mouseOverride) && !this.mouseOverrideKeyHeld && this.applicationOwnsWheel()) {
@@ -10102,6 +12008,9 @@ var AttachTerminal = class {
     event.preventDefault();
   };
   onTouchMove = (event) => {
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     this.handleUserScroll("touch");
     const touch = event.touches[0];
     const moved = event.touches.length !== 1 || !touchPressStillHeld(this.touchOriginX, this.touchOriginY, touch?.clientX, touch?.clientY);
@@ -10143,6 +12052,9 @@ var AttachTerminal = class {
   };
   onPointerDown = (event) => {
     this.lastPointerWasTouch = event.pointerType === "touch";
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     this.stopCoast();
     const viewport = this.container.querySelector(".xterm-viewport");
     if (event.target === viewport) {
@@ -10187,7 +12099,11 @@ var AttachTerminal = class {
     if (this.pendingViewport === null) {
       return;
     }
-    const plan = terminalUserScrollPlan(source, this.visibleFitFrame !== null);
+    this.diag("sig-scroll", { src: source });
+    const plan = terminalUserScrollPlan(
+      source,
+      this.visibleFitFrame !== null || this.visibleFitTimer !== null
+    );
     if (plan.cancelScheduledVisibleFit) {
       this.cancelTouchLongPress();
       this.disposeTouchPressMarker();
@@ -10223,6 +12139,7 @@ var AttachTerminal = class {
     window.removeEventListener("focus", this.onWindowFocus);
     window.removeEventListener("blur", this.onWindowBlur);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.phone.removeEventListener("change", this.onPhoneChange);
     this.container.removeEventListener("pointerenter", this.onPointerEnter);
     this.container.removeEventListener("wheel", this.onWheel, true);
     this.container.removeEventListener("touchstart", this.onTouchStart, true);
@@ -10235,9 +12152,16 @@ var AttachTerminal = class {
     this.container.removeEventListener("mousedown", this.onMouseDownCapture, true);
     this.container.removeEventListener("copy", this.onCopy);
     this.endHandedOffDrag();
+    this.unsubscribeFontSizes?.();
+    this.unsubscribeFontSizes = null;
     this.closeSocket();
     this.container.removeAttribute("title");
-    this.term.dispose();
+    const term = this.term;
+    term.element?.remove();
+    window.setTimeout(() => {
+      window.requestAnimationFrame(() => term.dispose());
+      window.setTimeout(() => term.dispose(), 200);
+    }, 0);
   }
   applicationOwnsMouse() {
     return this.term.modes.mouseTrackingMode !== "none";
@@ -10544,7 +12468,7 @@ var AttachTerminal = class {
    *  into rows. Falls back to a font-size estimate before the first row exists. */
   rowHeight() {
     const renderedRow = this.container.querySelector(".xterm-rows > div");
-    return renderedRow?.getBoundingClientRect().height ?? (this.term.options.fontSize ?? 13) * 1.2;
+    return renderedRow?.getBoundingClientRect().height ?? (this.term.options.fontSize ?? terminalFontSizeFor(this.phone.matches)) * 1.2;
   }
   handleHistoryWheel(event) {
     if (!this.applicationOwnsWheel() || !terminalMouseOverrideHeld(event, this.mouseOverride) && !this.mouseOverrideKeyHeld) {
@@ -10561,6 +12485,7 @@ var AttachTerminal = class {
   /** Gives the terminal the keyboard (focuses xterm's helper textarea) so typed
    *  keys reach the agent — the attach half of the #1693 nav/attach model. */
   focus() {
+    this.diag("sig-focus");
     this.fitVisibleHost();
     this.term.focus();
   }
@@ -10568,6 +12493,7 @@ var AttachTerminal = class {
    *  Coalesced onto the next painted frame so CSS has settled; the measurable-host
    *  gate in fitVisibleHost keeps hidden or zero-sized panes inert. */
   refit() {
+    this.diag("sig-refit");
     this.scheduleVisibleFit();
   }
   /** Takes the keyboard away from the terminal (blurs it) so document-level rail
@@ -10586,6 +12512,7 @@ var AttachTerminal = class {
     if (this.stopped) {
       return;
     }
+    this.diag("connect");
     this.cb.onStatus(this.everOpened ? "reconnecting" : "connecting");
     const url = this.endpoint.url(this.token, this.seeded ? this.cursor : null);
     let ws;
@@ -10597,12 +12524,18 @@ var AttachTerminal = class {
     }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.contestedEchoes.clear();
+    this.admittedEcho = false;
+    this.owedForceResize = false;
     ws.onopen = () => {
       this.retry = 0;
       this.everOpened = true;
       this.exited = false;
+      this.diag("open");
       this.cb.onStatus("open");
-      this.sendResize(this.term.rows, this.term.cols, true);
+      if (this.container.clientWidth > 0 && this.container.clientHeight > 0) {
+        this.sendResize(this.term.rows, this.term.cols, true);
+      }
       this.flushPendingInput();
     };
     ws.onmessage = (e) => this.onMessage(e.data);
@@ -10685,8 +12618,8 @@ var AttachTerminal = class {
       return;
     }
     this.ws = null;
-    this.cb.onStatus("reconnecting");
     const delay2 = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
+    this.cb.onStatus("reconnecting", Date.now() + delay2);
     this.retry += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -10709,22 +12642,131 @@ var AttachTerminal = class {
     this.ws = null;
   }
   // --- resize ----------------------------------------------------------------
-  /** Fits on the next painted frame, after visibility/layout changes have settled.
-   *  Repeated activation signals coalesce into one frame; unlike the resize debounce,
-   *  this is not a time guess and never repeats on its own. */
-  scheduleVisibleFit() {
-    if (this.stopped || this.visibleFitFrame !== null) {
+  /** Re-derives the default pitch from the phone breakpoint (#5492). A real
+   *  crossing re-assigns xterm's fontSize — its option setter re-measures cell
+   *  metrics synchronously — then refits on the next painted frame, where the
+   *  changed grid goes out as an ordinary OpResize. The size guard keeps a
+   *  repeated call from scheduling a no-op fit. */
+  applyDeviceFontSize() {
+    const size = terminalFontSize(this.phone.matches);
+    if (this.term.options.fontSize === size) {
       return;
     }
-    this.visibleFitFrame = window.requestAnimationFrame(() => {
+    this.diag("sig-font", { size });
+    this.term.options.fontSize = size;
+    this.scheduleVisibleFit();
+  }
+  /** Fits on the next painted frame, after visibility/layout changes have settled.
+   *  Repeated activation signals coalesce into one scheduled attempt; unlike the
+   *  resize debounce, this is not a time guess and never repeats on its own.
+   *
+   *  The attempt is delivered two ways: the frame, and a timer armed beside it.
+   *  A page the compositor has parked — exactly what a stranded multi-client pane
+   *  looks like, with a peer's tab holding the screen — starves rAF outright, and
+   *  a frame that never fires would leave visibleFitFrame set forever, coalescing
+   *  every later activation into a no-op. The timer still fires on that page, so
+   *  the reclaim cannot be lost with the frame. */
+  scheduleVisibleFit() {
+    if (this.stopped) {
+      return;
+    }
+    this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
+    this.queueVisibleFit();
+  }
+  /** Arms the delivery pair. The frame side is RE-armed, not trusted: an armed
+   *  handle is only a promise — the callback can already have been eaten by a
+   *  parked epoch, leaving a latched handle that would suppress every later
+   *  trigger — the strand. cancelAnimationFrame on a dead handle is a no-op,
+   *  and re-requesting a live one just moves the fit to the next frame. The
+   *  timer side coalesces: one live timer is enough to verify the frame. */
+  queueVisibleFit() {
+    if (this.stopped) {
+      return;
+    }
+    this.diag("arm-pair", { attempts: this.visibleFitAttempts });
+    const epoch = this.fitEpoch;
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
+    }
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
+    if (this.visibleFitTimer === null) {
+      this.visibleFitTimer = window.setTimeout(() => this.onVisibleFit(false, epoch), VISIBLE_FIT_TIMER_MS);
+    }
+  }
+  /** Arms ONLY the frame probe — the wake detector for a resize this page is
+   *  not allowed to write yet. A parked or hidden page defers rAF until it
+   *  paints again, so a queued frame costs nothing while withheld and its
+   *  delivery IS the reactivation. The timer twin is never armed here: on a
+   *  withheld write its delivery can change nothing — it would fit, suppress,
+   *  and re-arm forever, a perpetual 250ms poll on a dormant page.
+   *
+   *  The probe carries a fit budget too: a transient measurement bail on the
+   *  wake frame must retry through the delivery pair like any scheduled fit.
+   *  Seeding here covers the arms that happen outside a fit — a suppressed
+   *  force-send on a parked page — where no budget is running; a fit that
+   *  withholds mid-flight instead preserves its own, because onVisibleFit no
+   *  longer zeroes the attempts while a probe is armed. Without either, the
+   *  first wake bail decremented below zero and stranded the owed write until
+   *  an unrelated activation signal. A live budget is left alone: the probe
+   *  borrows it rather than extending it. */
+  armWakeProbe() {
+    if (this.stopped) {
+      return;
+    }
+    this.diag("arm-wake");
+    if (this.visibleFitAttempts <= 0) {
+      this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
+    }
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
+    }
+    const epoch = this.fitEpoch;
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
+  }
+  /** Whichever of the twin triggers delivers first runs the fit and drops the
+   *  other. The channel the delivery arrived on is the parked detector: the
+   *  timer only wins when the frame armed beside it starved, so a timer
+   *  delivery marks the page parked and this fit writes nothing. A fit that
+   *  still cannot measure the host retries within the attempt budget — a
+   *  transient bail used to be FINAL, which is how one bad instant could strand
+   *  the pane on a peer's grid permanently. */
+  onVisibleFit(deliveredByFrame, epoch) {
+    if (epoch !== this.fitEpoch) {
+      this.diag("stale-fit", { epoch, fitEpoch: this.fitEpoch });
+      return;
+    }
+    this.parked = !deliveredByFrame;
+    if (this.visibleFitTimer !== null) {
+      window.clearTimeout(this.visibleFitTimer);
+      this.visibleFitTimer = null;
+    }
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
       this.visibleFitFrame = null;
-      this.fitVisibleHost();
-    });
+    }
+    if (this.stopped) {
+      return;
+    }
+    const settled = this.fitVisibleHost();
+    this.diag("fire", { ch: deliveredByFrame ? "raf" : "timer", ok: settled });
+    if (settled || --this.visibleFitAttempts <= 0 || this.container.isConnected === false) {
+      if (this.visibleFitFrame === null) {
+        this.visibleFitAttempts = 0;
+      }
+      return;
+    }
+    this.queueVisibleFit();
   }
   /** Drops activation work queued before a direct user scroll. Leaving that frame
    * alive lets it run after the input fit and rebase the restore onto the new user
    * revision, which makes the first gesture appear inert. */
   cancelVisibleFitFrame() {
+    this.diag("cancel");
+    this.visibleFitAttempts = 0;
+    if (this.visibleFitTimer !== null) {
+      window.clearTimeout(this.visibleFitTimer);
+      this.visibleFitTimer = null;
+    }
     if (this.visibleFitFrame === null) {
       return;
     }
@@ -10734,32 +12776,45 @@ var AttachTerminal = class {
   /** Reconciles xterm's grid with this host only when the host is measurable and the
    *  FitAddon proposes a real change. A peer-owned MsgResize remains authoritative
    *  while this client is inactive; activation/wheel makes this client the newest
-   *  writer once, without a resize-echo ping-pong between visible clients. */
+   *  writer once, without a resize-echo ping-pong between visible clients.
+   *
+   *  Returns whether the pane reached a settled answer — measured the host and
+   *  either fit or decided no fit was due. False means the measurement itself
+   *  failed (xterm metrics mid-invalidation, the element mid-move, a detach
+   *  between proposal and fit): a transient the scheduled path retries within
+   *  its attempt budget. A zero-size pane reports settled — it is genuinely
+   *  hidden, and the intersection observer already owns refitting it when it
+   *  comes back. */
   fitVisibleHost() {
     if (this.stopped) {
-      return;
+      return true;
+    }
+    const host = { width: this.container.clientWidth, height: this.container.clientHeight };
+    this.diag("fit", { w: host.width, h: host.height });
+    if (host.width <= 0 || host.height <= 0) {
+      return true;
     }
     let proposed;
     try {
       proposed = this.fit.proposeDimensions();
     } catch {
-      return;
+      return false;
     }
-    const host = { width: this.container.clientWidth, height: this.container.clientHeight };
-    if (!hasVisibleTerminalGeometry(host, proposed)) {
-      return;
+    if (proposed === void 0) {
+      return false;
     }
     const needsFit = shouldRefitVisibleTerminal(host, { rows: this.term.rows, cols: this.term.cols }, proposed);
     if (needsFit) {
       try {
         this.fit.fit();
       } catch {
-        return;
+        return false;
       }
-      this.sendResize(this.term.rows, this.term.cols, false);
     }
+    this.sendResize(this.term.rows, this.term.cols, false);
     this.scheduleViewportRestore(this.term.rows, this.term.cols);
     this.connectAfterInitialFit();
+    return true;
   }
   /** Restores the pre-peer reading position after xterm has rendered its new grid.
    *  resize() schedules the buffer reflow: reading baseY synchronously after fit can
@@ -10774,6 +12829,7 @@ var AttachTerminal = class {
     const scheduledUserScroll = this.userScrollRevision;
     this.viewportRestoreFrame = window.requestAnimationFrame(() => {
       this.viewportRestoreFrame = null;
+      this.diag("vp-fire", { r: rows, c: cols });
       if (this.stopped || this.term.rows !== rows || this.term.cols !== cols) {
         return;
       }
@@ -10813,55 +12869,197 @@ var AttachTerminal = class {
     this.pendingViewport = null;
   }
   scheduleFit() {
+    this.diag("arm-ro");
+    const epoch = this.fitEpoch;
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
     }
     this.resizeTimer = window.setTimeout(() => {
       this.resizeTimer = null;
-      if (this.stopped) {
+      this.diag("fire-ro");
+      if (this.stopped || epoch !== this.fitEpoch) {
         return;
       }
-      this.fitVisibleHost();
+      if (!this.fitVisibleHost()) {
+        this.scheduleVisibleFit();
+      }
     }, RESIZE_DEBOUNCE_MS);
   }
   /** Sends an OpResize for the given size unless it's unchanged. `force` re-sends
-   *  even an unchanged size (used on connect to (re)assert our size to the server). */
+   *  even an unchanged size (used on connect to (re)assert our size to the server).
+   *  A parked page never writes the shared grid: its fit still runs so xterm's
+   *  DOM stays honest, but no OpResize may leave — an unpainted page's resize
+   *  cannot be an activation, and it must not steal a live visible peer's grid.
+   *  document.visibilityState covers hidden pages; `parked` covers occluded
+   *  pages that still report 'visible' while their frames starve.
+   *
+   *  An owed write re-arms only a channel that can change its outcome.
+   *  Withheld on a parked/hidden page, that is the frame probe alone — its
+   *  delivery IS the reactivation, and it costs nothing while queued. The
+   *  timer twin is never armed for a withheld write (each tick would just
+   *  fit-and-withhold again — a perpetual poll), and a dead socket arms
+   *  nothing at all: the connect path force-sends the current size on open.
+   *  lastRows/lastCols are only credited once send() reports the frame
+   *  actually left — crediting a dropped write would erase the divergence
+   *  marker and silence every later attempt (the phantom-sent strand). */
   sendResize(rows, cols, force) {
     if (rows <= 0 || cols <= 0) {
       return;
     }
-    if (!force && rows === this.lastRows && cols === this.lastCols) {
+    if (this.parked === null) {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "unclassified" });
       return;
     }
-    this.lastRows = rows;
-    this.lastCols = cols;
-    this.send(encode(resizeFrame(rows, cols)));
+    if (this.parked || typeof document !== "undefined" && document.visibilityState !== "visible") {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "withheld" });
+      this.retryOwedResize(rows, cols);
+      return;
+    }
+    force ||= this.owedForceResize;
+    if (!force && rows === this.lastRows && cols === this.lastCols) {
+      this.diag("send", { r: rows, c: cols, f: force, out: "dedupe" });
+      return;
+    }
+    if (this.send(encode(resizeFrame(rows, cols)))) {
+      this.lastRows = rows;
+      this.lastCols = cols;
+      this.owedForceResize = false;
+      this.diag("send", { r: rows, c: cols, f: force, out: "wire" });
+      return;
+    }
+    this.diag("send", { r: rows, c: cols, f: force, out: "dropped" });
+  }
+  /** Keeps the wake probe armed while a resize is owed — withheld by a
+   *  parked/hidden page. Self-limiting: the check re-reads the divergence,
+   *  so a converged grid stops re-arming — UNLESS the owed write is a claim,
+   *  which has no wire-visible effect to converge against and must still
+   *  reach the broker (owedForceResize). Re-arms ONLY the frame probe —
+   *  the channel whose delivery can change the outcome; arming the timer
+   *  would just fit-and-withhold again on every tick. */
+  retryOwedResize(rows, cols) {
+    if (this.owedForceResize || rows !== this.lastRows || cols !== this.lastCols) {
+      this.armWakeProbe();
+    }
   }
   /** Applies the server's authoritative size to xterm without echoing it back out
    *  as an OpResize (which would ping-pong). Records it as our last-known size so a
    *  later identical local fit doesn't re-send. */
   applyEchoedSize(rows, cols) {
+    this.diag("echo", { r: rows, c: cols });
     this.lastRows = rows;
     this.lastCols = cols;
-    if (rows !== this.term.rows || cols !== this.term.cols) {
-      if (this.pendingViewport === null) {
-        const buffer = this.term.buffer.active;
-        const atBottom = buffer.viewportY >= buffer.baseY;
-        let marker = null;
-        if (!atBottom) {
-          try {
-            marker = this.term.registerMarker(viewportMarkerOffset(buffer));
-          } catch {
-          }
-        }
-        this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
-      }
-      this.cancelViewportRestoreFrame();
-      try {
-        this.term.resize(cols, rows);
-      } catch {
-      }
+    const admitted = this.admittedEcho;
+    this.admittedEcho = true;
+    if (rows === this.term.rows && cols === this.term.cols) {
+      return;
     }
+    if (this.pendingViewport === null) {
+      const buffer = this.term.buffer.active;
+      const atBottom = buffer.viewportY >= buffer.baseY;
+      let marker = null;
+      if (!atBottom) {
+        try {
+          marker = this.term.registerMarker(viewportMarkerOffset(buffer));
+        } catch {
+        }
+      }
+      this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
+      this.diag("vp-cap", { atBottom });
+    }
+    if (this.container.clientWidth <= 0 || this.container.clientHeight <= 0) {
+      this.diag("echo-hidden", { r: rows, c: cols });
+      this.applyForeignEchoToEmulator(rows, cols);
+      return;
+    }
+    if (!admitted) {
+      this.diag("echo-admit", { r: rows, c: cols });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    const now = Date.now();
+    const key = `${rows}x${cols}`;
+    const last = this.contestedEchoes.get(key);
+    if (last === void 0 || now - last >= FOREIGN_ECHO_YIELD_MS) {
+      for (const [k, at] of this.contestedEchoes) {
+        if (now - at >= FOREIGN_ECHO_YIELD_MS) {
+          this.contestedEchoes.delete(k);
+        }
+      }
+      this.contestedEchoes.set(key, now);
+      this.diag("echo-contest", { key, dt: last === void 0 ? -1 : Math.round(now - last) });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    this.diag("echo-yield", { key, dt: Math.round(now - last) });
+    this.cancelVisibleFitFrame();
+    this.fitEpoch += 1;
+    this.owedForceResize = false;
+    this.applyForeignEchoToEmulator(rows, cols);
+  }
+  /** Applies a foreign grid the pane has accepted as authoritative — the
+   *  yielded concession, a pane too hidden to contest, or the transient
+   *  apply while an unmeasurable host's reclaim retries through the pair. A
+   *  contested echo never reaches this: reassertHostFit refits the emulator
+   *  in the same task, so resizing here would only churn the buffer. */
+  applyForeignEchoToEmulator(rows, cols) {
+    this.cancelViewportRestoreFrame();
+    try {
+      this.term.resize(cols, rows);
+    } catch {
+    }
+  }
+  /** Re-asserts this host's fit after a foreign echo moved the emulator — in
+   *  the same task, not on a scheduled frame. A measurable visible host owns
+   *  its grid, so the emulator is refit before the echo handler returns and
+   *  the foreign size is never painted: a grid that does not fit its host is
+   *  not merely ugly for a frame, it is a lie anything can read (the #6215
+   *  flake sampled one as this pane's own baseline). A host that cannot be
+   *  measured at this instant — xterm's metrics mid-invalidation, the element
+   *  mid-move — falls back to the scheduled-fit pair, which retries within
+   *  its attempt budget like any other failed measurement.
+   *
+   *  The wire reclaim is a different matter: a stale `parked === false`
+   *  cannot clear it. Every flag-clearing signal is trusted input or a
+   *  rendering-step delivery — neither can arrive on an occluded page — but
+   *  a resize echo is a NETWORK event and can land exactly there, where
+   *  visibilityState still reads 'visible' and frames have already starved.
+   *  Writing on that stale 'live' would resize the shared PTY out from under
+   *  the active peer — the violation the parked latch exists to prevent. So
+   *  a `false` reading is downgraded to unclassified before the fit: the
+   *  local refit still runs at once, while the write defers to the delivery
+   *  pair, whose first delivery classifies the page and flushes whatever is
+   *  owed (a starved twin marks the page parked and the wake probe alone
+   *  owns the flush — never a timer poll). */
+  reassertHostFit() {
+    this.diag("reassert", { parked: this.parked });
+    if (this.parked === false) {
+      this.parked = null;
+    }
+    const settled = this.fitVisibleHost();
+    if (!settled || this.parked === null) {
+      this.scheduleVisibleFit();
+    }
+    return settled;
+  }
+  /** Appends one #6964 trace entry when the page opted in — see the module
+   *  header above. Every arm, delivery, decision and write of the resize
+   *  machinery funnels here so a late OpResize names its producer. */
+  diag(ev, d) {
+    const w = globalThis.window;
+    if (w === void 0 || w.__afTermDiag !== true) {
+      return;
+    }
+    const trace = w.__afTermTrace ?? (w.__afTermTrace = []);
+    if (trace.length >= TERM_DIAG_LIMIT) {
+      return;
+    }
+    trace.push({ t: holdClockMs(), id: this.diagId, ev, d, site: termDiagSite() });
   }
   /** Writes a frame if the socket can carry one right now. Returns whether it
    *  went out, so the ONE caller whose payload must not be lost — typed input —
@@ -11372,8 +13570,8 @@ var EventStream = class {
       return;
     }
     this.ws = null;
-    this.cb.onStatus("reconnecting");
     const delay2 = Math.min(BACKOFF_BASE_MS2 * 2 ** this.retry, BACKOFF_MAX_MS2);
+    this.cb.onStatus("reconnecting", Date.now() + delay2);
     this.retry += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -11392,6 +13590,16 @@ var EventStream = class {
 function handoffAccountChoices(accounts, agent, currentAccount = "") {
   const rows = accountChoices(accounts, agent);
   return accounts.entries.filter((entry) => entry.agent === agent && entry.name !== currentAccount && !entry.registration_only).map((entry) => ({ ...rows.find((row) => row.value === entry.name), logged_in: entry.logged_in }));
+}
+function handoffLoadError(state) {
+  if (state.catalogFailed) return "Could not load the agent list. Try again.";
+  if (state.accountsFailed) {
+    return state.scoped ? "Could not load accounts. Try again to choose a registered target account." : "Could not load accounts. You can still hand off to another agent using its ambient identity.";
+  }
+  if (state.targets === 0) {
+    return state.scoped ? "No registered target account is available to hand off to." : "No other agent is available to hand off to.";
+  }
+  return null;
 }
 
 // src/account_selection.ts
@@ -11420,45 +13628,6 @@ var AccountSelection = class {
     return this.picked && this.value !== AMBIENT_ACCOUNT;
   }
 };
-
-// src/backends.ts
-var REPO_DEFAULT = "";
-function backendChoices(catalog) {
-  if (catalog === null) {
-    return [{ value: REPO_DEFAULT, label: "Repo default", status: "available", reason: "" }];
-  }
-  const choices = [
-    {
-      value: REPO_DEFAULT,
-      // "Repo default" with no parenthetical when the daemon reports no default:
-      // that is the misconfigured case, where naming a backend would be inventing
-      // one. The reason says what is wrong with the key.
-      label: catalog.default === "" ? "Repo default" : `Repo default (${catalog.backends.find((opt) => opt.name === catalog.default)?.label ?? catalog.default})`,
-      // Taken from the daemon, not inferred here. A repo whose declared default is
-      // broken resolves to that broken backend and FAILS — it does not quietly run
-      // local — so the default is not automatically a safe harbour.
-      status: catalog.default_status,
-      reason: catalog.default_status === "available" ? "" : catalog.default_reason ?? ""
-    }
-  ];
-  for (const opt of catalog.backends) {
-    choices.push({
-      value: opt.name,
-      label: opt.label,
-      status: opt.status,
-      reason: opt.status === "available" ? "" : opt.reason ?? ""
-    });
-  }
-  return choices;
-}
-function backendNotice(choices, selected) {
-  const choice = choices.find((c) => c.value === selected);
-  return choice === void 0 ? "" : choice.reason;
-}
-function backendSelectable(choices, selected) {
-  const choice = choices.find((c) => c.value === selected);
-  return choice === void 0 || choice.status === "available";
-}
 
 // src/dirpicker.ts
 var INITIAL_PICKER_STATE = { listing: null, error: null, loading: false };
@@ -11745,6 +13914,8 @@ function newSessionModal(projects, defaultProject2, callbacks) {
     accountHint.textContent = accountNotice(accountRows, accountSelect.value);
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
+    } else if (accountSelection.namedChoicePending && !programsPending && accounts !== null && !accountsFailed && programCatalog !== null && !accountAgentFor(programSelect.value, programCatalog)) {
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select) => (select.selectedOptions[0]?.textContent ?? "Loading\u2026").replace(/^Repo default \((.*)\)$/, "$1 (default)").replace(/^Use configured default \((.*)\)$/, "$1 (default)");
     const accountNeedsChoice = !!accountHint.textContent || accountSelection.picked || accountRows.length > 2 && !accountDefaultFor(accounts, accountAgentFor(programSelect.value, programCatalog));
@@ -11907,7 +14078,11 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       backend: backendSelect.value,
       // AMBIENT_ACCOUNT ("") when the user did not choose — createSession then omits
       // `account` entirely and the daemon applies its default, if any (#3844).
-      account: accountSelect.value
+      // The select DISPLAYS that default once the registry lands, but a
+      // preselect is not a choice: only a deliberate pick may travel as an
+      // explicit account, or off-box backends see the default as a user
+      // request and refuse the create outright (#6695).
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT
     });
   });
   queueMicrotask(() => titleInput.focus());
@@ -11959,6 +14134,9 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
   agentSelect.setAttribute("aria-label", "New agent");
   confirmBtn.disabled = true;
   let catalogChoices = null;
+  let catalogFailed = false;
+  let targetCount = null;
+  let loadError = null;
   const renderChoices = (choices) => {
     agentSelect.replaceChildren();
     for (const choice of choices) {
@@ -11987,7 +14165,13 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
     renderChoices(choices);
     if (choices.some((choice) => choice.value === previous)) agentSelect.value = previous;
     refreshAccounts2();
-    if (accountsLoaded) handle.setError(choices.length === 0 ? callbacks.currentAccount ? "No registered target account is available to hand off to." : "No other agent is available to hand off to." : null);
+    targetCount = choices.length;
+  };
+  const settle = () => {
+    refreshAgentChoices();
+    const next = handoffLoadError({ catalogFailed, accountsFailed, scoped: !!callbacks.currentAccount, targets: targetCount });
+    if (next !== loadError) handle.setError(next);
+    loadError = next;
   };
   body.append(
     field("New agent", agentSelect),
@@ -12001,10 +14185,11 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
   );
   void callbacks.loadPrograms().then((catalog) => {
     catalogChoices = handoffAgentChoices(catalog, "");
-    refreshAgentChoices();
+    settle();
   }).catch(() => {
+    catalogFailed = true;
     renderChoices([]);
-    handle.setError("Could not load the agent list. Try again.");
+    settle();
   });
   agentSelect.addEventListener("change", refreshAccounts2);
   accountSelect.addEventListener("change", syncAccountSelection);
@@ -12012,12 +14197,11 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
     void callbacks.loadAccounts().then((result) => {
       accounts = result;
       accountsLoaded = true;
-      refreshAgentChoices();
+      settle();
     }).catch(() => {
       accountsLoaded = true;
       accountsFailed = true;
-      refreshAgentChoices();
-      handle.setError(callbacks.currentAccount ? "Could not load accounts. Try again to choose a registered target account." : "Could not load accounts. You can still hand off to another agent using its ambient identity.");
+      settle();
     });
   }
   const card = handle.el.firstElementChild;
@@ -12048,7 +14232,21 @@ function handoffSameAgentTarget(catalogValues, currentAgent, recordedProgram, re
   if (matched !== void 0) return matched;
   return resolvedAgents === void 0 ? currentAgent : void 0;
 }
+function keptBranchNote(kept) {
+  if (kept?.name) {
+    return `Branch '${kept.name}' is checked out in the worktree and af does not own it \xB7 the branch and its commits are kept in the repo.`;
+  }
+  if (kept?.unreadable) {
+    return "Could not read the worktree's current branch \xB7 a branch you created there, and its commits, would be kept in the repo.";
+  }
+  return "";
+}
 function deletionConfirmationBody(opts) {
+  const base = deletionBaseBody(opts);
+  const kept = opts.offBox || opts.externalWorktree ? "" : keptBranchNote(opts.keptBranch);
+  return kept ? `${base} ${kept}` : base;
+}
+function deletionBaseBody(opts) {
   if (opts.archived && opts.offBox) {
     return "Permanently deletes the session record. Its branch stays published from the archive. Restore instead to use the session again.";
   }
@@ -12075,7 +14273,7 @@ function confirmModal(opts) {
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime."
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime."
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
@@ -12150,27 +14348,36 @@ function confirmModal(opts) {
   }
   return handle;
 }
+function deleteProjectMessage(statement) {
+  if (!statement.checked) {
+    return `Could not check live sessions \u2014 ${statement.reason}. You can delete once the session counts are current.`;
+  }
+  const { sessionCount, inPlaceCount } = statement;
+  const word = sessionCount === 1 ? "session" : "sessions";
+  let message = sessionCount === 0 ? "No live sessions to archive. Remove the project; the repo stays and you can add it again." : `Archive ${sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
+  if (inPlaceCount > 0) {
+    const inPlaceWord = inPlaceCount === 1 ? "session is" : "sessions are";
+    message = `${inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
+    if (sessionCount > 0) message += ` Archive ${sessionCount} regular ${word}; restore those sessions anytime.`;
+    message += " Remove the project; the repo stays.";
+  }
+  if (sessionCount === 0 && inPlaceCount === 0) {
+    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
+  }
+  return message;
+}
 function confirmDeleteProjectModal(opts) {
-  const word = opts.sessionCount === 1 ? "session" : "sessions";
-  const { handle, body } = modalChrome({
+  const { handle, body, confirmBtn } = modalChrome({
     title: `Delete project ${opts.projectLabel}?`,
     confirmLabel: "Delete project",
     confirmClass: "af-primary",
     onCancel: opts.onCancel
   });
-  let message = opts.sessionCount === 0 ? "No live sessions to archive. Remove the project; the repo stays and you can add it again." : `Archive ${opts.sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
-  if (opts.inPlaceCount > 0) {
-    const inPlaceWord = opts.inPlaceCount === 1 ? "session is" : "sessions are";
-    message = `${opts.inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
-    if (opts.sessionCount > 0) message += ` Archive ${opts.sessionCount} regular ${word}; restore those sessions anytime.`;
-    message += " Remove the project; the repo stays.";
-  }
-  if (opts.sessionCount === 0 && opts.inPlaceCount === 0) {
-    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
-  }
-  body.append(h("p", { class: "af-modal-text" }, message));
+  body.append(h("p", { class: "af-modal-text" }, deleteProjectMessage(opts.statement)));
+  confirmBtn.disabled = !opts.statement.checked;
   const card = handle.el.firstElementChild;
   asForm(card, () => {
+    if (!opts.statement.checked) return;
     handle.setError(null);
     opts.onConfirm();
   });
@@ -12180,7 +14387,9 @@ function addProjectModal(callbacks) {
   return checkoutPathModal({
     title: "Add project",
     confirmLabel: "Add project",
-    hint: "Enter an absolute repo path on the daemon host (~ works).",
+    fieldLabel: "Repository path or git URL",
+    placeholder: "/path/to/repo  \xB7  ~/repo  \xB7  https://host/owner/repo",
+    hint: "An absolute repo path on the daemon host (~ works), or a git URL for the daemon to clone and register: https://host/owner/repo, ssh://host/owner/repo, or git@host:owner/repo.",
     ...callbacks
   });
 }
@@ -12200,13 +14409,14 @@ function checkoutPathModal(opts) {
     confirmClass: "af-primary",
     onCancel: opts.onCancel
   });
+  const fieldLabel = opts.fieldLabel ?? "Repository path";
   const pathInput = h("input", {
     type: "text",
     class: "af-input",
-    placeholder: "/path/to/repo  or  ~/repo",
+    placeholder: opts.placeholder ?? "/path/to/repo  or  ~/repo",
     autocomplete: "off"
   });
-  pathInput.setAttribute("aria-label", "Repository path");
+  pathInput.setAttribute("aria-label", fieldLabel);
   const { loadDirectory, errorText: errorText2 } = opts;
   let picker = null;
   if (loadDirectory && errorText2) {
@@ -12229,7 +14439,7 @@ function checkoutPathModal(opts) {
     );
   }
   body.append(
-    field("Repository path", pathInput),
+    field(fieldLabel, pathInput),
     h(
       "p",
       { class: "af-modal-hint" },
@@ -12286,53 +14496,6 @@ function markDeliveredModal(sessionTitle, onConfirm, onCancel) {
   asForm(handle.el.firstElementChild, onConfirm);
   return handle;
 }
-
-// src/types.ts
-var Liveness = {
-  Unset: 0,
-  Running: 1,
-  Ready: 2,
-  Lost: 3,
-  Dead: 4,
-  Archived: 5,
-  LimitReached: 6
-};
-var TabKind = {
-  Agent: 0,
-  Shell: 1,
-  Process: 2,
-  /** A URL/iframe tab (no PTY): rendered as an iframe, not an xterm. A loopback
-   *  target is reverse-proxied by the daemon (/v1/webtab/...); an external URL is
-   *  iframed directly. Mirrors session.TabKindWeb (session/tab.go). */
-  Web: 3,
-  /** A VS Code editor tab (no PTY, and no URL either): a daemon-managed
-   *  per-session code-server rooted at the session's worktree, reachable only
-   *  through the daemon proxy (/v1/webtab/...). Mirrors session.TabKindVSCode
-   *  (session/tab.go) — the kind travels as a bare int, so this MUST stay in
-   *  lockstep with the Go enum. */
-  VSCode: 4,
-  /** A proposal Docs tab (no PTY, no URL): the proposal named by `proposal`.
-   *  Mirrors session.TabKindDocs (session/tab.go). */
-  Docs: 5
-};
-var InFlightOp = {
-  None: 0,
-  Creating: 1,
-  Killing: 2,
-  Archiving: 3,
-  Restoring: 4,
-  Replacing: 5,
-  Respawning: 6
-};
-var Status = {
-  Running: 0,
-  Ready: 1,
-  Loading: 2,
-  Deleting: 3,
-  Dead: 4,
-  Lost: 5,
-  Archived: 6
-};
 
 // src/delete_tab_modal.ts
 function confirmDeleteTabModal(opts) {
@@ -12429,322 +14592,26 @@ var InstallAffordance = class {
   }
 };
 
-// src/time.ts
-function formatDuration(ms) {
-  const age = Math.max(0, ms);
-  const minute = 6e4, hour = 60 * minute, day = 24 * hour;
-  if (age < minute) return "<1m";
-  if (age < hour) return `${Math.floor(age / minute)}m`;
-  if (age < day) return `${Math.floor(age / hour)}h`;
-  return `${Math.floor(age / day)}d`;
+// src/tab_create.ts
+function tabCreateKey(generation, sessionId, kind) {
+  return `${generation}\0${sessionId}\0${kind}`;
 }
-function formatTime(value, now = /* @__PURE__ */ new Date()) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Unknown time";
-  const delta = date.getTime() - now.getTime();
-  if (Math.abs(delta) < 24 * 60 * 6e4) {
-    const duration = formatDuration(Math.abs(delta));
-    return delta >= 0 ? `in ${duration}` : `${duration} ago`;
-  }
-  return date.toLocaleString(void 0, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-}
-
-// src/status.ts
-var OPERATOR_KIND_LABELS = {
-  attention: "Needs attention",
-  "needs-you": "Idle",
-  working: "Working",
-  "waiting-limit": "Waiting on a limit",
-  broken: "Broken",
-  archived: "Archived"
-};
-var ROW_KIND_LABELS = {
-  ready: "Ready",
-  working: "Working",
-  lost: "Lost",
-  dead: "Dead",
-  limit: "Limit reached",
-  archived: "Archived"
-};
-var IDLE_REASON_LABELS = {
-  "usage-limit": "usage limit",
-  "process-exited": "process exited",
-  "restore-gave-up": "restore gave up",
-  "restore-waiting-on-environment": "restore waiting on environment",
-  "recreate-pending": "recreate notice pending",
-  "prompt-not-delivered": "prompt not delivered",
-  "delivery-unconfirmed": "delivery unknown",
-  "no-pane-change-since-delivery": "no change after delivery",
-  "settled-after-pane-change": "pane changed"
-};
-function idleReasonDetail(s, now = /* @__PURE__ */ new Date()) {
-  const label = idleReasonLabel(s.idle_reason);
-  if (!label) {
-    return "";
-  }
-  let detail = label;
-  if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
-    const { attempts, error } = s.lost_restore_failure;
-    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "attempt" : "attempts";
-      detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+function shortcutRepeatGuard() {
+  let held = null;
+  return {
+    arm(code) {
+      held = code;
+    },
+    release(code) {
+      if (held === code) held = null;
+    },
+    swallow(e) {
+      if (held !== e.code) return false;
+      if (e.repeat) return true;
+      held = null;
+      return false;
     }
-  }
-  if (s.idle_reason === "restore-waiting-on-environment" && s.lost_restore_wait) {
-    const { attempts, error } = s.lost_restore_wait;
-    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "environmental failure" : "environmental failures";
-      detail = `restore is waiting on the environment (${attempts} ${noun}): ${error}`;
-    }
-  }
-  if (s.last_pane_churn_at) {
-    const churn = new Date(s.last_pane_churn_at);
-    if (!Number.isNaN(churn.getTime())) {
-      const age = `${formatPaneChurnAge(churn, now)} ago`;
-      detail += s.idle_reason === "settled-after-pane-change" ? ` \xB7 ${age}` : ` \xB7 pane changed ${age}`;
-    }
-  }
-  return detail;
-}
-function idleReasonLabel(reason) {
-  return reason ? IDLE_REASON_LABELS[reason] ?? "" : "";
-}
-function formatPaneChurnAge(churn, now) {
-  return formatDuration(now.getTime() - churn.getTime());
-}
-var DEAD_ICON = "circle";
-var LOST_ICON = "circle-dashed";
-var ARCHIVED_ICON = "archive";
-var LIMIT_ICON = "diamond";
-var WORKING = { icon: "loader-circle", kind: "working", label: ROW_KIND_LABELS.working };
-function rowStatus(s) {
-  const op = s.in_flight_op ?? InFlightOp.None;
-  if (op !== InFlightOp.None) {
-    return WORKING;
-  }
-  return dotForLiveness(livenessOf(s));
-}
-function isWorking(s) {
-  return rowStatus(s).kind === "working";
-}
-function isCreating(s) {
-  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
-}
-function rowKind(s) {
-  return rowStatus(s).kind;
-}
-function operatorKind(s) {
-  const displayed = rowKind(s);
-  if (hasAttention(s)) {
-    return "attention";
-  }
-  if (displayed === "working") {
-    return "working";
-  }
-  if (displayed === "archived") {
-    return "archived";
-  }
-  if (displayed === "limit" || s.idle_reason === "usage-limit") {
-    return "waiting-limit";
-  }
-  if (displayed === "lost" || displayed === "dead" || s.idle_reason === "process-exited" || s.idle_reason === "prompt-not-delivered") {
-    return "broken";
-  }
-  return "needs-you";
-}
-function hasAttention(s) {
-  if (!s.attention) {
-    return false;
-  }
-  const kind = rowKind(s);
-  return kind === "ready" || kind === "working";
-}
-function attentionReason(s) {
-  return hasAttention(s) ? (s.attention?.reason ?? "").trim() : "";
-}
-function rowDot(s) {
-  if (hasAttention(s)) {
-    return { icon: "circle", kind: "attention" };
-  }
-  const status = rowStatus(s);
-  if (status.kind !== "ready") {
-    return status.icon ? { icon: status.icon, kind: status.kind } : null;
-  }
-  switch (operatorKind(s)) {
-    case "broken":
-      return { icon: DEAD_ICON, kind: "dead" };
-    case "waiting-limit":
-      return { icon: LIMIT_ICON, kind: "limit" };
-    default:
-      return null;
-  }
-}
-function livenessOf(s) {
-  const lv = s.liveness ?? Liveness.Unset;
-  if (lv !== Liveness.Unset) {
-    return lv;
-  }
-  switch (s.status) {
-    case Status.Ready:
-      return Liveness.Ready;
-    case Status.Dead:
-      return Liveness.Dead;
-    case Status.Lost:
-      return Liveness.Lost;
-    case Status.Archived:
-      return Liveness.Archived;
-    // Running and the transient values (Loading/Deleting, which never persist)
-    // fall through to the working dot, matching render.go's LivenessUnset arm.
-    default:
-      return Liveness.Running;
-  }
-}
-function dotForLiveness(lv) {
-  switch (lv) {
-    case Liveness.Ready:
-      return { icon: null, kind: "ready", label: ROW_KIND_LABELS.ready };
-    case Liveness.Lost:
-      return { icon: LOST_ICON, kind: "lost", label: ROW_KIND_LABELS.lost };
-    case Liveness.Dead:
-      return { icon: DEAD_ICON, kind: "dead", label: ROW_KIND_LABELS.dead };
-    case Liveness.Archived:
-      return { icon: ARCHIVED_ICON, kind: "archived", label: ROW_KIND_LABELS.archived };
-    case Liveness.LimitReached:
-      return { icon: LIMIT_ICON, kind: "limit", label: ROW_KIND_LABELS.limit };
-    // LiveRunning and LivenessUnset both render as working (render.go:285, 297).
-    case Liveness.Running:
-    case Liveness.Unset:
-    default:
-      return WORKING;
-  }
-}
-function isArchived(s) {
-  return livenessOf(s) === Liveness.Archived;
-}
-function isLimitReached(s) {
-  return livenessOf(s) === Liveness.LimitReached && (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None;
-}
-function isPendingManualHandoffDeliveryUnconfirmed(s) {
-  const pending = s.pending_account_swap;
-  const liveness = livenessOf(s);
-  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None && s.startup_state_unknown !== true && s.user_killed !== true && (liveness === Liveness.Running || liveness === Liveness.Ready) && pending?.manual === true && pending.replacement_panes_started === true && pending.mission_delivery_status !== void 0 && pending.mission_delivery_status !== "not-delivered";
-}
-function ambiguousHandoffDelivery(status) {
-  return status === "sent-unverified" || status === "could-not-confirm";
-}
-function confirmableHandoffDelivery(status) {
-  return ambiguousHandoffDelivery(status) || status === "delivered";
-}
-function isPendingAgentHandoffDeliveryUnconfirmed(s) {
-  const liveness = livenessOf(s);
-  const status = s.pending_handoff_delivery_status;
-  const op = s.in_flight_op ?? InFlightOp.None;
-  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && ambiguousHandoffDelivery(status) && s.user_killed !== true && !dead && (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) && (op === InFlightOp.None || op === InFlightOp.Replacing);
-}
-function isPendingAgentHandoffDeliveryConfirmable(s) {
-  const liveness = livenessOf(s);
-  const status = s.pending_handoff_delivery_status;
-  const op = s.in_flight_op ?? InFlightOp.None;
-  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Replacing) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
-}
-function isPendingManualSwapDeliveryConfirmable(s) {
-  const pending = s.pending_account_swap;
-  const liveness = livenessOf(s);
-  const op = s.in_flight_op ?? InFlightOp.None;
-  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  const status = pending?.mission_delivery_status;
-  return pending?.manual === true && pending.replacement_panes_started === true && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Respawning) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
-}
-function canHandoff(s) {
-  return s.can_handoff === true;
-}
-function isRootSession(s) {
-  return s.is_root === true;
-}
-function compareSessionsForRail(a, b) {
-  const aArchived = isArchived(a);
-  const aa = aArchived ? 1 : 0;
-  const bb = isArchived(b) ? 1 : 0;
-  if (aa !== bb) {
-    return aa - bb;
-  }
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
-  }
-  const at = a.created_at ?? "";
-  const bt = b.created_at ?? "";
-  if (at !== bt) {
-    const asc = at < bt ? -1 : 1;
-    return aArchived ? -asc : asc;
-  }
-  return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
-}
-function rowTitle(s) {
-  const lv = livenessOf(s);
-  const op = s.in_flight_op ?? InFlightOp.None;
-  let title = s.title;
-  if (s.backend_type === "remote") {
-    title = "[remote] " + title;
-  }
-  if (lv === Liveness.Lost) {
-    title = "[lost] " + title;
-  }
-  if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
-    title = "[deleting] " + title;
-  }
-  if (lv === Liveness.LimitReached) {
-    title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
-  }
-  if (archiveWarningText(s) !== "") {
-    title = "[archive incomplete] " + title;
-  }
-  if (s.model_change) {
-    title = "[model changed] " + title;
-  }
-  return title;
-}
-function archiveWarningText(s) {
-  return s.archive_warning?.trim() ?? "";
-}
-function rootRecreateNote(s) {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
-}
-function limitBadgePrefix(s) {
-  if (!s.limit_reset_at) {
-    return "[limit] ";
-  }
-  const reset = new Date(s.limit_reset_at);
-  if (Number.isNaN(reset.getTime())) {
-    return "[limit] ";
-  }
-  return `[limit] resets ${formatLimitReset(reset, /* @__PURE__ */ new Date())} `;
-}
-function formatLimitReset(reset, now) {
-  const h12 = (reset.getHours() + 11) % 12 + 1;
-  const ampm = reset.getHours() < 12 ? "am" : "pm";
-  const min = reset.getMinutes();
-  const clock = min === 0 ? `${h12}${ampm}` : `${h12}:${String(min).padStart(2, "0")}${ampm}`;
-  const sameDay = reset.getFullYear() === now.getFullYear() && reset.getMonth() === now.getMonth() && reset.getDate() === now.getDate();
-  if (sameDay) {
-    return clock;
-  }
-  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  return `${months[reset.getMonth()]} ${reset.getDate()} ${clock}`;
+  };
 }
 
 // src/filter.ts
@@ -12983,6 +14850,20 @@ function projectDeletionBreakdown(sessions, root2) {
   const inPlaceCount = live.filter((s) => s.worktree?.external_worktree === true).length;
   return { sessionCount: live.length - inPlaceCount, inPlaceCount };
 }
+function deleteProjectStatement(view, settled, root2) {
+  if (view.live !== "open") return { checked: false, reason: "the live connection is down" };
+  if (!settled) return { checked: false, reason: "the session list is still catching up with the daemon" };
+  const skipped = view.skippedRepos?.length ?? 0;
+  if (skipped > 0) {
+    return { checked: false, reason: `the daemon could not load ${skipped} repo${skipped === 1 ? "" : "s"}, so some sessions are hidden` };
+  }
+  return { checked: true, ...projectDeletionBreakdown(view.sessions, root2) };
+}
+function sameDeleteProjectStatement(a, b) {
+  if (a.checked && b.checked) return a.sessionCount === b.sessionCount && a.inPlaceCount === b.inPlaceCount;
+  if (!a.checked && !b.checked) return a.reason === b.reason;
+  return false;
+}
 
 // src/sessions.ts
 function sessionKey(s) {
@@ -13096,11 +14977,32 @@ function leaves(node) {
 function leafCount(node) {
   return leaves(node).length;
 }
+function invisiblePaneCount(fitHidden, leafIds, focusedId, sessionFirstBand) {
+  if (!sessionFirstBand) {
+    return fitHidden.length;
+  }
+  const invisible = new Set(fitHidden);
+  for (const id of leafIds) {
+    if (id !== focusedId) {
+      invisible.add(id);
+    }
+  }
+  return invisible.size;
+}
 function findLeaf(node, id) {
   if (node.kind === "leaf") {
     return node.id === id ? node : null;
   }
   return findLeaf(node.a, id) ?? findLeaf(node.b, id);
+}
+function findSplitById(node, id) {
+  if (node.kind === "leaf") {
+    return null;
+  }
+  if (node.id === id) {
+    return node;
+  }
+  return findSplitById(node.a, id) ?? findSplitById(node.b, id);
 }
 function mapLeaf(node, id, fn) {
   if (node.kind === "leaf") {
@@ -13153,6 +15055,25 @@ function siblingSubtreeOf(root2, leafId) {
     return siblingSubtreeOf(root2.a, leafId);
   }
   return siblingSubtreeOf(root2.b, leafId);
+}
+function focusSuccessorAfterDrop(prev, droppedId, survivors) {
+  const siblings = [];
+  let node = prev;
+  while (node && node.kind === "split") {
+    const inA = findLeaf(node.a, droppedId);
+    if (!inA && !findLeaf(node.b, droppedId)) {
+      return null;
+    }
+    siblings.unshift(inA ? node.b : node.a);
+    node = inA ? node.a : node.b;
+  }
+  for (const sib of siblings) {
+    const hit = leaves(sib).find((l) => survivors.has(l.id));
+    if (hit) {
+      return hit.id;
+    }
+  }
+  return null;
 }
 function dedupeExcept(root2, tab, keepId) {
   const dupes = leaves(root2).filter((l) => l.tab === tab && l.id !== keepId);
@@ -13224,6 +15145,70 @@ function setRatio(root2, splitId, ratio) {
   };
   return rec(root2);
 }
+var PANE_MIN_WIDTH_PX = 320;
+var PANE_MIN_HEIGHT_PX = 80;
+var PANE_DIVIDER_PX = 4;
+function minSubtreeSize(node, dir, leafMinPx, dividerPx, visible) {
+  if (node.kind === "leaf") {
+    return visible !== void 0 && !visible.has(node.id) ? 0 : leafMinPx;
+  }
+  const a = minSubtreeSize(node.a, dir, leafMinPx, dividerPx, visible);
+  const b = minSubtreeSize(node.b, dir, leafMinPx, dividerPx, visible);
+  if (node.dir !== dir) {
+    return Math.max(a, b);
+  }
+  if (a === 0 || b === 0) {
+    return Math.max(a, b);
+  }
+  const r = Math.min(Math.max(node.ratio, 0.01), 0.99);
+  return Math.max(a / r, b / (1 - r)) + dividerPx;
+}
+function leafSizes(root2, w, h2, dividerPx) {
+  const out = /* @__PURE__ */ new Map();
+  const walk = (node, nw, nh) => {
+    if (node.kind === "leaf") {
+      out.set(node.id, { w: nw, h: nh });
+      return;
+    }
+    if (node.dir === "row") {
+      const content = Math.max(0, nw - dividerPx);
+      walk(node.a, content * node.ratio, nh);
+      walk(node.b, content * (1 - node.ratio), nh);
+    } else {
+      const content = Math.max(0, nh - dividerPx);
+      walk(node.a, nw, content * node.ratio);
+      walk(node.b, nw, content * (1 - node.ratio));
+    }
+  };
+  walk(root2, w, h2);
+  return out;
+}
+function fitToSize(root2, w, h2, protectedId) {
+  let tree = root2;
+  const hidden = [];
+  for (; ; ) {
+    const sizes2 = leafSizes(tree, w, h2, PANE_DIVIDER_PX);
+    const ids = leaves(tree).map((l) => l.id);
+    const violators = new Set(
+      [...sizes2].filter(([, s]) => s.w < PANE_MIN_WIDTH_PX || s.h < PANE_MIN_HEIGHT_PX).map(([id]) => id)
+    );
+    if (violators.size === 0 || ids.length <= 1) {
+      break;
+    }
+    const droppable = [...ids].reverse().filter((id) => id !== protectedId);
+    const drop = droppable.find((id) => violators.has(id)) ?? droppable[0];
+    if (drop === void 0) {
+      break;
+    }
+    const next = closeLeaf(tree, drop);
+    if (next === null) {
+      break;
+    }
+    tree = next;
+    hidden.push(drop);
+  }
+  return { tree, hidden };
+}
 function validate(root2, tabCount) {
   const max = Math.max(0, tabCount - 1);
   const clamped = mapAllLeaves(root2, (leaf) => leaf.tab > max ? { ...leaf, tab: max } : leaf);
@@ -13250,7 +15235,48 @@ function tabsRebound(prevIds, prevKinds, prevTargets, ids, kinds, targets) {
     targets.map((t) => t ?? "")
   );
 }
-function remapByIdentity(root2, prevIds, ids) {
+var isSynth = (id) => /^\d+:/.test(id);
+function synthIdentities(kinds, names) {
+  return kinds.map((k, i) => `${k}:${names[i] ?? ""}`);
+}
+function adoptedSynthIdentities(prevIds, ids, nextSynth) {
+  const shared = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
+  const isNewReal = (id) => id !== "" && !isSynth(id) && !prevIds.includes(id);
+  const adopted = /* @__PURE__ */ new Set();
+  const fallback = /* @__PURE__ */ new Set();
+  const vanished = new Set(prevIds.filter((id) => id !== "" && isSynth(id) && !ids.includes(id)));
+  const unpaired = /* @__PURE__ */ new Set();
+  ids.forEach((id, i) => {
+    if (!isNewReal(id)) {
+      return;
+    }
+    const synth = nextSynth?.[i];
+    if (synth !== void 0 && vanished.has(synth) && !adopted.has(synth)) {
+      adopted.add(synth);
+    } else {
+      unpaired.add(i);
+    }
+  });
+  const gapOfNew = /* @__PURE__ */ new Set();
+  let key = "";
+  ids.forEach((id, i) => {
+    if (shared.has(id)) {
+      key = id;
+    } else if (unpaired.has(i)) {
+      gapOfNew.add(key);
+    }
+  });
+  key = "";
+  for (const id of prevIds) {
+    if (shared.has(id)) {
+      key = id;
+    } else if (vanished.has(id) && !adopted.has(id) && gapOfNew.has(key)) {
+      fallback.add(id);
+    }
+  }
+  return { exact: adopted, fallback };
+}
+function remapByIdentity(root2, prevIds, ids, nextSynth) {
   if (prevIds.length === 0) {
     return root2;
   }
@@ -13279,6 +15305,29 @@ function remapByIdentity(root2, prevIds, ids) {
       cur = closeLeaf(cur, leaf.id) ?? cur;
     }
   }
+  const max = ids.length - 1;
+  const maxLeaf = leaves(cur).find((l) => l.tab === max) ?? null;
+  if (maxLeaf) {
+    const { exact, fallback } = adoptedSynthIdentities(prevIds, ids, nextSynth);
+    const adopted = /* @__PURE__ */ new Set([...exact, ...fallback]);
+    const deadIdentity = (tab) => {
+      const prev = prevIds[tab];
+      if (prev === void 0 || prev === "") {
+        return true;
+      }
+      return !isSynth(prev) || !adopted.has(prev);
+    };
+    const exactHolderAtMax = moved.has(maxLeaf.id) || exact.has(prevIds[maxLeaf.tab] ?? "");
+    const tentative = (tab) => fallback.has(prevIds[tab] ?? "");
+    for (const leaf of leaves(cur)) {
+      if (!moved.has(leaf.id) && leaf.tab >= ids.length && (deadIdentity(leaf.tab) || exactHolderAtMax && tentative(leaf.tab))) {
+        cur = closeLeaf(cur, leaf.id) ?? cur;
+      }
+    }
+    if (!moved.has(maxLeaf.id) && deadIdentity(maxLeaf.tab) && leaves(cur).some((l) => !moved.has(l.id) && l.tab >= ids.length && !deadIdentity(l.tab))) {
+      cur = closeLeaf(cur, maxLeaf.id) ?? cur;
+    }
+  }
   return cur;
 }
 function resolveDragTab(drag, tabRealIds, tabIds, tabCount) {
@@ -13303,7 +15352,7 @@ function placeNewDocsTabs(tree, tabIds, tabKinds, seen, key, narrow) {
       return;
     }
     seen.add(k);
-    if (narrow) {
+    if (narrow || leaves(out).some((l) => tabKinds[l.tab] === TabKind.Web || tabKinds[l.tab] === TabKind.VSCode)) {
       return;
     }
     out = placeDocs(out, tab, tabKinds);
@@ -13343,6 +15392,12 @@ function showTab(tree, focusedId, tab, tabKinds, narrow, ratio) {
   const next = replaceTab(tree, focusedId, tab);
   return { tree: next, focus: leaves(next).find((l) => l.tab === tab)?.id ?? focusedId };
 }
+function rebindTab(tree, focusedId, tab, tabKinds, narrow, ratio) {
+  if (leaves(tree).find((l) => l.id === focusedId)?.tab === tab) {
+    return { tree, focus: focusedId };
+  }
+  return showTab(tree, focusedId, tab, tabKinds, narrow, ratio);
+}
 
 // src/docs_tab.ts
 var docsModule = null;
@@ -13356,21 +15411,21 @@ function loadDocsModule() {
   }
   return docsModule;
 }
-var listeners = /* @__PURE__ */ new Set();
+var listeners2 = /* @__PURE__ */ new Set();
 function publishProposalChange(change) {
-  for (const fn of listeners) fn(change);
+  for (const fn of listeners2) fn(change);
 }
 function subscribe(fn) {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
+  listeners2.add(fn);
+  return () => listeners2.delete(fn);
 }
-var pushListeners = /* @__PURE__ */ new Set();
-function publishProposalPush(status) {
-  for (const fn of pushListeners) fn(status);
+var resyncListeners = /* @__PURE__ */ new Set();
+function publishProposalResync() {
+  for (const fn of resyncListeners) fn();
 }
-function subscribePush(fn) {
-  pushListeners.add(fn);
-  return () => pushListeners.delete(fn);
+function subscribeResync(fn) {
+  resyncListeners.add(fn);
+  return () => resyncListeners.delete(fn);
 }
 function mountDocsTab(host, opts) {
   let disposed = false;
@@ -13399,7 +15454,7 @@ function mountDocsTab(host, opts) {
     notice("Loading editor\u2026", false);
     loadDocsModule().then(
       (mod) => {
-        if (!disposed) pane = new mod.DocsPane(host, { ...opts, subscribe, subscribePush });
+        if (!disposed) pane = new mod.DocsPane(host, { ...opts, subscribe, subscribeResync });
       },
       (e) => {
         if (!disposed) notice(`Could not load the editor: ${errorText(e)}`, true);
@@ -13583,6 +15638,8 @@ function webFallbackMs() {
 }
 var PREVIEW_PROBE_HOST = "afprobe.localhost";
 var PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
+var EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
+var EDITOR_PROBE_PATH = "/_af/editor-probe";
 function previewProbeMs() {
   const override = globalThis.__afPreviewProbeMs;
   return typeof override === "number" ? override : 2500;
@@ -13595,6 +15652,27 @@ function previewOriginReachable(origin, fresh = false) {
   } catch {
     return Promise.resolve(false);
   }
+  return framedReachable(port, `http://${PREVIEW_PROBE_HOST}:${port}/`, PREVIEW_PROBE_MESSAGE, fresh);
+}
+function editorOriginReachable(origin, fresh = false) {
+  let key;
+  try {
+    key = "editor:" + new URL(origin).origin;
+  } catch {
+    return Promise.resolve(false);
+  }
+  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh);
+}
+function editorOriginUnreachableMessage(origin) {
+  let port = "";
+  try {
+    port = new URL(origin).port;
+  } catch {
+  }
+  const which = port !== "" ? `port ${port}` : "the editor port";
+  return `This editor's own address (${which}) is not reachable from this browser, so it is shown on the shared address instead. Expose ${which} the same way as the af port (for example \`tailscale serve --tcp=${port} tcp://127.0.0.1:${port}\`).`;
+}
+function framedReachable(port, probeSrc, probeMessage, fresh) {
   if (fresh) {
     previewReachable.delete(port);
   } else {
@@ -13624,13 +15702,13 @@ function previewOriginReachable(origin, fresh = false) {
       resolve(ok);
     };
     const onMessage = (e) => {
-      if (e.source === frame.contentWindow && e.data === PREVIEW_PROBE_MESSAGE) {
+      if (e.source === frame.contentWindow && e.data === probeMessage) {
         finish(true);
       }
     };
     const timer = window.setTimeout(() => finish(false), previewProbeMs());
     window.addEventListener("message", onMessage);
-    frame.src = `http://${PREVIEW_PROBE_HOST}:${port}/`;
+    frame.src = probeSrc;
     document.body.appendChild(frame);
   });
   previewReachable.set(port, probe);
@@ -13651,6 +15729,9 @@ var SplitView = class {
     this.host = host;
     this.cb = cb;
     this.narrow = narrow;
+    if (this.host && typeof ResizeObserver === "function") {
+      new ResizeObserver(() => this.scheduleRefit()).observe(this.host);
+    }
   }
   // Retained layout per session id (in-memory; a nice-to-have to persist across
   // reload is out of scope for v1). Keyed by the stable session id.
@@ -13703,10 +15784,37 @@ var SplitView = class {
   // changed layout. setRatio rebuilds every SplitNode it walks, so persisting a
   // divider drag produces a new root for a layout already on screen, and a
   // reference check would rebuild on the next resync — the same rewind, one
-  // gesture later. The stale nodes the live dividers still capture are harmless:
-  // a divider resolves its split by ID when it persists, and the only state it
-  // reads back (ratio) is what it wrote during that same drag.
+  // gesture later. The stale nodes the live dividers still capture are harmless
+  // because buildDivider re-resolves its split from the CURRENT tree on each
+  // pointerdown (findSplitById), so the in-place ratio write lands on the live
+  // node — and onUp aliases builtTree back to the post-setRatio tree, keeping
+  // sameLayout closed across consecutive drags. Without that, a second drag would
+  // mutate only the stale captured node, diverging builtTree from tree mid-gesture
+  // and flipping the very gate this field exists to guard (#6555).
   builtTree = null;
+  // The tree after the pane-minimum fit (#6429): the layout the DOM is asked to
+  // show, equal to `tree` minus whichever leaves the host cannot give
+  // PANE_MIN_WIDTH_PX/PANE_MIN_HEIGHT_PX. `tree` itself is untouched — the
+  // hidden panes keep their terminals and come back the moment the host grows,
+  // the same way the TUI keeps its pane bindings across a "too narrow" span.
+  // null until the first fit, in which case the full tree is the display one.
+  displayTree = null;
+  // The ".af-split-narrow" notice shown while the fit hides panes — the visible,
+  // deliberate half of the degradation. Created lazily on the first hide.
+  narrowEl = null;
+  // The root element the current DOM was built from — the element buildNode
+  // returned for this.tree's root. syncFitHidden walks it in parallel with the
+  // tree to hide/show nodes in place (#6555).
+  builtRootEl = null;
+  // One ResizeObserver-detected host resize is one refit, however many entries
+  // the observer batches.
+  refitQueued = false;
+  // Set when focusPane lands on a leaf the fit hid: the queued reconcile
+  // un-hides it, and the keyboard handoff (refocus) must happen AFTER that,
+  // not at the call site — pane.term.focus() on a display:none container
+  // silently no-ops, leaving the highlight and the keyboard on different
+  // panes (#6562). Consumed by the refit's run().
+  pendingRefocus = false;
   // Counts explicit layout/focus mutations, for the stale-async guard — see
   // layoutGeneration(), which is the documented contract.
   layoutGen = 0;
@@ -13723,6 +15831,19 @@ var SplitView = class {
   // sets stopped before xterm tears the textarea down), so the callback alone would
   // leave it stale-true across a session switch and arm a spurious refocus.
   termHoldsFocus = false;
+  // The session and leaf whose terminal held the keyboard when a deselect tore
+  // the view down — the only memory that the keyboard was interrupted rather
+  // than deliberately detached, since the disposed terminal's suppressed blur
+  // never reaches onPaneFocus. The different-session branch consumes it: when
+  // the SAME session is re-shown right after (its row flapped unopenable
+  // mid-op and came back — a fenced row can still deselect for an op's
+  // duration: the live-session restore #8053 kept bound is out, but an
+  // unreachable or swap-owned row's restore, a respawn, or a teardown gap
+  // still is), the rebuilt pane gets the keyboard back instead of leaving
+  // it silently on document.body while store.focus still reads "terminal"
+  // (#8053). Null when the deselected view had no terminal attached — a
+  // detached (rail-mode) operator is never re-attached.
+  interruptedTermFocus = null;
   // Last values reported via onLayout, so a no-op reconcile never re-fires it (which
   // would re-enter the store→rerender→setSession loop).
   lastFocusedTab = -1;
@@ -13769,7 +15890,9 @@ var SplitView = class {
     const archivedChanged = archived !== this.archived;
     this.archived = archived;
     const tabCount = tabIds.length > 0 ? tabIds.length : 1;
+    const nextSynth = synthIdentities(tabKinds, tabNames);
     if (sessionId === null || token2 === null) {
+      this.captureInterruptedTermFocus();
       this.teardown();
       this.sessionId = null;
       this.tree = null;
@@ -13780,7 +15903,7 @@ var SplitView = class {
     if (sessionId === this.sessionId) {
       this.tabCount = tabCount;
       const before = this.tree;
-      const settled = remapByIdentity(this.tree ?? singleLeaf(initialTab), prevIds, tabIds);
+      const settled = remapByIdentity(this.tree ?? singleLeaf(initialTab), prevIds, tabIds, nextSynth);
       this.tree = this.placeDocs(sessionId, validate(settled, tabCount), tabIds, tabKinds);
       this.retain(sessionId, this.tree, tabIds);
       const rebound = tabsRebound(prevIds, prevKinds, prevTargets, tabIds, tabKinds, tabTargets);
@@ -13798,13 +15921,17 @@ var SplitView = class {
     this.tabCount = tabCount;
     this.tree = this.placeDocs(
       sessionId,
-      validate(this.retainedTree(sessionId, tabIds) ?? singleLeaf(initialTab), tabCount),
+      validate(this.retainedTree(sessionId, tabIds, nextSynth) ?? singleLeaf(initialTab), tabCount),
       tabIds,
       tabKinds
     );
     this.retain(sessionId, this.tree, tabIds);
-    this.focusedId = leaves(this.tree)[0]?.id ?? null;
+    const interrupted = this.takeInterruptedTermFocus(sessionId);
+    this.focusedId = this.reselectFocusedLeaf(interrupted);
     this.reconcile();
+    if (interrupted && this.focusParkedOnBody()) {
+      this.reEngageFocusedPane();
+    }
     this.report();
   }
   /** The tab `sessionId` will actually be shown on once selected: the focused pane's
@@ -13819,25 +15946,25 @@ var SplitView = class {
    *  bar then highlights Agent over a pane showing tab N, and the next close computes
    *  its shift from the stale 0 and yanks the pane to Agent (#1855). Reading the
    *  settled tab keeps the store's claim and the pane's binding the same statement. */
-  settledTab(sessionId, tabIds) {
+  settledTab(sessionId, tabIds, nextSynth) {
     if (sessionId === this.sessionId) {
       if (!this.tree || !this.focusedId) {
         return 0;
       }
-      const remapped = remapByIdentity(this.tree, this.tabIds, tabIds);
+      const remapped = remapByIdentity(this.tree, this.tabIds, tabIds, nextSynth);
       return findLeaf(remapped, this.focusedId)?.tab ?? 0;
     }
-    const retained = this.retainedTree(sessionId, tabIds);
+    const retained = this.retainedTree(sessionId, tabIds, nextSynth);
     return retained ? leaves(retained)[0]?.tab ?? 0 : 0;
   }
   /** The retained tree for `sessionId`, remapped onto `tabIds` — the only supported
    *  way to read one. Returns null for a session never shown. */
-  retainedTree(sessionId, tabIds) {
+  retainedTree(sessionId, tabIds, nextSynth) {
     const rec = this.trees.get(sessionId);
     if (!rec) {
       return null;
     }
-    return remapByIdentity(rec.tree, rec.ids, tabIds);
+    return remapByIdentity(rec.tree, rec.ids, tabIds, nextSynth);
   }
   placeDocs(sessionId, tree, tabIds, tabKinds) {
     const key = (identity) => `${sessionId}\0${identity}`;
@@ -13865,20 +15992,25 @@ var SplitView = class {
    *  overlapping awaited gestures by issue order, so a stale apply still refuses
    *  to clobber a NEWER one that already landed (rebindTargetAfterAwait). */
   setFocusedTabAwaited(tab) {
-    if (this.showTab(tab)) {
+    if (this.showTab(tab, true)) {
       this.land();
     }
   }
   /** Applies docs_autosplit's showTab rule to the tree and focus; false without a
    *  focused pane. */
-  showTab(tab) {
+  showTab(tab, awaited = false) {
     if (!this.tree || !this.focusedId) {
       return false;
     }
     const ratio = this.sessionId && this.proposalRatios.get(this.sessionId) || 0.5;
-    const next = showTab(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
+    const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
+    const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
   /** Gives the keyboard to the focused pane's terminal (attach), returning whether
@@ -13914,6 +16046,8 @@ var SplitView = class {
   }
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
+    this.pendingRefocus = false;
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }
@@ -13972,6 +16106,7 @@ var SplitView = class {
     this.trees.clear();
     this.sessionId = null;
     this.tree = null;
+    this.interruptedTermFocus = null;
     this.lastFocusedTab = -1;
     this.lastShown = "";
     this.lastPaneCount = 0;
@@ -14037,6 +16172,7 @@ var SplitView = class {
     if (heldFocus) {
       const fallback = leaves(this.tree)[0]?.id ?? null;
       this.focusedId = (siblingSubtree ? leaves(siblingSubtree)[0]?.id : null) ?? fallback;
+      this.publishFocusedStatus();
     }
     this.commit();
     this.refocus();
@@ -14060,6 +16196,111 @@ var SplitView = class {
     this.focusedId = null;
     this.termHoldsFocus = false;
     this.builtTree = null;
+    this.displayTree = null;
+    this.builtRootEl = null;
+    this.pendingRefocus = false;
+  }
+  /** Coalesces ResizeObserver entries into at most one refit per frame: the
+   *  report follows so a resize that hid or restored panes updates the strip's
+   *  shown-tabs mirror the same pass. */
+  scheduleRefit() {
+    if (this.refitQueued) {
+      return;
+    }
+    this.refitQueued = true;
+    const run = () => {
+      this.refitQueued = false;
+      this.reconcile();
+      this.report();
+      if (this.pendingRefocus) {
+        this.pendingRefocus = false;
+        this.refocus();
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 0);
+    }
+  }
+  /** Applies the fit's hide/show state to the BUILT DOM in place (#6555). The
+   *  wrappers always mirror the full retained tree, so a leaf the fit dropped is
+   *  still mounted — it just gets display:none, and a split whose every leaf is
+   *  hidden collapses whole, divider included. Nothing is detached or reparented:
+   *  re-inserting an <iframe> would destroy its browsing context, so Web/VS Code
+   *  panes keep their document across any number of refits. The DOM children of a
+   *  split wrap are exactly [a, divider, b] — the shape buildNode appends — so the
+   *  walk mirrors the tree node-for-node. */
+  syncFitHidden(fit) {
+    if (!this.tree || !this.builtRootEl) {
+      return;
+    }
+    const hiddenIds = new Set(fit.hidden);
+    const walk = (node, el2) => {
+      if (node.kind === "leaf") {
+        const hidden2 = hiddenIds.has(node.id);
+        el2.classList.toggle("af-pane-hidden", hidden2);
+        return hidden2;
+      }
+      const aEl = el2.children[0];
+      const divider = el2.children[1];
+      const bEl = el2.children[2];
+      if (!aEl || !divider || !bEl) {
+        return false;
+      }
+      const hiddenA = walk(node.a, aEl);
+      const hiddenB = walk(node.b, bEl);
+      const hidden = hiddenA && hiddenB;
+      const wantA = hiddenB ? "1 1 0" : `${node.ratio} 1 0`;
+      const wantB = hiddenA ? "1 1 0" : `${1 - node.ratio} 1 0`;
+      if (aEl.style.flex !== wantA) {
+        aEl.style.flex = wantA;
+      }
+      if (bEl.style.flex !== wantB) {
+        bEl.style.flex = wantB;
+      }
+      el2.classList.toggle("af-split-hidden", hidden);
+      divider.classList.toggle("af-divider-hidden", hiddenA || hiddenB);
+      return hidden;
+    };
+    walk(this.tree, this.builtRootEl);
+  }
+  /** Keeps the ".af-split-narrow" notice in step with the fit on EVERY pass
+   *  (#6556): the hidden count can change while the visible tree does not (a
+   *  split opened into an already-narrow host, a hidden leaf closed), and a
+   *  refit never rebuilds — so the notice mounts, unmounts, and rewrites its
+   *  count here rather than inside the rebuild gate. The text write is guarded:
+   *  assigning textContent records a DOM mutation even when nothing changed. */
+  syncNarrowNotice(fit) {
+    if (!this.host) {
+      return;
+    }
+    const hidden = this.invisiblePanes(fit);
+    if (hidden === 0) {
+      this.narrowEl?.remove();
+      return;
+    }
+    if (!this.narrowEl) {
+      this.narrowEl = el("div", "af-split-narrow");
+    }
+    const text = `${hidden} pane${hidden === 1 ? "" : "s"} hidden \u2014 too narrow; resize or close a pane`;
+    if (this.narrowEl.textContent !== text) {
+      this.narrowEl.textContent = text;
+    }
+    if (this.narrowEl.parentElement !== this.host) {
+      this.host.prepend(this.narrowEl);
+    }
+  }
+  /** Panes invisible under the narrow-layout rules (#6589): the fit's dropped
+   *  leaves in every band, plus every non-focused leaf in the session-first
+   *  band, where the ≤768px CSS hides them outright. */
+  invisiblePanes(fit) {
+    return this.tree ? invisiblePaneCount(
+      fit.hidden,
+      leaves(this.tree).map((l) => l.id),
+      this.focusedId,
+      this.narrow()
+    ) : fit.hidden.length;
   }
   /** Brings the live panes + DOM in line with the current tree: disposes gone panes,
    *  (re)creates terminals whose tab changed, rebuilds the split wrappers (reusing
@@ -14071,6 +16312,9 @@ var SplitView = class {
     }
     const desired = leaves(this.tree);
     const wanted = new Set(desired.map((l) => l.id));
+    const focusedDropped = this.focusedId !== null && !wanted.has(this.focusedId);
+    const heldPane = this.focusedId !== null && wanted.has(this.focusedId) ? this.panes.get(this.focusedId) : void 0;
+    const heldKeyboard = this.termHoldsFocus && !!heldPane?.term && heldPane.container.contains(document.activeElement);
     for (const [id, pane] of this.panes) {
       if (!wanted.has(id)) {
         pane.term?.dispose();
@@ -14084,14 +16328,30 @@ var SplitView = class {
       }
     }
     if (!this.focusedId || !wanted.has(this.focusedId)) {
-      this.focusedId = desired[0]?.id ?? null;
+      const successor = this.focusedId && this.builtTree ? focusSuccessorAfterDrop(this.builtTree, this.focusedId, wanted) : null;
+      this.focusedId = successor ?? desired[0]?.id ?? null;
+      this.publishFocusedStatus();
     }
+    const hostW = this.host ? this.host.clientWidth : 0;
+    const hostH = this.host ? this.host.clientHeight : 0;
+    let fit = hostW > 0 && hostH > 0 ? fitToSize(this.tree, hostW, hostH, this.focusedId) : { tree: this.tree, hidden: [] };
+    if (this.invisiblePanes(fit) > 0) {
+      this.syncNarrowNotice(fit);
+      const noticeH = this.narrowEl?.offsetHeight ?? 0;
+      if (noticeH > 0 && noticeH < hostH) {
+        fit = fitToSize(this.tree, hostW, hostH - noticeH, this.focusedId);
+      }
+    }
+    this.displayTree = fit.tree;
     if (!sameLayout(this.tree, this.builtTree)) {
       const rootEl = this.buildNode(this.tree);
       rootEl.style.flex = "1 1 0";
       this.host.replaceChildren(rootEl);
       this.builtTree = this.tree;
+      this.builtRootEl = rootEl;
     }
+    this.syncFitHidden(fit);
+    this.syncNarrowNotice(fit);
     const multi = desired.length > 1;
     this.host.classList.toggle("af-split-multi", multi);
     let focusedRebuilt = false;
@@ -14159,7 +16419,7 @@ var SplitView = class {
           this.token,
           sessionStreamEndpoint(this.sessionId, realId, leaf.tab),
           {
-            onStatus: (s) => this.onPaneStatus(leaf.id, s),
+            onStatus: (s, retryAt) => this.onPaneStatus(leaf.id, s, retryAt),
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
@@ -14179,38 +16439,65 @@ var SplitView = class {
       pane.label.textContent = tabLabel(named);
     }
     this.applyFocusClass();
-    this.reEngageFocusAfterRebuild(focusedRebuilt);
+    this.reEngageFocusAfterRebuild(focusedRebuilt, focusedDropped);
+    if (heldKeyboard && !focusedRebuilt && !focusedDropped && heldPane && !heldPane.container.contains(document.activeElement)) {
+      this.refocus();
+    }
   }
-  /** Re-attaches the keyboard after reconcile rebuilt the FOCUSED pane, correcting
-   *  the desync where `store.focus` stays "terminal" while DOM focus fell back to
-   *  `document.body` (the disposed terminal's blur is suppressed, so nothing else
-   *  reports the loss).
+  /** Re-attaches the keyboard after reconcile rebuilt the FOCUSED pane, or closed it
+   *  and re-pointed focus at a survivor, correcting the desync where `store.focus`
+   *  stays "terminal" while DOM focus fell back to `document.body` (a disposed
+   *  terminal's blur is suppressed, so nothing else reports the loss).
    *
-   *  Gated on BOTH a focused-pane rebuild AND `termHoldsFocus` so it only fires when
-   *  the operator was keyboard-attached at the moment of the rebuild: a passive
-   *  repaint (rename, archive flip on a sibling, proxy change) that reaches a user
-   *  who DELIBERATELY detached to rail via Ctrl+] does not rebuild the focused pane
-   *  (so `focusedRebuilt` is false anyway), and a same-session rebuild that happens
-   *  to reach a rail-mode user is skipped by `termHoldsFocus` — neither yanks a
-   *  detached operator back into "terminal" without intent.
+   *  Gated on a focused-pane change AND `termHoldsFocus` so it only fires when the
+   *  operator was keyboard-attached at the moment of the change: a passive repaint
+   *  (rename, archive flip on a sibling, proxy change) that reaches a user who
+   *  DELIBERATELY detached to rail via Ctrl+] does not rebuild or close the focused
+   *  pane (so `focusedRebuilt`/`focusedDropped` are both false), and a same-session
+   *  change that happens to reach a rail-mode user is skipped by `termHoldsFocus` —
+   *  neither yanks a detached operator back into "terminal" without intent.
    *
-   *  Two rebuild outcomes land differently, and both are the correct one:
+   *  `focusedRebuilt`: the focused pane's terminal/iframe was torn down and rebuilt
+   *  this pass (an out-of-band close slid a different tab into its ordinal). The new
+   *  terminal never auto-focuses, so refocus() hands it the keyboard.
    *
-   *    - Rebuilt as a TERMINAL: refocus() → focus() focuses the new textarea, whose
-   *      focus listener echoes onPaneFocus(_, true), re-confirming store.focus=
-   *      "terminal" against the new DOM-focal textarea. The desync is undone.
-   *    - Rebuilt as a WEB/VS Code pane (no terminal to hand the keyboard to): DOM
-   *      focus is on document.body and no textarea blur can arm onPaneFocus's
-   *      corrector, so report the loss ourselves — store.focus lands on "rail",
-   *      which is the right mode when the focused pane ceases to be a terminal.
+   *  `focusedDropped`: the focused pane was CLOSED this pass (a pure-shrink
+   *  remapByIdentity evicted a dead pane that happened to hold focus, or validate's
+   *  dedup dropped it) and focus was re-pointed at the first survivor. The closed
+   *  terminal's blur was suppressed, so without an explicit re-engage the keyboard
+   *  would stay on `document.body` while `store.focus` still reads "terminal" — the
+   *  same desync as the rebuild case. Mirrors closePane's explicit refocus on a
+   *  user-initiated close.
+   *
+   *  Both outcomes land the same way, and each is the correct one:
+   *
+   *    - The new focused pane has a TERMINAL: refocus() → focus() focuses its
+   *      textarea, whose focus listener echoes onPaneFocus(_, true), re-confirming
+   *      store.focus="terminal" against the now-DOM-focal textarea. The desync is
+   *      undone.
+   *    - The new focused pane is a WEB/VS Code pane (no terminal to hand the
+   *      keyboard to): DOM focus is on document.body and no textarea blur can arm
+   *      onPaneFocus's corrector, so report the loss ourselves — store.focus lands
+   *      on "rail", which is the right mode when the focused pane ceases to be a
+   *      terminal.
    *
    *  Split out from reconcile() so the boolean contract is unit-testable without a
    *  DOM/xterm/WS (split_focus.test.ts stages the pane map directly); the end-to-end
    *  behavior is pinned by the Playwright selftest. */
-  reEngageFocusAfterRebuild(focusedRebuilt) {
-    if (!focusedRebuilt || !this.termHoldsFocus) {
+  reEngageFocusAfterRebuild(focusedRebuilt, focusedDropped = false) {
+    if (!focusedRebuilt && !focusedDropped || !this.termHoldsFocus) {
       return;
     }
+    this.reEngageFocusedPane();
+  }
+  /** The outcome half of reEngageFocusAfterRebuild: the focused pane gets the
+   *  keyboard back when it has a terminal, else the suppressed blur is reported
+   *  so store.focus lands on "rail" (the right mode when the focused pane ceases
+   *  to be a terminal) instead of staying pinned on a dead "terminal". setSession
+   *  also calls it directly for the deselect→reselect flap (#8053): there the
+   *  same desync stands, but the reEngageFocusAfterRebuild gate does not reach
+   *  it — teardown cleared termHoldsFocus during the gap. */
+  reEngageFocusedPane() {
     const focused = this.focusedId ? this.panes.get(this.focusedId) : null;
     if (focused?.term) {
       this.refocus();
@@ -14219,6 +16506,42 @@ var SplitView = class {
       this.termHoldsFocus = false;
     }
   }
+  /** Records that the session about to be torn down held the keyboard, and in
+   *  which pane. Called by setSession's deselect branch BEFORE teardown clears
+   *  termHoldsFocus; the disposed terminal's blur is suppressed, so without
+   *  this record the interruption is invisible to the re-show (#8053).
+   *  Deliberately does NOT clear an existing record on a no-op deselect: a
+   *  second setSession(null) during the same unbound gap (syncSplit runs on
+   *  every store change) has nothing attached, and overwriting with null would
+   *  forget the interruption before the session comes back. */
+  captureInterruptedTermFocus() {
+    if (this.termHoldsFocus && this.sessionId) {
+      this.interruptedTermFocus = { sessionId: this.sessionId, leafId: this.focusedId };
+    }
+  }
+  /** Answers whether `sessionId` is the session the last deselect interrupted
+   *  mid-keystroke, and clears the record either way — consumption is
+   *  unconditional so a stale record cannot arm a later, unrelated show. */
+  takeInterruptedTermFocus(sessionId) {
+    const record = this.interruptedTermFocus?.sessionId === sessionId ? { leafId: this.interruptedTermFocus.leafId } : null;
+    this.interruptedTermFocus = null;
+    return record;
+  }
+  /** The leaf the newly shown session's focus should start on: the leaf the
+   *  keyboard was interrupted in when this show re-selects that same session
+   *  and the leaf survived the gap, else the tree's first leaf (#8053). */
+  reselectFocusedLeaf(interrupted) {
+    if (interrupted?.leafId && this.tree && findLeaf(this.tree, interrupted.leafId)) {
+      return interrupted.leafId;
+    }
+    return this.tree ? leaves(this.tree)[0]?.id ?? null : null;
+  }
+  /** Whether DOM focus still sits where a teardown leaves it — parked on
+   *  document.body (or nowhere) — rather than on a control the operator chose
+   *  during the deselect gap (#8053). */
+  focusParkedOnBody() {
+    return document.activeElement === null || document.activeElement === document.body;
+  }
   createPane(leaf) {
     const container = el("div", "af-pane");
     container.setAttribute("data-leaf", leaf.id);
@@ -14226,7 +16549,12 @@ var SplitView = class {
     const paneHost = el("div", "af-pane-host");
     const overlay = el("div", "af-drop-overlay");
     container.append(head, paneHost, overlay);
-    container.addEventListener("mousedown", () => this.focusPane(leaf.id));
+    container.addEventListener("mousedown", (e) => {
+      this.onPaneMouseDown(leaf.id);
+      if (!paneHost.contains(e.target)) {
+        e.preventDefault();
+      }
+    });
     const pane = {
       leafId: leaf.id,
       container,
@@ -14401,9 +16729,27 @@ var SplitView = class {
     };
     const external = !proxied;
     let previewSrcOnce = null;
+    let editorPortBootstrap = false;
+    let editorPortOpenHref = "";
     const resolvePreviewSrc = (fresh) => {
-      if (fresh) {
+      if (fresh || editorPortBootstrap) {
         previewSrcOnce = null;
+        editorPortBootstrap = false;
+        editorPortOpenHref = "";
+      }
+      if (previewSrcOnce === null && isVSCode && mayUsePreviewOrigin && !this.archived && !canUsePreviewOrigin(window.location)) {
+        previewSrcOnce = fetchEditorPortOrigin(sessionId, this.token ?? "").then(async (r) => {
+          if (r === null) {
+            return "";
+          }
+          if (!await editorOriginReachable(r.origin, fresh)) {
+            console.warn(editorOriginUnreachableMessage(r.origin));
+            return "";
+          }
+          editorPortBootstrap = true;
+          editorPortOpenHref = r.origin;
+          return r.bootstrapUrl;
+        });
       }
       if (previewSrcOnce === null) {
         previewSrcOnce = mayUsePreviewOrigin && !this.archived && canUsePreviewOrigin(window.location) ? fetchPreviewOrigin(sessionId, realId, this.token ?? "").then(async (origin) => {
@@ -14438,8 +16784,9 @@ var SplitView = class {
       const base = previewSrc !== "" ? previewSrc : src;
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
       if (previewSrc !== "") {
-        open.href = previewSrc;
-        fbLink.href = previewSrc;
+        const openTo = editorPortOpenHref !== "" ? editorPortOpenHref : previewSrc;
+        open.href = openTo;
+        fbLink.href = openTo;
       } else {
         open.href = openHref;
         fbLink.href = openHref;
@@ -14489,13 +16836,24 @@ var SplitView = class {
       if (!parent) {
         return;
       }
+      const live = this.tree ? findSplitById(this.tree, node.id) : null;
+      const split = live ?? node;
       divider.setPointerCapture(e.pointerId);
-      document.body.classList.add(node.dir === "row" ? "af-resizing-col" : "af-resizing-row");
+      document.body.classList.add(split.dir === "row" ? "af-resizing-col" : "af-resizing-row");
       const rect = parent.getBoundingClientRect();
+      const leafMin = split.dir === "row" ? PANE_MIN_WIDTH_PX : PANE_MIN_HEIGHT_PX;
+      const visibleRoot = this.displayTree ?? this.tree;
+      const visible = visibleRoot ? new Set(leaves(visibleRoot).map((l) => l.id)) : void 0;
+      const minA = minSubtreeSize(split.a, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const minB = minSubtreeSize(split.b, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const span = Math.max(1, (split.dir === "row" ? rect.width : rect.height) - PANE_DIVIDER_PX);
+      const lo = minA / span;
+      const hi = 1 - minB / span;
       const onMove = (ev) => {
-        const ratio = node.dir === "row" ? (ev.clientX - rect.left) / rect.width : (ev.clientY - rect.top) / rect.height;
-        const clamped = Math.min(0.9, Math.max(0.1, ratio));
-        node.ratio = clamped;
+        const pos = split.dir === "row" ? ev.clientX - rect.left : ev.clientY - rect.top;
+        const want = pos / span;
+        const clamped = lo <= hi ? Math.min(Math.min(hi, 0.9), Math.max(Math.max(lo, 0.1), want)) : split.ratio;
+        split.ratio = clamped;
         aEl.style.flex = `${clamped} 1 0`;
         bEl.style.flex = `${1 - clamped} 1 0`;
       };
@@ -14503,9 +16861,11 @@ var SplitView = class {
         divider.releasePointerCapture(ev.pointerId);
         divider.removeEventListener("pointermove", onMove);
         divider.removeEventListener("pointerup", onUp);
+        divider.removeEventListener("pointercancel", onUp);
         document.body.classList.remove("af-resizing-col", "af-resizing-row");
         if (this.tree) {
-          this.tree = setRatio(this.tree, node.id, node.ratio);
+          this.tree = setRatio(this.tree, split.id, split.ratio);
+          this.builtTree = this.tree;
           if (this.sessionId && this.tree.kind === "split" && isProposalView(this.tree, this.tabKinds)) {
             this.proposalRatios.set(this.sessionId, this.tree.ratio);
           }
@@ -14516,6 +16876,7 @@ var SplitView = class {
       };
       divider.addEventListener("pointermove", onMove);
       divider.addEventListener("pointerup", onUp);
+      divider.addEventListener("pointercancel", onUp);
     });
     return divider;
   }
@@ -14600,6 +16961,7 @@ var SplitView = class {
     if (landed) {
       this.focusedId = landed.id;
     }
+    this.publishFocusedStatus();
     this.commit();
     this.refocus();
     return true;
@@ -14681,6 +17043,42 @@ var SplitView = class {
     pane.overlay.className = "af-drop-overlay";
   }
   // --- internal: focus + status ---------------------------------------------
+  /** Click-to-focus (#1694, #4341). focusPane only moves the bookkeeping; the DOM
+   *  focus handoff lives in refocus(), so a click that does not reach xterm's own
+   *  textarea (the pane header) must go through both or the highlight and the
+   *  keyboard disagree. A click on the pane that already holds focus is left to
+   *  xterm: re-focusing here would steal the keyboard from rail mode on every
+   *  click of an already-selected pane. */
+  onPaneMouseDown(leafId) {
+    if (this.focusedId === leafId) {
+      return;
+    }
+    this.focusPane(leafId);
+    this.refocus();
+  }
+  /** Publishes the FOCUSED pane's connection status as the header status — the
+   *  invariant "The focused pane's status becomes the header status." `focusPane`
+   *  calls this on an explicit focus move, and every OUT-OF-BAND `focusedId`
+   *  re-point that bypasses `focusPane` (a tab drop, a pane close, a reconcile
+   *  successor pick) must call it too. Those paths' trailing `refocus()` cannot
+   *  rely on a focus echo to re-publish: `focusPane` early-returns once
+   *  `focusedId` has been re-pointed to the leaf, and `onPaneFocus` only diverts
+   *  to `focusPane` when focus DIFFERS — so the compensating publish never fires,
+   *  and store.termStatus/termRetryAt would keep describing the PREVIOUS pane
+   *  (e.g. a stuck "reconnecting" + stale retryAt) until some unrelated event
+   *  churned it. The edge-split path self-corrects (a brand-new pane's
+   *  AttachTerminal emits "connecting"→"open" with focus already re-pointed), so
+   *  this is a no-op when the pane does not yet exist there. */
+  publishFocusedStatus() {
+    const leafId = this.focusedId;
+    if (!leafId) {
+      return;
+    }
+    const pane = this.panes.get(leafId);
+    if (pane) {
+      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : void 0);
+    }
+  }
   focusPane(leafId) {
     if (this.focusedId === leafId) {
       return;
@@ -14688,10 +17086,11 @@ var SplitView = class {
     this.focusedId = leafId;
     this.layoutGen++;
     this.applyFocusClass();
-    const pane = this.panes.get(leafId);
-    if (pane) {
-      this.cb.onStatus(pane.status);
+    if (this.displayTree && !findLeaf(this.displayTree, leafId)) {
+      this.pendingRefocus = true;
+      this.scheduleRefit();
     }
+    this.publishFocusedStatus();
     this.report();
   }
   applyFocusClass() {
@@ -14731,13 +17130,15 @@ var SplitView = class {
     void pauseStatusPoll(sessionID, token2).catch(() => {
     });
   }
-  onPaneStatus(leafId, status) {
+  onPaneStatus(leafId, status, retryAt) {
     const pane = this.panes.get(leafId);
     if (pane) {
       pane.status = status;
+      pane.retryAt = status === "reconnecting" ? retryAt : void 0;
     }
+    this.report();
     if (leafId === this.focusedId) {
-      this.cb.onStatus(status);
+      this.cb.onStatus(status, retryAt);
     }
   }
   onPaneFocus(leafId, focused) {
@@ -14770,17 +17171,19 @@ var SplitView = class {
    *  changed — never on a no-op, so writing the store from it can't loop. */
   report() {
     this.syncFocusedTabId();
-    const shownTabs = this.tree ? leaves(this.tree).map((l) => l.tab) : [];
+    const display = this.displayTree ?? this.tree;
+    const shownTabs = display ? leaves(display).map((l) => l.tab) : [];
+    const openTabs = display ? leaves(display).filter((l) => this.panes.get(l.id)?.status === "open").map((l) => l.tab) : [];
     const focusedTab = this.focusedId ? findLeaf(this.tree ?? { kind: "leaf", id: "", tab: 0 }, this.focusedId)?.tab ?? 0 : 0;
-    const paneCount = shownTabs.length;
-    const shownKey = shownTabs.join(",");
+    const paneCount = this.tree ? leaves(this.tree).length : 0;
+    const shownKey = `${shownTabs.join(",")}|${openTabs.join(",")}`;
     if (focusedTab === this.lastFocusedTab && shownKey === this.lastShown && paneCount === this.lastPaneCount) {
       return;
     }
     this.lastFocusedTab = focusedTab;
     this.lastShown = shownKey;
     this.lastPaneCount = paneCount;
-    this.cb.onLayout({ focusedTab, shownTabs, paneCount });
+    this.cb.onLayout({ focusedTab, shownTabs, openTabs, paneCount });
   }
   /** Recomputes the focused pane's CURRENT tab id (by stable daemon id) and records the
    *  tab focus is LEAVING onto the MRU. THE funnel for keeping the focused-tab-id
@@ -14827,6 +17230,117 @@ var SplitView = class {
     this.lastFocusedTabId = "";
   }
 };
+
+// src/archive.ts
+function emptyArchive() {
+  return { lazy: false, total: 0, byProject: {}, cursors: {}, loading: false };
+}
+function archiveFromSnapshot(previous, summary) {
+  if (!summary) return emptyArchive();
+  return { ...previous, lazy: true, total: summary.total, byProject: summary.byProject };
+}
+function archiveKey(project) {
+  return project ?? "";
+}
+function archivedCount(archive, project, scoped) {
+  const loaded = scoped.reduce((n, s) => n + (isArchived(s) ? 1 : 0), 0);
+  if (!archive.lazy) return loaded;
+  const known = project ? archive.byProject[project] ?? 0 : archive.total;
+  return Math.max(known, loaded);
+}
+function railKindCounts(archive, project, scoped) {
+  const counts = kindCounts(scoped);
+  counts.archived = archivedCount(archive, project, scoped);
+  return counts;
+}
+function archiveHasMore(archive, project) {
+  return archive.lazy && archive.cursors[archiveKey(project)] != null;
+}
+function archiveNeedsFirstPage(archive, project) {
+  if (!archive.lazy || archive.loading || archive.error) return false;
+  const key = archiveKey(project);
+  if (archive.cursors[key] !== void 0) return false;
+  return (project ? archive.byProject[project] ?? 0 : archive.total) > 0;
+}
+
+// src/route_lookup.ts
+function settleLookup(intent, ticket, id, rows, effects) {
+  if (!intent.isCurrent(ticket)) return "stale";
+  const row = rows.find((r) => r.id === id);
+  if (!row) {
+    effects.missing();
+    return "missing";
+  }
+  effects.found(row);
+  return "found";
+}
+
+// src/archive_window.ts
+var REREAD_BATCH = 500;
+var DISCOVERY_PAGE = 200;
+async function rereadHeld(ids, fetchById) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += REREAD_BATCH) {
+    out.push(...await fetchById(ids.slice(i, i + REREAD_BATCH)));
+  }
+  return out;
+}
+function aheadOfCursor(row, cursor) {
+  const order = compareTimestamps(row.created_at ?? "", cursor.created_at);
+  if (order === null) return true;
+  if (order !== 0) return order > 0;
+  return (row.id ?? "") > cursor.id;
+}
+function compareTimestamps(a, b) {
+  const split = (s) => ({
+    sec: Date.parse(s.replace(/\.\d+/, "")),
+    frac: (/\.(\d+)/.exec(s)?.[1] ?? "").padEnd(9, "0")
+  });
+  const x = split(a);
+  const y = split(b);
+  if (Number.isNaN(x.sec) || Number.isNaN(y.sec)) return null;
+  if (x.sec !== y.sec) return x.sec > y.sec ? 1 : -1;
+  if (x.frac === y.frac) return 0;
+  return x.frac > y.frac ? 1 : -1;
+}
+async function discoverHead(cursor, fetchPage, maxPages) {
+  const rows = [];
+  let before = null;
+  for (let page = 0; page < maxPages; page++) {
+    const got = await fetchPage(before, DISCOVERY_PAGE);
+    rows.push(...got.sessions);
+    if (got.next === null || got.sessions.length === 0) return { rows, complete: true };
+    const last = got.sessions[got.sessions.length - 1];
+    if (cursor !== null && !aheadOfCursor(last, cursor)) return { rows, complete: true };
+    before = got.next;
+  }
+  return { rows, complete: false };
+}
+function discoveryNeeded(dirty, previous, next) {
+  if (dirty || previous.total !== next.total) return true;
+  const keys = /* @__PURE__ */ new Set([...Object.keys(previous.byProject), ...Object.keys(next.byProject)]);
+  for (const k of keys) if ((previous.byProject[k] ?? 0) !== (next.byProject[k] ?? 0)) return true;
+  return false;
+}
+async function reconcileWindow(i) {
+  const byId = new Map(i.held.map((s) => [s.id ?? "", s]));
+  if (!discoveryNeeded(i.dirty, i.archive, i.summary)) return { rows: [...byId.values()], complete: true };
+  byId.clear();
+  const keep = (row) => {
+    if (i.isArchived(row) && !i.live.has(row.id)) byId.set(row.id ?? "", row);
+  };
+  let complete = true;
+  for (const row of await rereadHeld(i.held.flatMap((s) => s.id ? [s.id] : []), i.fetchById)) keep(row);
+  for (const [key, cursor] of Object.entries(i.archive.cursors)) {
+    if (cursor === void 0) continue;
+    const project = key === "" ? null : key;
+    const maxPages = Math.ceil(i.summary.total / DISCOVERY_PAGE) + 2;
+    const found = await discoverHead(cursor, (before, limit) => i.fetchPage(project, before, limit), maxPages);
+    for (const row of found.rows) keep(row);
+    if (!found.complete) complete = false;
+  }
+  return { rows: [...byId.values()], complete };
+}
 
 // src/pending_restores.ts
 var RESTORE_ADMISSION_MARGIN_MS = 1e3;
@@ -15081,14 +17595,35 @@ var OptimisticSessions = class {
   snapshotFence() {
     return this.revision;
   }
-  snapshot(sessions, fence) {
+  /** The one door for archive rows read outside a snapshot (an archived page, a
+   *  deep-linked session, #6206-#6209). `fence` is `snapshotFence()` captured BEFORE
+   *  the read. A row is adopted only if no session event for it is newer than the
+   *  fence: a deletion or kill that arrived while the read was in flight beats the
+   *  stale row, in either arrival order. Adopting anything advances the revision, so
+   *  a snapshot fetched before the adopt fails its own fence and is re-requested
+   *  rather than overwriting the rows. A row already known is replaced in place.
+   *  Returns the rows actually adopted. */
+  adopt(rows, fence) {
+    const taken = rows.filter((row) => {
+      const seen = this.sessionEvents.get(sessionKey(row));
+      return !seen || seen.revision <= fence;
+    });
+    if (taken.length === 0) return taken;
+    for (const row of taken) this.authoritative = upsertSession(this.authoritative, row);
+    this.revision++;
+    return taken;
+  }
+  /** `leftLiveSet`: the snapshot was live-only, so a row ABSENT from it may have
+   *  been archived rather than killed (#6178); an archive request is then settled by
+   *  its absence, as a full snapshot settled it by the row's archived liveness. */
+  snapshot(sessions, fence, leftLiveSet = false) {
     if (fence !== this.revision) return false;
     this.authoritative = sessions;
     this.revision++;
     for (const [key, op] of this.pending) {
       if (op.kind !== "create" && op.row.id) {
         const target = sessions.find((row) => row.id === op.row.id);
-        if (op.kind === "kill" && !target || op.kind === "archive" && target?.liveness === Liveness.Archived) op.confirmed = true;
+        if (op.kind === "kill" && !target || op.kind === "archive" && (target?.liveness === Liveness.Archived || leftLiveSet && !target)) op.confirmed = true;
       }
       if (op.acknowledged) this.pending.delete(key);
     }
@@ -15097,7 +17632,7 @@ var OptimisticSessions = class {
   /** A tab mutation requires a snapshot accepted after its RPC. Never return
    * the old projection when events cross that request; retry a bounded number
    * of times and cancel silently when this connection no longer owns the work. */
-  async refresh(fetch2) {
+  async refresh(fetch2, leftLiveSet = () => false) {
     const epoch = this.epoch;
     for (let attempt = 0; attempt < 3; attempt++) {
       const fence = this.snapshotFence();
@@ -15109,7 +17644,7 @@ var OptimisticSessions = class {
         throw error;
       }
       if (epoch !== this.epoch) return null;
-      if (this.snapshot(sessions, fence)) return this.project();
+      if (this.snapshot(sessions, fence, leftLiveSet())) return this.project();
     }
     throw new Error("Could not refresh sessions after the operation because they kept changing. Check the session before trying again.");
   }
@@ -15232,6 +17767,11 @@ var CreateSelectionIntent = class {
   submit() {
     return ++this.generation;
   }
+  /** The generation now: a by-id route lookup (#6204) takes it and applies its answer
+   *  only while isCurrent, so ANY navigation or selection since supersedes it. */
+  snapshot() {
+    return this.generation;
+  }
   isCurrent(intent) {
     return intent === this.generation;
   }
@@ -15288,23 +17828,50 @@ function createLatestRequestGate() {
     }
   };
 }
+async function retryWithBackoff(attempt, alive, delays, sleep) {
+  for (const delay2 of delays) {
+    await sleep(delay2);
+    if (!alive()) {
+      return false;
+    }
+    if (await attempt()) {
+      return true;
+    }
+  }
+  return false;
+}
 function createFencedRefetcher(spec) {
   const gate = createLatestRequestGate();
   return {
-    refresh() {
+    refresh(options) {
       const tok = spec.readToken();
       if (tok === null) {
-        return;
+        return Promise.resolve();
       }
       const request = gate.begin();
-      const isNewest = () => request.isCurrent() && spec.readToken() === tok;
-      void spec.fetch(tok).then((value) => {
+      let expired = false;
+      const isNewest = () => !expired && request.isCurrent() && spec.readToken() === tok;
+      let controller;
+      let bound;
+      if (spec.timeoutMs !== void 0) {
+        controller = new AbortController();
+        const own = controller;
+        bound = globalThis.setTimeout(() => {
+          expired = true;
+          own.abort();
+        }, spec.timeoutMs);
+      }
+      return spec.fetch(tok, controller?.signal).then((value) => {
         if (isNewest()) {
           spec.commit(value);
         }
       }).catch((error) => {
-        if (isNewest()) {
+        if (isNewest() && !options?.silent) {
           spec.onError?.(error);
+        }
+      }).finally(() => {
+        if (bound !== void 0) {
+          globalThis.clearTimeout(bound);
         }
       });
     },
@@ -15524,6 +18091,12 @@ function buildTask(input) {
     target_session: input.targetSession,
     on_complete: input.targetSession.trim() ? "" : input.onComplete ?? "",
     budget_gated: input.trigger === "cron" && !!input.budgetGated,
+    max_concurrent_runs: (
+      // Same shape gate as on_complete above: a cap the task cannot carry is
+      // stored as 0 (unlimited), never a value ValidateTrigger refuses (#4180).
+      capUnavailableReason(input.trigger, input.targetSession) === null ? input.maxConcurrentRuns ?? 0 : 0
+    ),
+    host: (input.host ?? "").trim(),
     project_path: input.projectPath,
     program: input.program,
     enabled: true,
@@ -15535,6 +18108,29 @@ function onCompleteUnavailableReason(targetSession) {
 }
 function budgetGateUnavailableReason(trigger) {
   return trigger === "watch" ? "Applies to scheduled tasks only." : null;
+}
+function capUnavailableReason(trigger, targetSession) {
+  if (trigger !== "watch") {
+    return "Cron fires already coalesce.";
+  }
+  if (targetSession.trim() !== "") {
+    return "Deliveries into one session already serialize.";
+  }
+  return null;
+}
+function parseCapInput(raw) {
+  const v = raw.trim();
+  if (v === "") {
+    return 0;
+  }
+  if (!/^[+-]?\d+$/.test(v)) {
+    return null;
+  }
+  const n = Number(v);
+  if (n < 0 || !Number.isSafeInteger(n)) {
+    return null;
+  }
+  return n === 0 ? 0 : n;
 }
 function triggerSummary(t) {
   if (t.watch_cmd && t.watch_cmd.trim() !== "") {
@@ -15548,12 +18144,12 @@ function triggerSummary(t) {
 function canTrigger(t) {
   return t.enabled && !!t.cron_expr && t.cron_expr.trim() !== "" && !(t.watch_cmd && t.watch_cmd.trim() !== "");
 }
-function lastRunSummary(t) {
+function lastRunSummary(t, now = /* @__PURE__ */ new Date()) {
   if (!t.last_run_at) {
     return "never run";
   }
   const status = t.last_run_status ? ` (${t.last_run_status})` : "";
-  return `last run ${t.last_run_at}${status}`;
+  return `last run ${formatTime(t.last_run_at, now)}${status}`;
 }
 function taskNeedsAttention(t) {
   return !!t.overdue || !!t.unschedulable || notArmed(t);
@@ -15614,6 +18210,20 @@ function taskArmingSummary(t, now = /* @__PURE__ */ new Date()) {
   }
   return "";
 }
+function controlKey(el2) {
+  return { name: el2.getAttribute("aria-label") || el2.textContent || "", surface: el2.parentElement?.className ?? "" };
+}
+function sameControlKey(a, b) {
+  return a.name === b.name && a.surface === b.surface;
+}
+function taskVerbs(t, actions2) {
+  const triggerBlocked = canTrigger(t) ? void 0 : !t.enabled ? "Enable the task to trigger it" : "Only scheduled tasks can be triggered";
+  return [
+    { label: "Edit", glyph: "pencil", run: () => actions2.edit(t) },
+    { label: "Trigger", glyph: "play", run: () => actions2.trigger(t), blocked: triggerBlocked },
+    { label: "Remove", glyph: "trash", run: () => actions2.remove(t) }
+  ];
+}
 function paintSwitch(el2, on, busy) {
   el2.classList.toggle("af-task-switch-on", on);
   el2.setAttribute("aria-checked", on ? "true" : "false");
@@ -15625,6 +18235,42 @@ function paintSwitch(el2, on, busy) {
     el2.removeAttribute("aria-busy");
     el2.removeAttribute("aria-disabled");
   }
+}
+function flipSwitch(pending, t, toggle, paint, latest, backstop) {
+  if (pending.has(t.id)) return;
+  const next = !t.enabled;
+  const flip = { value: next, settled: false, timer: null };
+  pending.set(t.id, flip);
+  paint(next, true);
+  void toggle().then((applied) => applied, () => false).then((applied) => {
+    if (applied) {
+      flip.settled = true;
+      if (backstop) {
+        flip.timer = backstop.set(() => {
+          flip.timer = null;
+          if (pending.get(t.id) !== flip) return;
+          pending.delete(t.id);
+          backstop.expire(t.id);
+        }, backstop.ms);
+      }
+      return;
+    }
+    pending.delete(t.id);
+    paint(latest(), false);
+  });
+}
+function releaseSettled(pending, tasks, backstop) {
+  const enabled = new Map(tasks.map((t) => [t.id, t.enabled]));
+  for (const [id, flip] of pending) {
+    if (!flip.settled) continue;
+    if (enabled.has(id) && enabled.get(id) !== flip.value) continue;
+    if (flip.timer !== null) backstop?.clear(flip.timer);
+    flip.timer = null;
+    pending.delete(id);
+  }
+}
+function reconcileOnUpdate(pending, previous, tasks, backstop) {
+  if (previous !== tasks) releaseSettled(pending, tasks, backstop);
 }
 var TasksPane = class {
   constructor(actions2) {
@@ -15651,6 +18297,7 @@ var TasksPane = class {
       return;
     }
     this.lastError = error;
+    reconcileOnUpdate(this.pending, this.lastTasks, tasks, { clear: (h2) => window.clearTimeout(h2) });
     const token2 = listToken([selectedProject]);
     const previous = this.lastToken;
     this.lastToken = token2;
@@ -15659,7 +18306,7 @@ var TasksPane = class {
     const openIds = new Set(this.menus.filter((menu) => !menu.panel.hidden).map((menu) => menu.el.closest("[data-task-id]")?.dataset.taskId));
     const active = document.activeElement;
     const focusedId = active?.closest("[data-task-id]")?.dataset.taskId;
-    const focusedName = active?.getAttribute("aria-label") || active?.textContent;
+    const focused = active ? controlKey(active) : null;
     for (const menu of this.menus) menu.dispose();
     this.menus = [];
     const scoped = selectedProject ? tasks.filter((t) => t.project_path === selectedProject) : [];
@@ -15667,28 +18314,37 @@ var TasksPane = class {
     for (const menu of this.menus) {
       if (openIds.has(menu.el.closest("[data-task-id]")?.dataset.taskId)) menu.open();
     }
-    if (focusedId && focusedName) {
+    if (focusedId && focused?.name) {
       const row = this.el.querySelector(`[data-task-id="${CSS.escape(focusedId)}"]`);
-      const control = [...row?.querySelectorAll("button") ?? []].find((button) => (button.getAttribute("aria-label") || button.textContent) === focusedName);
+      const control = [...row?.querySelectorAll("button") ?? []].find((button) => sameControlKey(controlKey(button), focused));
       control?.focus({ preventScroll: true });
     }
   }
-  flip(t) {
-    if (this.pending.has(t.id)) return;
-    const next = !t.enabled;
-    this.pending.set(t.id, next);
-    this.paintRowSwitch(t.id, next, true);
-    void this.actions.toggle(t).then(
-      (applied) => applied ? next : t.enabled,
-      () => t.enabled
-    ).then((on) => {
-      this.pending.delete(t.id);
-      this.paintRowSwitch(t.id, on, false);
-    });
+  /** If no list ever arrives to reconcile an applied flip, fall back to the last one. */
+  backstop(paint) {
+    return {
+      ms: 5e3,
+      set: (fn, ms) => window.setTimeout(fn, ms),
+      clear: (handle) => window.clearTimeout(handle),
+      expire: (id) => {
+        const known = this.lastTasks?.find((x) => x.id === id);
+        if (known) paint(id, known.enabled, false);
+      }
+    };
   }
-  paintRowSwitch(id, on, busy) {
-    const el2 = this.el.querySelector(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
-    if (el2) paintSwitch(el2, on, busy);
+  flip(t) {
+    const paint = (id, on, busy) => {
+      const el2 = this.el.querySelector(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
+      if (el2) paintSwitch(el2, on, busy);
+    };
+    flipSwitch(
+      this.pending,
+      t,
+      () => this.actions.toggle(t),
+      (on, busy) => paint(t.id, on, busy),
+      () => this.lastTasks?.find((x) => x.id === t.id)?.enabled ?? t.enabled,
+      this.backstop(paint)
+    );
   }
   render(tasks) {
     if (this.lastError) {
@@ -15769,36 +18425,32 @@ var TasksPane = class {
     toggle.setAttribute("aria-checked", t.enabled ? "true" : "false");
     toggle.setAttribute("aria-label", `Enabled: ${t.name}`);
     toggle.title = t.enabled ? "Enabled \xB7 click to disable" : "Disabled \xB7 click to enable";
-    const pending = this.pending.get(t.id);
-    if (pending !== void 0) {
-      paintSwitch(toggle, pending, true);
+    const inFlight = this.pending.get(t.id);
+    if (inFlight !== void 0) {
+      paintSwitch(toggle, inFlight.value, true);
     }
     toggle.addEventListener("click", () => this.flip(t));
-    const verbs = [
-      { label: "Edit", glyph: "pencil", run: () => this.actions.edit(t) }
-    ];
-    if (canTrigger(t)) {
-      verbs.push({ label: "Trigger", glyph: "play", run: () => this.actions.trigger(t) });
-    }
-    verbs.push({ label: "Remove", glyph: "trash", run: () => this.actions.remove(t) });
-    const iconBtns = verbs.map(({ label, glyph, run }) => {
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: label }, icon(glyph));
+    const verbs = taskVerbs(t, this.actions);
+    const iconBtns = verbs.map(({ label, glyph, run, blocked }) => {
+      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: blocked ?? label }, icon(glyph));
       btn.setAttribute("aria-label", label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     });
-    if (!canTrigger(t)) {
-      const why = !t.enabled ? "Enable the task to trigger it" : "Only scheduled tasks can be triggered";
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: why }, icon("play"));
-      btn.setAttribute("aria-label", "Trigger");
-      btn.disabled = true;
-      iconBtns.splice(1, 0, btn);
-    }
     const menu = actionsDisclosure(`Actions for ${t.name}`);
     this.menus.push(menu);
-    menu.panel.append(...verbs.map(({ label, glyph, run }) => {
+    menu.panel.append(...verbs.map(({ label, glyph, run, blocked }) => {
       const btn = h("button", { type: "button", class: "af-ghost af-task-action" }, icon(glyph), label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+        btn.title = blocked;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     }));
     menu.panel.addEventListener("click", () => menu.close(true), { capture: true });
@@ -16177,6 +18829,38 @@ function taskFormModal(opts) {
     onCompleteReason.textContent = reason ?? "";
   };
   targetInput.addEventListener("input", syncOnComplete);
+  const budgetSwitch = h("input", { type: "checkbox", checked: opts.seed?.budget_gated === true });
+  budgetSwitch.setAttribute("role", "switch");
+  const budgetHint = h(
+    "span",
+    { class: "af-modal-hint af-budget-hint", id: "af-task-budget-hint" },
+    "Skips a scheduled run while Claude plan use is at or over budget_limit \xB7 other agents skip every run."
+  );
+  budgetSwitch.setAttribute("aria-describedby", budgetHint.id);
+  const budgetField = fieldGroup("Budget", h("label", { class: "af-check-row" }, budgetSwitch, "Run only within the budget"));
+  budgetField.append(budgetHint);
+  const budgetReason = h("p", { class: "af-muted" });
+  const budgetReasonField = fieldGroup("Budget", budgetReason);
+  const syncBudget = () => {
+    const reason = budgetGateUnavailableReason(triggerSelect.value);
+    budgetField.hidden = reason !== null;
+    budgetReasonField.hidden = reason === null;
+    budgetReason.textContent = reason ?? "";
+  };
+  triggerSelect.addEventListener("change", syncBudget);
+  const capInput = h("input", { type: "text", inputMode: "numeric", class: "af-input", placeholder: "0 \xB7 unlimited", autocomplete: "off" });
+  capInput.setAttribute("aria-label", "Max concurrent runs");
+  const capField = field("Max concurrent runs", capInput);
+  const capReason = h("p", { class: "af-muted" });
+  const capReasonField = fieldGroup("Max concurrent runs", capReason);
+  const syncCap = () => {
+    const reason = capUnavailableReason(triggerSelect.value === "watch" ? "watch" : "cron", targetInput.value);
+    capField.hidden = reason !== null;
+    capReasonField.hidden = reason === null;
+    capReason.textContent = reason ?? "";
+  };
+  targetInput.addEventListener("input", syncCap);
+  triggerSelect.addEventListener("change", syncCap);
   let onCompleteOptions = [];
   const renderOnCompleteHint = () => {
     onCompleteHint.textContent = onCompleteOptions.find((option) => option.value === onCompleteSelect.value)?.hint ?? "";
@@ -16198,25 +18882,51 @@ function taskFormModal(opts) {
   }).catch(() => {
     onCompleteHint.textContent = "Choices unavailable \xB7 current value kept.";
   });
-  const budgetSwitch = h("input", { type: "checkbox", checked: opts.seed?.budget_gated === true });
-  budgetSwitch.setAttribute("role", "switch");
-  const budgetHint = h(
-    "span",
-    { class: "af-modal-hint af-budget-hint", id: "af-task-budget-hint" },
-    "Skips a scheduled run while Claude plan use is at or over budget_limit \xB7 other agents skip every run."
-  );
-  budgetSwitch.setAttribute("aria-describedby", budgetHint.id);
-  const budgetField = fieldGroup("Budget", h("label", { class: "af-check-row" }, budgetSwitch, "Run only within the budget"));
-  budgetField.append(budgetHint);
-  const budgetReason = h("p", { class: "af-muted" });
-  const budgetReasonField = fieldGroup("Budget", budgetReason);
-  const syncBudget = () => {
-    const reason = budgetGateUnavailableReason(triggerSelect.value);
-    budgetField.hidden = reason !== null;
-    budgetReasonField.hidden = reason === null;
-    budgetReason.textContent = reason ?? "";
+  const hostSelect = h("select", { class: "af-input" });
+  hostSelect.setAttribute("aria-label", "Host");
+  const hostHint = h("span", { class: "af-modal-hint", id: "af-task-host-hint" });
+  hostSelect.setAttribute("aria-describedby", hostHint.id);
+  const keepHost = opts.seed?.host ?? "";
+  let hostOptions = [];
+  let hostTouched = false;
+  const renderHosts = () => {
+    const previous = hostSelection(hostTouched, hostSelect.value, keepHost);
+    hostSelect.replaceChildren(h("option", { value: "" }, "Repo backend"));
+    for (const o of hostOptions) {
+      const opt = h("option", { value: o.name }, o.status === "available" ? o.name : `${o.name} \u2014 unavailable`);
+      if (o.status !== "available") opt.disabled = true;
+      hostSelect.append(opt);
+    }
+    if (keepHost !== "" && !hostOptions.some((o) => o.name === keepHost)) {
+      hostSelect.append(h("option", { value: keepHost }, keepHost));
+    }
+    hostSelect.value = previous;
+    if (hostSelect.value !== previous) hostSelect.value = "";
+    const chosen = hostOptions.find((o) => o.name === hostSelect.value);
+    hostHint.textContent = chosen && chosen.status !== "available" ? chosen.reason ?? "" : "";
   };
-  triggerSelect.addEventListener("change", syncBudget);
+  const hostField = field("Host", hostSelect);
+  hostField.append(hostHint);
+  renderHosts();
+  hostSelect.addEventListener("change", () => {
+    hostTouched = true;
+    renderHosts();
+  });
+  let hostSeq = 0;
+  const loadHostsFor = (repoPath) => {
+    const seq = ++hostSeq;
+    void opts.loadHosts(repoPath).then((hosts) => {
+      if (seq !== hostSeq) return;
+      hostOptions = hosts;
+      renderHosts();
+    }).catch(() => {
+      if (seq !== hostSeq) return;
+      hostOptions = [];
+      renderHosts();
+      hostHint.textContent = "Hosts unavailable \xB7 current value kept.";
+    });
+  };
+  projectSelect.addEventListener("change", () => loadHostsFor(projectSelect.value));
   const programSelect = h("select", { class: "af-input" });
   programSelect.setAttribute("aria-label", "Program");
   const keepProgram = opts.seed?.program ?? "";
@@ -16258,11 +18968,14 @@ function taskFormModal(opts) {
     syncTriggerFields();
     promptArea.value = s.prompt ?? "";
     targetInput.value = s.target_session ?? "";
+    capInput.value = s.max_concurrent_runs ? String(s.max_concurrent_runs) : "";
     programSelect.value = s.program ?? "";
   }
   loadProgramsFor(projectSelect.value);
+  loadHostsFor(projectSelect.value);
   syncOnComplete();
   syncBudget();
+  syncCap();
   body.append(
     field("Name", nameInput),
     field("Project", projectSelect),
@@ -16273,9 +18986,12 @@ function taskFormModal(opts) {
     field("Target session", targetInput),
     onCompleteField,
     onCompleteReasonField,
-    field("Program", programSelect),
     budgetField,
-    budgetReasonField
+    budgetReasonField,
+    capField,
+    capReasonField,
+    hostField,
+    field("Program", programSelect)
   );
   const card = handle.el.firstElementChild;
   asForm(card, () => {
@@ -16301,6 +19017,15 @@ function taskFormModal(opts) {
       handle.setError("Enter a watch command.");
       return;
     }
+    let maxConcurrentRuns = 0;
+    if (capUnavailableReason(trigger, targetInput.value) === null) {
+      const parsed = parseCapInput(capInput.value);
+      if (parsed === null) {
+        handle.setError("Max concurrent runs must be a non-negative integer.");
+        return;
+      }
+      maxConcurrentRuns = parsed;
+    }
     handle.setError(null);
     opts.onSubmit({
       name,
@@ -16312,6 +19037,8 @@ function taskFormModal(opts) {
       targetSession: targetInput.value.trim(),
       onComplete: onCompleteSelect.value,
       budgetGated: budgetSwitch.checked,
+      maxConcurrentRuns,
+      host: hostSelect.value,
       program: programSelect.value
     });
   });
@@ -16326,6 +19053,7 @@ function addTaskModal(projects, defaultProject2, callbacks) {
     defaultProject: defaultProject2,
     loadPrograms: callbacks.loadPrograms,
     loadOnComplete: callbacks.loadOnComplete,
+    loadHosts: callbacks.loadHosts,
     onSubmit: callbacks.onSubmit,
     onCancel: callbacks.onCancel
   });
@@ -16339,23 +19067,68 @@ function editTaskModal(projects, task, callbacks) {
     seed: task,
     loadPrograms: callbacks.loadPrograms,
     loadOnComplete: callbacks.loadOnComplete,
+    loadHosts: callbacks.loadHosts,
     onSubmit: callbacks.onSubmit,
     onCancel: callbacks.onCancel
   });
 }
+function hostSelection(touched, current, seed) {
+  return touched ? current : seed;
+}
+
+// src/connection.ts
+var RECONNECT_GRACE_MS = 2e3;
+function connectionInput(state) {
+  return {
+    live: state.live,
+    liveRetryAt: state.liveRetryAt,
+    termStatus: state.selectedId === null ? "open" : state.termStatus,
+    termRetryAt: state.selectedId === null ? null : state.termRetryAt
+  };
+}
+function isDown(input) {
+  return input.live === "reconnecting" || input.termStatus === "reconnecting";
+}
+function nextRetryAt(input) {
+  const at = [];
+  if (input.live === "reconnecting" && typeof input.liveRetryAt === "number") at.push(input.liveRetryAt);
+  if (input.termStatus === "reconnecting" && typeof input.termRetryAt === "number") at.push(input.termRetryAt);
+  return at.length ? Math.min(...at) : null;
+}
+function connectionNotice(input, downSince, now) {
+  if (!isDown(input) || downSince === null || now - downSince < RECONNECT_GRACE_MS) return null;
+  const at = nextRetryAt(input);
+  const remaining = at === null ? null : Math.max(0, Math.ceil((at - now) / 1e3));
+  return { down: true, retryInS: remaining === 0 ? null : remaining };
+}
+function connectionWords(notice) {
+  const retry = notice.retryInS === null ? "" : `retry in ${notice.retryInS}s`;
+  return {
+    label: "Reconnecting\u2026",
+    retry,
+    full: retry ? `Reconnecting\u2026 ${retry}` : "Reconnecting\u2026"
+  };
+}
 
 // src/project-menu-focus.ts
-function replaceProjectMenuChildren(menu, children, fallback) {
+function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf, selector) {
   const active = menu.ownerDocument.activeElement;
-  const key = active && menu.contains(active) ? active.dataset.projectFocus : void 0;
+  const wasInMenu = active != null && menu.contains(active);
+  const key = wasInMenu ? keyOf(active) : void 0;
   menu.replaceChildren(...children);
-  if (key === void 0) return;
-  if (menu.getClientRects().length === 0) {
+  if (!wasInMenu) return;
+  if (key === void 0 || menu.getClientRects().length === 0) {
     fallback.focus({ preventScroll: true });
     return;
   }
-  const replacement = Array.from(menu.querySelectorAll("[data-project-focus]")).find((control) => control.dataset.projectFocus === key && !control.disabled);
+  const replacement = Array.from(menu.querySelectorAll(selector)).find((control) => keyOf(control) === key && !control.disabled);
   (replacement ?? fallback).focus({ preventScroll: true });
+}
+function replaceProjectMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.projectFocus, "[data-project-focus]");
+}
+function replaceFilterMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.kind, ".af-filter-item");
 }
 
 // src/project_color.ts
@@ -16396,16 +19169,19 @@ var INK_DARK = "#1f1f1f";
 var INK_LIGHT = "#ffffff";
 function markInk(color) {
   const c = rgb(color);
-  return contrast(c, rgb(INK_DARK)) >= contrast(c, rgb(INK_LIGHT)) ? INK_DARK : INK_LIGHT;
+  const dark = contrast(c, rgb(INK_DARK));
+  const light = contrast(c, rgb(INK_LIGHT));
+  if (Math.max(dark, light) >= 4.5) return dark >= light ? INK_DARK : INK_LIGHT;
+  return contrast(c, [0, 0, 0]) >= light ? "#000000" : INK_LIGHT;
 }
-function projectAccent(color, surface2) {
+function projectAccent(color, ...surfaces) {
   const c = rgb(color);
-  const s = rgb(surface2);
-  const target = luminance(s) > 0.5 ? [0, 0, 0] : [255, 255, 255];
+  const s = surfaces.map(rgb);
+  const target = luminance(s[0]) > 0.5 ? [0, 0, 0] : [255, 255, 255];
   for (let step = 0; step <= 20; step++) {
     const t = step / 20;
-    const mixed = c.map((v, i) => v + (target[i] - v) * t);
-    if (contrast(mixed, s) >= 4.5) return hex(mixed);
+    const candidate = hex(c.map((v, i) => v + (target[i] - v) * t));
+    if (s.every((surface2) => contrast(rgb(candidate), surface2) >= 4.5)) return candidate;
   }
   return hex(target);
 }
@@ -16430,7 +19206,12 @@ function projectFaviconPng(color, inverted, size) {
   ctx.scale(size / 512, size / 512);
   ctx.fillStyle = tile;
   ctx.beginPath();
-  ctx.roundRect(0, 0, 512, 512, 112);
+  ctx.moveTo(112, 0);
+  ctx.arcTo(512, 0, 512, 512, 112);
+  ctx.arcTo(512, 512, 0, 512, 112);
+  ctx.arcTo(0, 512, 0, 0, 112);
+  ctx.arcTo(0, 0, 512, 0, 112);
+  ctx.closePath();
   ctx.fill();
   ctx.fillStyle = mark;
   ctx.fill(new Path2D(FAVICON_MARK_PATH));
@@ -16442,27 +19223,44 @@ var appliedColor = null;
 var appliedAttention = false;
 var blinkTimer = null;
 var blinkInverted = false;
+var lastBlinkAt = 0;
+var motionQuery = null;
 var faviconHrefs = /* @__PURE__ */ new Map();
 function applyProjectFavicon(color, attention = false) {
   if (appliedColor === color && appliedAttention === attention) return;
   if (appliedColor !== color) faviconHrefs.clear();
   appliedColor = color;
   appliedAttention = attention;
+  restartBlink();
+  paintFavicon();
+}
+function restartBlink() {
   if (blinkTimer !== null) {
     clearInterval(blinkTimer);
     blinkTimer = null;
   }
-  blinkInverted = attention;
-  if (attention && !prefersReducedMotion()) {
-    blinkTimer = setInterval(() => {
-      blinkInverted = !blinkInverted;
-      paintFavicon();
-    }, FAVICON_BLINK_MS);
+  blinkInverted = appliedAttention;
+  if (appliedAttention && !prefersReducedMotion()) {
+    lastBlinkAt = Date.now();
+    blinkTimer = setInterval(blinkTick, FAVICON_BLINK_MS);
   }
+}
+function blinkTick() {
+  const now = Date.now();
+  const late = now - lastBlinkAt > 2 * FAVICON_BLINK_MS;
+  lastBlinkAt = now;
+  blinkInverted = late ? true : !blinkInverted;
   paintFavicon();
 }
 function prefersReducedMotion() {
-  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (motionQuery === null && typeof matchMedia === "function") {
+    motionQuery = matchMedia("(prefers-reduced-motion: reduce)");
+    motionQuery.addEventListener("change", () => {
+      restartBlink();
+      paintFavicon();
+    });
+  }
+  return motionQuery?.matches ?? false;
 }
 function paintFavicon() {
   const tile = appliedColor ?? DEFAULT_FAVICON_COLOR;
@@ -16479,19 +19277,28 @@ function paintFavicon() {
   }
 }
 function applyProjectColor(root2, color, surfaces) {
+  const els = /* @__PURE__ */ new Set([root2, document.body]);
   if (color === null) {
-    if (root2.dataset.projectColor === void 0) return;
-    delete root2.dataset.projectColor;
-    for (const name of PROJECT_VARS) root2.style.removeProperty(name);
+    for (const el2 of els) {
+      if (el2.dataset.projectColor === void 0) continue;
+      delete el2.dataset.projectColor;
+      for (const name of PROJECT_VARS) el2.style.removeProperty(name);
+    }
     return;
   }
-  if (root2.dataset.projectColor === color) return;
   const { light, dark } = surfaces();
-  root2.dataset.projectColor = color;
-  root2.style.setProperty("--af-project-color", color);
-  root2.style.setProperty("--af-project-ink", markInk(color));
-  root2.style.setProperty("--af-project-accent-light", HEX.test(light) ? projectAccent(color, light) : color);
-  root2.style.setProperty("--af-project-accent-dark", HEX.test(dark) ? projectAccent(color, dark) : color);
+  for (const el2 of els) {
+    if (el2.dataset.projectColor === color) continue;
+    el2.dataset.projectColor = color;
+    el2.style.setProperty("--af-project-color", color);
+    el2.style.setProperty("--af-project-ink", markInk(color));
+    el2.style.setProperty("--af-project-accent-light", accentOn(color, light));
+    el2.style.setProperty("--af-project-accent-dark", accentOn(color, dark));
+  }
+}
+function accentOn(color, surfaces) {
+  const [first, ...rest] = surfaces.filter((s) => HEX.test(s));
+  return first === void 0 ? color : projectAccent(color, first, ...rest);
 }
 var PROJECT_VARS = ["--af-project-color", "--af-project-ink", "--af-project-accent-light", "--af-project-accent-dark"];
 function projectColorRow(current, label, onPick) {
@@ -16505,6 +19312,7 @@ function projectColorRow(current, label, onPick) {
     swatch.setAttribute("aria-label", `Color ${label} ${color}`);
     swatch.setAttribute("title", color);
     swatch.setAttribute("aria-pressed", current === color ? "true" : "false");
+    swatch.dataset.projectFocus = `color:${color}`;
     swatch.addEventListener("click", pick(color));
     return swatch;
   });
@@ -16516,6 +19324,7 @@ function projectColorRow(current, label, onPick) {
   const custom2 = h("button", { type: "button", class: "af-project-swatch af-project-swatch-custom" }, "+");
   custom2.setAttribute("aria-label", `Custom color for ${label}`);
   custom2.setAttribute("title", "Custom color");
+  custom2.dataset.projectFocus = "color:custom";
   custom2.addEventListener("click", (e) => {
     e.stopPropagation();
     try {
@@ -16527,6 +19336,7 @@ function projectColorRow(current, label, onPick) {
   const clear = h("button", { type: "button", class: "af-ghost af-project-color-clear" }, "Default");
   clear.setAttribute("aria-label", `Default color for ${label}`);
   clear.disabled = current === null;
+  clear.dataset.projectFocus = "color:clear";
   clear.addEventListener("click", pick(""));
   const row = h(
     "div",
@@ -16586,6 +19396,31 @@ function reorderTargetIndex(from, insertion) {
   return target === from ? null : target;
 }
 
+// src/tabscroll.ts
+function scrollDeltaToReveal(barLeft, barRight, tabLeft, tabRight) {
+  const slack = 1;
+  if (tabRight - tabLeft > barRight - barLeft) {
+    if (tabLeft <= barLeft + slack && tabRight >= barRight - slack) return 0;
+    return tabLeft - barLeft;
+  }
+  if (tabLeft < barLeft - slack) return tabLeft - barLeft;
+  if (tabRight > barRight + slack) return tabRight - barRight;
+  return 0;
+}
+function tabOverflowFlags(scrollLeft, clientWidth, scrollWidth) {
+  const slack = 1;
+  return {
+    left: scrollLeft > slack,
+    right: scrollLeft + clientWidth < scrollWidth - slack
+  };
+}
+function shouldRevealActive(previousKey, sessionId, activeIndex) {
+  return previousKey !== `${sessionId}:${activeIndex}`;
+}
+function activeRevealKey(sessionId, activeIndex) {
+  return `${sessionId}:${activeIndex}`;
+}
+
 // src/tabtouch.ts
 function tabPressVerdict(sample, limits) {
   if (sample.movedPx > limits.slopPx) {
@@ -16599,6 +19434,12 @@ function tabPressVerdict(sample, limits) {
 var TAB_PRESS_LIMITS = { holdMs: 500, slopPx: 10 };
 function pressDistance(fromX, fromY, toX, toY) {
   return Math.hypot(toX - fromX, toY - fromY);
+}
+function tabDragFeedbackRegion(overBar, overPane) {
+  if (overBar) {
+    return "bar";
+  }
+  return overPane ? "pane" : "none";
 }
 
 // src/keyed-rows.ts
@@ -16646,10 +19487,59 @@ function orderChildren(parent, children) {
 }
 
 // src/ui.ts
+var SKIPPED_REPO_REASON = {
+  corrupted: "corrupted-instances-json",
+  unreadable: "unreadable-instances-json",
+  newerSchema: "newer-schema-instances-json",
+  rowsFailed: "rows-failed-to-load"
+};
+function skippedRepoReasonLabel(reason) {
+  switch (reason) {
+    case SKIPPED_REPO_REASON.unreadable:
+      return "instances.json could not be read";
+    case SKIPPED_REPO_REASON.newerSchema:
+      return "instances.json written by a newer af";
+    case SKIPPED_REPO_REASON.rowsFailed:
+      return "some sessions could not be loaded (worktree or tmux gone)";
+    default:
+      return "instances.json is corrupted";
+  }
+}
+function skippedRepoRepairHint(reason) {
+  switch (reason) {
+    case SKIPPED_REPO_REASON.unreadable:
+      return "Make the file(s) readable by the user the af daemon runs as (check ownership, permissions and the disk), then restart the daemon so it re-reads them; do not delete them, they hold the hidden sessions.";
+    case SKIPPED_REPO_REASON.newerSchema:
+      return "Upgrade af to a version that understands the newer state file, then restart the daemon; do not edit or delete these files, they hold sessions this binary cannot read.";
+    case SKIPPED_REPO_REASON.rowsFailed:
+      return "Restore or delete the sessions the daemon could not load (their worktree or tmux is gone), then the daemon re-reads the complete list on the next poll; e.g. `af sessions restore <title>` or `af sessions kill <title>`; the instances.json itself is not the problem.";
+    default:
+      return "Stop the af daemon, copy the corrupt file(s) aside, fix the JSON or restore it from a backup, then start the daemon; af keeps no backup of these files.";
+  }
+}
 function isActionableSession(s) {
   return typeof s.id === "string" && s.id !== "" && (s.lifecycle_action === "archive" || s.lifecycle_action === "restore");
 }
+function isOpenableSession(s) {
+  if (isActionableSession(s)) {
+    return true;
+  }
+  if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
+    return false;
+  }
+  if (isRestoringLiveSession(s)) {
+    return true;
+  }
+  return s.is_root === true && !hasInFlightOp(s);
+}
 function retryActionForSession(s) {
+  if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
+    return {
+      kind: "handoff",
+      label: "Queue for limit resume",
+      title: "Queue the pending mission \u2014 it sends when the agent resumes"
+    };
+  }
   if (isPendingManualHandoffDeliveryUnconfirmed(s) || isPendingAgentHandoffDeliveryUnconfirmed(s)) {
     return {
       kind: "handoff",
@@ -16670,7 +19560,7 @@ function patchRetryButton(button, action) {
   }
 }
 function markDeliveredActionForSession(s) {
-  if (isPendingAgentHandoffDeliveryConfirmable(s) || isPendingManualSwapDeliveryConfirmable(s)) {
+  if (isPendingAgentHandoffDeliveryConfirmable(s) || isPendingSwapDeliveryConfirmable(s)) {
     return {
       kind: "handoff",
       label: "Mark delivered",
@@ -16685,10 +19575,6 @@ function isKillableSession(s) {
 var TAB_PINNED_NOTICE = "Agent tab stays first \xB7 drag to a pane to split";
 function restoreRequiresConfirmation(session) {
   return session.backend_type !== void 0 && session.backend_type !== "" && session.backend_type !== "local";
-}
-var OFF_BOX_BACKENDS = /* @__PURE__ */ new Set(["docker", "ssh", "sandbox", "remote"]);
-function isOffBoxWorkspace(s) {
-  return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
 }
 function allowedTabKinds(s) {
   if (s.tab_kinds && s.tab_kinds.length > 0) {
@@ -16724,6 +19610,10 @@ function canMutateTabRoster(s) {
 }
 function canCloseTabs(s) {
   return canMutateTabRoster(s);
+}
+function offeredNewTabKinds(s) {
+  if (tabCreationUnavailableReason(s) !== null) return [];
+  return NEW_TAB_MENU_KINDS.filter((kind) => canCreateTabKind(s, kind));
 }
 function tabCreationUnavailableReason(s) {
   const projected = s.tab_kinds;
@@ -16784,6 +19674,9 @@ function renderLogin(root2, state, actions2) {
   root2.replaceChildren(loginView(state, actions2));
   const input = root2.querySelector("#af-token");
   if (input) input.value = draft;
+}
+function clearLoginDraft(root2) {
+  loginDrafts.set(root2, "");
 }
 function loginView(state, actions2) {
   if (state.loginCondition === "unavailable") {
@@ -16961,6 +19854,13 @@ var AppShell = class {
     this.projectMenu.setAttribute("aria-label", "Switch project");
     this.projectMenu.hidden = true;
     this.projectSwitchWrap = h("div", { class: "af-project-switch-wrap" }, this.projectSwitchBtn, this.projectMenu);
+    this.projectSwitchWrap.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !this.projectMenuOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeProjectMenu();
+      this.projectSwitchBtn.focus();
+    });
     document.addEventListener("click", (e) => {
       if (this.projectMenuOpen && !this.projectSwitchWrap.contains(e.target)) {
         this.closeProjectMenu();
@@ -16971,13 +19871,17 @@ var AppShell = class {
     this.navToggle.setAttribute("aria-controls", "af-rail");
     this.navToggle.setAttribute("aria-expanded", "false");
     this.navToggle.addEventListener("click", () => this.toggleNav());
+    this.navBadge = h("span", { class: "af-nav-badge" });
+    this.navBadge.setAttribute("aria-hidden", "true");
+    this.navBadge.hidden = true;
+    this.navToggle.append(this.navBadge);
     this.appControls = appbarControls([
       ...this.installEl ? [this.installEl] : []
     ], this.phone, () => {
     }, () => {
       const panel = this.terminalChrome?.menu.panel;
       if (panel && this.appControls.panel.contains(panel)) this.terminalChrome?.menu.dismiss();
-    });
+    }, () => this.projectSwitchBtn);
     this.appControls.trigger.addEventListener("click", () => this.closeProjectMenu());
     const header = h(
       "header",
@@ -17019,6 +19923,13 @@ var AppShell = class {
     this.filterMenu.setAttribute("aria-label", "Filter sessions");
     this.filterMenu.hidden = true;
     this.filterWrap = h("div", { class: "af-rail-filter-wrap" }, this.filterBtn, this.filterMenu);
+    this.filterWrap.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !this.filterMenuOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeFilterMenu();
+      this.filterBtn.focus();
+    });
     document.addEventListener("click", (e) => {
       if (this.filterMenuOpen && !this.filterWrap.contains(e.target)) {
         this.closeFilterMenu();
@@ -17031,10 +19942,24 @@ var AppShell = class {
       this.railCount,
       h("div", { class: "af-rail-head-actions" }, this.filterWrap, newBtn)
     );
+    this.connRetry = h("span", { class: "af-term-conn-retry" });
+    this.connNotice = h(
+      "div",
+      { class: "af-term-conn", role: "status" },
+      icon("wifi-off", "af-term-conn-glyph"),
+      h("span", { class: "af-term-conn-label" }, "Reconnecting\u2026"),
+      this.connRetry
+    );
+    this.connNotice.hidden = true;
+    this.railConn = h("div", { class: "af-rail-conn", role: "status" });
+    this.railConn.hidden = true;
+    this.railAttention = h("div", { class: "af-rail-attention" });
+    this.railAttention.setAttribute("role", "status");
+    this.railAttention.hidden = true;
     this.railList = h("ul", { class: "af-rail-list" });
     this.railList.setAttribute("role", "listbox");
     this.railList.setAttribute("aria-label", "Sessions");
-    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railList);
+    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railConn, this.railAttention, this.railList);
     this.main = h("section", { class: "af-main" });
     this.navScrim = h("div", { class: "af-nav-scrim" });
     this.navScrim.setAttribute("aria-hidden", "true");
@@ -17052,9 +19977,15 @@ var AppShell = class {
     this.configPane = new ConfigPane({
       save: (key, value) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
+      explain: (key) => this.actions.explainConfig(key),
       accounts: {
         register: (agent, name) => this.actions.registerAccount(agent, name),
         login: (agent, name) => this.actions.openAccountLogin(agent, name)
+      },
+      hosts: {
+        check: (name) => this.actions.hostCheck(name),
+        add: (draft) => this.actions.hostAdd(draft),
+        remove: (name, clearDefault) => this.actions.hostRemove(name, clearDefault)
       },
       setTheme: (choice) => this.actions.setTheme(choice),
       disconnect: () => this.actions.disconnect()
@@ -17189,10 +20120,16 @@ var AppShell = class {
   // change, so patchMainHead toggles it rather than deciding once at build time.
   handoffBtn = null;
   handoffVisible = false;
+  proposalBtn = null;
+  proposalVisible = false;
   // The tab bar for the selected session, (re)created per selection and patched in
   // place when the tab list or active tab changes (#1592 Phase 5 PR7). null when
   // nothing is selected (the empty state has no tabs).
   tabBar = null;
+  // Watches the strip's box so the overflow cue (#6408) resyncs on a resize that
+  // changes clientWidth without touching scrollLeft — a viewport change, a pane
+  // split, or the phone composition reparenting the bar into the controls panel.
+  tabOverflowRO = null;
   // The tab identities (kind:name) drawn in the bar at its last render, stamped into a
   // dragged tab's payload by the delegated dragstart so a drop can detect a mid-drag
   // tab-set change and cancel (see split.ts). Kept live by renderTabBar.
@@ -17204,6 +20141,8 @@ var AppShell = class {
   // A signature of everything the bar DRAWS (see tabBarSig): the bar is rebuilt only
   // when this changes, so an unrelated status snapshot never churns its DOM (#1737).
   lastTabBarSig = "";
+  /** The (session, active tab) whose strip position was last revealed (#6420). */
+  lastRevealedActive = null;
   // The insertion indicator for a reorder drag over the bar (#1813): a thin accent
   // rule drawn in the gap a drop would land in. It lives INSIDE the bar (which CSS
   // makes its containing block) and is re-appended after every rebuild, since
@@ -17221,6 +20160,13 @@ var AppShell = class {
   lastSessions = null;
   lastSelectedId = null;
   lastLive = null;
+  /** The "Reconnecting…" chip in the session header and its rail twin (#6430). */
+  connNotice;
+  connRetry;
+  railConn;
+  connState = null;
+  connDownSince = null;
+  connTimer = null;
   lastKb = null;
   lastError = null;
   // The last value written to document.title, so an unrelated update doesn't
@@ -17236,11 +20182,17 @@ var AppShell = class {
   idleAgeTimer;
   // Drawer state is local UI ephemera; closing it restores session-first chrome.
   navToggle;
+  /** Count pill on the drawer toggle, and the words line in the drawer (#6405). */
+  navBadge;
+  railAttention;
   navScrim;
   navOpen = false;
   /** Stop wall-clock-only rail work when logout replaces this shell. */
   dispose() {
     window.clearInterval(this.idleAgeTimer);
+    if (this.connTimer !== null) window.clearInterval(this.connTimer);
+    this.connTimer = null;
+    this.connState = null;
     if (this.initialRailFrame !== null) window.cancelAnimationFrame(this.initialRailFrame);
     this.pendingInitialRail = null;
     this.terminalChrome?.dispose();
@@ -17248,6 +20200,8 @@ var AppShell = class {
     this.sessionFirst?.setActive(false);
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
+    applyProjectColor(this.el, null, themeSurfaces);
+    applyProjectFavicon(null);
   }
   /** Points the browser tab at what is on screen, so a pinned/backgrounded tab and the
    *  history entry name the session and project rather than a static "Agent Factory".
@@ -17288,10 +20242,13 @@ var AppShell = class {
   update(state, prioritizeTerminal = false) {
     const restoresChanged = this.pendingRestores !== state.pendingRestores;
     this.pendingRestores = state.pendingRestores;
+    const archiveChanged = archiveRepaintNeeded(this.lastArchive, state);
+    this.lastArchive = state.archive;
     this.syncDocumentTitle(state);
     const color = projectColor(state.registeredProjects, state.selectedProject);
-    applyProjectColor(this.el, color, () => themeColorMetaContents("system"));
+    applyProjectColor(this.el, color, themeSurfaces);
     applyProjectFavicon(color, scopeToProject(state.sessions, state.selectedProject).some(hasAttention));
+    this.patchNavAttention(state);
     const selectedForPhone = selectedSession(state);
     const tabsForPhone = selectedForPhone ? sessionTabs(selectedForPhone) : null;
     const focusedForPhone = tabsForPhone ? tabsForPhone[state.activeTab] ?? tabsForPhone[0] : null;
@@ -17329,6 +20286,7 @@ var AppShell = class {
       this.lastLive = state.live;
       this.el.dataset.live = state.live;
     }
+    this.patchConnection(state);
     if (this.lastView !== state.view) {
       this.lastView = state.view;
       this.sessionsBody.hidden = state.view !== "sessions";
@@ -17347,10 +20305,11 @@ var AppShell = class {
       this.lastTasksProject = state.selectedProject;
       this.tasksPane.update(state.tasks, state.selectedProject, state.tasksError);
     }
-    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.themeChoice);
+    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.quota, state.themeChoice, state.hosts, state.configScope);
     const sessionsChanged = this.lastSessions !== state.sessions;
     const selectionChanged = this.lastSelectedId !== state.selectedId;
     const projectChanged = this.lastSelectedProject !== state.selectedProject;
+    const registryChanged = this.lastRegisteredProjects !== state.registeredProjects;
     if (selectionChanged && state.selectedId) {
       this.setNav(false);
     }
@@ -17365,7 +20324,7 @@ var AppShell = class {
     this.lastSelectedId = state.selectedId;
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged) {
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
       if (!this.railPainted && prioritizeTerminal) {
         this.pendingInitialRail = state;
         if (this.initialRailFrame === null) {
@@ -17454,13 +20413,15 @@ var AppShell = class {
     const visible = visibleRailSessions(state);
     const count = String(visible.length);
     if (this.railCount.textContent !== count) this.railCount.textContent = count;
-    const filterSignature = JSON.stringify([kindCounts(scoped), state.statusFilter]);
+    const filterSignature = JSON.stringify([railKindCounts(state.archive, state.selectedProject, scoped), state.statusFilter]);
     if (filterSignature !== this.lastFilterSignature) {
       this.lastFilterSignature = filterSignature;
       this.renderFilterMenu(state, scoped);
     }
     const activeBefore = document.activeElement;
+    const activeRowBefore = activeBefore && this.railList.contains(activeBefore) ? activeBefore.closest(".af-row") : null;
     let restoreChangedFocus;
+    const reopened = [];
     const rows = this.railRows.reconcile(
       state.selectedProject ? visible : [],
       sessionKey,
@@ -17480,7 +20441,11 @@ var AppShell = class {
           (target) => this.rowActions(target, s.id === state.selectedId),
           previous
         );
-        if (wasOpen) this.railMenus.get(key)?.open();
+        const menu = wasOpen ? this.railMenus.get(key) : void 0;
+        if (menu) {
+          menu.open();
+          reopened.push(menu);
+        }
         if (focusedName) restoreChangedFocus = () => row.querySelector(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
         return row;
       },
@@ -17493,18 +20458,69 @@ var AppShell = class {
       state.selectedProject,
       scoped.length,
       scoped.some((s) => !isArchived(s)),
-      scoped.filter(isArchived).length,
+      archivedCount(state.archive, state.selectedProject, scoped),
       visible.length,
-      state.statusFilter
+      state.statusFilter,
+      archiveFooterSignature(state)
     ]);
     if (noticeSignature !== this.lastRailNoticeSignature) {
       this.lastRailNoticeSignature = noticeSignature;
       this.cachedRailNotice = state.selectedProject ? this.railNotice(state, scoped, visible) : null;
+      this.cachedArchiveFooter = state.selectedProject ? this.archiveFooter(state) : null;
     }
-    orderChildren(this.railList, this.cachedRailNotice ? [this.cachedRailNotice, ...rows] : rows);
+    const skipped = state.skippedRepos ?? [];
+    const skippedRoots = state.registeredProjects.filter((p) => p.repo_id && skipped.some((s) => s.repo_id === p.repo_id)).map((p) => [p.repo_id, p.root]);
+    const skippedSig = JSON.stringify([skipped, skippedRoots]);
+    if (skippedSig !== this.lastSkippedNoticeSignature) {
+      this.lastSkippedNoticeSignature = skippedSig;
+      this.cachedSkippedNotice = this.skippedReposNotice(state);
+    }
+    const head = [];
+    if (this.cachedRailNotice) head.push(this.cachedRailNotice);
+    const foot = this.cachedArchiveFooter ? [this.cachedArchiveFooter] : [];
+    orderChildren(this.railList, [...head, ...rows, ...foot]);
+    const railNav = this.railList.parentElement;
+    if (this.cachedSkippedNotice !== this.mountedSkippedNotice) {
+      this.mountedSkippedNotice?.remove();
+      if (this.cachedSkippedNotice && railNav) {
+        railNav.insertBefore(this.cachedSkippedNotice, this.railList);
+      }
+      this.mountedSkippedNotice = this.cachedSkippedNotice;
+    }
+    for (const menu of reopened) if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
     restoreChangedFocus?.();
     if (!restoreChangedFocus && activeBefore && this.railList.contains(activeBefore) && document.activeElement !== activeBefore) {
       activeBefore.focus({ preventScroll: true });
+    }
+    const railRows = this.railList.querySelectorAll(".af-row");
+    let hasStop = false;
+    for (const railRow of railRows) {
+      const isSelected = railRow.classList.contains("af-row-selected");
+      if (isSelected) {
+        if (railRow.getAttribute("tabindex") !== "0") railRow.setAttribute("tabindex", "0");
+      } else if (railRow.hasAttribute("tabindex")) {
+        railRow.removeAttribute("tabindex");
+      }
+      hasStop ||= isSelected;
+      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
+      for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more")) {
+        const wanted = reachable ? 0 : -1;
+        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+      }
+    }
+    if (!hasStop) {
+      const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
+      if (fallback && fallback.getAttribute("tabindex") !== "0") {
+        fallback.setAttribute("tabindex", "0");
+      }
+    }
+    if (activeRowBefore) {
+      const after = document.activeElement;
+      const afterRow = after && this.railList.contains(after) ? after.closest(".af-row") : null;
+      const deadSpot = !afterRow || after === afterRow && !afterRow.classList.contains("af-row-selected");
+      if (deadSpot) {
+        (this.railList.querySelector(".af-row-selected") ?? this.railList.querySelector('.af-row[tabindex="0"]'))?.focus();
+      }
     }
     const selectedMenu = state.selectedId ? this.railMenus.get(`id ${state.selectedId}`) : void 0;
     this.lifecycleBtn = selectedMenu?.panel.querySelector(".af-rail-lifecycle") ?? null;
@@ -17514,6 +20530,13 @@ var AppShell = class {
   lastFilterSignature = "";
   lastRailNoticeSignature = "";
   cachedRailNotice = null;
+  cachedArchiveFooter = null;
+  lastSkippedNoticeSignature = "";
+  cachedSkippedNotice = null;
+  // The element currently mounted as a sibling of the rail listbox; null when the
+  // skip set is empty. Distinct from cachedSkippedNotice (the latest value) so a
+  // transition to empty removes the previously mounted alert.
+  mountedSkippedNotice = null;
   /** Quiet controls reserved beside every row carrying at least one daemon-owned
    *  capability (#2186, #2223, #2234). Archive/Restore and Kill narrow separately;
    *  the browser never reconstructs either policy from status pixels. */
@@ -17525,6 +20548,7 @@ var AppShell = class {
     const menu = actionsDisclosure(`Actions for ${session.title}`);
     menu.el.dataset.sessionId = session.id;
     this.railMenus.set(sessionKey(session), menu);
+    menu.trigger.tabIndex = selected || !isOpenableSession(session) ? 0 : -1;
     menu.trigger.replaceChildren("\u2026");
     menu.trigger.addEventListener("click", () => {
       if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
@@ -17613,8 +20637,34 @@ var AppShell = class {
    *    with the way back, rather than a rail that looks broken.
    *  - otherwise nothing: rows are showing.
    */
+  /** The control under the archived rows (#6178): the archive is read a page at a
+   *  time, so the rail says how many older sessions are still on the daemon and
+   *  offers the next page, reports a read in flight, or names a failed one and
+   *  offers the retry. Null while the archived group is hidden or fully loaded. */
+  lastArchive;
+  archiveFooter(state) {
+    const a = state.archive;
+    if (!a.lazy || !state.statusFilter.archived) return null;
+    if (a.error) {
+      const retry = h("button", { type: "button", class: "af-rail-empty-new af-rail-archive-retry" }, "Retry");
+      retry.addEventListener("click", () => this.actions.loadMoreArchived());
+      return h("li", { class: "af-rail-archive-status" }, `Could not load archived sessions: ${a.error} `, retry);
+    }
+    if (a.loading) return h("li", { class: "af-rail-archive-status" }, "Loading archived sessions\u2026");
+    if (!archiveHasMore(a, state.selectedProject)) return null;
+    const scoped = scopeToProject(state.sessions, state.selectedProject);
+    const remaining = Math.max(0, archivedCount(a, state.selectedProject, scoped) - scoped.filter(isArchived).length);
+    const more = h(
+      "button",
+      { type: "button", class: "af-rail-empty-new af-rail-archive-more" },
+      remaining > 0 ? `Show older archived \xB7 ${remaining} more` : "Show older archived"
+    );
+    more.addEventListener("click", () => this.actions.loadMoreArchived());
+    return h("li", { class: "af-rail-archive-status" }, more);
+  }
   railNotice(state, scoped, visible) {
-    if (scoped.length === 0) return null;
+    const archived = archivedCount(state.archive, state.selectedProject, scoped);
+    if (scoped.length === 0 && archived === 0) return null;
     const name = projectName(state.selectedProject ?? "");
     const hasActive = scoped.some((s) => !isArchived(s));
     if (!hasActive) {
@@ -17626,7 +20676,6 @@ var AppShell = class {
       );
       newBtn.addEventListener("click", () => this.runRailExit(() => this.actions.newSession()));
       const empty = h("li", { class: "af-rail-empty-project" }, `No active sessions in ${name} \u2014 `, newBtn);
-      const archived = scoped.filter(isArchived).length;
       if (archived > 0 && !state.statusFilter.archived) {
         const show = h("button", { type: "button", class: "af-rail-empty-new af-rail-show-archived" }, "Show archived");
         show.addEventListener("click", () => this.actions.setStatusFilter("archived", true));
@@ -17646,13 +20695,62 @@ var AppShell = class {
     }
     return null;
   }
+  /** A persistent incompleteness notice for the rail, naming the repos the daemon
+   *  dropped at startup and the daemon's reason for each (#4742). This is the web's
+   *  half of the contract the CLI's list/get/whoami honor by refusing or caveating:
+   *  rather than presenting the truncated `instances` as a complete roster, the rail
+   *  shows WHAT is missing and WHY so a user can tell "repo has no sessions" from
+   *  "the daemon dropped this repo's sessions at startup". Returns null when no repo
+   *  was skipped — the healthy steady state — so the rail renders nothing extra.
+   *
+   *  Each skipped repo is named by its project root when the registry knows it (the
+   *  repo_id is a short hash, not a path), falling back to the bare id; the reason
+   *  renders the daemon's stable code plus a one-line repair hint mirroring
+   *  api/skipped_repos.go verbatim so the web and the CLI send the operator to the
+   *  same remedy. An unknown/empty reason is treated as corrupted, which is all an
+   *  older daemon ever sent. */
+  skippedReposNotice(state) {
+    const skipped = state.skippedRepos ?? [];
+    if (skipped.length === 0) return null;
+    const knownRoot = /* @__PURE__ */ new Map();
+    for (const p of state.registeredProjects) {
+      if (p.repo_id && !knownRoot.has(p.repo_id)) knownRoot.set(p.repo_id, p.root);
+    }
+    const body = h("div", { class: "af-rail-skipped-body" });
+    for (const s of skipped) {
+      const label = knownRoot.get(s.repo_id) ?? s.repo_id;
+      const reason = skippedRepoReasonLabel(s.reason);
+      const hint = skippedRepoRepairHint(s.reason);
+      const line = h(
+        "p",
+        { class: "af-rail-skipped-row" },
+        h("strong", {}, label),
+        ` \u2014 ${reason}. `,
+        hint
+      );
+      if (s.failed_rows && s.failed_rows > 0) {
+        line.append(` (${s.failed_rows} session(s) hidden)`);
+      }
+      body.append(line);
+    }
+    return h(
+      "div",
+      { class: "af-rail-skipped", role: "alert" },
+      h(
+        "div",
+        { class: "af-rail-skipped-head" },
+        "Some sessions are hidden \u2014 a daemon repo could not be loaded."
+      ),
+      body
+    );
+  }
   /** (Re)builds the filter menu: one checkbox per session state with its scoped
    *  count, plus a reset. Counts come from the PROJECT-scoped list (the filter is a
    *  rail control, and the rail is single-project), so they always describe the rows
    *  the menu governs. Rebuilt in place — the menu's open state is preserved across
    *  rebuilds so a live event never snaps it shut mid-narrowing. */
   renderFilterMenu(state, scoped) {
-    const counts = kindCounts(scoped);
+    const counts = railKindCounts(state.archive, state.selectedProject, scoped);
     const narrowed = !isDefaultFilter(state.statusFilter);
     this.filterDot.classList.toggle("af-rail-filter-dot-on", narrowed);
     this.filterBtn.classList.toggle("af-rail-filter-narrowed", narrowed);
@@ -17661,13 +20759,14 @@ var AppShell = class {
       children.push(this.filterItem(kind, state.statusFilter[kind], counts[kind]));
     }
     const reset = h("button", { type: "button", class: "af-ghost af-filter-reset" }, "Reset to default");
+    reset.dataset.kind = "reset";
     reset.disabled = !narrowed;
     reset.addEventListener("click", (e) => {
       e.stopPropagation();
       this.actions.resetStatusFilter();
     });
     children.push(h("div", { class: "af-filter-menu-foot" }, reset));
-    this.filterMenu.replaceChildren(...children);
+    replaceFilterMenuChildren(this.filterMenu, children, this.filterBtn);
   }
   /** One state's checkbox in the filter menu: a check when shown, the state's label
    *  (the row's own words — status.ts OPERATOR_KIND_LABELS), and how many sessions in this
@@ -17711,7 +20810,7 @@ var AppShell = class {
     const footChildren = [];
     const add = h("button", { type: "button", class: "af-ghost af-project-add" }, "+ Add project");
     add.dataset.projectFocus = "add";
-    add.setAttribute("title", "Register a git checkout by path as a project");
+    add.setAttribute("title", "Register a git checkout by path or git URL as a project");
     add.addEventListener("click", (e) => {
       e.stopPropagation();
       this.closeProjectMenu();
@@ -17769,6 +20868,8 @@ var AppShell = class {
     const focusFallback = this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
     replaceProjectMenuChildren(this.projectMenu, children, focusFallback);
   }
+  /** The project whose Space press is armed, awaiting its release (see projectItem). */
+  projectSpaceArmed = null;
   /** One project row in the switcher menu: a check on the current project, the name +
    *  full path, and the cross-project glance (session + working counts). Clicking it
    *  switches the active project and closes the menu. `record` is the registry
@@ -17816,19 +20917,19 @@ var AppShell = class {
       }
       activate(e);
     });
-    let spaceArmed = false;
     item.addEventListener("keydown", (e) => {
       if (e.key !== " " || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       e.preventDefault();
-      if (!e.repeat) spaceArmed = true;
+      if (!e.repeat) this.projectSpaceArmed = p.root;
     });
     item.addEventListener("keyup", (e) => {
-      if (e.key !== " " || !spaceArmed) return;
-      spaceArmed = false;
+      if (e.key !== " " || this.projectSpaceArmed !== p.root) return;
+      this.projectSpaceArmed = null;
       activate(e);
     });
-    item.addEventListener("blur", () => {
-      spaceArmed = false;
+    item.addEventListener("blur", (e) => {
+      const to = e.relatedTarget;
+      if (to instanceof Node && !this.projectMenu.contains(to)) this.projectSpaceArmed = null;
     });
     return item;
   }
@@ -17875,6 +20976,7 @@ var AppShell = class {
     return drop.landed;
   }
   toggleFilterMenu() {
+    if (!this.filterMenuOpen) this.closeProjectMenu();
     this.filterMenuOpen = !this.filterMenuOpen;
     this.filterMenu.hidden = !this.filterMenuOpen;
     this.filterBtn.setAttribute("aria-expanded", this.filterMenuOpen ? "true" : "false");
@@ -17898,6 +21000,7 @@ var AppShell = class {
     if (this.projectSwitchBtn.disabled) {
       return;
     }
+    this.closeFilterMenu();
     this.projectMenuOpen = true;
     this.projectMenu.hidden = false;
     this.projectSwitchBtn.setAttribute("aria-expanded", "true");
@@ -17928,6 +21031,8 @@ var AppShell = class {
       this.deliverBtn = null;
       this.deliverVisible = false;
       this.tabBar = null;
+      this.tabOverflowRO?.disconnect();
+      this.tabOverflowRO = null;
       this.main.className = "af-main af-main-empty";
       delete this.main.dataset.afTheme;
       delete this.main.dataset.termStatus;
@@ -17956,13 +21061,19 @@ var AppShell = class {
     }
     const chrome = terminalChrome({
       title: selected.title,
+      placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
       handoff: () => this.actions.handoff(),
-      newTab: (kind) => this.actions.newTab(kind),
+      proposal: () => this.actions.proposal(),
+      newTab: (kind) => {
+        if (this.appControls.trigger.getAttribute("aria-expanded") === "true") this.appControls.dismiss();
+        this.actions.newTab(kind);
+      },
       retry: () => this.actions.retryLimit(),
       markDelivered: () => this.actions.markDelivered(),
       clearAttention: () => this.actions.clearAttention(),
-      closePane: () => this.actions.closePane?.()
+      closePane: () => this.actions.closePane?.(),
+      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta)
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -17977,6 +21088,9 @@ var AppShell = class {
     this.handoffBtn = chrome.handoff;
     this.handoffVisible = canHandoff(selected);
     chrome.handoff.hidden = !this.handoffVisible;
+    this.proposalBtn = chrome.proposal;
+    this.proposalVisible = canProposal(selected);
+    chrome.proposal.hidden = !this.proposalVisible;
     this.headActions = chrome.actions;
     this.headActionSig = "";
     const tabBar = chrome.tabs;
@@ -17988,8 +21102,10 @@ var AppShell = class {
     this.attachTabReorder(tabBar);
     this.attachTabRename(tabBar);
     this.attachTabTouchDrag(tabBar);
+    this.attachTabOverflow(tabBar);
     const head = chrome.head;
-    const warningText = archiveWarningText(selected);
+    head.insertBefore(this.connNotice, chrome.attention.el);
+    const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
     this.archiveWarning = archiveWarning;
@@ -18009,6 +21125,8 @@ var AppShell = class {
       ...Array.from(this.appControls.panel.children, (node) => [node, this.appControls.panel]),
       [chrome.tabs, this.appControls.panel],
       [chrome.newTabs, this.header],
+      [this.connNotice, this.header],
+      [chrome.attention.el, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
@@ -18061,14 +21179,21 @@ var AppShell = class {
         () => this.openTab(i),
         () => this.closeTab(i),
         () => this.liveTabIdentity(i),
+        (id) => {
+          const at = this.currentTabIds.indexOf(id);
+          if (at > 0) {
+            this.closeTab(at);
+          }
+        },
         selected.id ?? ""
       )
     );
     const chrome = this.terminalChrome;
     if (chrome) {
       const unavailable = tabCreationUnavailableReason(selected);
-      chrome.newTerminal.hidden = unavailable !== null || !canCreateTabKind(selected, "shell");
-      chrome.newVSCode.hidden = unavailable !== null || !canCreateTabKind(selected, "vscode");
+      const offered = offeredNewTabKinds(selected);
+      chrome.newTerminal.hidden = !offered.includes("shell");
+      chrome.newVSCode.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";
@@ -18082,9 +21207,20 @@ var AppShell = class {
       bar.append(this.tabInsert);
     }
     bar.scrollLeft = scrollLeft;
+    const sessionKey2 = selected.id ?? "";
+    if (shouldRevealActive(this.lastRevealedActive, sessionKey2, active)) {
+      this.lastRevealedActive = activeRevealKey(sessionKey2, active);
+      const btn = children[active];
+      if (btn) {
+        const b = bar.getBoundingClientRect();
+        const r = btn.getBoundingClientRect();
+        bar.scrollLeft += scrollDeltaToReveal(b.left, b.right, r.left, r.right);
+      }
+    }
     document.body.classList.remove("af-dragging-tab");
     this.dragFromIndex = null;
     this.lastTabBarSig = tabBarSig(state);
+    this.syncTabOverflow();
   }
   /** Wires the tab bar as a DRAG SOURCE via event DELEGATION on the (stable) bar
    *  container. Binding once here — rather than per button in tabButton — means every
@@ -18176,6 +21312,9 @@ var AppShell = class {
         if (press?.held) {
           return;
         }
+        if (e.target instanceof Element && e.target.closest(".af-tab-close")) {
+          return;
+        }
         const btn = e.target instanceof Element ? e.target.closest(".af-tab") : null;
         if (!btn || !bar.contains(btn)) {
           return;
@@ -18212,10 +21351,13 @@ var AppShell = class {
         return;
       }
       e.preventDefault();
-      if (!bar.contains(document.elementFromPoint(e.clientX, e.clientY)) && this.actions.paneDropHintAt(e.clientX, e.clientY)) {
-        this.hideTabInsert();
-      } else {
+      const hit = document.elementFromPoint(e.clientX, e.clientY);
+      const overBar = bar.contains(hit);
+      const overPane = !overBar && this.actions.paneDropHintAt(e.clientX, e.clientY);
+      if (tabDragFeedbackRegion(overBar, overPane) === "bar") {
         this.showTabInsert(bar, e.clientX);
+      } else {
+        this.hideTabInsert();
       }
     });
     bar.addEventListener("pointerup", (e) => {
@@ -18260,6 +21402,37 @@ var AppShell = class {
       { passive: false }
     );
     bar.addEventListener("pointercancel", release, { passive: true });
+  }
+  /** Binds the overflow cue (#6408) once per bar element: a scroll handler for
+   *  position changes and a ResizeObserver for box changes that move no
+   *  scrollbar — a viewport resize, a pane split, or the phone composition
+   *  reparenting the bar. Called from renderMain with the other one-time wiring;
+   *  renderMain rebuilds the chrome per selection, so the previous observer is
+   *  released before the new bar is watched. */
+  attachTabOverflow(bar) {
+    bar.addEventListener("scroll", () => this.syncTabOverflow(), { passive: true });
+    this.tabOverflowRO?.disconnect();
+    this.tabOverflowRO = null;
+    if (typeof ResizeObserver === "function") {
+      this.tabOverflowRO = new ResizeObserver(() => this.syncTabOverflow());
+      this.tabOverflowRO.observe(bar);
+    }
+  }
+  /** Re-derives which strip edges still hide tabs and restates the cue classes.
+   *  Writes are guarded so an unchanged answer emits no DOM write — the same
+   *  steady-state-mutation rule the rail rove obeys (the perf gate counts them). */
+  syncTabOverflow() {
+    const bar = this.tabBar;
+    if (!bar) {
+      return;
+    }
+    const { left, right } = tabOverflowFlags(bar.scrollLeft, bar.clientWidth, bar.scrollWidth);
+    if (bar.classList.contains("af-tabbar-more-left") !== left) {
+      bar.classList.toggle("af-tabbar-more-left", left);
+    }
+    if (bar.classList.contains("af-tabbar-more-right") !== right) {
+      bar.classList.toggle("af-tabbar-more-right", right);
+    }
   }
   /** Owns inline rename on the stable bar rather than on an individual button.
    *  Activating an inactive tab rebuilds the buttons synchronously on the first
@@ -18396,19 +21569,64 @@ var AppShell = class {
       this.tabInsert.hidden = true;
     }
   }
+  /** The "Reconnecting…" state (#6430): drawn once a socket has been down for the
+   *  grace period (a blink of reconnect stays invisible), with the time of the next
+   *  attempt, and cleared on reconnect. Static glyph plus words, so reduced motion
+   *  needs no fallback. The 1s tick runs only while a drop is in progress. */
+  patchConnection(state) {
+    this.connState = state;
+    const down = isDown(connectionInput(state));
+    if (!down) {
+      this.connDownSince = null;
+    } else if (this.connDownSince === null) {
+      this.connDownSince = Date.now();
+    }
+    this.renderConnection();
+    if (down && this.connTimer === null) {
+      this.connTimer = window.setInterval(() => this.renderConnection(), 1e3);
+    } else if (!down && this.connTimer !== null) {
+      window.clearInterval(this.connTimer);
+      this.connTimer = null;
+    }
+  }
+  renderConnection() {
+    const state = this.connState;
+    const notice = state ? connectionNotice(connectionInput(state), this.connDownSince, Date.now()) : null;
+    const words = notice ? connectionWords(notice) : null;
+    this.connNotice.hidden = !words;
+    this.railConn.hidden = !words;
+    if (!words) return;
+    this.connRetry.textContent = words.retry ? ` ${words.retry.replace("retry in ", "")}` : "";
+    this.connNotice.setAttribute("aria-label", words.full);
+    this.connNotice.title = words.full;
+    if (this.railConn.textContent !== words.full) this.railConn.textContent = words.full;
+  }
+  /** Surface other sessions' attention requests without opening the drawer: a count
+   *  on the toggle, the state in words on the toggle's label and at the top of the
+   *  drawer (#6405). Words, not hover: a touch screen has no hover. */
+  patchNavAttention(state) {
+    const scoped = scopeToProject(state.sessions, state.selectedProject);
+    const count = otherAttentionCount(scoped, selectedSession(state)?.id ?? null);
+    const words = attentionWords(count);
+    this.navBadge.hidden = count === 0;
+    if (this.navBadge.textContent !== String(count)) this.navBadge.textContent = count ? String(count) : "";
+    this.navToggle.setAttribute("aria-label", words ? `Toggle sessions, ${words}` : "Toggle sessions");
+    this.navToggle.toggleAttribute("data-attention", count > 0);
+    this.railAttention.hidden = count === 0;
+    if (this.railAttention.textContent !== words) this.railAttention.textContent = words;
+  }
   patchMainHead(state) {
     const selected = selectedSession(state);
     if (!selected || !this.headTitle) {
       return;
     }
-    this.headTitle.textContent = selected.title;
-    this.headTitle.title = selected.title;
-    this.headTitle.setAttribute("aria-label", selected.title);
+    applyTerminalTitle(this.headTitle, selected.title);
+    if (this.terminalChrome) applyTerminalPlacement(this.terminalChrome.placement, placementDetail(selected), selected.placement?.kind === "remote");
     if (this.terminalChrome) {
-      this.terminalChrome.closePane.hidden = state.shownTabs.length < 2;
+      this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
     this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
-    const warningText = archiveWarningText(selected);
+    const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
         this.archiveWarning.textContent = warningText;
@@ -18442,6 +21660,11 @@ var AppShell = class {
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
+    }
+    const nowProposal = canProposal(selected);
+    if (this.proposalBtn && nowProposal !== this.proposalVisible) {
+      this.proposalVisible = nowProposal;
+      this.proposalBtn.hidden = !nowProposal;
     }
   }
   /** Keeps management reachable when the selected session's rail row is filtered
@@ -18509,7 +21732,7 @@ function tabBarSig(state) {
   const shown = [...new Set(state.shownTabs)].sort((a, b) => a - b);
   return JSON.stringify([
     selected.id ?? "",
-    tabs.map((t) => [t.kind, t.name]),
+    tabs.map((t) => [t.kind, t.name, t.exit != null]),
     active,
     shown,
     canRename,
@@ -18528,8 +21751,9 @@ function tabCenters(bar) {
     return r.left + r.width / 2;
   });
 }
-function tabButton(tab, index, active, shown, canRename, canClose, actions2, openTab2, closeTab2, liveIdentity, selectedSessionId) {
-  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}`;
+function tabButton(tab, index, active, shown, canRename, canClose, actions2, openTab2, closeTab2, liveIdentity, closeTabByIdentity, selectedSessionId) {
+  const deadShell = tab.exit != null && tab.kind === TabKind.Shell;
+  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}${deadShell ? " af-tab-dead" : ""}`;
   const btn = h("button", { type: "button", class: cls, draggable: true });
   btn.setAttribute("role", "tab");
   btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -18537,7 +21761,7 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
   btn.append(icon(tabIcon(tab.kind), "af-tab-glyph"), h("span", { class: "af-tab-label" }, tabLabel(tab)));
   btn.addEventListener("click", openTab2);
   const renameable = canRename && isRenameableTab(tab.kind);
-  btn.title = renameable ? `${tabDisplayLabel(tab)} \u2014 double-click to rename` : tabDisplayLabel(tab);
+  btn.title = `${tabDisplayLabel(tab)}${deadShell ? " \u2014 dead" : ""}${renameable ? " \u2014 double-click to rename" : ""}`;
   if (renameable) {
     tabRenameIntents.set(btn, {
       identity: liveIdentity,
@@ -18549,6 +21773,39 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
   if (index > 0 && canClose) {
     const close = h("span", { class: "af-tab-close", title: `Delete tab \u201C${tabDisplayLabel(tab)}\u201D` }, icon("x"));
     close.setAttribute("aria-hidden", "true");
+    close.addEventListener("mousedown", (e) => e.preventDefault());
+    close.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0) {
+        return;
+      }
+      const strip = btn.closest(".af-tabbar");
+      if (!strip) {
+        return;
+      }
+      const pressedId = liveIdentity();
+      const disarm = () => {
+        window.removeEventListener("click", onClick, true);
+        window.removeEventListener("pointerdown", disarm, true);
+        window.removeEventListener("pointercancel", disarm, true);
+        window.removeEventListener("blur", disarm);
+      };
+      const onClick = (ev) => {
+        disarm();
+        const target = ev.target;
+        if (ev.detail === 0) {
+          return;
+        }
+        if (target instanceof Element && target !== close && target.closest(".af-tabbar") !== null) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeTabByIdentity(pressedId);
+        }
+      };
+      window.addEventListener("click", onClick, true);
+      window.addEventListener("pointerdown", disarm, true);
+      window.addEventListener("pointercancel", disarm, true);
+      window.addEventListener("blur", disarm);
+    });
     close.addEventListener("click", (e) => {
       e.stopPropagation();
       closeTab2();
@@ -18597,20 +21854,31 @@ function inertRowReason(s) {
   }
   return cause === "" ? "cannot be opened" : `cannot be opened \xB7 ${cause}`;
 }
+function archiveRepaintNeeded(last, state) {
+  return last !== state.archive;
+}
+function archiveFooterSignature(state) {
+  const a = state.archive;
+  return JSON.stringify([a.lazy, a.loading, a.error ?? "", archiveHasMore(a, state.selectedProject), state.statusFilter.archived]);
+}
 function sessionRow(s, selected, openSession, buildActions, previous) {
   const status = rowStatus(s);
   const operator = operatorKind(s);
   const creating = isCreating(s);
-  const actionable = isActionableSession(s);
+  const actionable = isOpenableSession(s);
   const killable = isKillableSession(s);
-  const managed = actionable || killable;
+  const managed = isActionableSession(s) || killable;
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
-  const idleDetail = idleReasonDetail(s);
+  const outageDetail = unreachableDetail(s);
+  const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
-  if (selected && idleDetail) {
+  if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (s.last_pane_churn_at) {
+    if (outageDetail !== "" && s.unreachable) {
+      idle.dataset.unreachableSince = s.unreachable.since ?? "";
+      idle.dataset.unreachableError = s.unreachable.error ?? "";
+    } else if (s.last_pane_churn_at) {
       idle.dataset.paneChurnAt = s.last_pane_churn_at;
     }
     branchParts.push(idle);
@@ -18623,8 +21891,15 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
       h("span", { class: "af-row-branch-name" }, icon("git-branch", "af-branch-icon"), s.branch)
     );
   }
+  const place = placementShort(s);
+  if (place) {
+    const placed = h("span", { class: "af-row-place" }, place);
+    placed.title = placementDetail(s);
+    branchParts.push(" \xB7 ", placed);
+  }
   const branch = h("div", { class: "af-row-branch" }, ...branchParts);
-  const main = h("div", { class: "af-row-main" }, title, branch);
+  const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
+  const main = h("div", { class: "af-row-main" }, title, stateLabel, branch);
   const cls = `af-row af-row-operator-${operator}${selected ? " af-row-selected" : ""}${isArchived(s) ? " af-row-archived" : ""}${actionable ? "" : " af-row-inert"}${creating ? " af-row-creating" : ""}`;
   const row = previous ?? h("li", { class: cls });
   row.className = cls;
@@ -18649,18 +21924,27 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   }
   row.setAttribute("role", "option");
   row.setAttribute("aria-selected", selected ? "true" : "false");
+  if (selected) {
+    row.setAttribute("tabindex", "0");
+  } else {
+    row.removeAttribute("tabindex");
+  }
   const modelChange = s.model_change ? `; model changed from ${s.model_change.before} to ${s.model_change.after}` : "";
   const idleReason = idleDetail ? `; ${idleDetail}` : "";
   const archiveWarning = archiveWarningText(s);
+  const callbackWarning = callbackUnavailableText(s);
+  const agentConfigSkipped = agentConfigSkippedText(s);
   const inertReason = managed && !actionable ? `; ${inertRowReason(s)}` : "";
   const reason = attentionReason(s);
   row.dataset.idleTitleBase = `${s.title} \u2014 ${OPERATOR_KIND_LABELS[operator]}${reason ? `: ${reason}` : ""}`;
   row.dataset.idleTitleModel = modelChange;
   row.dataset.idleTitleArchive = archiveWarning === "" ? "" : `; ${archiveWarning}`;
+  row.dataset.idleTitleCallback = callbackWarning === "" ? "" : `; ${callbackWarning}`;
+  row.dataset.idleTitleAgentConfig = agentConfigSkipped === "" ? "" : `; ${agentConfigSkipped}`;
   row.dataset.idleTitleInert = inertReason;
   row.setAttribute(
     "title",
-    `${row.dataset.idleTitleBase}${idleReason}${row.dataset.idleTitleModel}${row.dataset.idleTitleArchive}${inertReason}`
+    `${row.dataset.idleTitleBase}${idleReason}${row.dataset.idleTitleModel}${row.dataset.idleTitleArchive}${row.dataset.idleTitleCallback}${row.dataset.idleTitleAgentConfig}${inertReason}`
   );
   if (actionable) {
     row.onclick = () => openSession(s.id);
@@ -18670,6 +21954,23 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   return row;
 }
 function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
+    const detail = unreachableDetail(
+      {
+        unreachable: { since: idle.dataset.unreachableSince, error: idle.dataset.unreachableError }
+      },
+      now
+    );
+    idle.textContent = detail;
+    const row = idle.closest(".af-row");
+    if (row) {
+      const reason = detail ? `; ${detail}` : "";
+      row.setAttribute(
+        "title",
+        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
+      );
+    }
+  }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
       {
@@ -18684,10 +21985,41 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       const reason = detail ? `; ${detail}` : "";
       row.setAttribute(
         "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleInert ?? ""}`
+        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
       );
     }
   }
+}
+
+// src/project_color_writes.ts
+function createLatestWriter(write, onError) {
+  const waiting = /* @__PURE__ */ new Map();
+  const draining = /* @__PURE__ */ new Map();
+  const drain = async (key) => {
+    for (let next = waiting.get(key); next !== void 0; next = waiting.get(key)) {
+      waiting.delete(key);
+      try {
+        await write(key, next.value);
+      } catch (e) {
+        onError(e, key, next.value);
+      }
+    }
+    draining.delete(key);
+  };
+  return {
+    set(key, value) {
+      waiting.set(key, { value });
+      const running = draining.get(key);
+      if (running) return running;
+      const started = drain(key);
+      draining.set(key, started);
+      return started;
+    },
+    cancel(key) {
+      waiting.delete(key);
+      return draining.get(key) ?? Promise.resolve();
+    }
+  };
 }
 
 // src/tab_delete_target.ts
@@ -18698,33 +22030,49 @@ function captureTabDeleteTarget(target) {
 }
 
 // src/proposal_api.ts
+var RULES_DELIVERIES = ["delivered", "unconfirmed", "held", "failed"];
+function parseProposalSummary(d) {
+  if (!isRecord(d)) {
+    throw new ApiError(500, "the daemon sent a proposal without fields");
+  }
+  const names = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  const out = {
+    slug: str(d.slug),
+    docs: names(d.docs),
+    attachedSessions: names(d.attached_sessions),
+    lastEdit: str(d.last_edit),
+    tab: str(d.tab),
+    tabError: str(d.tab_error)
+  };
+  if (typeof d.rules_delivery === "string" && RULES_DELIVERIES.includes(d.rules_delivery)) {
+    out.rulesDelivery = d.rules_delivery;
+    out.rulesError = str(d.rules_error);
+  }
+  return out;
+}
+async function listProposals(sessionId, token2) {
+  const d = await af("ListProposals", { session_id: sessionId }, token2);
+  const rows = isRecord(d) && Array.isArray(d.proposals) ? d.proposals : [];
+  return rows.map(parseProposalSummary);
+}
+async function startProposal(sessionId, slug, token2) {
+  return parseProposalSummary(await af("StartProposal", { session_id: sessionId, slug, deliver_rules: true }, token2));
+}
+async function attachProposal(sessionId, slug, token2) {
+  return parseProposalSummary(await af("AttachProposal", { session_id: sessionId, slug, deliver_rules: true }, token2));
+}
+async function detachProposal(sessionId, token2) {
+  const d = await af("DetachProposal", { session_id: sessionId }, token2);
+  if (!isRecord(d)) {
+    throw new ApiError(500, "the daemon sent a detach reply without fields");
+  }
+  return { slug: str(d.slug), detached: d.detached === true };
+}
 function isRecord(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 function str(v) {
   return typeof v === "string" ? v : "";
-}
-var PUSH_STATES = ["idle", "countdown", "waiting_agent", "held", "sent"];
-function parsePushStatus(d) {
-  if (!isRecord(d) || typeof d.state !== "string" || !PUSH_STATES.includes(d.state)) {
-    return null;
-  }
-  const due = typeof d.due_in_ms === "number" && Number.isFinite(d.due_in_ms) ? Math.max(0, d.due_in_ms) : null;
-  return {
-    sessionId: str(d.session_id),
-    slug: str(d.slug),
-    mode: d.mode === "manual" ? "manual" : "auto",
-    state: d.state,
-    dueInMs: due,
-    unsent: typeof d.unsent === "number" && d.unsent > 0 ? d.unsent : 0
-  };
-}
-function parseProposalPush(ev) {
-  if (!isRecord(ev) || ev.type !== "proposal.push") {
-    return null;
-  }
-  const status = parsePushStatus(ev.data);
-  return status && status.sessionId !== "" && status.slug !== "" ? status : null;
 }
 function parseProposalChange(ev) {
   if (!isRecord(ev) || ev.type !== "proposal.changed" || !isRecord(ev.data)) {
@@ -18738,6 +22086,146 @@ function parseProposalChange(ev) {
   return { repoId: str(d.repo_id), slug, doc: str(d.doc), commit: str(d.commit), author: str(d.author) };
 }
 
+// src/proposal_modal.ts
+function proposalModal(opts) {
+  const { handle, body, confirmBtn } = modalChrome({
+    title: `Proposal \xB7 ${opts.sessionTitle}`,
+    confirmLabel: "Start",
+    confirmClass: "af-primary",
+    onCancel: opts.onCancel
+  });
+  let busy = false;
+  const rowButtons = [];
+  let detachBtn = null;
+  const slugInput = h("input", {
+    type: "text",
+    class: "af-input",
+    placeholder: "auth-rework",
+    autocomplete: "off"
+  });
+  slugInput.setAttribute("aria-label", "New proposal name");
+  const syncSubmit = () => {
+    confirmBtn.disabled = busy || slugInput.value.trim() === "";
+    if (detachBtn) {
+      detachBtn.disabled = busy;
+    }
+    for (const btn of rowButtons) {
+      btn.disabled = busy || btn.dataset.current === "true";
+    }
+  };
+  const chromeSetBusy = handle.setBusy.bind(handle);
+  handle.setBusy = (b) => {
+    busy = b;
+    chromeSetBusy(b);
+    syncSubmit();
+  };
+  slugInput.addEventListener("input", syncSubmit);
+  let attached = [...opts.attached];
+  const attachedSlot = h("div");
+  const renderAttached = () => {
+    detachBtn = null;
+    attachedSlot.replaceChildren();
+    if (attached.length === 0) {
+      return;
+    }
+    detachBtn = h("button", { type: "button", class: "af-ghost af-prop-detach" }, "Detach");
+    detachBtn.title = "Remove this session's proposal attachment and close its Proposal tab";
+    detachBtn.addEventListener("click", () => opts.onDetach());
+    attachedSlot.append(
+      h(
+        "p",
+        { class: "af-modal-text af-prop-attached" },
+        `Attached to ${attached.map((s) => `\u201C${s}\u201D`).join(", ")} \xB7 starting or attaching another moves the session `,
+        detachBtn
+      )
+    );
+    syncSubmit();
+  };
+  const list = h("div", { class: "af-prop-list", role: "listbox" });
+  list.setAttribute("aria-label", "Existing proposals");
+  const listNote = h("p", { class: "af-prop-note", role: "status" }, "Loading\u2026");
+  const renderRows = (rows) => {
+    attached = rows.filter((r) => r.attachedSessions.includes(opts.sessionTitle) || r.attachedSessions.includes(opts.sessionId)).map((r) => r.slug);
+    renderAttached();
+    rowButtons.length = 0;
+    list.replaceChildren();
+    for (const row of rows) {
+      const current = attached.includes(row.slug);
+      const item = h(
+        "button",
+        { type: "button", class: "af-prop-item", role: "option" },
+        h(
+          "span",
+          { class: "af-prop-name" },
+          h("span", { class: "af-prop-text" }, row.slug)
+        ),
+        h(
+          "span",
+          { class: "af-prop-meta" },
+          `${row.docs.length} doc${row.docs.length === 1 ? "" : "s"}` + (row.attachedSessions.length > 0 ? ` \xB7 ${row.attachedSessions.join(", ")}` : "") + (current ? " \xB7 attached" : "")
+        )
+      );
+      item.dataset.current = String(current);
+      item.setAttribute("aria-selected", String(current));
+      item.addEventListener("click", () => opts.onAttach(row.slug));
+      rowButtons.push(item);
+      list.append(h("div", { class: "af-prop-row" }, item));
+    }
+    listNote.textContent = rows.length === 0 ? "No proposals yet \u2014 start one above." : "";
+    syncSubmit();
+  };
+  void opts.loadProposals().then(renderRows).catch((e) => {
+    listNote.textContent = `Could not load proposals: ${errorText(e)}`;
+  });
+  body.append(
+    attachedSlot,
+    field("New proposal", slugInput),
+    h("p", { class: "af-modal-hint" }, "Creates the proposal from the doc templates and attaches the session \u2014 its docs open beside the agent."),
+    h("span", { class: "af-modal-label" }, "Attach an existing proposal"),
+    list,
+    listNote
+  );
+  renderAttached();
+  asForm(handle.el.firstElementChild, () => {
+    const slug = slugInput.value.trim();
+    if (slug === "") {
+      handle.setError("Name the proposal.");
+      return;
+    }
+    handle.setError(null);
+    opts.onStart(slug);
+  });
+  syncSubmit();
+  queueMicrotask(() => slugInput.focus());
+  return handle;
+}
+
+// src/viewport-insets.ts
+function viewportInsets(innerHeight, vv) {
+  const top = Math.max(0, vv.offsetTop);
+  const bottom = Math.max(0, innerHeight - (top + vv.height));
+  return { top: Math.round(top), bottom: Math.round(bottom) };
+}
+function trackViewportInsets(root2, win = window) {
+  const vv = win.visualViewport;
+  const apply = () => {
+    const { top, bottom } = vv ? viewportInsets(win.innerHeight, vv) : { top: 0, bottom: 0 };
+    root2.style.setProperty("--af-vv-top", `${top}px`);
+    root2.style.setProperty("--af-vv-bottom", `${bottom}px`);
+  };
+  apply();
+  if (!vv) return () => {
+  };
+  vv.addEventListener("resize", apply);
+  vv.addEventListener("scroll", apply);
+  win.addEventListener("resize", apply);
+  return () => {
+    vv.removeEventListener("resize", apply);
+    vv.removeEventListener("scroll", apply);
+    win.removeEventListener("resize", apply);
+  };
+}
+
 // src/index.ts
 var initialThemeChoice = bootStampTheme();
 registerServiceWorker();
@@ -18746,8 +22234,11 @@ var store = new Store({
   view: "sessions",
   config: [],
   configPath: "",
+  configScope: GLOBAL_CONFIG_SCOPE,
   configStatus: null,
   accounts: emptyAccountsState(),
+  hosts: emptyHostsState(),
+  quota: emptyQuotaState(),
   selectedProject: null,
   authRequired: true,
   // Start in the connecting state: mount() immediately probes /v1/auth-info, and
@@ -18758,12 +22249,18 @@ var store = new Store({
   connecting: true,
   loginError: null,
   sessions: [],
+  archive: emptyArchive(),
+  // No skipped repos until a Snapshot carries the incompleteness channel (#4742);
+  // the rail renders no notice in this default state.
+  skippedRepos: [],
   selectedId: null,
   live: "connecting",
   termStatus: "connecting",
   focus: "rail",
   activeTab: 0,
   shownTabs: [0],
+  openTabs: [],
+  paneCount: 1,
   tabError: null,
   tasks: [],
   registeredProjects: [],
@@ -18774,6 +22271,7 @@ var store = new Store({
   // state but archived — when nothing is stored.
   statusFilter: loadFilter()
 });
+var durableFilter = loadFilter();
 var token = null;
 var connectionGeneration = 0;
 var pendingRestoreResync = false;
@@ -18787,10 +22285,12 @@ var pendingRestores = new PendingRestores(
   requestPendingRestoreResync
 );
 var connectionGate = createLatestRequestGate();
+var loadHosts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listBackends(repoPath, token).then((catalog) => catalog.hosts ?? []);
 var loadPrograms = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listPrograms(repoPath, token);
 var loadCreateAccounts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listAccounts(token, repoPath);
 var resyncTimer = null;
 var resyncCompletions = [];
+var sessionsSettled = false;
 var sessionEventGeneration = 0;
 var resyncRequestGeneration = 0;
 var taskResyncTimer = null;
@@ -18806,8 +22306,9 @@ var modal = null;
 var configAssistant = null;
 var accountLogin = null;
 var installAffordance = new InstallAffordance();
+trackViewportInsets(document.documentElement);
 var splitView = new SplitView(termHost, {
-  onStatus: (s) => store.set({ termStatus: s }),
+  onStatus: (s, retryAt) => store.set({ termStatus: s, termRetryAt: retryAt ?? null }),
   // Keep the nav-vs-terminal mode (#1693) in sync with real xterm focus across every
   // pane, so a click straight into a pane enters terminal mode (and clicking/tabbing
   // away from all panes returns to rail mode) without going through Enter/Escape.
@@ -18815,7 +22316,7 @@ var splitView = new SplitView(termHost, {
   // Mirror the layout into the store so the tab bar can highlight the focused pane's
   // tab (activeTab) and flag which tabs are shown across panes (shownTabs). Fired only
   // on a real change, so this write never loops back through rerender → syncSplit.
-  onLayout: ({ focusedTab, shownTabs }) => store.set({ activeTab: focusedTab, shownTabs })
+  onLayout: ({ focusedTab, shownTabs, openTabs, paneCount }) => store.set({ activeTab: focusedTab, shownTabs, openTabs, paneCount })
 });
 var root = null;
 function mount() {
@@ -18828,6 +22329,7 @@ function mount() {
   store.subscribe(rerender);
   rerender();
   document.addEventListener("keydown", onKeydown, true);
+  document.addEventListener("keyup", (e) => tabShortcutRepeat.release(e.code), true);
   watchSystemTheme();
   void bootstrap();
 }
@@ -18879,6 +22381,7 @@ function rerender() {
   routeSelection = state.selectedId;
   shell.update(state, parseRoute(location.hash) !== null);
   syncSplit(state);
+  maybeLoadArchive(state);
 }
 async function connect(candidate) {
   const attempt = connectionGate.begin();
@@ -18889,12 +22392,16 @@ async function connect(candidate) {
   let operationLockTimeoutMs;
   let operationClockMs;
   let daemonBootId;
+  let skippedRepos;
+  let archived;
   try {
     const snapshot = await fetchSessionSnapshot(candidate);
     sessions = snapshot.sessions;
+    archived = snapshot.archived;
     operationLockTimeoutMs = snapshot.operationLockTimeoutMs;
     operationClockMs = snapshot.operationClockMs;
     daemonBootId = snapshot.daemonBootId;
+    skippedRepos = snapshot.skippedRepos;
   } catch (e) {
     if (!attempt.isCurrent()) return;
     if (shouldForgetToken(e)) {
@@ -18908,13 +22415,25 @@ async function connect(candidate) {
   if (!attempt.isCurrent()) return;
   token = candidate;
   storeToken(candidate);
-  const [taskResult, projectResult] = await Promise.all([
+  const [taskResult, projectResult, configResult] = await Promise.all([
     listTasks(candidate).then((tasks2) => ({ tasks: tasks2, error: "" })).catch((error) => ({ tasks: [], error: errorText(error) })),
-    fetchRegisteredProjects(candidate)
+    fetchRegisteredProjects(candidate),
+    // The terminal font sizes MUST be resolved before the first attach — #5500:
+    // an attach that opened at the compiled-in defaults and jumped when the
+    // config landed would size its first OpResize on the wrong pitch. A failed
+    // read degrades to those defaults, same as the tasks fetch degrades to
+    // none; the terminals still come up correctly formed, just unpersisted-
+    // sized until the next config read lands.
+    getConfig(candidate).catch(() => null)
   ]);
   const { tasks, error: tasksError } = taskResult;
   const { projects: registeredProjects, error: projectsError } = projectResult;
   if (!connectionAttemptMayCommit(attempt, token, candidate)) return;
+  if (configResult) {
+    setTerminalFontSizes(terminalFontSizesFromConfig(configResult.entries));
+  } else {
+    void reconcileConfigRead(candidate, attempt);
+  }
   const selectedProject = reconcileProject(sessions, tasks, loadProjectChoice(), null, projectRoots(registeredProjects));
   connectionGeneration++;
   optimisticSessions.reset(sessions);
@@ -18926,11 +22445,15 @@ async function connect(candidate) {
     connecting: false,
     loginError: null,
     sessions,
+    archive: archiveFromSnapshot(emptyArchive(), archived),
+    skippedRepos: skippedRepos ?? [],
     selectedId: pickSelection(sessions, store.get().selectedId),
     live: "connecting",
     focus: "rail",
     activeTab: 0,
     shownTabs: [0],
+    openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: void 0,
     tasks,
@@ -18943,7 +22466,9 @@ async function connect(candidate) {
     generation: restoreSnapshot,
     operationLockTimeoutMs,
     operationClockMs,
-    daemonBootId
+    daemonBootId,
+    skippedRepos,
+    archived
   }, sessions);
   resolvingRoute = false;
   resolveRoute();
@@ -18965,6 +22490,7 @@ async function fetchRegisteredProjects(tok) {
   }
 }
 function disconnect(loginError = null, authRequired = store.get().authRequired) {
+  if (loginError && root) clearLoginDraft(root);
   store.set({ loginCondition: loginError ? "expired" : void 0 });
   connectionGate.invalidate();
   connectionGeneration++;
@@ -18988,15 +22514,30 @@ function disconnect(loginError = null, authRequired = store.get().authRequired) 
     focus: "rail",
     activeTab: 0,
     shownTabs: [0],
+    openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: void 0,
     tasks: [],
-    registeredProjects: []
+    registeredProjects: [],
+    // The hosts-edit capability bit belongs to the connection just torn down —
+    // the next daemon may not honour hosts_edit at all, and a stale `true`
+    // would arm the send that writes an empty hosts table on it. `busy` goes
+    // with it: an in-flight edit's finally is fenced off by the generation
+    // bump, so it would never lift the row's buttons itself. So do the earned
+    // results: a verdict was probed against THIS connection's host table, and
+    // the rows index checks by name alone — a stale "ready" would sit beside a
+    // different destination the next daemon saved under the same name.
+    hosts: { ...store.get().hosts, editable: null, checks: {}, status: null, busy: [] }
   });
 }
 function tabIdsOf(list, id) {
   const s = id ? list.find((x) => x.id === id) : null;
   return s ? sessionTabs(s).map(tabIdentity) : [];
+}
+function tabSynthOf(list, id) {
+  const s = id ? list.find((x) => x.id === id) : null;
+  return s ? synthIdentities(sessionTabs(s).map((t) => t.kind), sessionTabs(s).map((t) => t.name)) : [];
 }
 var resolvingRoute = false;
 var routeSelection = null;
@@ -19010,15 +22551,19 @@ function resolveRoute() {
   const route = parseRoute(location.hash);
   const projectRoute = route ? null : parseProjectRoute(location.hash);
   resolvingRoute = true;
+  let lookup = false;
   try {
     const session = route && store.get().sessions.find((s) => s.id === route.session);
+    lookup = !session && route !== null && store.get().archive.lazy && store.get().archive.total > 0;
     if (session?.id) {
       if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
-      setStatusFilter(operatorKind(session), true);
+      store.set({ statusFilter: withKind(durableFilter, operatorKind(session), true) });
       openFromRail(session.id);
+    } else if (lookup && route) {
+      void resolveArchivedRoute(route.session, createSelectionIntent.snapshot());
     } else if (projectRoute) {
       const { sessions, tasks, registeredProjects } = store.get();
-      const known = projectSummaries(sessions, tasks, projectRoots(registeredProjects)).some((p) => p.root === projectRoute.project);
+      const known = pickerProjects(sessions, tasks, projectRoots(registeredProjects)).includes(projectRoute.project);
       if (known) {
         switchProject(projectRoute.project);
         store.set({ selectedId: null, view: "sessions", focus: "rail", activeTab: 0 });
@@ -19032,8 +22577,46 @@ function resolveRoute() {
   } finally {
     resolvingRoute = false;
     const id = store.get().selectedId;
-    replaceRoute(id ? { session: id } : null);
+    if (!lookup) replaceRoute(id ? { session: id } : null);
   }
+}
+async function resolveArchivedRoute(id, ticket) {
+  const tok = token;
+  const generation = connectionGeneration;
+  const fence = optimisticSessions.snapshotFence();
+  let rows = [];
+  try {
+    if (tok !== null) rows = await fetchSessionsById(tok, [id]);
+  } catch (e) {
+    if (tok !== null && token === tok && shouldForgetToken(e)) {
+      disconnect(describeError(e), true);
+      return;
+    }
+    if (tok !== null && token === tok && connectionGeneration === generation && createSelectionIntent.isCurrent(ticket)) {
+      showTransientNotice(
+        `Could not look up that session: ${errorText(e)} The link is preserved \u2014 try again.`
+      );
+    }
+    return;
+  }
+  if (token !== tok || connectionGeneration !== generation) return;
+  const missing = () => {
+    store.set({ selectedId: null, view: "sessions", focus: "rail", activeTab: 0 });
+    showTransientNotice("No session with that id in this daemon");
+    replaceRoute(null);
+  };
+  settleLookup(createSelectionIntent, ticket, id, rows, {
+    found: (row) => {
+      if (optimisticSessions.adopt([row], fence).length === 0) {
+        if (store.get().sessions.some((s) => s.id === id)) resolveRoute();
+        else missing();
+        return;
+      }
+      applySessions(optimisticSessions.project());
+      resolveRoute();
+    },
+    missing
+  });
 }
 function moveSelection(id) {
   createSelectionIntent.navigate();
@@ -19043,7 +22626,7 @@ function moveSelection(id) {
     focus: "rail",
     // Clamped like syncSplit's initialTab, so the store's claim and the pane's binding
     // are the same statement even if the roster shrank since the tree was retained.
-    activeTab: clampActiveTab(store.get().sessions, id, splitView.settledTab(id, tabIdsOf(store.get().sessions, id)))
+    activeTab: clampActiveTab(store.get().sessions, id, splitView.settledTab(id, tabIdsOf(store.get().sessions, id), tabSynthOf(store.get().sessions, id)))
   });
 }
 function openFromRail(id) {
@@ -19055,7 +22638,7 @@ function openFromRail(id) {
 }
 function focusTerminal() {
   const selected = selectedSessionData();
-  if (!selected || !isActionableSession(selected)) {
+  if (!selected || !isOpenableSession(selected)) {
     focusRail();
     return;
   }
@@ -19085,15 +22668,19 @@ function switchView(view) {
   if (view === "config") {
     refreshConfig();
     refreshAccounts();
+    refreshQuota();
+    refreshHostsCapability();
   }
 }
 function setStatusFilter(kind, on) {
-  const next = withKind(store.get().statusFilter, kind, on);
+  const next = withKind(durableFilter, kind, on);
+  durableFilter = next;
   persistFilter(next);
   store.set({ statusFilter: next });
 }
 function resetStatusFilter() {
   const next = defaultFilter();
+  durableFilter = next;
   persistFilter(next);
   store.set({ statusFilter: next });
 }
@@ -19111,7 +22698,7 @@ function switchProject(root2) {
     selectedProject: root2,
     selectedId: keep,
     focus: "rail",
-    activeTab: keep ? clampActiveTab(store.get().sessions, keep, splitView.settledTab(keep, tabIdsOf(store.get().sessions, keep))) : 0
+    activeTab: keep ? clampActiveTab(store.get().sessions, keep, splitView.settledTab(keep, tabIdsOf(store.get().sessions, keep), tabSynthOf(store.get().sessions, keep))) : 0
   });
 }
 function selectedSession2() {
@@ -19120,8 +22707,10 @@ function selectedSession2() {
   return s ? { id: s.id ?? "", title: s.title } : null;
 }
 var restoreModalFocus = null;
+var modalGeneration = 0;
 var stopModalProjectionWatch = null;
 function closeModal() {
+  modalGeneration++;
   if (modal) {
     const restoreFocus = restoreModalFocus;
     restoreModalFocus = null;
@@ -19161,6 +22750,7 @@ function captureModalInvoker() {
   };
 }
 function openModal(m, focusCard = false, explicitInvoker) {
+  modalGeneration++;
   mountOverlay((mountHost) => {
     const focused = document.activeElement;
     const invoker = explicitInvoker ?? captureModalInvoker();
@@ -19204,6 +22794,7 @@ function openModal(m, focusCard = false, explicitInvoker) {
     }
     modal = m;
     mountHost.replaceChildren(m.el);
+    m.reactivate?.();
     if (focusCard) m.el.querySelector(".af-modal-card")?.focus({ preventScroll: true });
   });
 }
@@ -19277,7 +22868,7 @@ function newSession() {
           }
           m.setBusy(false);
           m.setError(errorText(e));
-          if (!modal && token === tok) {
+          if (!modal && !configAssistant && !accountLogin && token === tok) {
             openModal(m, true, invoker);
             m.el.querySelector(".af-modal-card input, .af-modal-card select, .af-modal-card textarea")?.focus({ preventScroll: true });
           } else surfaceMutationError(e);
@@ -19290,6 +22881,7 @@ function newSession() {
 function openConfirm(action, session, invoker = captureModalInvoker()) {
   if (action === "restore" && pendingRestores.has(session.id)) return;
   const target = { id: session.id, title: session.title };
+  const dialogGeneration = ++modalGeneration;
   const immediateRestore = action === "restore" && !restoreRequiresConfirmation(session);
   const hasRootAcknowledgment = action === "kill" && session.is_root === true;
   const refreshRootConsent = (latest) => {
@@ -19371,7 +22963,7 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
         }
         m.setBusy(false);
         m.setError(errorText(e));
-        if (!modal) mountConfirmation(m);
+        if (!modal && !configAssistant && !accountLogin) mountConfirmation(m);
         else surfaceMutationError(e);
         return;
       }
@@ -19390,7 +22982,7 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       const showRefusal = () => {
         m.setBusy(false);
         m.setError(errorText(e));
-        if (immediateRestore && modal !== m) surfaceMutationError(e);
+        if (modal !== m) surfaceMutationError(e);
       };
       if (action === "restore") {
         void pendingRestores.waitForRefusalResync(target.id).then(() => {
@@ -19400,53 +22992,116 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       } else showRefusal();
     });
   };
-  mountConfirmation(
-    confirmModal({
-      action,
-      sessionTitle: target.title,
-      immediateRestore,
-      isRoot: hasRootAcknowledgment,
-      archived: isArchived(session),
-      offBox: isOffBoxWorkspace(session),
-      externalWorktree: session.worktree?.external_worktree === true,
-      branchCreatedByUs: session.worktree?.branch_created_by_us === true,
-      onConfirm,
-      onCancel: closeModal
-    })
-  );
-  if (immediateRestore) onConfirm();
+  const mountWith = (keptBranch) => {
+    mountConfirmation(
+      confirmModal({
+        keptBranch,
+        action,
+        sessionTitle: target.title,
+        immediateRestore,
+        isRoot: hasRootAcknowledgment,
+        archived: isArchived(session),
+        offBox: isOffBoxWorkspace(session),
+        externalWorktree: session.worktree?.external_worktree === true,
+        branchCreatedByUs: session.worktree?.branch_created_by_us === true,
+        onConfirm,
+        onCancel: closeModal
+      })
+    );
+    if (immediateRestore) onConfirm();
+  };
+  if (action === "kill" && !isOffBoxWorkspace(session) && session.worktree?.external_worktree !== true) {
+    const ticket = createSelectionIntent.snapshot();
+    const generation = connectionGeneration;
+    void fetchKeptBranch(target.id, target.title, token ?? "").then((kept) => {
+      if (modalGeneration !== dialogGeneration || !createSelectionIntent.isCurrent(ticket) || connectionGeneration !== generation) return;
+      mountWith(kept);
+    });
+  } else {
+    mountWith();
+  }
 }
-function openDeleteProject(root2, label) {
+function openDeleteProject(root2, label, invoker, refusal) {
+  const statementNow = () => deleteProjectStatement(store.get(), sessionsSettled, root2);
+  const stated = statementNow();
+  if (invoker === void 0) {
+    invoker = captureModalInvoker();
+    if (!stated.checked && store.get().live === "open" && !sessionsSettled) requestResync();
+  }
+  const restate = (carry) => openDeleteProject(root2, label, invoker, carry);
+  const watchStatement = (carry) => {
+    stopModalProjectionWatch?.();
+    const reconcile = () => {
+      if (!sameDeleteProjectStatement(statementNow(), stated)) restate(carry);
+    };
+    stopModalProjectionWatch = store.subscribe(reconcile);
+    reconcile();
+  };
   openModal(
     confirmDeleteProjectModal({
       projectLabel: label,
-      ...projectDeletionBreakdown(store.get().sessions, root2),
+      statement: stated,
       onConfirm: () => {
         const tok = token;
         if (tok === null || !modal) {
           return;
         }
+        if (!sameDeleteProjectStatement(statementNow(), stated)) {
+          restate();
+          return;
+        }
+        if (!stated.checked) return;
+        stopModalProjectionWatch?.();
+        stopModalProjectionWatch = null;
         const m = modal;
         m.setBusy(true);
-        void deleteProject(root2, tok).then(() => {
-          if (modal === m) closeModal();
-        }).catch((e) => {
-          if (isMutationCommittedError(e)) {
-            if (modal === m) closeModal();
-            requestResync();
-            refreshRegisteredProjects();
-            surfaceTabError(e);
-            return;
+        const connection = connectionGeneration;
+        void projectColorWriter.cancel(root2).then(async () => {
+          if (!isCurrentConnection(connection, tok)) return;
+          const learned = projectColorRegistrations.get(root2);
+          if (learned && "uncertain" in learned) {
+            try {
+              await registerProject(root2, tok);
+            } catch (e) {
+              if (!isMutationCommittedError(e) && isMutationOutcomeUncertain(e)) {
+                if (modal === m) closeModal();
+                requestResync();
+                refreshRegisteredProjects();
+                surfaceTabError(new Error(`The project registration outcome could not be confirmed. ${errorText(e)}`));
+                return;
+              }
+            }
+            projectColorRegistrations.delete(root2);
           }
-          m.setBusy(false);
-          m.setError(errorText(e));
+          if (!isCurrentConnection(connection, tok)) return;
+          return deleteProject(root2, tok).then(() => {
+            projectColorRegistrations.delete(root2);
+            if (modal === m) closeModal();
+          }).catch((e) => {
+            if (isMutationCommittedError(e)) {
+              projectColorRegistrations.delete(root2);
+              if (modal === m) closeModal();
+              requestResync();
+              refreshRegisteredProjects();
+              surfaceTabError(e);
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+            if (modal === m) watchStatement(errorText(e));
+          });
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
   );
+  if (refusal !== void 0) modal?.setError(refusal);
+  watchStatement(refusal);
 }
 function openAddProject() {
+  const invoker = captureModalInvoker();
   openModal(
     addProjectModal({
       // #2788: the picker's daemon read. The token is resolved PER CALL, not
@@ -19461,14 +23116,40 @@ function openAddProject() {
       // The daemon's own message ("cannot read /x: permission denied"), never the
       // login-framed describeError — a refused directory is not an auth failure.
       errorText,
-      onSubmit: (path) => {
+      onSubmit: (value) => {
         const tok = token;
         if (tok === null || !modal) {
           return;
         }
         const m = modal;
+        if (looksLikeGitURL(value)) {
+          m.setBusy(true);
+          closeModal();
+          showTransientNotice(`Cloning ${value} on the daemon host \u2014 the project appears in the switcher when it lands.`);
+          void registerProjectURL(value, tok).then(() => {
+            refreshRegisteredProjects();
+          }).catch((e) => {
+            if (isMutationOutcomeUncertain(e)) {
+              refreshRegisteredProjects();
+              surfaceMutationError(
+                new Error(`The registration of ${value} could not be confirmed. ${errorText(e)}`),
+                "uncertain"
+              );
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+            if (!modal && !configAssistant && !accountLogin && token === tok) {
+              openModal(m, true, invoker);
+              m.el.querySelector(".af-modal-card input")?.focus({ preventScroll: true });
+            } else {
+              surfaceMutationError(e);
+            }
+          });
+          return;
+        }
         m.setBusy(true);
-        void registerProject(path, tok).then(() => {
+        void registerProject(value, tok).then(() => {
           if (modal === m) closeModal();
         }).catch((e) => {
           m.setBusy(false);
@@ -19482,6 +23163,7 @@ function openAddProject() {
 var rebindInFlight = null;
 var rebindInFlightGeneration = 0;
 var REBIND_ANSWER_MS = 3e4;
+var REBIND_REFRESH_MS = 1e4;
 function rebindOutcomeUnknown(label) {
   return new Error(`Rebind of ${label} \xB7 outcome unknown \xB7 check the project list`);
 }
@@ -19503,7 +23185,10 @@ function openRebindProject(projectId, label) {
     showTransientNotice(`Rebind of ${rebindInFlight} is still running \u2014 try again when it finishes.`);
     return;
   }
-  const oldRoot = store.get().registeredProjects.find((r) => r.id === projectId)?.root ?? null;
+  const shown = store.get().registeredProjects.find((r) => r.id === projectId);
+  const oldRoot = shown?.root ?? null;
+  let expectedRoot = oldRoot;
+  let expectedCheckoutID = shown?.checkout_id ?? null;
   openModal(
     rebindProjectModal({
       projectLabel: label,
@@ -19540,6 +23225,49 @@ function openRebindProject(projectId, label) {
           return true;
         };
         const stillHere = () => modal === m || oldRoot !== null && store.get().selectedProject === oldRoot;
+        const reArmAfterRebound = (e) => {
+          const missed = () => {
+            if (!current()) return;
+            refreshRegisteredProjects();
+            if (modal !== m) {
+              surfaceTabError(e);
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+          };
+          let readSettled = false;
+          const bound = window.setTimeout(() => {
+            if (readSettled) return;
+            readSettled = true;
+            missed();
+          }, REBIND_REFRESH_MS);
+          void projectsRefetcher.refresh().then(() => {
+            if (readSettled) return;
+            readSettled = true;
+            window.clearTimeout(bound);
+            if (!current()) return;
+            const own = token === tok;
+            if (own && store.get().projectsError) {
+              missed();
+              return;
+            }
+            const now = own ? store.get().registeredProjects.find((p) => p.id === projectId) : void 0;
+            if (own) {
+              if (now !== void 0) {
+                expectedRoot = now.root;
+                expectedCheckoutID = now.checkout_id;
+              }
+              refreshRegisteredProjects();
+            }
+            if (modal !== m) {
+              surfaceTabError(e);
+              return;
+            }
+            m.setBusy(false);
+            m.setError(now !== void 0 ? `Rebound elsewhere, to ${now.root} \xB7 submit again to move it from there` : errorText(e));
+          });
+        };
         const unknownOutcome = () => {
           if (modal === m) closeModal();
           refreshRegisteredProjects();
@@ -19549,7 +23277,7 @@ function openRebindProject(projectId, label) {
           if (!current() || !settle()) return;
           unknownOutcome();
         }, REBIND_ANSWER_MS);
-        void rebindProject(projectId, path, tok).then(() => {
+        void rebindProject(projectId, path, tok, expectedRoot, expectedCheckoutID).then(() => {
           if (!current()) return;
           if (!settle()) {
             refreshRegisteredProjects();
@@ -19581,6 +23309,10 @@ function openRebindProject(projectId, label) {
           }
           if (isMutationOutcomeUncertain(e)) {
             unknownOutcome();
+            return;
+          }
+          if (isProjectReboundError(e)) {
+            reArmAfterRebound(e);
             return;
           }
           if (modal !== m) {
@@ -19624,7 +23356,9 @@ function guardedTabRebind(selId, run, resolve, verb) {
       generation,
       operationLockTimeoutMs,
       operationClockMs,
-      daemonBootId
+      daemonBootId,
+      skippedRepos,
+      archived
     } = snapshot;
     const targetIdx = resolve(sessions);
     const currentGen = splitView.layoutGeneration();
@@ -19633,7 +23367,9 @@ function guardedTabRebind(selId, run, resolve, verb) {
       generation,
       operationLockTimeoutMs,
       operationClockMs,
-      daemonBootId
+      daemonBootId,
+      skippedRepos,
+      archived
     }, authoritative);
     const pinnedSessionAlive = selId === "" || sessions.some((s) => s.id === selId);
     const outcome = rebindTargetAfterAwait({
@@ -19657,22 +23393,31 @@ function guardedTabRebind(selId, run, resolve, verb) {
     surfaceNotice(tabRebindRefusalNotice(outcome.reason, verb));
   }).catch((e) => surfaceTabError(e));
 }
+var pendingTabCreates = /* @__PURE__ */ new Set();
+var tabShortcutRepeat = shortcutRepeatGuard();
 function createSessionTab(kind = "shell") {
   const sel = selectedSessionData();
   const tok = token;
-  if (!sel || tok === null || !canCreateTabKind(sel, kind)) {
+  if (!sel || tok === null || !offeredNewTabKinds(sel).includes(kind)) {
+    return;
+  }
+  const selId = sel.id ?? "";
+  const pendingKey = tabCreateKey(connectionGeneration, selId, kind);
+  if (pendingTabCreates.has(pendingKey)) {
     return;
   }
   clearTabError();
-  const selId = sel.id ?? "";
   const create = kind === "vscode" ? createVSCodeTab : createTab;
   let createdName = "";
   guardedTabRebind(
     selId,
-    () => create(selId, sel.title, tok).then((name) => {
-      createdName = name;
-      return fetchProjectedSnapshot(tok);
-    }),
+    () => {
+      pendingTabCreates.add(pendingKey);
+      return create(selId, sel.title, tok).then((name) => {
+        createdName = name;
+        return fetchProjectedSnapshot(tok);
+      }).finally(() => pendingTabCreates.delete(pendingKey));
+    },
     // Focus the created tab BY its resolved name, never `length - 1`: the last slot is
     // an ordinal, and a concurrent create from another client landing inside this
     // round trip would make it THEIR tab. Resolving the name to its current ordinal in
@@ -19760,7 +23505,9 @@ function renameSessionTab(id, name, editedSessionId) {
       generation: snapshot.generation,
       operationLockTimeoutMs: snapshot.operationLockTimeoutMs,
       operationClockMs: snapshot.operationClockMs,
-      daemonBootId: snapshot.daemonBootId
+      daemonBootId: snapshot.daemonBootId,
+      skippedRepos: snapshot.skippedRepos,
+      archived: snapshot.archived
     }, snapshot.authoritative);
   }).catch((e) => surfaceTabError(e));
 }
@@ -19784,7 +23531,9 @@ function reorderSessionTab(from, to) {
       generation: snapshot.generation,
       operationLockTimeoutMs: snapshot.operationLockTimeoutMs,
       operationClockMs: snapshot.operationClockMs,
-      daemonBootId: snapshot.daemonBootId
+      daemonBootId: snapshot.daemonBootId,
+      skippedRepos: snapshot.skippedRepos,
+      archived: snapshot.archived
     }, snapshot.authoritative);
   }).catch((e) => surfaceTabError(e));
 }
@@ -19819,11 +23568,24 @@ function clearTabError() {
     store.set({ tabError: null });
   }
 }
+var configReadCommits = 0;
 var configRefetcher = createFencedRefetcher({
   readToken: () => token,
-  fetch: getConfig,
+  // The selected project's effective values (#7009). The project is captured
+  // with the request so the committed scope names what THIS read asked for, not
+  // whatever is selected by the time it lands.
+  fetch: (tok) => {
+    const requested = store.get().selectedProject ?? "";
+    return getConfig(tok, requested).then((resp) => ({ ...resp, requested }));
+  },
   commit: (resp) => {
-    store.set({ config: resp.entries, configPath: resp.path });
+    configReadCommits++;
+    setTerminalFontSizes(terminalFontSizesFromConfig(resp.entries));
+    store.set({
+      config: resp.entries,
+      configPath: resp.path,
+      configScope: { requested: resp.requested, root: resp.project_root ?? "", error: resp.project_error ?? "" }
+    });
   },
   // Surfaced, not swallowed: an empty config screen would read as "you have no
   // settings" rather than "the read failed". Under the fence like the commit — an
@@ -19834,11 +23596,40 @@ var configRefetcher = createFencedRefetcher({
   }
 });
 function refreshConfig() {
-  configRefetcher.refresh();
+  return configRefetcher.refresh();
+}
+var configProjectSeen = null;
+store.subscribe((state) => {
+  if (state.selectedProject === configProjectSeen) {
+    return;
+  }
+  configProjectSeen = state.selectedProject;
+  if (state.view === "config") {
+    void refreshConfig();
+  }
+});
+var CONNECT_CONFIG_RETRY_DELAYS_MS = [1e3, 2e3, 4e3, 8e3, 16e3];
+async function reconcileConfigRead(candidate, attempt) {
+  const landed = await retryWithBackoff(
+    async () => {
+      const before = configReadCommits;
+      await configRefetcher.refresh({ silent: true });
+      return configReadCommits > before;
+    },
+    () => connectionAttemptMayCommit(attempt, token, candidate),
+    CONNECT_CONFIG_RETRY_DELAYS_MS,
+    (ms) => new Promise((resolve) => window.setTimeout(resolve, ms))
+  );
+  if (!landed && connectionAttemptMayCommit(attempt, token, candidate)) {
+    await refreshConfig();
+  }
 }
 var accountsRefetcher = createFencedRefetcher({
   readToken: () => token,
-  fetch: listAccounts,
+  // The refetch reads every agent's defaults, never a single repo's — wrap
+  // rather than pass listAccounts directly, whose second parameter is
+  // repoPath, so an AbortSignal the refetcher hands out could never land in it.
+  fetch: (tok) => listAccounts(tok),
   commit: (resp) => {
     store.set({
       accounts: { ...store.get().accounts, entries: resp.entries, agents: resp.agents, error: "", loaded: true }
@@ -19850,6 +23641,226 @@ var accountsRefetcher = createFencedRefetcher({
 });
 function refreshAccounts() {
   accountsRefetcher.refresh();
+}
+var quotaRefetcher = createFencedRefetcher({
+  readToken: () => token,
+  fetch: quotaReport,
+  commit: (resp) => {
+    store.set({
+      quota: { agents: resp.agents, warnings: resp.warnings ?? [], accounts: resp.accounts ?? [], mover: resp.mover ?? "", error: "", loaded: true }
+    });
+  },
+  onError: (err) => {
+    store.set({ quota: { ...store.get().quota, error: errorText(err) } });
+  }
+});
+function refreshQuota() {
+  quotaRefetcher.refresh();
+}
+var hostsCapabilityRefetcher = createFencedRefetcher({
+  readToken: () => token,
+  fetch: daemonHealth,
+  commit: (resp) => {
+    store.set({
+      hosts: {
+        ...store.get().hosts,
+        editable: resp === null ? null : resp.config_hosts_edit === true
+      }
+    });
+  }
+});
+function refreshHostsCapability() {
+  hostsCapabilityRefetcher.refresh();
+}
+function setHostStatus(name, message, error, check = false) {
+  store.set({ hosts: { ...store.get().hosts, status: { name, message, error, check } } });
+}
+function setHostBusy(name, on) {
+  const hosts = store.get().hosts;
+  const busy = on ? [.../* @__PURE__ */ new Set([...hosts.busy, name])] : hosts.busy.filter((n) => n !== name);
+  store.set({ hosts: { ...hosts, busy } });
+}
+function doHostCheck(name) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  const config = store.get().config;
+  const probed = {};
+  for (const row of hostRows(config).rows) {
+    probed[row.name] = { entry: row.entry, posture: effectiveHostKeyPosture(row.entry, config) };
+  }
+  setHostBusy(name, true);
+  void checkHost(name, tok).then((resp) => {
+    if (requestGeneration !== connectionGeneration || token !== tok) {
+      return;
+    }
+    const hosts = store.get().hosts;
+    const checks = { ...hosts.checks };
+    for (const r of resp.hosts ?? []) {
+      checks[r.name] = { entry: probed[r.name]?.entry, posture: probed[r.name]?.posture ?? "", result: r };
+    }
+    if ((resp.hosts ?? []).length === 0) {
+      store.set({
+        hosts: {
+          ...hosts,
+          checks,
+          status: { name, message: "no hosts saved; add one below", error: false, check: true }
+        }
+      });
+      return;
+    }
+    store.set({
+      hosts: {
+        ...hosts,
+        checks,
+        // A retry that answered retires the error the failed try left — this
+        // host's, or any check error when every host was just reprobed. An
+        // add or remove refusal is not a check outcome; it stays.
+        status: hosts.status?.check === true && hosts.status.error && (name === "" || hosts.status.name === name) ? null : hosts.status
+      }
+    });
+  }).catch((err) => {
+    if (requestGeneration !== connectionGeneration || token !== tok) {
+      return;
+    }
+    setHostStatus(name, errorText(err), true, true);
+  }).finally(() => {
+    if (requestGeneration === connectionGeneration) {
+      setHostBusy(name, false);
+    }
+  });
+}
+async function hostsHealthNow(tok) {
+  const requestGeneration = connectionGeneration;
+  const resp = await daemonHealth(tok);
+  if (requestGeneration === connectionGeneration && token === tok && resp?.config_hosts_edit !== true) {
+    store.set({ hosts: { ...store.get().hosts, editable: false } });
+  }
+  return resp;
+}
+function doHostAdd(draft) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  let port;
+  if (draft.port !== "") {
+    const n = Number(draft.port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      setHostStatus("", "the port must be a number from 1 to 65535", true);
+      return;
+    }
+    port = n;
+  }
+  const requestGeneration = connectionGeneration;
+  const live = () => requestGeneration === connectionGeneration && token === tok;
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (!live()) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus("", hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts(
+        {
+          op: "add",
+          name: draft.name,
+          host: {
+            host: draft.host,
+            user: draft.user === "" ? void 0 : draft.user,
+            port,
+            identity_file: draft.identityFile === "" ? void 0 : draft.identityFile,
+            workspace_root: draft.workspaceRoot === "" ? void 0 : draft.workspaceRoot,
+            host_key_verification: draft.hostKeyVerification === "" ? void 0 : draft.hostKeyVerification,
+            use_ssh_config: draft.useSSHConfig ? true : void 0
+          }
+        },
+        tok
+      );
+      if (!live()) {
+        await refreshConfig();
+        return;
+      }
+      let madeDefault = false;
+      let defaultErr = "";
+      if (draft.makeDefault) {
+        try {
+          await setConfigValue("default_host", draft.name, tok);
+          madeDefault = true;
+        } catch (err) {
+          defaultErr = errorText(err);
+        }
+        if (!live()) {
+          await refreshConfig();
+          return;
+        }
+      }
+      const desc = [draft.user === "" ? "" : `${draft.user}@`, draft.host, port ? `:${port}` : ""].join("");
+      if (defaultErr !== "") {
+        setHostStatus("", `saved host ${draft.name} (${desc}), but could not make it the default: ${defaultErr}`, true);
+      } else {
+        setHostStatus("", `saved host ${draft.name} (${desc})${madeDefault ? " as the default" : ""}`, false);
+      }
+      await refreshConfig();
+      if (!live()) {
+        return;
+      }
+      doHostCheck(draft.name);
+    } catch (err) {
+      if (live()) {
+        setHostStatus("", errorText(err), true);
+      }
+    }
+  })();
+}
+function doHostRemove(name, clearDefault) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  setHostBusy(name, true);
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus(name, hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts({ op: "remove", name, clear_default: clearDefault }, tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        await refreshConfig();
+        return;
+      }
+      const checks = { ...store.get().hosts.checks };
+      delete checks[name];
+      store.set({
+        hosts: {
+          ...store.get().hosts,
+          checks,
+          status: { name, message: `removed host ${name}${clearDefault ? " (the default was cleared)" : ""}`, error: false }
+        }
+      });
+      await refreshConfig();
+    } catch (err) {
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      setHostStatus(name, errorText(err), true);
+    } finally {
+      if (requestGeneration === connectionGeneration) {
+        setHostBusy(name, false);
+      }
+    }
+  })();
 }
 function setAccountStatus(agent, name, message, error) {
   store.set({ accounts: { ...store.get().accounts, status: { agent, name, message, error } } });
@@ -19908,16 +23919,25 @@ var queueConfigSave = createKeyedQueue();
 function applyConfigValue(key, value) {
   const tok = token;
   if (tok === null) {
-    return;
+    return Promise.resolve();
   }
-  queueConfigSave(key, () => applyConfigValueNow(key, value, tok));
+  return queueConfigSave(key, () => applyConfigValueNow(key, value, tok));
+}
+function explainConfigValue(key) {
+  const tok = token;
+  if (tok === null) {
+    return Promise.resolve({ ok: false, error: "not connected to the daemon" });
+  }
+  return explainConfig(key, tok, store.get().configScope.root || void 0).then(
+    (resp) => ({ ok: true, resp }),
+    (err) => ({ ok: false, error: errorText(err) })
+  );
 }
 function applyConfigValueNow(key, value, tok) {
   const requestGeneration = connectionGeneration;
   return setConfigValue(key, value, tok).then((resp) => {
     if (requestGeneration !== connectionGeneration || token !== tok) {
-      refreshConfig();
-      return;
+      return refreshConfig();
     }
     store.set({
       configStatus: {
@@ -19928,12 +23948,16 @@ function applyConfigValueNow(key, value, tok) {
         error: ""
       }
     });
-    refreshConfig();
+    return refreshConfig();
   }).catch((err) => {
     if (requestGeneration !== connectionGeneration || token !== tok) return;
     store.set({ configStatus: { key, value: "", notice: "", error: errorText(err) } });
+    if (terminalFontClassForKey(key) !== null) {
+      surfaceTabError(new Error(`the terminal text size was not saved: ${errorText(err)}`));
+    }
   });
 }
+bindTerminalFontPersist(applyConfigValue);
 var TASK_HEALTH_POLL_MS = 6e4;
 window.setInterval(() => {
   const state = store.get();
@@ -19968,13 +23992,24 @@ function requestTaskResync() {
     refreshTasks();
   }, 150);
 }
+var REGISTRY_READ_MS = 3e4;
 var projectsRefetcher = createFencedRefetcher({
   readToken: () => token,
   fetch: listProjects,
+  timeoutMs: REGISTRY_READ_MS,
   commit: commitRegisteredProjects,
   onError: (e) => store.set({ projectsError: errorText(e) })
 });
 function commitRegisteredProjects(projects) {
+  const byRoot = new Map(projects.map((p) => [p.root, p.id]));
+  for (const [root2, learned] of projectColorRegistrations) {
+    if ("uncertain" in learned) {
+      const id = byRoot.get(root2);
+      if (id !== void 0) projectColorRegistrations.set(root2, { id });
+    } else if (byRoot.get(root2) !== learned.id) {
+      projectColorRegistrations.delete(root2);
+    }
+  }
   const selectedProject = reconcileProject(
     store.get().sessions,
     store.get().tasks,
@@ -19987,12 +24022,38 @@ function commitRegisteredProjects(projects) {
 function refreshRegisteredProjects() {
   projectsRefetcher.refresh();
 }
+var projectColorRegistrations = /* @__PURE__ */ new Map();
+var projectColorWriter = createLatestWriter(
+  async (root2, { color, tok, connection, projectId: known }) => {
+    const current = () => isCurrentConnection(connection, tok);
+    if (!current()) return;
+    const learned = projectColorRegistrations.get(root2);
+    const projectId = known ?? (learned && "id" in learned ? learned.id : null) ?? await (async () => {
+      try {
+        const project = await registerProject(root2, tok);
+        projectColorRegistrations.set(root2, { id: project.id });
+        return project.id;
+      } catch (e) {
+        if (isMutationOutcomeUncertain(e)) projectColorRegistrations.set(root2, { uncertain: true });
+        throw e;
+      }
+    })();
+    if (!current()) return;
+    await setProjectColor(projectId, color, tok);
+    if (current()) refreshRegisteredProjects();
+  },
+  (e, _root, { tok, connection }) => {
+    if (isCurrentConnection(connection, tok)) surfaceMutationError(e);
+  }
+);
+function isCurrentConnection(connection, tok) {
+  return connection === connectionGeneration && token === tok;
+}
 function doSetProjectColor(root2, color) {
   const tok = token;
   if (tok === null) return;
-  const record = store.get().registeredProjects.find((r) => r.root === root2);
-  const id = record ? Promise.resolve(record.id) : registerProject(root2, tok).then((p) => p.id);
-  void id.then((projectId) => setProjectColor(projectId, color, tok)).then(() => refreshRegisteredProjects()).catch((e) => surfaceMutationError(e));
+  const projectId = store.get().registeredProjects.find((r) => r.root === root2)?.id ?? null;
+  void projectColorWriter.set(root2, { color, tok, connection: connectionGeneration, projectId });
 }
 function requestProjectsResync() {
   if (projectsResyncTimer !== null) {
@@ -20009,6 +24070,7 @@ function openAddTask() {
     addTaskModal(projects, store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
+      loadHosts,
       onSubmit: (input) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -20040,6 +24102,7 @@ function openEditTask(task) {
     editTaskModal(projects, task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
+      loadHosts,
       onSubmit: (input) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -20058,6 +24121,8 @@ function openEditTask(task) {
             target_session: input.targetSession,
             on_complete: value.on_complete ?? "",
             budget_gated: input.budgetGated === (task.budget_gated === true) ? void 0 : value.budget_gated,
+            max_concurrent_runs: value.max_concurrent_runs ?? 0,
+            host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,
             project_path: input.projectPath,
             program: input.program
           },
@@ -20103,15 +24168,21 @@ function doTriggerTask(task) {
   if (tok === null) {
     return;
   }
-  void triggerTask(task, tok).then(refreshTasks).catch((e) => surfaceTabError(e));
+  void triggerTask(task, tok).then(refreshTasks).catch((e) => {
+    if (isMutationCommittedError(e)) {
+      refreshTasks();
+    }
+    surfaceTabError(e);
+  });
 }
 function doClearAttention() {
-  const sel = selectedSession2();
+  const sel = selectedSessionData();
   const tok = token;
-  if (!sel || tok === null) {
+  const setAt = sel?.attention?.set_at;
+  if (!sel || tok === null || !setAt) {
     return;
   }
-  void clearAttention(sel.id, tok).catch(surfaceTabError);
+  void clearAttention(sel.id ?? "", setAt, tok).catch(surfaceTabError);
 }
 function doRetryLimit() {
   const sel = selectedSession2();
@@ -20119,7 +24190,11 @@ function doRetryLimit() {
   if (!sel || tok === null) {
     return;
   }
-  void resumeFromLimit(sel.id, sel.title, tok).catch((e) => {
+  void resumeFromLimit(sel.id, sel.title, tok).then((note) => {
+    if (note) {
+      surfaceNotice(note);
+    }
+  }).catch((e) => {
     if (isMutationCommittedError(e)) {
       surfaceMutationError(e, "confirmed");
       return;
@@ -20194,6 +24269,73 @@ function doHandoff() {
     })
   );
 }
+function doProposal() {
+  const sel = selectedSessionData();
+  if (!sel || !sel.id || !canProposal(sel)) {
+    return;
+  }
+  const sessionId = sel.id;
+  const attached = sessionTabs(sel).filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "").map((t) => t.proposal);
+  const run = (verb, describe2) => {
+    const tok = token;
+    if (tok === null || !modal) {
+      return;
+    }
+    const m = modal;
+    m.setBusy(true);
+    void verb(tok).then((r) => {
+      if (modal === m) closeModal();
+      requestResync();
+      const note = describe2(r);
+      if (note !== null) surfaceNotice(note);
+    }).catch((e) => {
+      if (isMutationCommittedError(e)) {
+        if (modal === m) closeModal();
+        requestResync();
+        surfaceMutationError(e, "confirmed");
+        return;
+      }
+      m.setBusy(false);
+      m.setError(errorText(e));
+    });
+  };
+  const attachNote = (verbName) => (r) => {
+    if (!("docs" in r)) {
+      return null;
+    }
+    const notes = [];
+    if (r.tabError !== "") {
+      notes.push(`the Docs tab did not open: ${r.tabError}`);
+    }
+    switch (r.rulesDelivery) {
+      case "delivered":
+        break;
+      case "unconfirmed":
+        notes.push("the working rules were sent to the agent but its pane did not confirm them \u2014 they may still have landed");
+        break;
+      case "held":
+        notes.push(`the working rules are still owed to the agent: ${r.rulesError || "its pane cannot take them yet"}`);
+        break;
+      case "failed":
+        notes.push(`the working rules could not reach the agent: ${r.rulesError || "delivery failed"}`);
+        break;
+      default:
+        notes.push(`the agent was not briefed \u2014 this daemon predates rules delivery; run "af proposal attach" inside the session to show it the rules`);
+    }
+    return notes.length ? `${verbName} \u2014 ${notes.join("; ")}` : null;
+  };
+  const loadProposalList = () => token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
+  openModal(proposalModal({
+    sessionTitle: sel.title,
+    sessionId,
+    attached,
+    loadProposals: loadProposalList,
+    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
+    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
+    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
+    onCancel: closeModal
+  }));
+}
 function doRemoveTask(task) {
   const tok = token;
   if (tok === null) {
@@ -20265,6 +24407,7 @@ var actions = {
   clearAttention: doClearAttention,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
+  proposal: doProposal,
   switchTab,
   layoutChanged: () => splitView.refit(),
   closePane: () => splitView.closeFocusedPane(),
@@ -20287,12 +24430,18 @@ var actions = {
   dropTabOnPaneAt: (x, y, drag) => splitView.dropTabAt(x, y, drag),
   switchView,
   setConfigValue: applyConfigValue,
+  stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
   openConfigAssistant: doOpenConfigAssistant,
+  explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
+  hostCheck: doHostCheck,
+  hostAdd: doHostAdd,
+  hostRemove: doHostRemove,
   switchProject,
   setStatusFilter,
   resetStatusFilter,
+  loadMoreArchived,
   addTask: openAddTask,
   editTask: openEditTask,
   toggleTask,
@@ -20309,7 +24458,7 @@ function syncSplit(state) {
   const tok = token;
   const initialTab = clampActiveTab(state.sessions, selId, state.activeTab);
   const selected = selId ? state.sessions.find((s) => s.id === selId) : null;
-  const runtimeSelected = selected && isActionableSession(selected) ? selected : null;
+  const runtimeSelected = selected && isOpenableSession(selected) ? selected : null;
   const runtimeSessionId = runtimeSelected ? selId : null;
   const tabIds = runtimeSelected ? sessionTabs(runtimeSelected).map(tabIdentity) : ["0:"];
   const tabRealIds = runtimeSelected ? sessionTabs(runtimeSelected).map(tabRealId) : [""];
@@ -20339,9 +24488,16 @@ function startStream(tok) {
   stream = new EventStream(tok, {
     onEvent,
     onResync: () => {
+      sessionsSettled = false;
+      markArchiveDirty();
       requestResync();
+      publishProposalResync();
     },
-    onStatus: (s) => store.set({ live: s }),
+    onStatus: (s, retryAt) => {
+      if (s !== "open") markArchiveDirty();
+      sessionsSettled = false;
+      store.set({ live: s, liveRetryAt: retryAt ?? null });
+    },
     // The WS upgrade keeps closing before open (see events.ts). Probe with an
     // authenticated resync: its 401 trips shouldForgetToken → disconnect().
     // Not /v1/auth-info, which says whether a token is required, not whether
@@ -20361,7 +24517,10 @@ function stopStream() {
   projectsRefetcher.invalidate();
   configRefetcher.invalidate();
   accountsRefetcher.invalidate();
+  quotaRefetcher.invalidate();
+  hostsCapabilityRefetcher.invalidate();
   root?.removeAttribute("data-af-resync-settled");
+  sessionsSettled = false;
   if (resyncTimer !== null) {
     window.clearTimeout(resyncTimer);
     resyncTimer = null;
@@ -20384,11 +24543,6 @@ function onEvent(ev) {
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);
-    return;
-  }
-  if (ev.type === "proposal.push") {
-    const status = parseProposalPush(ev);
-    if (status) publishProposalPush(status);
     return;
   }
   if (ev.type === "task.created" || ev.type === "task.updated" || ev.type === "task.removed") {
@@ -20422,14 +24576,83 @@ function applySessions(sessions, evidence, authoritative = optimisticSessions.au
       selectedId = null;
     }
   }
-  const settled = selectedId ? splitView.settledTab(selectedId, tabIdsOf(sessions, selectedId)) : 0;
+  const settled = selectedId ? splitView.settledTab(selectedId, tabIdsOf(sessions, selectedId), tabSynthOf(sessions, selectedId)) : 0;
   const activeTab = clampActiveTab(sessions, selectedId, settled);
-  store.set({ sessions, selectedProject, selectedId, activeTab });
+  store.set({
+    sessions,
+    selectedProject,
+    selectedId,
+    activeTab,
+    ...evidence?.kind === "snapshot" ? {
+      skippedRepos: evidence.skippedRepos ?? [],
+      archive: archiveFromSnapshot(store.get().archive, evidence.archived)
+    } : {}
+  });
   if (evidence) pendingRestores.observe(authoritative.map((s) => ({
     id: s.id,
     restoreEligible: isActionableSession(s) && s.lifecycle_action === "restore",
     restoreSettled: isActionableSession(s) && s.lifecycle_action === "archive"
   })), evidence);
+}
+var archiveDirtyEpoch = 1;
+var archiveCleanEpoch = 0;
+function markArchiveDirty() {
+  archiveDirtyEpoch++;
+}
+function clearArchiveDirty(epoch) {
+  if (epoch > archiveCleanEpoch) archiveCleanEpoch = epoch;
+}
+async function fetchSnapshotWithArchiveWindow(tok) {
+  const epoch = archiveDirtyEpoch;
+  const snapshot = await fetchSessionSnapshot(tok);
+  if (!snapshot.archived) return { ...snapshot, archiveEpoch: epoch };
+  const live = new Set(snapshot.sessions.map((s) => s.id));
+  const archive = store.get().archive;
+  const { rows: kept, complete } = await reconcileWindow({
+    held: optimisticSessions.authoritativeRows().filter((s) => isArchived(s) && !live.has(s.id)),
+    live,
+    archive,
+    summary: snapshot.archived,
+    dirty: epoch > archiveCleanEpoch,
+    isArchived,
+    fetchById: (ids) => fetchSessionsById(tok, ids),
+    fetchPage: (project, before, limit) => fetchArchivedPage(tok, { project, before, limit })
+  });
+  return { ...snapshot, sessions: [...snapshot.sessions, ...kept], archiveEpoch: complete ? epoch : archiveCleanEpoch };
+}
+async function loadArchivedPage() {
+  const tok = token;
+  if (tok === null) return;
+  const project = store.get().selectedProject;
+  const key = archiveKey(project);
+  const start = store.get().archive;
+  if (!start.lazy || start.loading || start.cursors[key] === null) return;
+  const generation = connectionGeneration;
+  const before = start.cursors[key] ?? null;
+  store.set({ archive: { ...start, loading: true, error: void 0 } });
+  try {
+    const fence = optimisticSessions.snapshotFence();
+    const page = await fetchArchivedPage(tok, { project, before });
+    if (token !== tok || connectionGeneration !== generation) return;
+    optimisticSessions.adopt(page.sessions, fence);
+    applySessions(optimisticSessions.project());
+    const archive = store.get().archive;
+    store.set({ archive: { ...archive, loading: false, cursors: { ...archive.cursors, [key]: page.next } } });
+  } catch (e) {
+    if (token !== tok || connectionGeneration !== generation) return;
+    if (shouldForgetToken(e)) {
+      disconnect(describeError(e), true);
+      return;
+    }
+    store.set({ archive: { ...store.get().archive, loading: false, error: errorText(e) } });
+  }
+}
+function loadMoreArchived() {
+  void loadArchivedPage();
+}
+function maybeLoadArchive(state) {
+  if (state.phase !== "app" || !state.statusFilter.archived) return;
+  if (archiveNeedsFirstPage(state.archive, state.selectedProject)) queueMicrotask(() => void loadArchivedPage());
 }
 async function fetchProjectedSnapshot(tok) {
   if (token !== tok) return null;
@@ -20439,22 +24662,31 @@ async function fetchProjectedSnapshot(tok) {
     let operationLockTimeoutMs;
     let operationClockMs;
     let daemonBootId;
+    let skippedRepos;
+    let archived;
+    let archiveEpoch = 0;
     const sessions = await optimisticSessions.refresh(async () => {
       generation = pendingRestores.beginSnapshot();
-      const snapshot = await fetchSessionSnapshot(tok);
+      const snapshot = await fetchSnapshotWithArchiveWindow(tok);
       authoritative = snapshot.sessions;
       operationLockTimeoutMs = snapshot.operationLockTimeoutMs;
       operationClockMs = snapshot.operationClockMs;
       daemonBootId = snapshot.daemonBootId;
+      skippedRepos = snapshot.skippedRepos;
+      archived = snapshot.archived;
+      archiveEpoch = snapshot.archiveEpoch;
       return authoritative;
-    });
+    }, () => archived !== void 0);
+    if (sessions !== null) clearArchiveDirty(archiveEpoch);
     return sessions === null ? null : {
       sessions,
       authoritative,
       generation,
       operationLockTimeoutMs,
       operationClockMs,
-      daemonBootId
+      daemonBootId,
+      skippedRepos,
+      archived
     };
   } catch (error) {
     requestResync();
@@ -20476,7 +24708,7 @@ function requestResync() {
     const eventGeneration = sessionEventGeneration;
     const mutationFence = optimisticSessions.snapshotFence();
     const restoreSnapshot = pendingRestores.beginSnapshot();
-    void fetchSessionSnapshot(tok).then((snapshot) => {
+    void fetchSnapshotWithArchiveWindow(tok).then((snapshot) => {
       const sessions = snapshot.sessions;
       if (requestGeneration !== resyncRequestGeneration || token !== tok) {
         return;
@@ -20485,17 +24717,21 @@ function requestResync() {
         requestResync();
         return;
       }
-      if (!optimisticSessions.snapshot(sessions, mutationFence)) {
+      if (!optimisticSessions.snapshot(sessions, mutationFence, snapshot.archived !== void 0)) {
         requestResync();
         return;
       }
+      sessionsSettled = store.get().live === "open";
       applySessions(optimisticSessions.project(), {
         kind: "snapshot",
         generation: restoreSnapshot,
         operationLockTimeoutMs: snapshot.operationLockTimeoutMs,
         operationClockMs: snapshot.operationClockMs,
-        daemonBootId: snapshot.daemonBootId
+        daemonBootId: snapshot.daemonBootId,
+        skippedRepos: snapshot.skippedRepos,
+        archived: snapshot.archived
       }, sessions);
+      clearArchiveDirty(snapshot.archiveEpoch);
       root?.setAttribute("data-af-resync-settled", "");
       resolveResyncCompletions();
     }).catch((error) => {
@@ -20533,17 +24769,23 @@ function isNativeControl(el2) {
   return el2.isContentEditable || el2.tagName === "BUTTON" || el2.tagName === "INPUT" || el2.tagName === "TEXTAREA" || el2.tagName === "SELECT" || el2.tagName === "A";
 }
 function onKeydown(e) {
+  if (tabShortcutRepeat.swallow(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   const state = store.get();
   if (state.phase !== "app") {
     return;
   }
   const target = e.target;
   const inTerminal = target ? termHost.contains(target) && !target.isContentEditable : false;
-  if (!inTerminal && e.key !== "Escape" && isNativeControl(target)) {
+  const isTerminalTextarea = inTerminal && target?.tagName === "TEXTAREA";
+  if (!isTerminalTextarea && e.key !== "Escape" && isNativeControl(target)) {
     return;
   }
   const selected = selectedSessionData();
-  const actionableSelected = selected && isActionableSession(selected) ? selected : null;
+  const actionableSelected = selected && isOpenableSession(selected) ? selected : null;
   const focus = state.selectedId && actionableSelected && state.view === "sessions" ? state.focus : "rail";
   const action = decideKey(
     e.key,
@@ -20560,17 +24802,17 @@ function onKeydown(e) {
       orderedIds: filterSessions(
         orderedSessions(scopeToProject(state.sessions, state.selectedProject)),
         state.statusFilter
-      ).filter(isActionableSession).map((s) => s.id),
+      ).filter(isOpenableSession).map((s) => s.id),
       selectedId: actionableSelected ? state.selectedId : null,
       tabCount: actionableSelected ? sessionTabs(actionableSelected).length : 1,
       activeTab: state.activeTab,
-      newTabKinds: actionableSelected ? ["shell", "vscode"].filter((kind) => canCreateTabKind(actionableSelected, kind)) : [],
+      newTabKinds: actionableSelected ? offeredNewTabKinds(actionableSelected) : [],
       // Closing is gated on the session being live, NOT on it being able to create
       // tabs: the daemon's CloseTab refuses only the agent tab. An archived session
       // is still excluded — the daemon does refuse that one (#1809).
       tabClosable: actionableSelected ? canCloseTabs(actionableSelected) : false
     },
-    { alt: e.altKey, ctrl: e.ctrlKey, altGraph: e.getModifierState("AltGraph") }
+    { alt: e.altKey, ctrl: e.ctrlKey, altGraph: e.getModifierState("AltGraph"), shift: e.shiftKey, meta: e.metaKey }
   );
   if (action.kind === "none") {
     return;
@@ -20595,7 +24837,10 @@ function onKeydown(e) {
       else switchTab(action.index);
       break;
     case "newTab":
-      createSessionTab(action.tabKind);
+      if (!e.repeat) {
+        tabShortcutRepeat.arm(e.code);
+        createSessionTab(action.tabKind);
+      }
       break;
     case "closeTab":
       if (shell) shell.closeTab(store.get().activeTab);
@@ -20664,6 +24909,7 @@ lucide/dist/esm/icons/square.mjs:
 lucide/dist/esm/icons/terminal.mjs:
 lucide/dist/esm/icons/trash-2.mjs:
 lucide/dist/esm/icons/triangle-alert.mjs:
+lucide/dist/esm/icons/wifi-off.mjs:
 lucide/dist/esm/icons/x.mjs:
 lucide/dist/esm/lucide.mjs:
   (**

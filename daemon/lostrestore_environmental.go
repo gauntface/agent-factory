@@ -8,6 +8,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	sessiontmux "github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -80,6 +81,21 @@ func lostRestoreEnvironmentalClass(err error) lostRestoreEnvClass {
 	// client-side as this sentinel — the errno itself cannot cross the wire,
 	// but its class can (#5295 review).
 	if errors.Is(err, apiproto.ErrRemoteResourceExhausted) {
+		return lostRestoreEnvErrno
+	}
+	// A project config that could not be read in time is the environment not
+	// answering a bounded probe, and its own message says to retry (#7077
+	// review). It waits on the bounded deadline share rather than burning the
+	// structural budget toward a durable give-up during a load window.
+	if session.IsProjectConfigUnknown(err) {
+		return lostRestoreEnvDeadline
+	}
+	// A restore refused because the session's tmux socket is missing under a
+	// possibly-live server (#4135) is waiting on the environment, not a session
+	// defect: charging it to the structural budget would give up on — and
+	// durably mark — a session whose agent is still running. It waits, listed
+	// and untouched, until the socket is verifiable.
+	if errors.Is(err, sessiontmux.ErrSessionSocketUnverified) {
 		return lostRestoreEnvErrno
 	}
 	// Neither half of an environmental non-answer signature is exempt on its

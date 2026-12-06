@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -19,6 +20,10 @@ type sessionActionTarget struct {
 	title     string
 	repoID    string
 	createdAt time.Time
+	// repoRoot is the project's root when the action began, for display only —
+	// it is not part of the identity. A failure that lands after the TUI left
+	// that project names it from here (#7381); empty where no report needs it.
+	repoRoot string
 }
 
 func captureSessionActionTarget(inst *session.Instance, repoID string) sessionActionTarget {
@@ -26,6 +31,15 @@ func captureSessionActionTarget(inst *session.Instance, repoID string) sessionAc
 		id: inst.ID, title: inst.Title, repoID: repoID,
 		createdAt: inst.CreatedAt,
 	}
+}
+
+// captureProjectActionTarget is captureSessionActionTarget for an action whose
+// failure may be reported after the TUI left the project: it also records the
+// project's root, so that report can name it.
+func (m *home) captureProjectActionTarget(inst *session.Instance) sessionActionTarget {
+	target := captureSessionActionTarget(inst, m.repoID)
+	target.repoRoot = m.repoRoot
+	return target
 }
 
 func (target sessionActionTarget) isZero() bool {
@@ -179,4 +193,18 @@ func (target sessionActionTarget) renameTabRequest(tabID, tabName, newName strin
 		ID: target.id, Title: target.title, RepoID: target.repoID,
 		TabID: tabID, TabName: tabName, NewName: newName,
 	}
+}
+
+// streamAddress returns the WS stream address for inst. A session with a
+// recorded stable id is dialed by it, ID-only (apiclient.StreamSession sends
+// by=id): a killed-and-recreated row cannot inherit the pane's input the way a
+// reused title can, a deferred attach really does reach the captured session
+// (#716's intent, carried onto the wire), and a stale id is refused rather than
+// reinterpreted as some other session's title (#4760 review). A pre-ID record
+// keeps the repo-scoped title contract: an empty id must not occupy the id slot.
+func streamAddress(inst *session.Instance, repoID string) apiclient.StreamSession {
+	if inst.ID != "" {
+		return apiclient.StreamSession{ID: inst.ID}
+	}
+	return apiclient.StreamSession{Title: inst.Title, RepoID: repoID}
 }

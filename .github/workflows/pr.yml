@@ -3,32 +3,51 @@ name: PR Validation
 on:
   pull_request:
     branches: [main]
+  # The post-merge verification lane. A main push runs EVERY job below —
+  # including the ones that never run on a pull_request any more (the two
+  # systemd lanes, the web selftest and the performance baselines), which is
+  # what "verify on main" means here. The nightly schedule below is the backstop
+  # when a run is cancelled or never raised. A main run is NOT cancelled by a
+  # newer merge (see the concurrency block): the group runs one at a time and
+  # keeps only the newest pending run.
+  push:
+    branches: [main]
+  # Full suite on main once a day. The push lane verifies each landing tip;
+  # this is the catch-all for the lanes a push cannot reach — a GITHUB_TOKEN
+  # merge nobody re-raised, and any regression that only the heavy jobs see.
+  schedule:
+    - cron: '37 4 * * *'
   # A merge queue creates a temporary gh-readonly-queue/… ref and dispatches the
   # merge_group event. The required "Lint" and "Build" checks below MUST run on
   # that event and report against the merge_group ref, or the queue never gets a
-  # result and every merge stalls forever. The jobs are the SAME ones the PR runs
-  # (none is gated on github.event_name), so they report the identical "Lint" and
-  # "Build" check contexts on the merged-result ref. Do NOT filter merge_group by
-  # branch — the queue only ever targets master, and a base-branch filter here is
-  # an easy way to silently stop the checks from running.
+  # result and every merge stalls forever. The required checks are the SAME
+  # jobs the PR runs, so they report the identical "Lint" and "Build" check
+  # contexts on the merged-result ref; the heavy jobs the PR skips run here too,
+  # gated by the scope outputs rather than by github.event_name directly (see
+  # web-selftest-scope for why that indirection exists). Do NOT filter
+  # merge_group by branch — the queue only ever targets main, and a
+  # base-branch filter here is an easy way to silently stop the checks from
+  # running.
   merge_group:
 
-  # A dispatch with no inputs gets probe=false: the full run. probe=true is the fail-first probe (#4563, docs/dev/probe-runs.md):
-  # only the Linux Test job runs, on the packages and -run regex given, and every
-  # other job is skipped.
+  # A dispatch with no inputs gets probe=false: the full run. probe=true is the
+  # fail-first probe (#4563, docs/dev/probe-runs.md): only the Linux Test job
+  # runs, on the packages and -run regex given, and every other job is skipped.
   #
   # A probe can be dispatched on a PR's head, and every job below still reports a
   # check run there, skipped ones included. The ruleset reads the required "Build"
   # and "Lint" by exact name and counts a skipped check as passing. So a
-  # probe must never report under a name a PR run uses. That is why the
-  # always-running jobs carry a probe-aware `name:`. GitHub does not evaluate the
-  # name of a skipped job (github.com/orgs/community/discussions/13261), so a
-  # probe's skipped rows are named by the bare expression, such as
+  # probe must never report under a name a PR run uses. That is why the jobs
+  # that still run on every pull_request carry a probe-aware `name:`. GitHub
+  # does not evaluate the name of a skipped job
+  # (github.com/orgs/community/discussions/13261), so a probe's skipped rows are
+  # named by the bare expression, such as
   # `inputs.probe && 'Lint (skipped by probe)' || 'Lint'` (measured on #4565),
   # and match no check. Were that ever fixed, they would read
-  # "… (skipped by probe)", which matches none either. test-systemd skips as one
-  # row, still named `Test (systemd, ${{ matrix.os }})`. web-selftest and perf keep plain names: they skip on ordinary PRs
-  # too, where an expression name would show raw, and no gate reads them.
+  # "… (skipped by probe)", which matches none either. The heavy jobs keep plain
+  # names: they now skip on ordinary PRs too, where an expression name would
+  # show raw, and no gate reads them. test-systemd skips as one row, still named
+  # `Test (systemd, ${{ matrix.os }})`.
   workflow_dispatch:
     inputs:
       probe:
@@ -56,8 +75,14 @@ concurrency:
   # A probe gets its own prefix. Otherwise a probe and a plain dispatch on the
   # same branch would share pr-refs/heads/<branch> and cancel each other, and
   # Build, which runs always(), fails on a cancelled need.
+  #
+  # Main is the exception: a run on refs/heads/main is never cancelled by a
+  # newer one, so every landing tip gets a completed verdict. Without cancel,
+  # GitHub runs one at a time and replaces an older PENDING run with the newest,
+  # so at most one run waits. PR and merge_group runs keep cancelling their
+  # stale heads.
   group: ${{ inputs.probe && 'probe-' || 'pr-' }}${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Read-only: workflow only checks out source and runs lint/test/build; it never comments on or modifies the PR.
 permissions:
@@ -67,7 +92,8 @@ jobs:
   lint:
     name: ${{ inputs.probe && 'Lint (skipped by probe)' || 'Lint' }}
     if: ${{ !inputs.probe }}
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 until #6281 (26.04 compatibility) lands.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -201,8 +227,11 @@ jobs:
       - name: Lint CI package installs and test the installer wrapper
         run: go test ./scripts/ -run Apt -count=1
 
-      # Same rationale again, one layer up: this helper decides whether the web
-      # selftest RUNS, and its tests also assert the wiring that gives a red run
+      # Lives in the Lint job because Lint is a required check, so this gates from
+      # the moment it lands; a dedicated job would need a ruleset edit before it
+      # gated anything. Uses the runner's preinstalled Node and the built-in
+      # node:test — no package.json, no install step. This helper decides whether
+      # the web selftest RUNS, and its tests also assert the wiring that gives a red run
       # teeth — that every job in this file is in Build's `needs`, that Build still
       # runs when a need fails, and that the trigger filter and the helper's path
       # list have not drifted apart. #2762 is what a check with no teeth costs, so
@@ -219,7 +248,8 @@ jobs:
         run: node --test .github/scripts/pr-probe.test.js
 
       # The stale-external-pr helper decides which fork PRs to auto-close, so
-      # its pure decision logic gates here in the required Lint job. Built-in node:test, no install step.
+      # its pure decision logic gates here in the required Lint job. Built-in
+      # node:test, no install step.
       - name: Test stale-external-pr helper
         run: node --test .github/scripts/stale-external-pr.test.js
 
@@ -252,7 +282,7 @@ jobs:
   # verdict reads "Test (probe)" and cannot pass for a PR's "Test".
   test:
     name: ${{ inputs.probe && 'Test (probe)' || 'Test' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -274,17 +304,21 @@ jobs:
       # Routed through scripts/ci-apt-install.sh so a third-party source in the
       # runner image cannot fail this required check by failing the update (#3774).
       - name: Install zsh
+        timeout-minutes: 25
         run: scripts/ci-apt-install.sh zsh
 
-      # There is deliberately no "warm alpine:3.20" step here any more (#2521).
-      # It used to live in this job alone, which was the whole problem: FOUR
+      # There is deliberately no "warm alpine:3.20" step here any more (#2521),
+      # and no "build the integration base image" step either (#7896). A warm
+      # step used to live in this job alone, which was the whole problem: FOUR
       # lanes run the full suite — this one, build.yml, auto-release.yml and
-      # stable-release.yml — and the warm only ever reached this one. Both
-      # observed failures landed on lanes that never had it, and the test's own
-      # "base image is pre-pulled by CI" message then misattributed them to
-      # buildkit re-resolving a cached tag. The base is now obtained by the test
-      # binary itself (integration/base_image_test.go), once, with retry, so
-      # every lane and every developer machine gets the same guarantee and no
+      # stable-release.yml (plus sandbox-e2e.yml and the registry-free job) —
+      # and the warm only ever reached this one. Both observed failures landed
+      # on lanes that never had it, and the test's own "base image is
+      # pre-pulled by CI" message then misattributed them to buildkit
+      # re-resolving a cached tag. The base is now obtained AND built by the
+      # test binary itself (integration/base_image_test.go), once, with retry
+      # and the packages installed under its own labelled budget, so every
+      # lane and every developer machine gets the same guarantee and no
       # future workflow can forget it.
 
       # -timeout is explicit rather than Go's default 10m per package (#3580).
@@ -300,8 +334,15 @@ jobs:
       # 2026-09-17, so 30m is ~3x the slowest. This job carries no
       # timeout-minutes (GitHub's 360m default), so the Go-side panic and its
       # goroutine dump always land first here regardless.
+      #
+      # AF_EXECGROUP_SUDO_TEST opts this throwaway runner in to the one test that
+      # starts a root process through passwordless sudo (internal/execgroup,
+      # #7074). It runs only with that set and CI=true, so a developer's shell
+      # exporting CI never starts one.
       - name: Run tests
         if: ${{ !inputs.probe }}
+        env:
+          AF_EXECGROUP_SUDO_TEST: "1"
         run: go test -v -race -count=1 -timeout 30m ./...
 
       # A probe's go test (#4563, docs/dev/probe-runs.md). It uses the same flags
@@ -389,15 +430,57 @@ jobs:
           fi
           exit "$status"
 
-  # The round-trip image builds must resolve NOTHING against a registry (#2521).
+  # The Go suite on Ubuntu 26.04, the next ubuntu-latest (#6281). Report-only:
+  # continue-on-error means a red run never blocks, so the leg makes drift
+  # visible without gating anything. 26.04 changes the host's coreutils to a
+  # multi-call uutils build and ships tmux 3.6, which is what broke the
+  # copy-and-rename test fixtures. Make it blocking once it has run green for a
+  # day. It never runs for a fail-first probe, which wants only the Linux Test.
+  test-ubuntu-26:
+    name: ${{ inputs.probe && 'Test (Ubuntu 26.04, skipped by probe)' || 'Test (Ubuntu 26.04, report-only)' }}
+    if: ${{ !inputs.probe }}
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.25"
+          cache: true
+
+      # Runner facts first: when this leg goes red, the image and the tmux and
+      # coreutils builds are what to compare against the 24.04 Test job.
+      - name: Runner facts
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          uname -r
+          tmux -V
+          sleep --version | head -1
+          zsh --version || true
+
+      # Same install as the Test job, for the same reason (internal/shellsuggest
+      # runs its tests under zsh).
+      - name: Install zsh
+        timeout-minutes: 25
+        run: scripts/ci-apt-install.sh zsh
+
+      - name: Run tests
+        run: go test -v -race -count=1 -timeout 30m ./...
+
+  # The round-trip image builds must fetch NOTHING over the network — no
+  # registry (#2521), no package mirror (#7896).
   #
   # That property is an absence — no request went out — and the ordinary suite
   # cannot tell an absent request from a healthy network, which is exactly how
   # the first fix attempt shipped believing it had removed a dependency it had
-  # not. This job stands up a second docker daemon with its egress dropped and
-  # measures it directly: the block is proven real, the bug's own reproduction
-  # is re-run (the public base, absent locally, must still fail in `load
-  # metadata`), and only then are the real Dockerfiles built.
+  # not. This job stands up a second docker daemon with its egress AND its
+  # forwarding dropped and measures it directly: the block is proven real, the
+  # bug's own reproduction is re-run (the public base, absent locally, must
+  # still fail in `load metadata`), and only then are the real Dockerfiles
+  # built — with the packages already baked into the seeded base, so a build
+  # that could reach nothing at all still completes.
   #
   # It runs on every PR rather than behind an `integration/**` filter: the thing
   # it protects is a property of the whole test harness, and the change most
@@ -406,7 +489,7 @@ jobs:
   registry-free:
     name: ${{ inputs.probe && 'Registry-free image build (skipped by probe)' || 'Registry-free image build' }}
     if: ${{ !inputs.probe }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -428,7 +511,13 @@ jobs:
   # while the exact tmux server and pane PIDs survive.
   test-systemd:
     name: Test (systemd, ${{ matrix.os }})
-    if: ${{ !inputs.probe }}
+    # Runs on the post-PR lanes only (main push, nightly, merge_group,
+    # dispatch) — never on pull_request. The event test is the scope job's
+    # `heavy` output rather than an `if:` on the event: see web-selftest-scope
+    # for why `if:` cannot carry it. The need also preserves the probe skip —
+    # a probe skips the scope job, so this never sees `heavy == 'true'`.
+    needs: [web-selftest-scope]
+    if: needs.web-selftest-scope.outputs.heavy == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -447,6 +536,7 @@ jobs:
       # Routed through scripts/ci-apt-install.sh so a third-party source in the
       # runner image cannot fail this step by failing the update (#3774).
       - name: Install lifecycle dependencies
+        timeout-minutes: 25
         run: scripts/ci-apt-install.sh tmux
 
       - name: Enable the systemd user manager
@@ -496,8 +586,11 @@ jobs:
           # sweep kills a TERM-ignoring hook inside its own bound, and the
           # launcher oracle releases a scope once systemd-run has exec'd (#3667 —
           # a stub cannot exec, so only a real launcher proves that handoff).
+          # And a stop's job read (#7474): a unit's process, handling its
+          # SIGTERM, reads a real `systemctl --user restart` as a restart and a
+          # `stop` as final, on each systemd generation.
           run_pinned ./internal/systemdunit \
-            '^(TestBoundScopeDiesWithItsOwnerWhileUnboundScopeSurvives|TestUnboundScopeIsASiblingOfTheDaemonUnit|TestStopHookScopesKillsATermIgnoringSurvivorWithinTheBound|TestTheLauncherOracleReleasesAScopeOnceItIsRegistered)$' 4
+            '^(TestBoundScopeDiesWithItsOwnerWhileUnboundScopeSurvives|TestUnboundScopeIsASiblingOfTheDaemonUnit|TestStopHookScopesKillsATermIgnoringSurvivorWithinTheBound|TestTheLauncherOracleReleasesAScopeOnceItIsRegistered|TestRestartJobReadsAsRestartAndStopAsFinal)$' 5
           # Then the RESTORE leg (#3682): a successor daemon adopts a hook run
           # still live in its real scope, and reports it finished only once that
           # scope actually exits. Every other adoption test scripts systemctl,
@@ -553,7 +646,7 @@ jobs:
   web:
     name: ${{ inputs.probe && 'Web (skipped by probe)' || 'Web' }}
     if: ${{ !inputs.probe }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -624,56 +717,66 @@ jobs:
   web-selftest-scope:
     name: ${{ inputs.probe && 'Web and performance scope (skipped by probe)' || 'Web and performance scope' }}
     if: ${{ !inputs.probe }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      run: ${{ steps.scope.outputs.run }}
-      perf_run: ${{ steps.scope.outputs.perf_run }}
+      heavy: ${{ steps.scope.outputs.heavy }}
+      selftest: ${{ steps.scope.outputs.selftest }}
+      perf: ${{ steps.scope.outputs.perf }}
+      tui: ${{ steps.scope.outputs.tui }}
     steps:
-      # depth 2 is exactly what the diff below needs and no more: on a
-      # pull_request event the checked-out HEAD is refs/pull/N/merge, whose first
-      # parent is the base tip and whose second is the PR head.
+      # depth 2 is exactly what the diff below needs: on a pull_request the
+      # checked-out HEAD is refs/pull/N/merge, whose first parent is the base tip.
       - uses: actions/checkout@v6
         with:
           fetch-depth: 2
 
-      - name: Decide whether the web selftest applies
+      - name: Decide which heavy jobs apply to this event
         id: scope
         run: |
           set -euo pipefail
-
-          # merge_group (and anything else that ever gains this workflow) has no
-          # merge commit to diff against here. Run the suite rather than guess:
-          # the queue only ever runs changes a PR already scoped.
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
-            echo "::notice::event is ${GITHUB_EVENT_NAME}, not pull_request — running the web selftest."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "perf_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          # The event gate. A pull_request runs the fast jobs plus any heavy job
+          # whose SURFACE the PR touches: `perf` (Performance and visual
+          # baselines) for web/**, app/**, ui/**, config/** and their harness,
+          # `tui` (TUI driver selftest) for ui/**, app/**, keys/** and the driver
+          # — each decided from the changed-file list by the tested helper
+          # .github/scripts/web-selftest-scope.js. Go-only PRs elsewhere run
+          # neither. systemd and the web selftest never run on a PR
+          # (owner decision 2026-10-27, merge throughput; main and the nightly
+          # verify them). Three master-only breaks a surface job would have
+          # caught on the PR: the TUI driver selftest vs a footer copy change
+          # (#5549 -> #5643), the config-page visual goldens (#4806 ->
+          # #5671/#5673), and the web bundle size budget (+2.3 KB gzip).
+          #
+          # A changed-files gate rather than workflow-level `paths:`, so Build
+          # still reports on every PR; a job this skips is `skipped`, which
+          # Build counts as success. Not knowing the diff runs the job.
+          #
+          # Every other event runs everything. `selftest` and `tui` are false on
+          # `push` only because web-selftest.yml and tui-driver-selftest.yml
+          # carry their own path-filtered push triggers for main.
+          heavy=false selftest=false perf=false tui=false
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            if base="$(git rev-parse --verify --quiet HEAD^1)"; then
+              # --no-renames: a rename must list the watched OLD path too.
+              git diff --no-renames --name-only "$base" HEAD > changed-paths.txt
+              perf="$(node .github/scripts/web-selftest-scope.js changed-paths.txt perf | sed 's/^perf_run=//')"
+              tui="$(node .github/scripts/web-selftest-scope.js changed-paths.txt tui | sed 's/^tui_run=//')"
+            else
+              echo "::warning::no base parent on HEAD — running the surface jobs rather than guessing."
+              perf=true tui=true
+            fi
+          else
+            heavy=true perf=true selftest=true tui=true
+            [ "${GITHUB_EVENT_NAME}" = "push" ] && selftest=false tui=false
           fi
-
-          # `git diff HEAD^1 HEAD` on the merge commit is the PR's effective change
-          # against the base — the same thing the workflow-level `paths:` filter
-          # would compute. If the parent is missing (a shallower clone than
-          # expected, a ref that is not a merge commit), that is a broken diff, not
-          # an empty one.
-          if ! base="$(git rev-parse --verify --quiet HEAD^1)"; then
-            echo "::warning::no base parent on HEAD — running the web selftest rather than guessing."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "perf_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # --no-renames is load-bearing, not stylistic. With rename detection on,
-          # `git diff --name-only` reports a rename as the NEW path ONLY — so
-          # moving scripts/container/web-selftest-entry.sh to an unwatched name
-          # would delete a harness entrypoint while the changed-path list never
-          # mentions it, and the suite would skip the PR that broke it. Disabling
-          # detection reports the rename as a delete plus an add, so the watched
-          # source path is present. Verified: `git diff --name-only` prints 1 path
-          # for a pure rename, `--no-renames` prints both.
-          git diff --no-renames --name-only "$base" HEAD > changed-paths.txt
-          node .github/scripts/web-selftest-scope.js changed-paths.txt >> "$GITHUB_OUTPUT"
-          node .github/scripts/web-selftest-scope.js changed-paths.txt perf >> "$GITHUB_OUTPUT"
+          echo "::notice::event=${GITHUB_EVENT_NAME} heavy=${heavy} selftest=${selftest} perf=${perf} tui=${tui}"
+          {
+            echo "heavy=${heavy}"
+            echo "selftest=${selftest}"
+            echo "perf=${perf}"
+            echo "tui=${tui}"
+          } >> "$GITHUB_OUTPUT"
 
   # The web client's acceptance proof (#1592 Phase 5 PR6, docs/dev/web-selftest.md),
   # called as a reusable workflow so that Build can list it in `needs` — a job in
@@ -691,14 +794,35 @@ jobs:
   web-selftest:
     name: Web selftest
     needs: [web-selftest-scope]
-    if: needs.web-selftest-scope.outputs.run == 'true'
+    # `selftest` is scope's run-verdict AND the event gate: never on
+    # pull_request, and never on `push` — web-selftest.yml's own push trigger
+    # already runs this exact suite on main (path-filtered), so calling it
+    # here too would double the repo's most expensive job on the same commit
+    # and race it under one concurrency group. merge_group, schedule and
+    # dispatch still call it.
+    if: needs.web-selftest-scope.outputs.selftest == 'true'
     uses: ./.github/workflows/web-selftest.yml
+
+  # The TUI driver selftest (#4000), called as a reusable workflow so Build can
+  # list it in `needs`. On a PR it runs only when the diff touches the TUI
+  # surface (see the scope job); on main pushes tui-driver-selftest.yml's own
+  # path-filtered trigger runs it, so the push event skips this call.
+  tui-driver-selftest:
+    name: TUI driver selftest
+    needs: [web-selftest-scope]
+    if: needs.web-selftest-scope.outputs.tui == 'true'
+    uses: ./.github/workflows/tui-driver-selftest.yml
 
   perf:
     name: Performance and visual baselines
     needs: [web-selftest-scope]
-    if: needs.web-selftest-scope.outputs.perf_run == 'true'
-    runs-on: ubuntu-latest
+    # `perf` is the scope verdict: on a PR it is true only when the diff touches
+    # the measured surface (web/**, app/**, ui/**, config/**, perf harness); on
+    # every non-PR event it is true. This job has no standalone workflow, so a
+    # main push runs it right here, on every landing tip the concurrency
+    # group leaves standing.
+    if: needs.web-selftest-scope.outputs.perf == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
@@ -719,7 +843,7 @@ jobs:
 
   build:
     name: ${{ inputs.probe && 'Build (skipped by probe)' || 'Build' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # "Build" and "Lint" are this repo's only required checks (ruleset 14851503),
     # so Build is where Test gets its teeth — a new standalone
     # job would gate nothing until someone edited the ruleset.
@@ -727,12 +851,14 @@ jobs:
     # `needs` ALONE is not enough, and this is the trap: a failed dependency leaves
     # Build SKIPPED, and a skipped required check does not fail — GitHub's docs are
     # explicit that dependent jobs "are skipped and do not report a failure", so the
-    # required check never goes red and the merge button stays live. So: run ALWAYS, and fail loudly on any unsuccessful need. Now a
-    # red test job turns the REQUIRED check red instead of quietly skipping it.
+    # required check never goes red and the merge button stays live. So: run
+    # ALWAYS, and fail loudly on any unsuccessful need. Now a red test job turns
+    # the REQUIRED check red instead of quietly skipping it.
     #
-    # `skipped` is deliberately NOT a failure here: web-selftest and perf skip
-    # whenever the scope job says the PR is outside their watched paths, a normal
-    # answer on most PRs. A skipped *scope* job would be a different matter, but its
+    # `skipped` is deliberately NOT a failure on a pull_request: systemd,
+    # web-selftest and perf never run there (main and the nightly run them).
+    # Off-PR the step below demands they succeed, so a skip cannot impersonate
+    # a pass on main. A skipped *scope* job would be a different matter, but its
     # only `if:` is the probe skip, and a probe skips Build too. Otherwise it skips
     # only when the run itself is going away.
     #
@@ -740,7 +866,7 @@ jobs:
     # is empty there, so the clause is true. A probe gates nothing, so Build has
     # nothing to stand in for, and running it would only spend a runner on
     # `go build` and repeat the probe's red Test as a second red row.
-    needs: [lint, test, test-systemd, web, registry-free, web-selftest-scope, web-selftest, perf]
+    needs: [lint, test, test-systemd, web, registry-free, web-selftest-scope, web-selftest, tui-driver-selftest, perf]
     if: always() && !inputs.probe
     steps:
       - name: Gate on the jobs this check stands in for
@@ -750,7 +876,17 @@ jobs:
           # needs['test-systemd'], not needs.test-systemd: a hyphen in a property path
           # is parsed as subtraction, so the dotted form silently yields an empty string.
           echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} test-systemd=${{ needs['test-systemd'].result }} web=${{ needs.web.result }} registry-free=${{ needs['registry-free'].result }}"
-          echo "web-selftest-scope=${{ needs['web-selftest-scope'].result }} web-selftest=${{ needs['web-selftest'].result }} perf=${{ needs.perf.result }}"
+          echo "web-selftest-scope=${{ needs['web-selftest-scope'].result }} web-selftest=${{ needs['web-selftest'].result }} tui-driver-selftest=${{ needs['tui-driver-selftest'].result }} perf=${{ needs.perf.result }}"
+          exit 1
+
+      # A skipped heavy job is fine on a pull_request (they verify main) but
+      # must never pass for a verdict anywhere else: if the scope job said
+      # "heavy" and a job still ended skipped, something upstream broke.
+      - name: Heavy jobs must have run off-PR
+        if: needs.web-selftest-scope.outputs.heavy == 'true' && (needs.test-systemd.result != 'success' || needs.perf.result != 'success')
+        run: |
+          echo "::error::A heavy job did not succeed on ${{ github.event_name }} — failing Build rather than letting a skip stand in for a pass."
+          echo "test-systemd=${{ needs['test-systemd'].result }} perf=${{ needs.perf.result }}"
           exit 1
 
       - uses: actions/checkout@v6

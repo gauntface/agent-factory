@@ -13,25 +13,33 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
+// maxPreviewSessionLines bounds PreviewSession: it is a glance at what an agent
+// is doing, not a capture. Scrollback and other tabs stay with Preview and
+// `af sessions preview`.
 const maxPreviewSessionLines = 40
 
 // PreviewSessionRequest asks for the last Lines lines of a session's agent tab.
-// Lines 0 means maxPreviewSessionLines.
+// ID is the session's stable id; Lines 0 means maxPreviewSessionLines.
 type PreviewSessionRequest struct {
 	ID    string `json:"id"`
 	Lines int    `json:"lines"`
 }
 
+// PreviewSessionResponse is the agent tab's visible screen as plain text.
 type PreviewSessionResponse struct {
 	Text string `json:"text"`
 }
 
-// PreviewSession is the public, read-only short form of Preview: the agent tab's
-// visible screen as plain text. It resolves by stable id against the tracked
-// instance map only, so an unknown id from a remote caller never costs a disk scan.
+// PreviewSession is the public, read-only short form of Preview: the last lines
+// of a session's agent tab as plain text, with escape sequences and control
+// characters removed. It reads a subset of what Preview already returns to the
+// same callers.
+//
+// It resolves by stable id in the tracked instance map only — never a title,
+// never a refresh — so an unknown id costs no disk scan, whoever sends it.
 func (s *controlServer) PreviewSession(req PreviewSessionRequest, resp *PreviewSessionResponse) error {
 	if req.ID == "" {
-		return fmt.Errorf("id is required")
+		return errors.New("id is required")
 	}
 	lines := req.Lines
 	if lines == 0 {
@@ -45,19 +53,20 @@ func (s *controlServer) PreviewSession(req PreviewSessionRequest, resp *PreviewS
 	}
 	m := s.manager
 	m.mu.Lock()
-	instance, repoID, title := m.trackedStreamSessionLocked(authoritativeStreamTarget(req.ID, ""))
-	_, killing := m.killsInFlight[daemonInstanceKey(repoID, title)]
+	instance, repoID := m.trackedSessionByIDLocked(req.ID)
+	killing := false
+	if instance != nil {
+		_, killing = m.killsInFlight[daemonInstanceKey(repoID, instance.Title)]
+	}
 	m.mu.Unlock()
-	if instance == nil {
+	switch {
+	case instance == nil:
 		return fmt.Errorf("session %q not found; pass the session id, not its title", req.ID)
-	}
-	if killing {
+	case killing:
 		return fmt.Errorf("session %q is being deleted", req.ID)
-	}
-	if instance.IsArchived() {
+	case instance.IsArchived():
 		return fmt.Errorf("session %q is archived; restore it to preview it", req.ID)
-	}
-	if !instance.Started() {
+	case !instance.Started():
 		return fmt.Errorf("session %q is not running; restore or start it to preview it", req.ID)
 	}
 	tabID := ""
@@ -78,6 +87,8 @@ func (s *controlServer) PreviewSession(req PreviewSessionRequest, resp *PreviewS
 	return nil
 }
 
+// previewSessionErr gives the two ways a live capture can lose its pane their own
+// actionable messages; anything else passes through.
 func previewSessionErr(id string, err error) error {
 	switch {
 	case errors.Is(err, session.ErrTabGone):
@@ -89,7 +100,8 @@ func previewSessionErr(id string, err error) error {
 }
 
 // plainText strips escape sequences, then the control bytes xansi.Strip keeps
-// (C0, DEL, C1) and invalid UTF-8 such as a raw 8-bit CSI.
+// (C0 other than newline and tab, DEL, C1) and invalid UTF-8 such as a raw
+// 8-bit CSI, so the text is safe to show anywhere.
 func plainText(s string) string {
 	s = xansi.Strip(s)
 	var b strings.Builder
@@ -107,6 +119,8 @@ func plainText(s string) string {
 	return b.String()
 }
 
+// lastLines returns the last n lines of text with trailing spaces trimmed and
+// the screen's trailing blank rows dropped, so a short pane is not mostly empty.
 func lastLines(text string, n int) string {
 	all := strings.Split(text, "\n")
 	for i := range all {

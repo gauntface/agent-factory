@@ -3,6 +3,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
@@ -14,21 +15,29 @@ import (
 // Split out of archive.go, which had grown past the file-length limit holding
 // both verbs (#1145); nothing here changed in the move.
 
-// restoreRemoteSession restores an archived off-box session (docker/ssh/hook) by
-// re-provisioning a fresh sandbox that clones the pushed branch back and
-// relaunching the agent (#1592 Phase 4 PR6) — the remote analogue of
-// RestoreArchived's worktree-move body, sharing its guards + locks. It reuses
-// RestoreFromArchive unchanged: BeginRestore fences the restore, then the
-// backend's Recover (recoverSandbox) re-provisions + relaunches + flips the
-// session live. The code survives via origin; a fresh agent runs on the pushed
-// branch (the pre-archive conversation lived only in the disposed sandbox).
+// restoreRemoteSession restores an archived off-box session (docker/ssh/hook) —
+// the remote analogue of RestoreArchived's worktree-move body, sharing its guards
+// + locks. It reuses RestoreFromArchive unchanged: BeginRestore fences the
+// restore, then the backend's Recover (recoverSandbox) brings the runtime back
+// and flips the session live.
+//
+// An ssh/sandbox row archived without a push (#5571 W8.5) keeps its workspace on
+// its host, and the restore REATTACHES it (W8.6): a new agent-server over the
+// existing worktree, the agent relaunched with its recorded conversation, nothing
+// cloned, pushed or re-hooked. Only a workspace the host proves gone, or a row
+// that was pushed (and docker/hook, which always push), gets a fresh sandbox that
+// clones the pushed branch back (#1592 Phase 4 PR6).
 func (m *Manager) restoreRemoteSession(repoID string, instance *session.Instance, title string) (string, error) {
+	what := "re-provisioning its sandbox"
+	if instance.ArchivedWorkspace() != nil {
+		what = "restoring its preserved workspace"
+	}
 	if err := instance.RestoreFromArchive(); err != nil {
 		// On a re-provision/relaunch failure RestoreFromArchive left the instance
 		// Lost; persist that and surface the failure (an explicit retry re-provisions
 		// from the still-pushed branch).
 		m.persistInstance(repoID, instance)
-		return "", fmt.Errorf("failed to restore remote session %q (re-provisioning its sandbox): %w", title, err)
+		return "", fmt.Errorf("failed to restore remote session %q (%s): %w", title, what, err)
 	}
 	// A FRESH sandbox now backs this session, so its accumulated remote-loss
 	// failures describe a sandbox that is gone (#1794). Reset BEFORE the persist
@@ -41,8 +50,16 @@ func (m *Manager) restoreRemoteSession(repoID string, instance *session.Instance
 	// (same session, new runtime), so nothing else can notice the swap; only this
 	// site knows it happened.
 	m.noteRuntimeReplaced(repoID, instance)
+	// The archive restore is the same explicit off-ramp the manual heal is: the
+	// pre-archive confirmations described the shelved runtime's cycle, and the
+	// poll sweep can sit between archive and restore forever — the flap
+	// episode ends here or a later loss inherits it (#5238 review). A pending
+	// awaitingConfirm arm retires with it: the fresh runtime's answers would
+	// otherwise confirm the STALE arm and charge it one flap datapoint
+	// (#5436).
+	m.clearLostRestoreEpisode(stableSessionKey(repoID, instance))
 	m.persistRuntimeReplacement(repoID, title, instance)
-	m.info().Printf("restored remote session %q (repo %s): fresh sandbox provisioned, branch cloned back, agent relaunched", title, repoID)
+	m.info().Printf("restored remote session %q (repo %s): runtime back, agent relaunched", title, repoID)
 	return restoredArchiveResult(instance, instance.GetWorktreePath())
 }
 
@@ -81,6 +98,14 @@ func (m *Manager) RestoreArchived(req RestoreArchivedRequest) (string, session.I
 // one body avoids a second title lookup between those sibling paths.
 func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, title string) (string, error) {
 	req := RestoreArchivedRequest{ID: instance.ID, Title: title, RepoID: repoID}
+	// A prune tombstone has no worktree to move back (#5189): refuse by naming the
+	// branch the work was kept on, instead of failing later on a missing path.
+	if at := instance.PrunedAt(); !at.IsZero() {
+		return "", session.PrunedRestoreError(title, instance.KeptBranch(), at)
+	}
+	if err := m.pruneRowFence(repoID, instance); err != nil {
+		return "", fmt.Errorf("cannot restore session %q: %w", title, err)
+	}
 	if err := instance.ValidateRuntimeAction(session.RuntimeActionRestoreArchived); err != nil {
 		return "", fmt.Errorf("cannot restore: %w", err)
 	}
@@ -158,6 +183,14 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 	if current != instance {
 		return "", fmt.Errorf("session %q changed state before restore could start", req.Title)
 	}
+	// Prune holds this same operation lock for its whole run, so a tombstone (or an
+	// interrupted prune) is visible here even if it landed during the wait (#5189).
+	if at := instance.PrunedAt(); !at.IsZero() {
+		return "", session.PrunedRestoreError(title, instance.KeptBranch(), at)
+	}
+	if err := m.pruneRowFence(repoID, instance); err != nil {
+		return "", fmt.Errorf("cannot restore session %q: %w", title, err)
+	}
 	// Re-run the shared runtime-entry guard under the operation lock, before the
 	// worktree move. A durable kill tombstone is terminal intent: restoring
 	// around it would appear to succeed, then finishUserKill would reap the
@@ -214,71 +247,66 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 	// path-only `worktree remove` cannot make atomic by itself.
 
 	// Resolve relocation ownership before reading repo-derived restore context.
+	// A conclusive ENOENT with no relocation record behind it (a recovery-path
+	// claim error joins ErrRelocateStateUnknown and never wraps a bare ENOENT)
+	// is a worktree deleted outside af — the archived-missing row the no-move
+	// archive commits (#5102). There are no bytes to move back; the kept branch
+	// is rebuilt into the restore destination instead.
+	placement := "worktree moved back to"
+	// placedByProof is true when the worktree was rebuilt or adopted rather than
+	// moved back under a claim: its directory was proven and its identity pinned
+	// (rebuildAbsentArchivedWorktree), and that pin is re-checked below at each
+	// boundary that would make the directory authoritative.
+	placedByProof := false
 	relocationClaim, err := m.claimRestoreRelocation(repoID, req.Title, instance)
-	if err != nil {
+	switch {
+	case err == nil:
+		if err := m.moveArchivedWorktreeBack(repoID, req.Title, instance, relocationClaim); err != nil {
+			return "", err
+		}
+	case errors.Is(err, os.ErrNotExist) && !errors.Is(err, sessiongit.ErrRelocateStateUnknown):
+		if err := m.rebuildAbsentArchivedWorktree(repoID, req.Title, instance); err != nil {
+			return "", err
+		}
+		placement = "worktree rebuilt from its kept branch at"
+		placedByProof = true
+	default:
 		return "", err
 	}
-	claimTransferred := false
-	defer func() {
-		if !claimTransferred {
-			instance.PreserveWorktreeRelocationClaimForRetry(relocationClaim)
+	// The directory af just placed is the only thing a missing row's restore may
+	// record and start the agent in. Rebuild and adoption both proved it and
+	// pinned its device/inode, but the hooks a rebuild starts, and anything else
+	// running as this user, can swap the name between that proof and the commit
+	// below — so the pin is reconfirmed before the commit and again before the
+	// respawn (#5102). A failure leaves the row archived, still flagged, and
+	// fenced by the git layer, and that state is persisted before the refusal is
+	// reported.
+	//
+	// The worktree-missing flag does NOT clear here, though the worktree is back
+	// where af put it. The pin lives only in memory, so the flag is the one
+	// durable fence on a placed directory, and the commit below writes the
+	// restored path to disk before the respawn-boundary reconfirmation runs.
+	// Cleared first, that write claimed the path authoritative while its identity
+	// was still unverified at the boundary that matters: a daemon that exited
+	// before the second reconfirmation restarted on a row that trusted whatever
+	// a same-UID process had swapped in, and a later restore would relocate its
+	// bytes or start the agent there as the session's worktree. Kept set, the
+	// commit persists the "restore was placing…" reason the rebuild and adoption
+	// stamped for the restored path. A crash before a later commit carries the
+	// clear therefore restarts on a flagged row: the next restore finds a
+	// directory at the path and must re-prove it through moveArchivedWorktreeBack's
+	// flagged-row guard, or finds none and rebuilds. The only record that drops the
+	// flag names a directory verified at the respawn boundary. The clear is just
+	// before the respawn, below.
+	if placedByProof {
+		if err := m.reconfirmPlacedRestoreWorktree(repoID, req.Title, instance, "before recording it"); err != nil {
+			return "", err
 		}
-	}()
-
-	repoPath := instance.GetRepoPath()
-	if repoPath == "" {
-		return "", fmt.Errorf("cannot restore session %q: no repo path on record", req.Title)
-	}
-	// Repo-gone check up front: SiblingWorktreePath and the worktree move both
-	// need the origin repo, so surface the actionable message (archive left
-	// intact) before either fails with a generic error.
-	if repoGone, err := m.guardRepoGoneRestore(repoID, req.Title, repoPath, instance, relocationClaim); err != nil {
-		claimTransferred = repoGone
-		return "", err
-	}
-	// Honor the configured worktree_root placement, exactly as session creation
-	// does (#1540): a subdirectory user's worktree is restored under
-	// $AF_HOME/worktrees/<branch>, not stranded beside the repo. The branch is
-	// needed only for subdirectory placement.
-	beforeRestoreWorktreePath()
-	dest, err := sessiongit.RestoreWorktreePath(repoPath, req.Title, instance.GetBranch())
-	if err != nil {
-		claimTransferred = true
-		return "", m.persistRestorePathFailure(repoID, req.Title, instance, relocationClaim, err)
-	}
-	beforeRestoreWorktreeUse()
-
-	// Move the worktree back next to the repo. A repo-gone failure leaves the
-	// archive intact (the git layer guarantees this) and surfaces an actionable
-	// message; the instance stays Archived.
-	claimTransferred = true
-	restoreWorktreeErr := instance.RestoreArchivedWorktreeHeldFencedWithClaim(dest, relocationClaim)
-	if err := restoreWorktreeErr; err != nil {
-		if errors.Is(err, sessiongit.ErrRepoGone) {
-			return "", m.persistRepoGoneAtRestoreUse(repoID, req.Title, repoPath, instance, err)
-		}
-		if errors.Is(err, sessiongit.ErrRelocateStateUnknown) {
-			// The bounded move may have reached either pathname before it was
-			// killed. The git layer retains destination + source with the captured
-			// directory identity; neither is destructive authority until a retry
-			// resolves it. Persist both handles before returning.
-			//
-			// Persist first, then report — and take the error-returning persist,
-			// not the log-and-continue one. The whole point of this branch is that
-			// the location must survive a restart, so a write that did NOT happen
-			// (full or read-only disk) reproduces the exact stranding it exists to
-			// prevent. Reporting the relocate error alone would tell the operator
-			// their worktree is safely recorded when nothing recorded it.
-			if perr := m.persistInstanceErr(repoID, instance); perr != nil {
-				return "", fmt.Errorf("restore of %q was cut off mid-relocate AND its recovery candidates could not be written to disk (%v); worktree recovery location: %s — inspect those path(s) before restarting the daemon: %w", req.Title, perr, worktreeRecoveryLocation(instance), err)
-			}
-			return "", fmt.Errorf("restore of %q was cut off mid-relocate; both possible worktree locations are recorded (%s), destructive cleanup is blocked, and a retry will resolve the directory identity: %w", req.Title, worktreeRecoveryLocation(instance), err)
-		}
-		return "", m.persistUnresolvedRestoreFailure(repoID, req.Title, instance, relocationClaim, err)
 	}
 
 	// The relocate SUCCEEDED, so the worktree's new location is now certain — and
-	// it exists only in memory, exactly as on the cut-off branch above.
+	// it exists only in memory, exactly as on moveArchivedWorktreeBack's cut-off
+	// branch.
 	// setWorktreeLocation updated g.worktreePath; this write is the only thing that
 	// carries it across a restart, so it takes the error-returning persist for the
 	// reason that branch already spells out (#2880). A restore nothing recorded is
@@ -294,7 +322,15 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 	// either way.
 	restoredPath := instance.GetWorktreePath()
 	commitRestore := func() error {
-		if perr := m.persistInstanceErr(repoID, instance); perr != nil {
+		// Under worktree admission the start lock must not be taken: it sits to the
+		// LEFT of admission in the documented order, and create holds it while it
+		// waits on admission (#6197). Admission is released right after the respawn,
+		// so the commits after it take the ordinary path.
+		persist := m.persistInstanceErr
+		if worktreeAdmissionHeld {
+			persist = m.persistUnderAdmission
+		}
+		if perr := persist(repoID, instance); perr != nil {
 			return fmt.Errorf("the worktree for %q was moved back to %s but that location could not be written to disk (%v); "+
 				"nothing durable points at it — move it back or re-register it manually before restarting the daemon",
 				req.Title, restoredPath, perr)
@@ -325,7 +361,48 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 	// OpNone and would now refuse its own operation's fence. Its BeginRestore edge
 	// keeps that strict guard; BeginRestoreUnderHeldFence is the entry for the row
 	// that arrives already fenced.
+	if placedByProof {
+		if err := m.reconfirmPlacedRestoreWorktree(repoID, req.Title, instance, "before starting the agent in it"); err != nil {
+			return failedRestoredArchiveResult(instance, restoredPath, err)
+		}
+	}
+	// The worktree is back where af put it — moved back, or rebuilt or adopted
+	// and now verified at the respawn boundary — so a worktree-missing flag on
+	// this row is stale, and the respawn and the commits after it must not carry
+	// it (#5102). The flag is sticky by design: only af re-placing the worktree
+	// clears it, and both routes above are such a placement. It needs no persist
+	// of its own: either commit below carries it, and a crash during the respawn
+	// leaves the safer Missing=true from the first commit. Unconditional, because
+	// it is a no-op on a row that was never flagged.
+	instance.ClearWorktreeMissing()
+
+	// RestoreFromArchive reaches LocalBackend's Recover → respawn, which can
+	// rebuild the restored path if it vanishes before being inspected — and a
+	// rebuild arms a stale-pane teardown obligation that must be durable at
+	// both its transitions (#5371 review). Install the checkpoint the setter
+	// requires.
+	instance.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+	// A fresh rebuild arms branch ownership durably before its `worktree add` —
+	// the same whole-row persist the teardown arming uses — so a SIGKILL/OOM in
+	// that window cannot strand an af-created branch beside a persisted `false`
+	// (#8066 crash window).
+	instance.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
+	instance.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error {
+		return m.stopVSCodeForInstance(key, i.ID)
+	})
+	// The respawn's persist hook, as every other daemon re-spawn path installs
+	// it (#7209 review R2-1): a restore that refuses the recorded conversation
+	// (#7206's own route: /clear, archive, restore) makes its replacement
+	// durable before the spawn, and a relocation it settles likewise. The write
+	// is commitRestore's, taken under admission while the runtime call holds it.
+	instance.SetRelocationSettleNotify(func(i *session.Instance) error {
+		if worktreeAdmissionHeld {
+			return m.persistUnderAdmission(repoID, i)
+		}
+		return m.persistInstanceErr(repoID, i)
+	})
 	restoreRuntimeErr := instance.RestoreFromArchiveHeldFenced()
+	instance.SetRelocationSettleNotify(nil)
 	// LocalBackend's Recover can rebuild if the restored path vanishes before it
 	// inspects it. Keep the same admission through that one rebuild choke point,
 	// then release as soon as the runtime call returns; persistence and reporting
@@ -341,10 +418,107 @@ func (m *Manager) restoreArchivedInstance(instance *session.Instance, repoID, ti
 		return failedRestoredArchiveResult(instance, restoredPath, fmt.Errorf("restored worktree for %q but failed to re-spawn its agent (it will be retried): %w", req.Title, err))
 	}
 	m.noteRuntimeReplaced(repoID, instance)
+	// Same off-ramp as the remote arm above: a successful archive restore
+	// closes the flap episode the pre-archive confirmations counted, and
+	// retires a pending awaitingConfirm arm with it (#5436).
+	m.clearLostRestoreEpisode(stableSessionKey(repoID, instance))
 	worktreePath := instance.GetWorktreePath()
 	if perr := commitRestore(); perr != nil {
 		return failedRestoredArchiveResult(instance, worktreePath, fmt.Errorf("re-spawned the agent for %q, but %w", req.Title, perr))
 	}
-	m.info().Printf("restored session %q (repo %s): worktree moved back to %s, agent re-spawned", req.Title, repoID, worktreePath)
+	m.info().Printf("restored session %q (repo %s): %s %s, agent re-spawned", req.Title, repoID, placement, worktreePath)
 	return restoredArchiveResult(instance, worktreePath)
+}
+
+// moveArchivedWorktreeBack is the restore route for an archived worktree whose
+// relocation claim resolved a directory: it moves that directory back next to
+// the repo and re-registers it, reporting every failure already persisted and
+// worded for the caller to return.
+func (m *Manager) moveArchivedWorktreeBack(repoID, title string, instance *session.Instance, relocationClaim sessiongit.RelocationClaim) error {
+	claimTransferred := false
+	defer func() {
+		if !claimTransferred {
+			instance.PreserveWorktreeRelocationClaimForRetry(relocationClaim)
+		}
+	}()
+
+	// A persisted worktree-missing flag means the directory af tracked was
+	// deleted (#5102). A claim that now succeeds found SOMETHING at that path,
+	// and by default nothing proves it is the session's worktree — a mkdir, an
+	// unrelated checkout, a restore from backup all look the same from here.
+	// Moving it back and starting the agent in it would hand its files to the
+	// agent, so it may continue only on git's own proof that the claimed
+	// directory is this session's checkout (VerifyClaimedWorktree) — the user
+	// putting the archive back, which the rebuild route's refusal asks for.
+	// Anything else refuses closed: once the path is cleared, the retry takes the
+	// rebuild route. The flag is sticky exactly so a reappearing path cannot
+	// quietly re-qualify the row; the caller clears it once the restore commits.
+	if missing, _ := instance.WorktreeMissing(); missing {
+		verifyErr := instance.VerifyClaimedWorktree(relocationClaim)
+		if verifyErr != nil {
+			claimTransferred = true
+			instance.ReturnWorktreeClaimUnverified(relocationClaim)
+			refusal := fmt.Errorf(
+				"cannot restore session %q: its archived worktree %s was recorded as deleted outside af, and the directory now at that path is not one git proves is the session's checkout (%v) — af will not move it back or start the agent in it; inspect %s, remove it or move it aside if it is not the session's work, then retry (restore then rebuilds the worktree from its kept branch)",
+				title, relocationClaim.Path, verifyErr, relocationClaim.Path)
+			if perr := m.persistUnderAdmission(repoID, instance); perr != nil {
+				return errors.Join(refusal, fmt.Errorf("could not persist its unverified-worktree fence: %w", perr))
+			}
+			return refusal
+		}
+		m.info().Printf("restore of session %q: git proves the directory at %s is the session's own checkout (put back after it was recorded as deleted); moving it back", title, relocationClaim.Path)
+	}
+
+	repoPath := instance.GetRepoPath()
+	if repoPath == "" {
+		return fmt.Errorf("cannot restore session %q: no repo path on record", title)
+	}
+	// Repo-gone check up front: SiblingWorktreePath and the worktree move both
+	// need the origin repo, so surface the actionable message (archive left
+	// intact) before either fails with a generic error.
+	if repoGone, err := m.guardRepoGoneRestore(repoID, title, repoPath, instance, relocationClaim); err != nil {
+		claimTransferred = repoGone
+		return err
+	}
+	// Honor the configured worktree_root placement, exactly as session creation
+	// does (#1540): a subdirectory user's worktree is restored under
+	// $AF_HOME/worktrees/<branch>, not stranded beside the repo. The branch is
+	// needed only for subdirectory placement.
+	beforeRestoreWorktreePath()
+	dest, err := sessiongit.RestoreWorktreePath(repoPath, title, instance.GetBranch())
+	if err != nil {
+		claimTransferred = true
+		return m.persistRestorePathFailure(repoID, title, instance, relocationClaim, err)
+	}
+	beforeRestoreWorktreeUse()
+
+	// Move the worktree back next to the repo. A repo-gone failure leaves the
+	// archive intact (the git layer guarantees this) and surfaces an actionable
+	// message; the instance stays Archived.
+	claimTransferred = true
+	restoreWorktreeErr := instance.RestoreArchivedWorktreeHeldFencedWithClaim(dest, relocationClaim)
+	if err := restoreWorktreeErr; err != nil {
+		if errors.Is(err, sessiongit.ErrRepoGone) {
+			return m.persistRepoGoneAtRestoreUse(repoID, title, repoPath, instance, err)
+		}
+		if errors.Is(err, sessiongit.ErrRelocateStateUnknown) {
+			// The bounded move may have reached either pathname before it was
+			// killed. The git layer retains destination + source with the captured
+			// directory identity; neither is destructive authority until a retry
+			// resolves it. Persist both handles before returning.
+			//
+			// Persist first, then report — and take the error-returning persist,
+			// not the log-and-continue one. The whole point of this branch is that
+			// the location must survive a restart, so a write that did NOT happen
+			// (full or read-only disk) reproduces the exact stranding it exists to
+			// prevent. Reporting the relocate error alone would tell the operator
+			// their worktree is safely recorded when nothing recorded it.
+			if perr := m.persistUnderAdmission(repoID, instance); perr != nil {
+				return fmt.Errorf("restore of %q was cut off mid-relocate AND its recovery candidates could not be written to disk (%v); worktree recovery location: %s — inspect those path(s) before restarting the daemon: %w", title, perr, worktreeRecoveryLocation(instance), err)
+			}
+			return fmt.Errorf("restore of %q was cut off mid-relocate; both possible worktree locations are recorded (%s), destructive cleanup is blocked, and a retry will resolve the directory identity: %w", title, worktreeRecoveryLocation(instance), err)
+		}
+		return m.persistUnresolvedRestoreFailure(repoID, title, instance, relocationClaim, err)
+	}
+	return nil
 }

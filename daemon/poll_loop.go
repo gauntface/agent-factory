@@ -66,6 +66,13 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 			// root title). Backoff-throttled per session, like root-ensure.
 			manager.RestoreLostSessions()
 
+			// Arm a conversation capture for any live Codex row that has none —
+			// the daemon restarted into it, or it predates capture (#6769).
+			// Runs after RestoreLostSessions so a row the pass just re-spawned
+			// is seen on its real liveness, and admission itself is cheap: the
+			// armed loop, not this pass, owns the per-attempt store walk.
+			manager.ArmConversationCaptures()
+
 			// Retry any SETTLEMENT write that did not land — the writes that record
 			// the outcome of an irreversible step (#2781, #2883). A no-op unless a
 			// write actually failed, and it holds each row's op-lock, so a session
@@ -108,13 +115,20 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 
 			manager.ResumeLimitedSessions()
 
+			// Usage-reading proofs for stored walls are folded into durable
+			// retractions by a DEDICATED goroutine
+			// (startAccountLimitReconcileLoop), never here: the durable scan
+			// and per-account rollout reads it owns are megabytes of work and
+			// must never suspend this 1 Hz loop (#6776 1d, #6802 review).
+
 			// Report proposal docs that changed on disk to open Docs tabs. A stat
 			// of each watched doc; it commits nothing.
 			manager.ScanProposals()
 
-			// Send proposal edits to idle agents (proposal push). A delivery runs
-			// on its own goroutine, so it never holds this loop.
-			manager.pushProposals()
+			// Deliver owed proposal rules contracts to sessions whose panes
+			// can take them. A delivery runs on its own goroutine, so it never
+			// holds this loop.
+			manager.deliverOwedProposalBriefs()
 
 			// Handle stop before ticker.
 			select {

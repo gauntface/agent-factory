@@ -12,6 +12,24 @@ import (
 const (
 	attachRefPrefix = "refs/af/attach/"
 	cursorRefPrefix = "refs/af/cursor/"
+	briefRefPrefix  = "refs/af/brief/"
+)
+
+// BriefState is the state of the briefing marker a session holds for one
+// attachment (#6755). The marker's blob is "<slug> <state>".
+type BriefState string
+
+const (
+	// BriefOwed means a request asked the daemon to brief the agent and the
+	// contract prompt has not reached it yet.
+	BriefOwed BriefState = "owed"
+	// BriefDone means the contract was delivered for this attachment (a send
+	// that may have landed counts; a double paste is worse than a lost one).
+	BriefDone BriefState = "done"
+	// BriefUnconfirmed means the send may have landed but the pane never
+	// confirmed it. It settles like done — never resent — but reports itself
+	// honestly when a repeated attach asks what happened.
+	BriefUnconfirmed BriefState = "unconfirmed"
 )
 
 // ErrNotAttached means the session has no proposal.
@@ -23,8 +41,8 @@ func (s *Store) Attached(sessionID string) (string, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return "", err
 	}
-	if !s.initialized() {
-		return "", nil
+	if ok, err := s.present(); !ok || err != nil {
+		return "", err
 	}
 	return s.attachedLocked(sessionID)
 }
@@ -35,16 +53,104 @@ func (s *Store) attachedLocked(sessionID string) (string, error) {
 		if _, verr := s.git(nil, "rev-parse", "--verify", "--quiet", attachRefPrefix+sessionID); verr != nil {
 			return "", nil
 		}
+		if kind, terr := s.git(nil, "cat-file", "-t", attachRefPrefix+sessionID); terr != nil || strings.TrimSpace(kind) != "blob" {
+			return "", fmt.Errorf("%w: session %s: the ref names no readable blob", errBadAttachment, sessionID)
+		}
 		return "", err
 	}
-	return strings.TrimSpace(out), nil
+	slug := strings.TrimSpace(out)
+	if err := ValidateSlug(slug); err != nil {
+		return "", fmt.Errorf("%w: session %s: %v", errBadAttachment, sessionID, err)
+	}
+	return slug, nil
+}
+
+// errBadAttachment marks an attachment ref whose blob names no valid slug.
+// Attach and Detach replace or drop such a ref; everything else refuses it.
+var errBadAttachment = errors.New("corrupt proposal attachment; run af proposal attach or detach to repair it")
+
+// Brief returns the slug and state of the session's briefing marker, or
+// "", "" when it has none.
+func (s *Store) Brief(sessionID string) (string, BriefState, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return "", "", err
+	}
+	if ok, err := s.present(); !ok || err != nil {
+		return "", "", err
+	}
+	return s.briefLocked(sessionID)
+}
+
+func (s *Store) briefLocked(sessionID string) (string, BriefState, error) {
+	out, err := s.git(nil, "cat-file", "blob", briefRefPrefix+sessionID)
+	if err != nil {
+		if _, verr := s.git(nil, "rev-parse", "--verify", "--quiet", briefRefPrefix+sessionID); verr != nil {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("proposal briefing marker of session %s: %w", sessionID, err)
+	}
+	f := strings.Fields(out)
+	if len(f) != 2 {
+		return "", "", fmt.Errorf("corrupt proposal briefing marker of session %s: %q", sessionID, strings.TrimSpace(out))
+	}
+	if err := ValidateSlug(f[0]); err != nil {
+		return "", "", fmt.Errorf("corrupt proposal briefing marker of session %s: %v", sessionID, err)
+	}
+	switch BriefState(f[1]) {
+	case BriefOwed:
+		return f[0], BriefOwed, nil
+	case BriefDone:
+		return f[0], BriefDone, nil
+	case BriefUnconfirmed:
+		return f[0], BriefUnconfirmed, nil
+	}
+	return "", "", fmt.Errorf("corrupt proposal briefing marker of session %s: state %q", sessionID, f[1])
+}
+
+// AttachOwing is Attach plus the briefing debt, in the same transaction:
+// the request asked the daemon to deliver the contract, so the marker is
+// armed (or kept, on a same-slug resync) at the moment the attachment becomes
+// visible — the push machinery can never see one without the other.
+func (s *Store) AttachOwing(slug, sessionID string) error {
+	return s.attachOwing(slug, sessionID, true)
+}
+
+// MarkBriefDone settles the session's briefing marker for slug after a send:
+// confirmed deliveries record done, unconfirmed ones record unconfirmed, so a
+// later attach repeats the honest state instead of claiming a delivery that
+// was never verified. It does nothing when the marker no longer owes slug,
+// so a delivery finishing late never retires a debt that is not its own.
+func (s *Store) MarkBriefDone(sessionID, slug string, d Delivery) error {
+	if err := validateSessionID(sessionID); err != nil {
+		return err
+	}
+	return s.withLock(func() error {
+		got, cur, err := s.briefLocked(sessionID)
+		if err != nil || got != slug || cur != BriefOwed {
+			return err
+		}
+		state := BriefDone
+		if d == DeliveryUnconfirmed {
+			state = BriefUnconfirmed
+		}
+		return s.writeBriefLocked(sessionID, slug, state)
+	})
+}
+
+func (s *Store) writeBriefLocked(sessionID, slug string, state BriefState) error {
+	blob, err := s.git([]byte(slug+" "+string(state)+"\n"), "hash-object", "-w", "--stdin")
+	if err != nil {
+		return err
+	}
+	_, err = s.git(nil, "update-ref", briefRefPrefix+sessionID, strings.TrimSpace(blob))
+	return err
 }
 
 // Attachments maps each attached session ID to its slug.
 func (s *Store) Attachments() (map[string]string, error) {
 	got := map[string]string{}
-	if !s.initialized() {
-		return got, nil
+	if ok, err := s.present(); !ok || err != nil {
+		return got, err
 	}
 	out, err := s.git(nil, "for-each-ref", "--format=%(refname)", attachRefPrefix)
 	if err != nil {
@@ -53,6 +159,9 @@ func (s *Store) Attachments() (map[string]string, error) {
 	for _, ref := range strings.Fields(out) {
 		id := strings.TrimPrefix(ref, attachRefPrefix)
 		slug, err := s.attachedLocked(id)
+		if errors.Is(err, errBadAttachment) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -63,8 +172,15 @@ func (s *Store) Attachments() (map[string]string, error) {
 
 // Attach attaches session sessionID to proposal slug. A session holds at most
 // one proposal, so this replaces an earlier attachment. Attaching again to the
-// same slug keeps the cursor, so no unread change is skipped.
+// same slug keeps the cursor, so no unread change is skipped, and keeps the
+// briefing marker, so a repeated attach is not a new briefing. Attaching a
+// different slug drops the marker: a later re-attach of the first slug owes
+// its contract again.
 func (s *Store) Attach(slug, sessionID string) error {
+	return s.attachOwing(slug, sessionID, false)
+}
+
+func (s *Store) attachOwing(slug, sessionID string, owe bool) error {
 	if err := validateSessionID(sessionID); err != nil {
 		return err
 	}
@@ -73,11 +189,26 @@ func (s *Store) Attach(slug, sessionID string) error {
 			return err
 		}
 		current, err := s.attachedLocked(sessionID)
+		if errors.Is(err, errBadAttachment) {
+			current, err = "", nil
+		}
 		if err != nil {
 			return err
 		}
 		if current == slug {
-			return s.ensureCursor(sessionID)
+			if err := s.ensureCursor(sessionID); err != nil {
+				return err
+			}
+			if !owe {
+				return nil
+			}
+			// A same-slug resync keeps a settled marker — the contract still
+			// goes exactly once — but re-arms a missing or corrupt one.
+			got, _, err := s.briefLocked(sessionID)
+			if err == nil && got == slug {
+				return nil
+			}
+			return s.writeBriefLocked(sessionID, slug, BriefOwed)
 		}
 		if _, err := s.snapshot(); err != nil {
 			return err
@@ -86,14 +217,22 @@ func (s *Store) Attach(slug, sessionID string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.git(nil, "update-ref", attachRefPrefix+sessionID, strings.TrimSpace(blob)); err != nil {
-			return err
-		}
 		head, err := s.head()
 		if err != nil {
 			return err
 		}
-		_, err = s.git(nil, "update-ref", cursorRefPrefix+sessionID, head)
+		tx := "update " + attachRefPrefix + sessionID + " " + strings.TrimSpace(blob) + "\n" +
+			"update " + cursorRefPrefix + sessionID + " " + head + "\n"
+		if owe {
+			brief, err := s.git([]byte(slug+" "+string(BriefOwed)+"\n"), "hash-object", "-w", "--stdin")
+			if err != nil {
+				return err
+			}
+			tx += "update " + briefRefPrefix + sessionID + " " + strings.TrimSpace(brief) + "\n"
+		} else {
+			tx += "delete " + briefRefPrefix + sessionID + "\n"
+		}
+		_, err = s.git([]byte(tx), "update-ref", "--stdin")
 		return err
 	})
 }
@@ -114,22 +253,25 @@ func (s *Store) ensureCursor(sessionID string) error {
 	return err
 }
 
-// Detach removes the attachment and cursor of session sessionID. It returns
-// the slug it was attached to, or "" when it had none.
+// Detach removes the attachment, cursor and briefing marker of session
+// sessionID. It returns the slug it was attached to, or "" when it had none.
 func (s *Store) Detach(sessionID string) (string, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return "", err
 	}
-	if !s.initialized() {
-		return "", nil
+	if ok, err := s.present(); !ok || err != nil {
+		return "", err
 	}
 	var slug string
 	err := s.withLock(func() error {
 		var err error
-		if slug, err = s.attachedLocked(sessionID); err != nil {
+		if slug, err = s.attachedLocked(sessionID); errors.Is(err, errBadAttachment) {
+			slug, err = "", nil
+		}
+		if err != nil {
 			return err
 		}
-		for _, ref := range []string{attachRefPrefix + sessionID, cursorRefPrefix + sessionID} {
+		for _, ref := range []string{attachRefPrefix + sessionID, cursorRefPrefix + sessionID, briefRefPrefix + sessionID} {
 			if _, err := s.git(nil, "update-ref", "-d", ref); err != nil {
 				return err
 			}
@@ -164,7 +306,9 @@ func (s *Store) Changes(sessionID string) (*Changes, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return nil, err
 	}
-	if !s.initialized() {
+	if ok, err := s.present(); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, ErrNotAttached
 	}
 	var res *Changes
@@ -210,7 +354,9 @@ func (s *Store) Checkpoint(sessionID string) (*Checkpoint, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return nil, err
 	}
-	if !s.initialized() {
+	if ok, err := s.present(); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, ErrNotAttached
 	}
 	var res *Checkpoint
@@ -314,61 +460,13 @@ func (s *Store) unseen(slug, sessionID, from, to string, withDiff bool) ([]Edit,
 	return edits, nil
 }
 
-// Unseen counts the commits that Changes would return for session sessionID
-// now, and returns its slug. It takes no snapshot and does not move the cursor,
-// so edits on disk that are not committed yet do not count.
-func (s *Store) Unseen(sessionID string) (string, int, error) {
-	if err := validateSessionID(sessionID); err != nil {
-		return "", 0, err
-	}
-	if !s.initialized() {
-		return "", 0, ErrNotAttached
-	}
-	slug, cursor, err := s.sessionState(sessionID)
-	if err != nil {
-		return "", 0, err
-	}
-	head, err := s.head()
-	if err != nil {
-		return "", 0, err
-	}
-	edits, err := s.unseen(slug, sessionID, cursor, head, false)
-	if err != nil {
-		return "", 0, err
-	}
-	return slug, len(edits), nil
-}
-
-// RewindCursor moves the cursor of session sessionID back from to, where a
-// Changes call left it, to from. It does nothing when the cursor has moved
-// since, so it never hides an edit that a later pull or checkpoint showed.
-func (s *Store) RewindCursor(sessionID, from, to string) error {
-	if err := validateSessionID(sessionID); err != nil {
-		return err
-	}
-	return s.withLock(func() error {
-		current, err := s.git(nil, "rev-parse", "--verify", "--quiet", cursorRefPrefix+sessionID)
-		if err != nil {
-			if isExitCode(err, 1) {
-				return nil
-			}
-			return err
-		}
-		if strings.TrimSpace(current) != to {
-			return nil
-		}
-		_, err = s.git(nil, "update-ref", cursorRefPrefix+sessionID, from, to)
-		return err
-	})
-}
-
 func (s *Store) commitDiff(commit, slug string) ([]string, string, error) {
 	rel := "--relative=" + slug + "/"
 	names, err := s.git(nil, "show", "--format=", "--name-only", rel, commit)
 	if err != nil {
 		return nil, "", err
 	}
-	patch, err := s.git(nil, "show", "--format=", "--patch", rel, commit)
+	patch, err := s.git(nil, "show", "--format=", "--patch", "--text", "--no-ext-diff", "--no-textconv", rel, commit)
 	if err != nil {
 		return nil, "", err
 	}

@@ -30,17 +30,20 @@ func TestValidateAccountEnvironmentCommand_RefusesXargsMarkerInCommandSlot(t *te
 		require.Error(t, err, "command %q must not replace the sibling account environment", command)
 		require.Contains(t, err.Error(), "sets an identity or shell-startup variable")
 	}
-	// A plain substitution into an ordinary argument stays accepted. So does
-	// the report's first shape: xargs never substitutes its own COMMAND word
-	// (GNU xargs 4.9: `printf 'env\n' | xargs -I{} {} A` tries to execute a
-	// literal `{}`), so `{}` there is a fixed program name like any other.
+	// A plain substitution into an ordinary argument stays accepted.
 	for _, command := range []string{
 		"xargs -I{} echo {}",
 		"xargs -I{} env codex {}",
-		"xargs -I{} {} CODEX_HOME=/x codex",
 	} {
 		require.NoError(t, ValidateAccountEnvironmentCommand(command, account), "command %q", command)
 	}
+	// xargs never substitutes its own COMMAND word (GNU xargs 4.9:
+	// `printf 'env\n' | xargs -I{} {} A` executes a literal `{}`), so the
+	// marker slot is a program literally named `{}` — an unrecognized
+	// command whose tail is judged as on master: #7589's item-2 rule
+	// moved to #7603, and a NAME=value word in an unmodelled tail admits.
+	require.NoError(t, ValidateAccountEnvironmentCommand("xargs -I{} {} CODEX_HOME=/x codex", account),
+		"command %q is judged as on master: an unmodelled command's NAME= argv admits")
 }
 
 func TestCommandMutatesAccountEnvironment_XargsMarkerPositions(t *testing.T) {
@@ -103,7 +106,7 @@ func TestCommandMutatesAccountEnvironment_XargsMarkerPositions(t *testing.T) {
 		{"xargs -I{} echo {}", false},
 		{"xargs -I{} cp {} /tmp", false},
 		{"xargs -I{} nice -n 5 echo {}", false},
-		{"xargs -I{} strace -f echo {}", false},
+		{"xargs -I{} strace -f echo {}", true},
 		{"xargs -I{} env codex {}", false},
 		{"xargs -I{} env PORT={} codex", false},
 		{"xargs -I{} echo PORT={}", false},
@@ -112,7 +115,9 @@ func TestCommandMutatesAccountEnvironment_XargsMarkerPositions(t *testing.T) {
 		{"xargs -I{}", false},
 		{"xargs -I{} xargs -I[] echo []", false},
 		// xargs's own COMMAND word is never substituted, so the marker there
-		// is a literal program name. Codex on #4979.
+		// is a literal program name (Codex on #4979) — an unrecognized
+		// command whose NAME= argv is judged as on master (item 2 moved
+		// to #7603), so it admits.
 		{"xargs -I{} {} CODEX_HOME=/x codex", false},
 		{"xargs -I{} {}", false},
 		{"xargs -i {} echo hi", false},
@@ -137,7 +142,15 @@ func TestCommandMutatesAccountEnvironment_XargsMarkerPositions(t *testing.T) {
 // it as it judges a double-quoted "$y" in the same place. This pins both
 // directions over a generated corpus: the marker is never refused where "$y"
 // would be accepted, and it is never accepted where "$y" would be refused,
-// except after a literal env's command slot, which envCallArgvParse admits.
+// except after a literal env's command slot (which envCallArgvParse admits) and
+// after a strace in a buried child-tail position. The xargs child-tail scan
+// (#5034 parity with nohup/taskset) judges a buried strace through
+// straceOptionsRefused: a following "$y" opens with an expansion and is
+// refused (it could spell -E/--env), while a following marker — an xargs
+// input position — is special-cased (straceOptionStep/isXargsItemWord) as
+// "judged by the xargs input walk", so it stays admitted. The two genuinely
+// differ: a shadowed xargs execs the literal marker text (inert), but execs
+// the expansion's value, which can spell a mutating strace option.
 func TestCommandMutatesAccountEnvironment_XargsMarkerMatchesDynamicWord(t *testing.T) {
 	names := xargsItemTestNames()
 	// "xargs --replace=" attaches an explicitly empty marker, which defaults
@@ -159,6 +172,21 @@ func TestCommandMutatesAccountEnvironment_XargsMarkerMatchesDynamicWord(t *testi
 		}
 		return head + " " + strings.Join(words, " "), head + " " + strings.Join(dynamic, " ")
 	}
+	// buriedTailSentence widens a token list with surrounding spaces so a
+	// substring test matches whole xargs-child-tail tokens (strace/env) the
+	// buried-suffix scan judges, the way the existing env exception does.
+	buriedTailSentence := func(words []string) string {
+		return " " + strings.Join(words, " ") + " "
+	}
+	// envExcept and straceExcept are the buried-suffix-scan positions whose
+	// marker/dynamic verdict can legitimately differ: the input walk owns the
+	// marker there, the buried-suffix scan owns "$y".
+	envExcept := func(words []string) bool {
+		return strings.Contains(buriedTailSentence(words), " env ")
+	}
+	straceExcept := func(words []string) bool {
+		return strings.Contains(buriedTailSentence(words), " strace ")
+	}
 	checked := 0
 	for _, head := range heads {
 		for _, a := range tokens {
@@ -171,7 +199,7 @@ func TestCommandMutatesAccountEnvironment_XargsMarkerMatchesDynamicWord(t *testi
 					if got && !want {
 						t.Errorf("%q is refused but %q is accepted", marker, dynamic)
 					}
-					if !got && want && !strings.Contains(" "+strings.Join(words, " ")+" ", " env ") {
+					if !got && want && !envExcept(words) && !straceExcept(words) {
 						t.Errorf("%q is accepted but %q is refused", marker, dynamic)
 					}
 					checked++

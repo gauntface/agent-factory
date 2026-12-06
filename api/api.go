@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,12 +42,30 @@ import (
 // including their distinct not-found and corrupt-repo errors) while centralizing
 // the one decision that must never regress: whether disk may be read at all.
 func snapshotRead(req daemon.SnapshotRequest) (data []session.InstanceData, skipped []daemon.SkippedRepo, fallBackToDisk bool, err error) {
+	return snapshotReadScoped(req, true)
+}
+
+// snapshotReadScoped is snapshotRead with the all-projects refusal (#6503)
+// switchable. A live daemon that did not answer (starting, timed out, undecodable)
+// is not a daemon that is absent: its in-memory state is the truth and the disk
+// may lag it, so for a request that spans every project (req.RepoID empty — the
+// outside-a-repo scope of api/scope.go rule 3) a disk answer would be
+// authoritative-looking `[]` or "not found" for a scope the disk cannot vouch
+// for. Such a read reports the daemon as not ready instead. A repo-scoped read
+// keeps its fallback: that repo's own instances.json is the complete record for
+// that one scope. strict is false only for a lookup keyed on something the disk
+// record answers by itself (whoami's tmux name).
+func snapshotReadScoped(req daemon.SnapshotRequest, strict bool) (data []session.InstanceData, skipped []daemon.SkippedRepo, fallBackToDisk bool, err error) {
 	data, skipped, err = snapshotViaDaemon(req)
 	if err == nil {
 		return data, skipped, false, nil
 	}
 	if apiclient.IsRemoteTarget() {
 		return nil, nil, false, err
+	}
+	if strict && req.RepoID == "" && errors.Is(err, daemon.ErrDaemonNotAnswering) {
+		return nil, nil, false, fmt.Errorf("the agent-factory daemon is running but not ready to answer (%w); "+
+			"from outside a git repository this spans every project, which the on-disk records cannot answer for live sessions — retry in a moment, or scope it with --repo", err)
 	}
 	return nil, nil, true, err
 }
@@ -141,9 +160,12 @@ func findInstanceByTitle(title string) (*session.InstanceData, string, error) {
 	if len(gaps) > 0 {
 		return nil, "", fmt.Errorf("session %q not found; %s", title, strings.Join(gaps, "; "))
 	}
-	// Wrap the sentinel so a clean miss stays distinguishable from an
-	// under-read one (#861); the user-facing text is unchanged.
-	return nil, "", fmt.Errorf("session %q %w", title, errTitleNotFound)
+	// The none-held half of the contract (#6882): this scan already spanned
+	// every project, so the miss says no project holds the title and how to
+	// scope the next lookup rather than a bare "not found" that reads as data
+	// loss. Its Unwrap keeps the clean-miss sentinel distinguishable from an
+	// under-read one (#861).
+	return nil, "", unscopedTitleMiss(title)
 }
 
 // repoPathsOf lists the repo paths of matched sessions, for the ambiguous-title
@@ -157,39 +179,103 @@ func repoPathsOf(matches []session.InstanceData) []string {
 	return paths
 }
 
-// diskRepoPathsForTitle returns the distinct repo paths holding the title across
-// the union of `known` and every PERSISTED row on disk.
+// diskRepoPathsForTitle widens an unscoped title lookup from the daemon snapshot
+// to the local disk, so a lone snapshot match cannot hide a second repo that also
+// holds the title.
 //
 // It backstops the daemon-snapshot read path: the snapshot only mirrors the
 // daemon's in-memory instances, and refresh skips rows it cannot restore, so a
 // lone snapshot match can hide a second repo that also holds the title.
-// Corrupted per-repo files are skipped — this is a best-effort widening of an
-// already-successful lookup, so it must never turn a working read into an error.
 //
-// The second return names repos whose file could not be READ, so the caller can
-// say the widening was incomplete instead of implying it was exhaustive (#3479).
-// Reported rather than refused, unlike the daemon's twin of this guard
-// (collectTitleRepoPathsOnDisk): that one gates the DESTRUCTIVE paths, which
-// resolve through findSession, while this backstops a read where breaking a
-// working lookup costs more than the wrong project name it would prevent.
-func diskRepoPathsForTitle(title string, known []string) ([]string, []config.RepoInstancesSkip, error) {
-	allInstances, unreadable, err := config.LoadAllRepoInstancesReportingSkipDetails()
+// The FIRST return counts distinct PROJECTS by repoID (the storage map key,
+// never empty). The snapshot carries no repoID, so its own ambiguity check keys
+// on Path; keying THIS widening on Path too would let DedupeSorted drop an empty
+// value and collapse two repos into one — the asymmetry that left the disk twin
+// (findInstanceByTitle, keys on repoID) robust while this backstop was not.
+//
+// The snapshot holder is folded into this count too: an in-flight pendingCreates
+// row is exposed by daemon.SnapshotWithSkipped but not written to instances.json
+// until creation completes (daemon/manager_create.go), so a lone snapshot match
+// may be a project the disk widening cannot see. Its Path is the only handle;
+// when non-empty and no disk row shares it, the holder is added as a synthetic id
+// so the >1 count still flags the collision. An empty-Path holder is left to the
+// disk repoID count (its Path can't be matched to a disk repo, and counting it
+// would over-refuse a unique empty-Path match).
+//
+// The SECOND return keeps the human-readable repo Paths for the
+// AmbiguousTitleError message: a repoID is an opaque hash, so the message names
+// paths. When every holder has Path "" the path set is empty and
+// AmbiguousTitleError falls back to its defensive wording.
+//
+// A per-repo file that could not be READ, or whose JSON could not be PARSED, is
+// the same kind of gap either way (#3479): either could hold the title, so the
+// widening's exhaustiveness claim must not survive either. Both are reported
+// through the third and fourth returns rather than silently dropped, so the
+// caller can say the widening was incomplete instead of implying it was
+// exhaustive. Reported rather than refused — this is a best-effort widening of
+// an already-successful lookup, so it must never turn a working read into an
+// error. The daemon's twin of this guard (collectTitleRepoPathsOnDisk) gates the
+// DESTRUCTIVE paths, which resolve through findSession, while this backstops a
+// read where breaking a working lookup costs more than the wrong project name it
+// would prevent.
+//
+// The two gap classes are returned SEPARATELY because they take different
+// remedies: an unreadable file may be made readable again, but a parse-corrupted
+// instances.json must not be advised to REMOVE — af keeps no backup, so deleting
+// it discards the hidden sessions (#5530 review). The caller merges them for the
+// notice but applies the corruption-safe hint to the corrupted class.
+func diskRepoPathsForTitle(title string, known []string) (repoIDs, repoPaths []string, unreadable, corrupted []config.RepoInstancesSkip, err error) {
+	var allInstances map[string]json.RawMessage
+	allInstances, unreadable, err = config.LoadAllRepoInstancesReportingSkipDetails()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
+	ids := make([]string, 0, len(allInstances))
 	paths := append([]string(nil), known...)
-	for _, raw := range allInstances {
+	for repoID, raw := range allInstances {
 		var rows []session.InstanceData
 		if err := json.Unmarshal(raw, &rows); err != nil {
+			// A repo whose instances.json could not be PARSED is the same kind
+			// of gap as one whose file could not be READ (#3479): either could
+			// hold this title, so silently skipping it let the widening claim
+			// exhaustiveness it did not have. Report it through the skip
+			// channel rather than dropping it, mirroring findInstanceByTitle,
+			// so warnIncompleteTitleWidening can caveat the result. The
+			// widening stays best-effort: this adds a NOTICE, never an error.
+			log.WarningLog.Printf("skipping repo %s while widening title: corrupted instances.json: %v", repoID, err)
+			path, _ := config.RepoInstancesPath(repoID)
+			corrupted = append(corrupted, config.RepoInstancesSkip{RepoID: repoID, Path: path, Err: err})
 			continue
 		}
 		for i := range rows {
 			if rows[i].Title == title {
+				// Count the repo once by its storage key (never ""), and
+				// collect its human-readable Path for the error message. A
+				// per-repo file holds at most one row of a given title
+				// (titles are unique per-repo), so the first match is the
+				// whole story for this repo.
+				ids = append(ids, repoID)
 				paths = append(paths, rows[i].Path)
+				break
 			}
 		}
 	}
-	return session.DedupeSorted(paths), unreadable, nil
+	// Retain the snapshot holder (known) in the project count: an in-flight
+	// pendingCreates row is not on disk, so fold its non-empty Path in as a
+	// synthetic id when no disk row shares it. An empty-Path holder is skipped
+	// (can't be matched to a disk repo; would over-refuse a unique match).
+	diskPaths := make(map[string]bool, len(paths)-len(known))
+	for _, p := range paths[len(known):] {
+		if p != "" {
+			diskPaths[p] = true
+		}
+	}
+	for _, p := range known {
+		if p != "" && !diskPaths[p] {
+			ids = append(ids, p)
+		}
+	}
+	return session.DedupeSorted(ids), session.DedupeSorted(paths), unreadable, corrupted, nil
 }
 
 // corruptedRepoRepairHint is the one-line remedy appended to every corruption
@@ -235,6 +321,28 @@ func corruptedReposSuffix(corrupted []string) string {
 func corruptedReposError(corrupted []string) error {
 	return fmt.Errorf("%d repo(s) have a corrupted instances.json and their sessions are hidden until it is repaired: %s\n%s",
 		len(corrupted), corruptedRepoPaths(corrupted), corruptedRepoRepairHint)
+}
+
+// unconfirmedLiveProjection coerces a disk-only row's live-state claim into
+// the verdict a LIVE daemon gives a record it could not materialize (#6882
+// review): the persisted liveness is the last-saved value, not an observation,
+// and the snapshot's silence on this row is exactly the daemon failing to
+// confirm it. Reporting a live liveness as Lost keeps `sessions watch` from
+// completing on a stale "ready" and `sessions get` from displaying confirmed
+// idle — both consumers fail toward "cannot be proven", which is the truth.
+// Terminal and unset liveness pass through: an archived or already-lost row is
+// an honest record, and a liveness-less legacy row has no claim to retract.
+//
+// Deliberately applied only where a RUNNING daemon's snapshot missed the row —
+// the daemon-down fallback still reports last-known state, since with nothing
+// to contradict it the persisted value is the best answer there is.
+func unconfirmedLiveProjection(d session.InstanceData) session.InstanceData {
+	switch session.RecordedLiveness(d) {
+	case session.LiveRunning, session.LiveReady, session.LiveLimitReached:
+		d.Liveness = session.LiveLost
+		d.IdleReason = session.IdleReasonFor(d)
+	}
+	return d
 }
 
 // diskListSessions is the disk-read fallback for `sessions list` when no daemon
@@ -347,9 +455,9 @@ func diskWhoami(tmuxName string) (*session.InstanceData, error) {
 		gaps = append(gaps, corruptedReposSuffix(corrupted))
 	}
 	if len(gaps) > 0 {
-		return nil, fmt.Errorf("no Agent Factory session found for tmux session %q; %s", tmuxName, strings.Join(gaps, "; "))
+		return nil, fmt.Errorf("%w for tmux session %q; %s", errSelfNotFound, tmuxName, strings.Join(gaps, "; "))
 	}
-	return nil, fmt.Errorf("no Agent Factory session found for tmux session %q", tmuxName)
+	return nil, fmt.Errorf("%w for tmux session %q", errSelfNotFound, tmuxName)
 }
 
 func repoHasInstanceTitle(repoID, title string) (bool, error) {
@@ -501,7 +609,11 @@ func instanceTitleExistsInScope(repoID, title string) (bool, error) {
 
 // scopedInstance is a persisted session paired with the repo ID it belongs to,
 // which the broadcast delivery path needs to address the daemon SendPrompt RPC.
+// ID is the row's stable identity: the broadcast enumerates its targets before
+// dispatching, so the send must carry it or a killed-and-recreated row could
+// inherit a prompt meant for the session the user actually listed.
 type scopedInstance struct {
+	ID     string
 	RepoID string
 	Title  string
 	Status session.Status
@@ -518,7 +630,7 @@ func scopedInstancesForRepo(repoID string) ([]scopedInstance, error) {
 	}
 	out := make([]scopedInstance, 0, len(instances))
 	for i := range instances {
-		out = append(out, scopedInstance{RepoID: repoID, Title: instances[i].Title, Status: instances[i].Status})
+		out = append(out, scopedInstance{ID: instances[i].ID, RepoID: repoID, Title: instances[i].Title, Status: instances[i].Status})
 	}
 	return out, nil
 }
@@ -552,7 +664,7 @@ func allScopedInstances() ([]scopedInstance, []string, error) {
 			continue
 		}
 		for i := range instances {
-			out = append(out, scopedInstance{RepoID: repoID, Title: instances[i].Title, Status: instances[i].Status})
+			out = append(out, scopedInstance{ID: instances[i].ID, RepoID: repoID, Title: instances[i].Title, Status: instances[i].Status})
 		}
 	}
 	return out, corrupted, nil
@@ -571,12 +683,29 @@ func jsonOut(v any) error {
 		log.CloseQuiet()
 		return nil
 	}
-	data, err := apiproto.MarshalIndented(v)
+	data, err := marshalHuman(v, "  ")
 	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(os.Stdout, string(data))
 	return err
+}
+
+// marshalHuman is json.Marshal(Indent) without HTML escaping. The default
+// encoder rewrites <, > and & as \u003c, \u003e and \u0026, so a hint such as
+// "run: af sessions create --name x --prompt <prompt>" reached the terminal as
+// "--prompt \u003cprompt\u003e" — valid JSON, but not something a person can
+// paste. Bare (non---json) output is read by people, so it keeps those bytes
+// literal; a JSON parser decodes both spellings to the same string.
+func marshalHuman(v any, indent string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", indent)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
 // jsonError writes a JSON error to stderr and returns the error. By default it
@@ -595,7 +724,7 @@ func jsonError(err error) error {
 		_ = apiproto.WriteEnvelope(os.Stderr, apiproto.Failure(err.Error()))
 		return err
 	}
-	msg, _ := json.Marshal(map[string]string{"error": err.Error()})
+	msg, _ := marshalHuman(map[string]string{"error": err.Error()}, "")
 	fmt.Fprintln(os.Stderr, string(msg))
 	return err
 }
@@ -658,6 +787,7 @@ func init() {
 	// advertise a stale set — but knowing a backend EXISTS is not knowing this
 	// project can use it, which is what "af sessions backends" answers (#1933).
 	// Naming that verb here is the only place a --backend reader will look.
+	sessionsCreateCmd.Flags().StringVar(&createHostFlag, "host", "", "Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run \"af sessions backends\" to see each host and whether it is usable")
 	sessionsCreateCmd.Flags().StringVar(&createBackendFlag, "backend", "", "Runtime to run the session on (one of: "+config.SupportedBackendsString()+"; defaults to the repo's backend config, or local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run \"af sessions backends\" for which of these this project can actually use, and why not")
 
 	// Tab addressing for `sessions preview` (#1948). The daemon's PreviewRequest
@@ -676,6 +806,7 @@ func init() {
 	// way. The positional stays supported: this is additive, not a migration.
 	sessionsSendPromptCmd.Flags().StringVar(&sendPromptPromptFlag, "prompt", "", "The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt')")
 	sessionsSendPromptCmd.Flags().BoolVar(&sendPromptCreateFlag, "create", false, "Auto-create the session if it doesn't exist")
+	sessionsSendPromptCmd.Flags().StringVar(&sendPromptHostFlag, "host", "", "With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged")
 	sessionsSendPromptCmd.Flags().StringVar(&sendPromptProgramFlag, "program", "", "Program to run when creating a new session (one of: "+tmux.SupportedProgramsString()+"; defaults to config default)")
 	sessionsSendPromptCmd.Flags().BoolVar(&sendPromptAllFlag, "all", false, "Broadcast the prompt to every live session in scope (current repo by default; excludes the reserved root session)")
 	sessionsSendPromptCmd.Flags().BoolVar(&sendPromptAllReposFlag, "all-repos", false, "With --all, broadcast across every repo instead of only the current/--repo one")
@@ -685,6 +816,7 @@ func init() {
 	// can imply that it affects the always-destructive kill operation.
 	sessionsKillCmd.Flags().Bool("force", false, "Deprecated no-op, accepted for compatibility: kill always destroys the session (use 'af sessions archive' to keep it restorable)")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchiveSelf, "self", false, "Archive the current session (resolved via whoami); use from inside a session when your work is done")
+	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchivePush, "push", false, "Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push)")
 
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffTo, "to", "", "Agent to hand the session off to (one of "+tmux.SupportedProgramsString()+")")
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBrief, "brief", "", "Mission for the incoming agent, replacing the session's stored prompt")
@@ -724,7 +856,7 @@ func init() {
 	sessionsListCmd.Flags().StringArrayVar(&sessionsListStatusesFlag, "status", nil,
 		fmt.Sprintf("Filter by lifecycle status; repeat for more than one (%s). Matches each row's liveness_name; status_name names the legacy status integer and is not a filter value",
 			strings.Join(session.LivenessNameList(), ", ")))
-	sessionsListCmd.Flags().DurationVar(&sessionsListMaxAgeFlag, "max-age", 0, "Only list sessions created within this duration (for example 24h)")
+	sessionsListCmd.Flags().Var(ageDurationFlag{&sessionsListMaxAgeFlag}, "max-age", "Only list sessions created within this duration (for example 24h or 7d)")
 	sessionsListCmd.Flags().IntVar(&sessionsListLimitFlag, "limit", 0, "Return at most N sessions after filtering (must be greater than 0 when set; omitted is unbounded)")
 
 	SessionsCmd.AddCommand(sessionsListCmd)
@@ -744,6 +876,7 @@ func init() {
 	SessionsCmd.AddCommand(newSessionsAttentionCmd())
 	SessionsCmd.AddCommand(sessionsHandoffCmd)
 	SessionsCmd.AddCommand(sessionsRetryLimitCmd)
+	SessionsCmd.AddCommand(sessionsSetConversationCmd)
 	// The escape hatch for recovery's refusal to reap a reachable sandbox without
 	// pushing it first (#2923). Per-command and per-session on purpose — the
 	// refusal names this exact invocation, and no config key restores the
@@ -751,6 +884,16 @@ func init() {
 	sessionsRestoreCmd.Flags().Bool("force-reap", false,
 		"replace a reachable sandbox WITHOUT pushing its work first (discards anything it has not pushed)")
 	SessionsCmd.AddCommand(sessionsRestoreCmd)
+
+	sessionsPruneCmd.Flags().StringVar(&sessionsPruneOlderThanStr, "older-than", "",
+		"Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days)")
+	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneApplyFlag, "apply", false,
+		"Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone)")
+	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneYesFlag, "yes", false,
+		"With --apply: skip the confirmation prompt (required when stdin is not a terminal)")
+	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneAllFlag, "all", false,
+		"Span every project instead of only the current/--repo one")
+	SessionsCmd.AddCommand(sessionsPruneCmd)
 	SessionsCmd.AddCommand(sessionsAttachCmd)
 	SessionsCmd.AddCommand(sessionsWhoamiCmd)
 
@@ -768,6 +911,7 @@ func init() {
 	tasksAddCmd.Flags().StringVar(&taskAddCronFlag, "cron", "", "Cron expression (exactly one of --cron / --watch-cmd)")
 	tasksAddCmd.Flags().StringVar(&taskAddWatchCmdFlag, "watch-cmd", "", "Long-running watch command; each stdout line triggers the task (exactly one of --cron / --watch-cmd)")
 	tasksAddCmd.Flags().StringVar(&taskAddTargetSessionFlag, "target-session", "", "Deliver the prompt into this session (auto-created if missing); empty creates a new session per run")
+	tasksAddCmd.Flags().StringVar(&taskAddHostFlag, "host", "", "Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend. A name that is not in the list is refused")
 	tasksAddCmd.Flags().IntVar(&taskAddMaxConcurrentRunsFlag, "max-concurrent-runs", 0, "Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only)")
 	tasksAddCmd.Flags().StringVar(&taskAddOnCompleteFlag, "on-complete", "", "What happens to the session a run spawns once it finishes: keep (default, leaves it in place), archive (restorable, but retains its whole worktree), or kill (reclaims the worktree and prunes the session's branch). Not for --target-session tasks, whose session is meant to be reused")
 	tasksAddCmd.Flags().BoolVar(&taskAddBudgetGatedFlag, "budget-gated", false, "Skip a scheduled run unless Claude plan use is under budget_limit (\"af config set budget_limit 50\", default 50%) for the 5-hour window and the week. --cron tasks with the claude program only")
@@ -788,6 +932,7 @@ func init() {
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateWatchCmdFlag, "watch-cmd", "", "New watch command (clears cron)")
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateTargetSessionFlag, "target-session", "", "New target session; pass an empty value to revert to a new session per run")
 	tasksUpdateCmd.Flags().IntVar(&taskUpdateMaxConcurrentRunsFlag, "max-concurrent-runs", 0, "New in-flight session cap for this watch task; pass 0 to revert to unlimited")
+	tasksUpdateCmd.Flags().StringVar(&taskUpdateHostFlag, "host", "", "New host for the sessions this task creates (a name from your global `hosts` list); pass an empty value (--host \"\") to clear it")
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateOnCompleteFlag, "on-complete", "", "New spawned-session lifecycle: keep, archive, or kill; pass keep to revert to leaving sessions in place")
 	tasksUpdateCmd.Flags().BoolVar(&taskUpdateBudgetGatedFlag, "budget-gated", false, "Turn the budget gate on or off (--budget-gated=false turns it off)")
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateProjectPathFlag, "project-path", "", "Move the task to this git repository (distinct from --repo, which scopes its current project)")

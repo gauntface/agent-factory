@@ -94,17 +94,46 @@ type classifiedSite struct {
 // from had already gone stale on line numbers by the time it was implemented.
 var shellSiteRegistry = map[string][]classifiedSite{
 	// ---- operator config values: covered by warnExecSeparator ----
-	"internal/sessionenv/exec_unix.go:execInvocationMode": {{
+	"internal/sessionenv/exec_unix.go:execInvocation": {{
 		class: operatorConfig,
 		// THREE keys, not one. A root session's program comes from
 		// root_agent.program (or a legacy root_agents entry) and only falls back
 		// to the program_overrides-resolved claude when that is empty —
-		// rootAgentProgramForProfile returns an explicit program verbatim. All
+		// rootAgentProgramFromResolution returns an explicit program verbatim. All
 		// three arrive here as the pane command.
 		keys: []string{"program_overrides", "root_agent.program", "root_agents"},
 		note: "the pane's program, run as `/bin/sh -c <command>` immediately before exec. This is the site " +
 			"#3566 is about: an unscoped session never reaches the account boundary, so an `exec --` prefix " +
 			"here dies with exit 127 and no explanation.",
+	}},
+	"internal/sessionenv/exec_unix.go:claimedExecInvocation": {{
+		class: operatorConfig,
+		// THREE keys, not one. A root session's program comes from
+		// root_agent.program (or a legacy root_agents entry) and only falls back
+		// to the program_overrides-resolved claude when that is empty —
+		// rootAgentProgramFromResolution returns an explicit program verbatim. All
+		// three arrive here as the pane command.
+		keys: []string{"program_overrides", "root_agent.program", "root_agents"},
+		note: "the pane's program as the launcher ADMITTED it into the launch capability (not re-read from argv), run as `/bin/sh -c <command>` immediately before exec. Same operator keys as the unscoped site; this is the account-scoped half of the site " +
+			"#3566 is about: an unscoped session never reaches the account boundary, so an `exec --` prefix " +
+			"here dies with exit 127 and no explanation.",
+	}},
+	"move/script.go:RunScript": {{
+		class: operatorConfig, keys: []string{"move_cmd"},
+		note: "the operator's session-move script (W7.9), run as `sh -c <command>` on the daemon box with the " +
+			"session's environment in reach. THE USER CHOOSES IT: move_cmd is a global-only manifest key " +
+			"(sourceGlobalOnly), so an in-repo .agent-factory config that sets it is a load error, never a " +
+			"warning — a repository must not choose a program af runs with the operator's credentials " +
+			"(TestInRepoConfigRejectsMoveCmd, config/inrepo_move_cmd_test.go).",
+	}},
+	"session/archive_sandbox_reprovision.go:lsRemoteArgs": {{
+		class: afAuthored,
+		note: "`git -c <key>=<helper> ls-remote`: the `-c` is git's config flag, but the VALUE is a credential " +
+			"helper beginning with `!`, which git runs through `sh`. So this site does hand an af-authored shell " +
+			"snippet to a shell. The snippet is constant: githubEnvironmentCredential's helper reads variable " +
+			"NAMES only (GH_TOKEN/GITHUB_TOKEN and the enterprise pair), and no URL or branch text is " +
+			"interpolated; the origin host only scopes the config KEY, which git never shell-evaluates. " +
+			"The origin URL and branch are plain argv after ls-remote. No operator value reaches the shell",
 	}},
 	"session/git/hooks.go:runPostWorktreeHooks": {{
 		class: operatorConfig, keys: []string{"post_worktree_commands"}, note: "the plain child",
@@ -119,29 +148,49 @@ var shellSiteRegistry = map[string][]classifiedSite{
 		class: operatorConfig, keys: []string{"on_archive_command"},
 		note: "the resolved archive hook, in its own transient scope",
 	}},
+	"session/setup_hook.go:runSetupCommand": {{
+		class: operatorConfig, keys: []string{"setup_commands"},
+		note: "the repo's daemon-side setup hook entry (#6667), run as `sh -c <command>` in the source checkout",
+	}},
 	"session/backend_sandbox.go:(*sandboxProvisioner).buildRunCommand": {{
 		class: operatorConfig, keys: []string{"sandbox.ssh"},
 		note: "the operator's ssh command as a PREFIX: `sh -c '<sandbox.ssh> \"$@\"' af-sandbox <script>`",
 	}},
-	"session/backend_sandbox.go:(*sandboxProvisioner).startTunnel": {{
+	"session/sandbox_tunnel.go:(*sandboxProvisioner).spawnTunnel": {{
 		class: operatorConfig, keys: []string{"sandbox.ssh"},
-		note: "the same prefix, with -N -L appended for the port-forward child",
+		note: "the same prefix, with -N -L appended for the port-forward child — the direct-spawn shape (#5564)",
+	}},
+	"session/sandbox_tunnel.go:spawnTunnelViaLifeline": {{
+		class: operatorConfig, keys: []string{"sandbox.ssh"},
+		note: "the same tunnel prefix, handed to the watch lifeline which execs `sh -c <script>` inside the " +
+			"group it owns (#5564)",
 	}},
 
 	// ---- operator-authored, but not from a config file ----
-	"daemon/watcher.go:(*taskWatcher).runOnce": {{
+	"daemon/watcher_lifeline.go:(*watcherSupervisor).startWithLifeline": {{
 		class: operatorOther,
 		note: "a watch task's command, from the task store rather than a config file, so no config load ever " +
 			"sees it. Out of #3566's scope on purpose — the fix is a warning where the value is ADMITTED, " +
-			"which for a task is task creation, not config load.",
+			"which for a task is task creation, not config load. This is the lifeline spawn (#5329): the " +
+			"lifeline execs `<shell> -c <watch_cmd>` from these argv elements unchanged.",
+	}},
+	"daemon/watcher_lifeline.go:(*watcherSupervisor).startWatchProcess": {{
+		class: operatorOther,
+		note: "the same watch task command as startWithLifeline, on the direct-spawn path used when no " +
+			"lifeline binary is available or it does not speak the protocol (#5329).",
 	}},
 	"planusage/tap.go:Tap": {{
 		class: operatorOther,
 		note: "the user's own Claude Code statusLine command, read from their Claude settings files, run " +
 			"exactly as Claude Code would run it. No af config load sees it.",
 	}},
-
 	// ---- af-authored scripts ----
+	"daemon/watcher_lifeline.go:startWatchGroupAnchor": {{
+		class: afAuthored,
+		note: "the watch run's group anchor: a fixed `trap '' TERM; printf x >&3; while read x; do :; done` " +
+			"that keeps the run's process group non-empty until it is reaped, so no group signal can name " +
+			"a reused number; the fd-3 byte is the anchor's own proof its TERM trap is installed (#5329)",
+	}},
 	"config/claude_probe.go:probeClaudeCommand": {
 		{class: afAuthored, note: "zsh probe: source ~/.zshrc, then `which claude`"},
 		{class: afAuthored, note: "bash probe: -i so aliases are defined, then `type claude`"},
@@ -157,12 +206,17 @@ var shellSiteRegistry = map[string][]classifiedSite{
 		note: "vscodeStartGateScript, a const in the same file; the binary and its args arrive as \"$@\" " +
 			"positional parameters, never spliced into the script text",
 	}},
-	"session/backend_docker.go:(*dockerProvisioner).startAgentServer": {{
+	"session/backend_docker_agentserver.go:(*dockerProvisioner).startAgentServer": {{
 		class: afAuthored,
 		note: "af's own `af agent-server …` line. The operator's program is embedded, but shell-QUOTED as a " +
 			"--program argument; it reaches a shell only later, in the container, through the pane path above.",
 	}},
-	"session/backend_docker.go:(*dockerProvisioner).execSh": {{
+	"session/backend_docker_agentserver.go:(*dockerProvisioner).readBanner": {{
+		class: afAuthored,
+		note: "the banner poll script — `cat <banner>; kill -0 $(cat <pidfile>)` — composed from af " +
+			"constants only; the operator's program name never reaches it",
+	}},
+	"session/backend_docker_env.go:(*dockerProvisioner).execSh": {{
 		class: afAuthored, note: "af's container setup scripts (chmod, mkdir), composed with shellQuote",
 	}},
 	"session/backend_docker_account.go:(*dockerProvisioner).execSessionSh": {{
@@ -172,9 +226,61 @@ var shellSiteRegistry = map[string][]classifiedSite{
 		{class: notAShell, note: "`stat -c %u:%g` — stat's format flag"},
 		{class: afAuthored, note: "af's mkdir/chown script for the account-owned home"},
 	},
+	"internal/testguard/fixture_unix.go:StartGroupProcess": {{
+		class: afAuthored,
+		note: "groupPinScript, a const in the same file; the spawner pid and its start stamp " +
+			"arrive as $1/$2 positional parameters, never spliced into the script text",
+	}},
+	"session/backend_docker_account_chown.go:(*dockerProvisioner).prepareNonAccountUser": {
+		{class: afAuthored, note: "af's `id -u:$(id -g)` probe of the image's default user"},
+		{class: afAuthored, note: "af's mkdir/chown script for the default-user HOME and workspace; paths are shellQuote'd"},
+	},
+	"session/backend_docker_account_chown.go:(*dockerProvisioner).readMountTable": {{
+		class: afAuthored,
+		note: "af's mkdir/pwd/mountinfo const script; the HOME and workspace paths arrive as $1/$2 " +
+			"positional parameters, never spliced into the script text",
+	}},
+	"session/backend_docker_account_chown.go:(*dockerProvisioner).readMountTableFor": {{
+		class: afAuthored,
+		note: "the same const script for a single directory (the setup-hook staging dir); the path " +
+			"arrives as the $1 positional parameter, never spliced into the script text",
+	}},
+	"session/backend_docker_account_chown.go:(*dockerProvisioner).reportSkippedMount": {{
+		class: afAuthored,
+		note: "the writability probe for a mount af declines to chown — the `test -w \"$1\" && test -x \"$1\"` " +
+			"script is a fixed const and the mounted path arrives as the $1 positional parameter, never " +
+			"spliced into the script text (#7563 R6)",
+	}},
+	"session/backend_docker_staging.go:(*dockerProvisioner).verifyWriteTargets": {{
+		class: afAuthored,
+		note: "the cp-fallback mount-table + leaf-symlink probe (#7577 item 2) — the same " +
+			"`cd -- \"$N\" && pwd -P && cat /proc/self/mountinfo` shape readMountTable carries, plus a " +
+			"`test -L` tail. Both destination parents and both leaf paths are af constants " +
+			"(/usr/local/bin, /etc, the two payload paths) arriving as $1..$4 positional parameters, " +
+			"never spliced into the script text; no operator value reaches this shell",
+	}},
+	"session/backend_docker_staging.go:(*dockerProvisioner).payloadDeliveryConfirmed": {{
+		class: afAuthored,
+		note: "the post-create delivery check (#7577 item 2 R2) — a fixed const test/wc script; the " +
+			"af destination path, the staged file's size, and the policy destination are af-computed " +
+			"values arriving as $1..$3 positional parameters, never spliced into the script text",
+	}},
+	"session/backend_docker_staging.go:(*dockerProvisioner).probeResolvedDestinations": {{
+		class: afAuthored,
+		note: "the in-image path-resolution probe (#7577 item 2 R1) — a fixed const script; af's " +
+			"destination dirs/leafs arrive as $1..$4 and the operator's run_args mount destinations " +
+			"as $5+ positional parameters, each used only inside double quotes (`cd -- \"$d\"`), " +
+			"never spliced into the script text — a quoted positional is data, not code, so no " +
+			"operator string reaches this shell as syntax",
+	}},
+
+	"session/host_program.go:(hostProgramProber).probePath": {{
+		class: afAuthored,
+		note:  "the login-shell PATH probe — the hostProbePathOnly / hostProbePathOnlyFish / hostProbePathOnlyCsh consts (one per login-shell family); the program name never reaches a shell (#5571 W2.1, #5768). POSIX/fish carry the nonce as a positional argument under -c; the csh family runs `<shell> -l` reading the script from stdin (BSD csh cannot reach login mode under -c) with the nonce inlined into the script text",
+	}},
 
 	// ---- not a shell at all ----
-	"session/tmux/start.go:(*TmuxSession).Start": {{
+	"session/tmux/start.go:(*TmuxSession).start": {{
 		class: notAShell, note: "`tmux new-session -c <dir>` — tmux's start-directory flag",
 	}},
 	"internal/sessionenv/account_environment_builtins.go:unwrapIonice": {{
@@ -191,13 +297,40 @@ var shellSiteRegistry = map[string][]classifiedSite{
 	"session/tmux/resume.go:codexExecOptionHasAttachedValue": {{
 		class: notAShell, note: "the same, in `codex exec`'s own option grammar",
 	}},
-	"proposal/git.go:<file scope>": {
-		{class: notAShell, note: "`git -c core.hooksPath=` — git's config flag, a fixed literal"},
-		{class: notAShell, note: "`git -c commit.gpgSign=false` — git's config flag, a fixed literal"},
-		{class: notAShell, note: "`git -c core.autocrlf=false` — git's config flag, a fixed literal"},
-		{class: notAShell, note: "`git -c core.quotePath=false` — git's config flag, a fixed literal"},
-		{class: notAShell, note: "`git -c init.defaultBranch=main` — git's config flag, a fixed literal"},
-	},
+	"session/git/worktree_prune_guard.go:WorktreeDirtyEntries": {{
+		class: notAShell,
+		note: "`git -c core.fsmonitor= …` — git's per-invocation config override with an af-FIXED value, which UNSETS the " +
+			"fsmonitor hook/daemon so a read-only probe cannot spawn it (#5136, #5189); no operator or repo value reaches it",
+	}},
+	"session/git/worktree_prune_apply.go:WorktreeUnrecoverableContent": {{
+		class: notAShell,
+		note: "`git -c core.fsmonitor= …` — git's per-invocation config override with an af-FIXED value, which UNSETS the " +
+			"fsmonitor hook/daemon so a read-only probe cannot spawn it (#5136, #5189); no operator or repo value reaches it",
+	}},
+	"session/git/worktree_prune_stores.go:objectStoresInsideDeletedRoots": {{
+		class: notAShell,
+		note: "`git -c core.quotePath=false count-objects -v` — git's per-invocation config override with an af-FIXED value, " +
+			"so the alternate listing prints raw bytes instead of octal escapes; no operator or repo value reaches it (#5189)",
+	}},
+	"session/git/worktree_prune_apply.go:gitlinkPaths": {{
+		class: notAShell,
+		note: "`git -c core.fsmonitor= …` — git's per-invocation config override with an af-FIXED value, which UNSETS the " +
+			"fsmonitor hook/daemon so a read-only probe cannot spawn it (#5136, #5189); no operator or repo value reaches it",
+	}},
+	"session/tmux/session.go:codexCommandConfigValue": {{
+		class: notAShell,
+		note: "strings.HasPrefix(tok, \"-c\") — codex's --config short flag, matched as text to read the " +
+			"operator's own -c overrides (#5238)",
+	}},
+	"session/tmux/session.go:skipCodexConfigOptions": {{
+		class: notAShell,
+		note: "the same -c/--config spellings, matched as text so resumeProgram can step past " +
+			"codex's global options to the subcommand slot (#5238)",
+	}},
+	"proposal/git.go:gitConfigArgs": {{
+		class: notAShell,
+		note:  "`git -c <key>=<value>` — git's config flag, paired with the fixed literals of gitFixedConfig",
+	}},
 }
 
 func TestShellSites_EveryShellSiteIsClassified(t *testing.T) {

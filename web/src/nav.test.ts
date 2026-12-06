@@ -121,6 +121,14 @@ test("nav mode: t creates a tab; w closes the active non-agent tab", () => {
   // t opens a terminal, mirroring TUI `t` → AddShellTab; T opens VS Code.
   assert.deepEqual(decideKey("t", ctx()), { kind: "newTab", tabKind: "shell" });
   assert.deepEqual(decideKey("T", ctx()), { kind: "newTab", tabKind: "vscode" });
+  // Caps Lock flips the reported case; Shift, not case, picks the kind.
+  assert.deepEqual(decideKey("T", ctx(), { shift: false }), { kind: "newTab", tabKind: "shell" });
+  assert.deepEqual(decideKey("t", ctx(), { shift: true }), { kind: "newTab", tabKind: "vscode" });
+  // Ctrl/Cmd+Shift+T stays the browser's reopen-closed-tab.
+  assert.deepEqual(decideKey("T", ctx(), { shift: true, ctrl: true }), { kind: "none" });
+  assert.deepEqual(decideKey("T", ctx(), { shift: true, meta: true }), { kind: "none" });
+  // Shift+Alt+T focuses Chrome's toolbar on Windows and Linux.
+  assert.deepEqual(decideKey("T", ctx(), { shift: true, alt: true }), { kind: "none" });
   // w on the agent tab (index 0) is refused — kill the session instead.
   assert.deepEqual(decideKey("w", ctx({ activeTab: 0 })), { kind: "none" }, "agent tab is unclosable");
   // w on a non-agent tab closes it.

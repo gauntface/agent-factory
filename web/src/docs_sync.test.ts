@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AUTOSAVE_DELAY_MS, DocSync, SAVE_RETRY_MS, type SyncStatus } from "./docs_sync.js";
+import { AUTOSAVE_DELAY_MS, DocSync, SAVE_RETRY_MS, SAVE_TIMEOUT_MS, type SyncStatus } from "./docs_sync.js";
+import { SAVE_DROP_GIVE_UP_MS, SAVE_GIVE_UP_MS } from "./docs_sync_model.js";
+import { ApiError } from "./api.js";
 import type { DocText, SaveResult } from "./proposal_api.js";
 
 interface Deferred<T> {
@@ -64,7 +66,8 @@ class Harness {
   }
 
   async fire(): Promise<void> {
-    const live = this.liveTimers();
+    // (A doubt's give-up timer is not the timer being fired.)
+    const live = this.liveTimers().filter((t) => t.ms !== SAVE_DROP_GIVE_UP_MS && t.ms !== SAVE_GIVE_UP_MS);
     assert.equal(live.length, 1, "exactly one timer should be pending");
     live[0]!.live = false;
     live[0]!.fn();
@@ -119,18 +122,35 @@ test("a merged save replaces the buffer and says so", async () => {
   assert.equal(h.sync.dirty, false);
 });
 
-test("typing during a merged save keeps the edits and the old base for the next merge", async () => {
+test("typing during a merged save is rebased onto the merge and the base moves to its commit", async () => {
   const h = await started();
-  h.type("mine");
+  h.type("l1\nl2\nl3");
   await h.fire();
-  h.type("mine more");
-  h.saves[0]!.reply.resolve({ kind: "saved", text: "mine\nagent", commit: "c3", merged: true });
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "l1\nl2\nl3", commit: "c2", merged: false });
   await tick();
-  assert.equal(h.buffer, "mine more", "the user's newer keystrokes are not replaced");
-  assert.equal(h.sync.baseCommit, "c1", "the buffer lacks the agent's edits, so the base stays");
+  h.type("l1x\nl2\nl3");
+  await h.fire();
+  h.type("l1xx\nl2\nl3");
+  // The daemon merged the agent's edit of line 3 into what was sent.
+  h.saves[1]!.reply.resolve({ kind: "saved", text: "l1x\nl2\nl3y", commit: "c3", merged: true });
+  await tick();
+  assert.equal(h.buffer, "l1xx\nl2\nl3y", "the newer keystrokes survive and the agent's line arrives");
+  assert.equal(h.sync.baseCommit, "c3", "the base is the merged commit, not the old one");
   assert.equal(h.status, "pending");
   await h.fire();
-  assert.deepEqual([h.saves[1]!.text, h.saves[1]!.base], ["mine more", "c1"]);
+  assert.deepEqual([h.saves[2]!.text, h.saves[2]!.base], ["l1xx\nl2\nl3y", "c3"]);
+});
+
+test("typing on the line the agent changed during a merged save opens a conflict instead of a doomed save", async () => {
+  const h = await started();
+  h.type("a\nb\nc");
+  await h.fire();
+  h.type("a\nb\nc2");
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "a\nb\nC", commit: "c3", merged: true });
+  await tick();
+  assert.equal(h.status, "conflict", "the user's typing and the agent's edit hit the same line");
+  assert.equal(h.sync.text, "a\nb\nc2", "the draft stays in the buffer");
+  assert.equal(h.saves.length, 1, "no save that would conflict with our own commit");
 });
 
 test("typing during a plain save moves the base to the new commit", async () => {
@@ -213,16 +233,35 @@ test("Show both writes conflict markers and holds the save until they are gone",
   assert.deepEqual([h2.saves[1]!.text, h2.saves[1]!.base], ["a\nmine and theirs\nc", "c7"]);
 });
 
-test("a failed save retries after a pause", async () => {
+test("a failed save reads the daemon's head before it is sent again", async () => {
   const h = await started();
   h.type("x");
   await h.fire();
+  const loadsBefore = h.loads;
   h.saves[0]!.reply.reject(new Error("cannot reach the daemon"));
   await tick();
-  assert.equal(h.status, "error");
-  assert.equal(h.liveTimers()[0]!.ms, SAVE_RETRY_MS);
+  assert.equal(h.loads, loadsBefore + 1, "the outcome is unknown, so the head is read first");
+  assert.equal(h.saves.length, 1, "nothing is resent blind");
   await h.fire();
-  assert.equal(h.saves.length, 2);
+  assert.equal(h.saves.length, 2, "the head is where it was, so the save goes out again");
+  assert.deepEqual([h.saves[1]!.text, h.saves[1]!.base], ["x", "c1"]);
+});
+
+test("a save with no reply is treated as unknown after the timeout, and its late reply is ignored", async () => {
+  const h = await started();
+  h.type("x");
+  await h.fire();
+  assert.equal(h.status, "saving");
+  const loadsBefore = h.loads;
+  const timeout = h.liveTimers().find((t) => t.ms === SAVE_TIMEOUT_MS);
+  assert.ok(timeout, "a reply timeout is armed with the save");
+  timeout!.fn();
+  await tick();
+  assert.equal(h.loads, loadsBefore + 1, "the daemon's head is read");
+  // The reply to the first request finally arrives; it must not be mistaken for anything.
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "x", commit: "c2", merged: false });
+  await tick();
+  assert.equal(h.sync.baseCommit, "c1");
 });
 
 test("an agent change reloads a clean buffer", async () => {
@@ -311,7 +350,11 @@ test("leaving the page saves edits but keeps the doc open", async () => {
   h.sync.saveBeforeLeaving();
   assert.deepEqual(h.saves.map((s) => [s.text, s.final]), [["unsaved", true]]);
   h.type("unsaved more");
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "unsaved", commit: "c2", merged: false });
+  await tick();
   assert.equal(h.status, "pending", "editing continues after a pagehide that did not unload");
+  await h.fire();
+  assert.deepEqual([h.saves[1]!.text, h.saves[1]!.base], ["unsaved more", "c2"]);
 });
 
 test("dispose does not send an open conflict the user has not resolved", async () => {
@@ -330,4 +373,181 @@ test("dispose does not repeat a save that is already in flight", async () => {
   await h.fire();
   h.sync.dispose();
   assert.equal(h.saves.length, 1);
+});
+
+test("whenSaved stays pending while a lost-reply save is unreconciled, even when the buffer is back to the acknowledged text", async () => {
+  const h = await started();
+  h.type("v2");
+  await h.fire(); // the save of v2 against c1 goes out
+  // It lands on the daemon, but its reply is lost.
+  h.head = { text: "v2", commit: "c2" };
+  h.holdLoad = deferred<DocText>(); // the read of the head is not answered yet
+  h.saves[0]!.reply.reject(new Error("503 service unavailable"));
+  await tick();
+  // The user undoes back to the text they last saw acknowledged.
+  h.type("v1");
+  let verdict: string | null = null;
+  void h.sync.whenSaved().then((v) => (verdict = v));
+  await tick();
+  assert.equal(verdict, null, "the daemon may still hold v2: nothing is saved yet");
+  // The read answers: v2 did land, so the undo is a real edit and is saved on top of it.
+  h.holdLoad.resolve({ ...h.head });
+  h.holdLoad = null;
+  await tick();
+  assert.equal(verdict, null, "the corrective save of v1 is still to land");
+  await h.fire(); // after a failure the retry waits for its timer
+  assert.equal(h.saves.at(-1)!.text, "v1");
+  assert.equal(h.saves.at(-1)!.base, "c2");
+  h.saves.at(-1)!.reply.resolve({ kind: "saved", text: "v1", commit: "c3", merged: false });
+  await tick();
+  assert.equal(verdict, "saved");
+});
+
+test("a tab closed while its first read is out is not quiet until that read has answered", async () => {
+  const h = new Harness();
+  h.holdLoad = deferred<DocText>();
+  const started = h.sync.start();
+  await tick();
+  h.sync.dispose(); // closed before the doc has loaded: it will restore its draft and send it
+  let quiet = false;
+  void h.sync.whenQuiet().then(() => (quiet = true));
+  await tick();
+  assert.equal(quiet, false, "a reopened tab must not read yet");
+  h.holdLoad.resolve({ ...h.head });
+  await started;
+  await tick();
+  assert.equal(quiet, true);
+});
+
+test("a 404 to a save sent before the doc was restored does not mark the restored doc deleted", async () => {
+  const h = await started();
+  h.type("v2");
+  await h.fire(); // the save goes out
+  h.sync.remoteDeleted(); // the doc list says the doc is gone: unsaved work keeps the tab
+  assert.equal(h.sync.currentStatus, "gone");
+  h.head = { text: "v1", commit: "c5" }; // the doc is added again
+  await h.sync.revive();
+  assert.notEqual(h.sync.currentStatus, "gone");
+  h.saves[0]!.reply.reject(Object.assign(new Error("404 doc not found"), { status: 404 })); // the old save's answer, late
+  await tick();
+  assert.notEqual(h.sync.currentStatus, "gone", "the restore stands");
+});
+
+test("a save that timed out and lands later does not overwrite an undo", async () => {
+  const h = await started();
+  h.type("v2");
+  await h.fire(); // the save of v2 against c1 goes out and takes its time
+  h.type("v1"); // the user undoes back to the acknowledged text
+  // The client gives up after 30 s and reads the head, which has not changed.
+  const timeout = h.timers.find((t) => t.live && t.ms === 30_000)!;
+  timeout.live = false;
+  timeout.fn();
+  await tick();
+  let verdict: string | null = null;
+  void h.sync.whenSaved().then((v) => (verdict = v));
+  await tick();
+  assert.equal(verdict, null, "the request is still out: the daemon may yet hold v2");
+  // The request lands after all, and the daemon's change event reaches the tab.
+  h.head = { text: "v2", commit: "c2" };
+  h.sync.remoteChanged("c2");
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "v2", commit: "c2", merged: false }); // ignored as a reply, but it ends the request
+  await tick();
+  await tick();
+  assert.equal(h.buffer, "v1", "the undo stands over the landed save");
+  await h.fire();
+  assert.equal(h.saves.at(-1)!.text, "v1", "and is saved on top of it");
+});
+
+test("a save whose connection dropped and lands later does not overwrite an undo", async () => {
+  const h = await started();
+  h.type("v2");
+  await h.fire(); // the save of v2 against c1 goes out
+  h.type("v1"); // the user undoes back to the acknowledged text
+  // The connection drops (the browser reports only that fetch failed): the daemon does not cancel the
+  // save when its client leaves, so the request can still commit.
+  h.saves[0]!.reply.reject(new ApiError(0, "cannot reach the daemon: Failed to fetch"));
+  await tick();
+  let verdict: string | null = null;
+  void h.sync.whenSaved().then((v) => (verdict = v));
+  await tick();
+  assert.equal(verdict, null, "the daemon may yet hold v2: nothing is saved yet");
+  // The head read found nothing changed. The request then commits, and the change event arrives.
+  h.head = { text: "v2", commit: "c2" };
+  h.sync.remoteChanged("c2");
+  await tick();
+  await tick();
+  assert.equal(h.buffer, "v1", "the undo stands over the landed save");
+  await h.fire();
+  assert.equal(h.saves.at(-1)!.text, "v1", "and is saved on top of it");
+});
+
+test("a dropped save's doubt ends after the drop window when nothing landed", async () => {
+  const h = await started();
+  h.type("v2");
+  await h.fire();
+  h.type("v1");
+  h.saves[0]!.reply.reject(new ApiError(0, "cannot reach the daemon: Failed to fetch"));
+  await tick();
+  let verdict: string | null = null;
+  void h.sync.whenSaved().then((v) => (verdict = v));
+  await tick();
+  assert.equal(verdict, null);
+  const giveUp = h.timers.find((t) => t.live && t.ms === SAVE_DROP_GIVE_UP_MS);
+  assert.ok(giveUp, "a drop is given up on after a short window, not the five minutes of a timeout");
+  giveUp!.live = false;
+  giveUp!.fn();
+  await tick();
+  await tick();
+  assert.equal(verdict, "saved", "whenSaved is not held for good by a connection blip");
+});
+
+test("a pumped whenSaved does not turn a failing save into a loop of save and read", async () => {
+  const h = await started();
+  h.type("v2");
+  void h.sync.whenSaved();
+  await tick();
+  for (let i = 0; i < 20; i++) {
+    const n = h.saves.length;
+    h.saves.at(-1)!.reply.reject(Object.assign(new Error("503 service unavailable"), { status: 503 }));
+    await tick();
+    await tick();
+    assert.equal(h.saves.length, n, `no save is sent until the retry timer fires (round ${i})`);
+    await h.fire();
+  }
+});
+
+test("every save names its writer and counts its saves upward", async () => {
+  const fences: { writer: string; seq: number }[] = [];
+  const h = new Harness();
+  const save = h.sync["deps"].save;
+  h.sync["deps"].save = (text, base, final, fence) => {
+    if (fence) fences.push(fence);
+    return save(text, base, final, fence);
+  };
+  await h.sync.start();
+  h.type("v2");
+  await h.fire();
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "v2", commit: "c2", merged: false });
+  await tick();
+  h.type("v3");
+  await h.fire();
+  assert.equal(fences.length, 2);
+  assert.equal(fences[0]!.writer, fences[1]!.writer, "one sync, one writer");
+  assert.ok(fences[1]!.seq > fences[0]!.seq, "and its saves count upward");
+  assert.ok(fences[0]!.writer.length >= 8);
+});
+
+test("whenSaved settles when its doc is abandoned mid-save, so its waiters do not hang", async () => {
+  const h = await started();
+  h.type("v2");
+  await h.fire();
+  let verdict: string | null = null;
+  void h.sync.whenSaved().then((v) => (verdict = v));
+  await tick();
+  assert.equal(verdict, null, "the save is still in flight");
+  h.sync.abandon(false); // the doc was deleted
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "v2", commit: "c2", merged: false });
+  await tick();
+  assert.equal(verdict, "blocked", "an abandoned sync never saves: the waiter is released, not left pending");
+  assert.equal(await h.sync.whenSaved(), "blocked");
 });

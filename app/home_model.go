@@ -12,7 +12,6 @@ import (
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
@@ -22,20 +21,63 @@ import (
 )
 
 type home struct {
-	failedCreate         *instanceStartedMsg
+	// failedCreates holds each project's kept failed-create draft, by repo ID:
+	// the next create in that project reopens it (restoreFailedCreate). One slot
+	// per project, so a failure or a restore in one never displaces or consumes
+	// the draft another is keeping (#7386).
+	failedCreates        map[string]*instanceStartedMsg
 	recovery             *recoveryNotice
 	snapshotUnavailable  bool
 	snapshotFailureSince *time.Time
 	snapshotClock        func() time.Time // nil uses time.Now; injected by snapshot recovery tests.
 	ctx                  context.Context
 
+	// skippedRepos is the latest successful snapshot's report of repos the
+	// daemon could not load (#6986): while non-empty the bar carries a
+	// standing incomplete-list notice naming them and their remedy, and
+	// delete-project refuses — ONE guard on the newest set, no per-consumer
+	// freshness proofs. Written only by a successful snapshot, so a failed
+	// fetch retains the last set (over-cautious beats a partial view rendered
+	// as complete). skippedReposNoticeQueued latches the one transient
+	// announcement per distinct set, drained by the poll. webListenerNotice is
+	// the web-listener refusal's half of the same standing line — the two are
+	// composed by applyStandingNotice, the slot's only writer, so neither
+	// condition erases the other.
+	skippedRepos             []daemon.SkippedRepo
+	skippedReposNoticeQueued bool
+	webListenerNotice        string
+	// webUIHint is the pane placeholders' answer to "where is the web UI"
+	// (#7811): the freshest listener state the webListener poll landed, stored
+	// as a pointer so a placeholder composing off the event loop never races
+	// the poll's Store. nil means "no read yet" — the unknown hint.
+	webUIHint atomic.Pointer[ui.WebUIHint]
+
 	// -- Storage and Configuration --
 
-	program string
-	repoID  string
+	programChoice
+	repoID string
 	// repoRoot is the main-worktree root of the repo this TUI run is scoped
 	// to. Used to resolve and persist the in-repo .agent-factory/config.json.
 	repoRoot string
+	// repoIdentityRoot is the identity root (normally == repoRoot; the bare
+	// directory for a bare repo's linked worktree, #3358) used to re-resolve
+	// repo-scoped config — notably the hooks pane's post_worktree_commands —
+	// without a fresh git probe. Preserved alongside repoID/repoRoot so a
+	// re-read (showHooksOverlay) reconstructs the same RepoContext the
+	// initial seed used, keeping the legacy per-repo fallback correct.
+	repoIdentityRoot string
+	// remote caches the target's registry and tasks in remote mode (W9.7); the
+	// poll refreshes it off the event loop.
+	remote remoteCache
+	// pendingPaneNotice is a one-shot message a save queued for the next frame
+	// that can show it (a discarded unsaveable edit, W9.7).
+	pendingPaneNotice string
+	// quitSaveFailure is the text of the save error that last aborted a quit; the
+	// same error again on the next quit is the user's choice to discard and leave.
+	quitSaveFailure string
+	// quitAttempted marks that handleQuit ran during the current input message, so
+	// Update can tell a repeated quit from any other input (#5898).
+	quitAttempted bool
 	// projectPathResolutions retains successful Git identity lookups across the
 	// 750ms Projects poll. It is event-loop-owned like the rest of home state.
 	projectPathResolutions map[string]projectPathResolution
@@ -44,6 +86,20 @@ type home struct {
 	// Git still vouches for. Kept apart from projectPathResolutions because a
 	// generic path resolution is not evidence about a durable registration.
 	registeredProjectIdentities map[string]registeredProjectIdentity
+	// projectPathProbes and registeredProjectProbes hold the poll's probes that
+	// have not returned, one per question, so a path on a stalled mount holds one
+	// git and one thread rather than one per 750ms poll (#7397 review R3). Set on
+	// the loop at first use; the probes' own goroutines unpublish themselves.
+	projectPathProbes       *projectProbeFlights[projectPathProbeResult]
+	registeredProjectProbes *projectProbeFlights[registeredProjectProbeResult]
+	// registryView is the registry read the Projects section last rendered from,
+	// and registryViewGen counts the reads made on the loop: a poll's off-loop
+	// view is applied only while no such read has superseded it (#7397).
+	// projectSpellings caches each compared path's canonical spelling between
+	// reads, so a read on the loop resolves only paths it has never seen.
+	registryView     *projectRegistryView
+	registryViewGen  uint64
+	projectSpellings *projectSpellingCache
 
 	// adoptedSnapshotOps separates daemon-adopted in-flight ops from local
 	// optimistic ones, which the reconcile guards must treat oppositely (#3005).
@@ -60,7 +116,34 @@ type home struct {
 	// returns the full daemon.SnapshotResponse so the session list and the
 	// delivery-failure alarms (#1238) arrive from one authoritative RPC — the
 	// alarm is a field on the snapshot, not a side channel.
-	snapshotFetcher func(repoID string) (daemon.SnapshotResponse, error)
+	//
+	// The ctx bounds the read: the LOCAL unix-socket transport bounds only the
+	// dial, so without a deadline a daemon that accepts the connection and never
+	// answers would hold the read forever (#6045). The cold-start and
+	// project-switch fetches thread switchSnapshotFetchTimeout through here; the
+	// off-loop poll passes context.Background, preserving its unbounded read.
+	snapshotFetcher func(ctx context.Context, repoID string) (daemon.SnapshotResponse, error)
+	// projectSwitch is the project switch whose snapshot fetch is in flight, nil
+	// when none is; projectSwitchGen numbers switches so a reply for any other
+	// one is dropped (#7377, switch_project_async.go).
+	projectSwitch    *pendingProjectSwitch
+	projectSwitchGen uint64
+	// snapshotBuildWorkers caps how many snapshot records materializeSnapshot
+	// restores at once; 0 means the default (#6423). A per-model field so tests
+	// that mint instances inside a fake builder (and rely on their creation order)
+	// can pin 1 without touching production behavior.
+	snapshotBuildWorkers int
+
+	// webListenerFetcher reads the daemon's web-listener state for the bottom
+	// bar and the tab placeholders (#6386, #7811). Per-home like snapshotFetcher;
+	// nil means no poll, so only newHome — never a bare test home — reaches the
+	// daemon.
+	webListenerFetcher func() webListenerNoticeMsg
+	// primeSessionSnapshot, when set, is called once before a batch of snapshot
+	// restores and returns the release to run after it: it primes one server-wide
+	// tmux listing so the restores stop asking tmux three questions per session
+	// (#6423). nil (tests) means no priming.
+	primeSessionSnapshot func() (release func())
 	// previewFetcher captures a session tab's content through the daemon — the sole
 	// capturer since #1592 Phase 2 PR6 (the TUI no longer shells out to tmux
 	// capture-pane). It backs TabPane's render path for content not streamed live
@@ -89,6 +172,10 @@ type home struct {
 	// See releaseTerminalToAttach for why a raw-proxy attach must have them.
 	releaseTerminal func() error
 	restoreTerminal func() error
+	// tookTerminal records that a full-screen attach (raw proxy or tea.ExecProcess
+	// takeover) has had the real terminal at least once, so Run's exit path knows
+	// to leave it the way the shell expects (#6063).
+	tookTerminal atomic.Bool
 	// appConfig stores persistent application configuration
 	appConfig *config.Config
 	// appState stores persistent application state like seen help screens
@@ -123,6 +210,14 @@ type home struct {
 	// untouched field adopts it as the session name (the "autocreate"); it is
 	// generated once per naming in startNewInstance and cleared with namingInstance.
 	namingPlaceholder string
+	// namingTitleRejected is armed when the naming form refuses the title its
+	// field still holds (#8026): the rejected text stays, marked by the row
+	// renderer, and the next printable keystroke replaces it wholesale instead
+	// of appending to it. An editing key (backspace, the line-clear key) disarms
+	// it, so the text can also be amended in place. atomic because the sidebar's
+	// rejected check reads it from whichever goroutine renders the frame — and a
+	// render can run off the event loop that writes it.
+	namingTitleRejected atomic.Bool
 
 	// -- UI Components --
 
@@ -188,12 +283,17 @@ type home struct {
 	// consume it to start the same transient clear timer normal errors use.
 	pendingPaneAutoHideStatus string
 	// paneAutoHideNoticeID is the transient-notice generation of the currently
-	// displayed "N hidden: terminal too narrow" status, or 0 when none is shown.
-	// relayout clears the notice the moment a resize fits every open pane again,
-	// so the guidance never lingers on screen contradicting the visible panes
-	// (#1557). Tracked by id (not content) so a newer, unrelated notice that
-	// superseded it is never wiped.
+	// displayed "X hidden — too narrow" status, or 0 when none is shown.
+	// relayout clears the notice the moment the pane it names is no longer
+	// hidden, so the guidance never lingers on screen contradicting the visible
+	// panes (#1557, #7229). Tracked by id (not content) so a newer, unrelated
+	// notice that superseded it is never wiped.
 	paneAutoHideNoticeID uint64
+	// paneAutoHidePane is the pane the auto-hide notice names. The notice is a
+	// claim about that one pane, so relayout checks it against the pane set it
+	// is about to paint: once the pane is visible again or closed, the claim is
+	// false and the notice goes in the same update (#7229).
+	paneAutoHidePane *store.OpenPane
 	// restoredPaneBaseline holds the panes reopened from persisted TUI state so
 	// the first real (non-fallback) relayout after launch can detect panes the
 	// terminal is too narrow to fit. The restore-time relayout runs at term
@@ -307,6 +407,58 @@ type home struct {
 	// af has seen; Enter on the cursor row switches the rail to that project via
 	// the #1547 switchProject path.
 	projects *ui.ProjectsPane
+	// sidebarProjects is the Projects section's last applied row set in the
+	// picker's overlay.Project shape. The section's own SidebarProject rows
+	// drop the registry fields, so a session-snapshot failure could not merge
+	// fresh registry truth into what is on screen without this copy (#4888
+	// review). Set only through setSidebarProjects and applySidebarProjects.
+	sidebarProjects []overlay.Project
+	// sidebarSnapshotDegraded records that the latest snapshot fetch behind
+	// sidebarProjects FAILED, so its counts were not observed by it — they are
+	// the last-known tallies the error path kept, or zeros where it had none.
+	// The section's `D` reads it before a delete confirmation may state those
+	// counts as consent copy (#7180). Written beside sidebarProjects by the
+	// same two funnels, so rows and their provenance never come from
+	// different fetches.
+	sidebarSnapshotDegraded bool
+	// goneProjectRepoIDs and goneProjectRegistryIDs record the rows THIS
+	// session itself established as gone: a confirmed delete's repo id, a
+	// confirmed rebind's registry id (prj_…). A degraded-registry merge
+	// preserves a last-known row it cannot prove absent — but the session
+	// proved THESE absences by performing the mutations itself, so the merge
+	// must not resurrect them while the registry stays unreadable (#7522
+	// review). Written by the delete/rebind completions on confirmed outcomes
+	// only — a definitive refusal or an unverifiable outcome proves nothing —
+	// and cleared when a registry read lands clean and the union states the
+	// truth itself.
+	//
+	// The delete side stores the projectMutationSeq at which the tombstone was
+	// recorded so retirement can tell an observation made after the delete
+	// from an in-flight poll captured before it; the rebind side stores the
+	// row's repo id so a clean read can re-attach the record's provenance to a
+	// stripped session row the recovery would otherwise coalesce to the stale
+	// root (#7522 review).
+	goneProjectRepoIDs     map[string]uint64
+	goneProjectRegistryIDs map[string]string
+	// projectMutationSeq counts the project-registry mutations THIS session
+	// confirmed (deletes, rebinds). A cross-repo snapshot poll captures it
+	// into snapshotFetchedMsg.mutationSeq when its fetch is created — the
+	// same read-start bookkeeping remoteCache.seq applies to the remote task
+	// channel — so a poll that began before a delete cannot retire the
+	// delete's tombstone with the deleted repo's pre-delete sessions (#7522
+	// review).
+	projectMutationSeq uint64
+	// pendingSnapshotFetchSeqs tracks the projectMutationSeq each in-flight
+	// off-loop snapshot fetch (the background poll, and a rebind conflict's
+	// snapshot) captured when its goroutine was created. A delete's tombstone
+	// may be cleared by a clean read only once no fetch that began before it
+	// can still land: a poll started before the delete can still carry the
+	// deleted repo's pre-delete session rows, and the tombstone is the
+	// admission filter for them — so the delete's own synchronous clean
+	// refresh must retain it while such a poll is in flight (#7522 review).
+	// Written on the loop at fetch creation and at the message that retires
+	// it, so it never races an off-loop read.
+	pendingSnapshotFetchSeqs map[uint64]int
 	// statusBar merges the menu hints and the error line
 	statusBar *ui.StatusBar
 	// hooksPane is the post-worktree hooks editor, hosted as an overlay
@@ -319,7 +471,13 @@ type home struct {
 	// attached to, as `af config set` has since #3679.
 	configPane *ui.ConfigPane
 	// Identifies the current opening and its latest remote accounts operation.
-	accountGeneration uint64
+	// quotaGeneration does the same for the Usage read (#2983), so a report
+	// fetched for an earlier opening cannot land on the pane after a reopen.
+	// hostCheckGeneration does the same for the Hosts section's probes (#5571
+	// W10.5): an ssh answer from a closed opening is discarded, not applied.
+	accountGeneration   uint64
+	quotaGeneration     uint64
+	hostCheckGeneration uint64
 	// A remote mutation outlives the overlay and is released only on completion.
 	accountRegisterInFlight *daemon.RegisterAccountRequest
 	// menu displays the key hints inside the status bar (shared handle for
@@ -353,8 +511,10 @@ type home struct {
 	// closes the overlay and whether its OnDismiss callback should run.
 	textOverlayDismissPolicy func(tea.KeyMsg) (dismiss bool, runOnDismiss bool)
 	// replayHelpDismissKey marks the first-run interactive pane help: the
-	// key that closes that overlay is the user's first pane keystroke, so it
-	// must be forwarded after the deferred live bind completes (#1410).
+	// key that closes that overlay rides the deferred entry as its replayKey,
+	// and the enterInteractiveMsg sink forwards it only when it is a plain
+	// printable character — a letter dismiss types itself (#1576), while
+	// Enter and friends are consumed by the transition (#4722, #2413).
 	replayHelpDismissKey bool
 	// confirmationOverlay displays confirmation modals
 	confirmationOverlay *overlay.ConfirmationOverlay
@@ -412,6 +572,9 @@ type home struct {
 	// so an untouched field keeps today's behavior byte-identical. Reset by
 	// startNewInstance so a cancelled create cannot leak a backend into the next.
 	pendingBackend string
+	// pendingHost is the listed host picked in the same field (#5571 W6.3), or ""
+	// for none. It is cleared everywhere pendingBackend is.
+	pendingHost string
 	// backendPickerPending prevents submitting or switching fields before the
 	// configured new_remote binding has delivered its promised backend picker.
 	backendPickerPending bool
@@ -434,6 +597,15 @@ type home struct {
 	// would silently replace it — putting the session on an identity the user had
 	// just chosen against, which is the whole failure this field exists to prevent.
 	pendingAccountChosen bool
+	// pendingProgramChosen records that the USER confirmed this form's program
+	// through the picker (#4889 review) — including deliberately re-picking the
+	// value already shown. A confirmed choice submits the concrete program on
+	// the wire; an untouched config-derived seed submits "" so the daemon
+	// resolves default_program at create time. String equality cannot see the
+	// re-picked-same-value case — this flag is what can. Reset by
+	// startNewInstance; set by a program-picker submit and by a failed
+	// create's draft restore.
+	pendingProgramChosen bool
 	// backendPickerChoices is the option list the open backend picker is showing,
 	// held alongside the overlay for the same reason handoffChoices is: the list is
 	// built from the daemon's response (plus a leading "repo default" row), so the
@@ -444,6 +616,27 @@ type home struct {
 	// rows are built from the daemon's registry (plus a leading "ambient identity"
 	// row), so the overlay's index cannot be mapped back through any local list.
 	accountPickerChoices []accountChoice
+	// accountDefaultSeq is the issuance counter fetchAccountDefault stamps on
+	// each accountDefaultMsg it launches. Two preselect fetches can be in flight
+	// at once — a submit-then-fail restore re-fires one while the form-open fetch
+	// still pends — and the older reply landing last must not overwrite the
+	// newer answer (#4889 review).
+	accountDefaultSeq int64
+	// remoteDefaultPending marks the window between a remote-target form open
+	// (or implicit restore) and the ListPrograms reply: submitting "" before the
+	// daemon's resolved default corrects the field would create a program the
+	// user never saw (#4889 review).
+	remoteDefaultPending bool
+	// remoteProgramCatalog is the program list the remote daemon reported,
+	// which the program picker offers instead of the local
+	// tmux.SupportedPrograms — a newer daemon can support agents this client
+	// lacks (#4889 review).
+	remoteProgramCatalog []string
+	// programPickerChoices is the option list the open program picker is
+	// showing, held alongside the overlay for the same reason
+	// accountPickerChoices is: a remote catalog cannot be mapped back through
+	// the local enum.
+	programPickerChoices []string
 	// attached is set while the user is inside an attached tmux session.
 	// While true, periodic background work that hits the shared tmux server
 	// (capture-pane via runMetadataTick, refreshPanesCmd) is
@@ -458,15 +651,16 @@ type home struct {
 	attached atomic.Bool
 }
 
-func newHome(ctx context.Context, program string, repo *config.RepoContext) *home {
+func newHome(ctx context.Context, program, configuredDefault string, repo *config.RepoContext) *home {
 	// repo is nil when af was launched outside a git repository (#2477): the TUI
 	// opens in registry mode with no active project, and the user selects one
 	// from the Projects section. An empty repoID makes the cold-start snapshot an
 	// all-repos fetch, and an empty repoRoot skips the repo-scoped config below.
-	var repoID, repoRoot string
+	var repoID, repoRoot, repoIdentityRoot string
 	if repo != nil {
 		repoID = repo.ID
 		repoRoot = repo.Root
+		repoIdentityRoot = repo.IdentityRoot
 	}
 	// Load application config
 	appConfig, err := config.LoadConfig()
@@ -477,20 +671,14 @@ func newHome(ctx context.Context, program string, repo *config.RepoContext) *hom
 	ui.ApplyAppearance(appConfig.Appearance)
 	applyTheme()
 
-	// Apply configured detach key. The loader (sanitizeDetachKeys) already
-	// warns-and-defaults a bad hand-edited value, so this parse normally
-	// succeeds; if a value ever reaches here unparseable, fall back to the
-	// default rather than crashing the TUI on a config typo (#2556).
-	if appConfig.DetachKeys != "" {
-		detachKeys := appConfig.DetachKeys
-		b, err := config.ParseDetachKey(detachKeys)
-		if err != nil {
-			log.WarningLog.Printf("invalid detach_keys %q (%v); using default", detachKeys, err)
-			detachKeys = config.DefaultDetachKeys()
-			b, _ = config.ParseDetachKey(detachKeys)
-		}
-		tmux.SetDetachKey(b, detachKeys)
-	}
+	// Apply configured detach key. config.ApplyConfiguredDetachKey is the shared
+	// wiring site (also called by `af sessions attach`), so the matcher in
+	// apiclient reads the configured key on every fresh process. The loader
+	// (sanitizeDetachKeys) already warns-and-defaults a bad hand-edited
+	// value, so the parse inside it normally succeeds; if a value ever
+	// reaches it unparseable, it falls back to the default rather than
+	// crashing the TUI on a config typo (#2556).
+	config.ApplyConfiguredDetachKey(appConfig.DetachKeys)
 
 	// Load application state (seen-help-screens flags; #960 PR 6 the TUI no
 	// longer reads instances.json — the daemon owns it and answers Snapshot).
@@ -521,20 +709,38 @@ func newHome(ctx context.Context, program string, repo *config.RepoContext) *hom
 		zones:                       zones.NewRegistry(),
 		mouseClock:                  time.Now,
 		snapshotFetcher:             snapshotThroughDaemon,
+		webListenerFetcher:          fetchWebListenerPoll,
+		primeSessionSnapshot:        primeTmuxSessionSnapshot,
 		previewFetcher:              previewThroughDaemon,
 		pauseStatusPoll:             pauseStatusPollThroughDaemon,
 		resumeStatusPoll:            resumeStatusPollThroughDaemon,
 		appConfig:                   appConfig,
-		program:                     program,
+		programChoice:               newProgramChoice(program, configuredDefault, appConfig),
 		repoID:                      repoID,
 		repoRoot:                    repoRoot,
+		repoIdentityRoot:            repoIdentityRoot,
 		projectPathResolutions:      make(map[string]projectPathResolution),
 		registeredProjectIdentities: make(map[string]registeredProjectIdentity),
 		state:                       stateDefault,
 		appState:                    appState,
 	}
 	h.sidebar = ui.NewSidebar(proj)
+	// The refused-name mark is asked rather than pushed (#8026): each render
+	// asks whether the row it is painting is the naming row with its title
+	// still armed for replace-on-type — the same pull the tab pane's isNaming
+	// check makes, for the same reason: a render can run off the event loop,
+	// which is also why the flag itself is atomic.
+	h.sidebar.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst != nil && inst == proj.Naming() && h.namingTitleRejected.Load()
+	})
 	h.wireZoneRegistry()
+	// Seed the create form's default project path from the active project's
+	// repo root. In remote mode (W9.7) m.repoRoot is a daemon-host path from
+	// the daemon's registry, which is the prefill the create form needs — the
+	// local cwd would be the wrong machine's path (ui/task_path_target.go).
+	// Registry mode (no active project, repoRoot == "") leaves the seed empty,
+	// so a remote create form opens empty rather than with a wrong-host path.
+	h.automations.TaskPane().SetCreateDefaultPath(repoRoot)
 	// No panes are open at startup: the focus ring is tree → automations →
 	// projects until the first pane opens (relayout rebuilds the ring's pane
 	// entries thereafter; the first instance selection auto-opens its pane).
@@ -572,6 +778,12 @@ func newHome(ctx context.Context, program string, repo *config.RepoContext) *hom
 	h.restoreTUIViewStateOnLaunch()
 	// Populate the sidebar's Projects section from the cross-repo discovery so it
 	// renders (collapsed) at launch with the active project marked.
+	if isRemoteTarget() {
+		// Pre-loop (bubbletea has not started), bounded by remoteReadTimeout: seeds
+		// the cache the first render reads. Every later refresh is the poll's.
+		h.remote.apply(fetchRemoteReads(ctx), h.remote.seq)
+		h.hooksPane.SetReadOnly(remoteHooksReadOnlyReason())
+	}
 	h.refreshSidebarProjects()
 	// In registry mode (launched outside a repo, #2477) the session tree is empty
 	// — there is no active project — so land focus on the Projects section, the
@@ -626,5 +838,6 @@ func (m *home) Init() tea.Cmd {
 			return previewTickMsg{}
 		},
 		tickRefreshExternalCmd,
+		webListenerNoticeCmd(m.ctx, m.webListenerFetcher, 2*time.Second),
 	)
 }

@@ -1,6 +1,10 @@
 package task
 
-import "time"
+import (
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+)
 
 // The per-task audit trail (#3623).
 //
@@ -58,6 +62,12 @@ const (
 	AuditUpdated  = "updated"
 	AuditEnabled  = "enabled"
 	AuditDisabled = "disabled"
+	// AuditTriggered records a MANUAL fire (#6318): `af tasks trigger`, the
+	// TUI's run-now, the web's trigger, or the shared HTTP route, each naming
+	// its surface in Actor. Scheduled cron and watch-line fires are not actor
+	// actions and never produce this entry — the daemon records it only on the
+	// control path a client can reach.
+	AuditTriggered = "triggered"
 )
 
 // AuditEntry is one recorded mutation.
@@ -91,15 +101,72 @@ func ParseActor(s string) Actor {
 	}
 }
 
-// appendAudit records one entry on t, keeping only the most recent AuditLimit.
-// The trim keeps the TAIL: the newest entries are the ones that explain the
-// state a reader is looking at.
+// appendAudit records one entry on t, bounded to AuditLimit by auditTrim.
 func appendAudit(t *Task, actor Actor, action string, fields []string, at time.Time) {
 	entry := AuditEntry{At: at, Actor: ParseActor(string(actor)), Action: action, Fields: fields}
-	t.Audit = append(t.Audit, entry)
-	if len(t.Audit) > AuditLimit {
-		t.Audit = append([]AuditEntry(nil), t.Audit[len(t.Audit)-AuditLimit:]...)
+	t.Audit = auditTrim(append(t.Audit, entry))
+}
+
+// auditTrim keeps at most AuditLimit entries, and its eviction order is the
+// answer to "a task triggered in a loop must not push its own history out"
+// (#6318): `triggered` entries — routine fires, not configuration history —
+// are evicted first, oldest before newest. A non-triggered entry drops only
+// when the over-limit trail holds nothing else, which preserves the plain
+// keep-the-tail behavior for a trail made entirely of config changes, and
+// means `created` in particular survives any number of triggers.
+func auditTrim(audit []AuditEntry) []AuditEntry {
+	if len(audit) <= AuditLimit {
+		return audit
 	}
+	drop := len(audit) - AuditLimit
+	kept := make([]AuditEntry, 0, AuditLimit)
+	for _, e := range audit {
+		if drop > 0 && e.Action == AuditTriggered {
+			drop--
+			continue
+		}
+		kept = append(kept, e)
+	}
+	// Ran out of triggered entries before covering the overflow: fall back to
+	// the plain tail-trim on what survived.
+	return append([]AuditEntry(nil), kept[drop:]...)
+}
+
+// RecordTaskTrigger appends a `triggered` audit entry naming the surface that
+// fired the task (#6318). It is the STORE-side write behind the daemon's
+// manual-trigger control path — `af tasks trigger`, the TUI's run-now, the
+// web's trigger, and the shared HTTP route all converge there — recorded the
+// same way every other audit entry is: inside the locked write that commits
+// it, so the trail cannot describe a fire that did not land.
+//
+// It is deliberately NOT inside RunTask: the scheduler's cron fires and a
+// watch task's line fires go through that same path and are not actor actions.
+// Only the daemon's client-facing trigger handler calls this, so nothing but a
+// manual trigger can write the entry.
+func RecordTaskTrigger(taskID string, actor Actor) error {
+	if err := ValidateTaskID(taskID); err != nil {
+		return err
+	}
+	path, err := getTasksPathFn()
+	if err != nil {
+		return err
+	}
+	if err := ensureTasksSchemaMigrated(path); err != nil {
+		return err
+	}
+	return config.WithFileLock(path, func() error {
+		tasks, err := loadTasksLocked(path)
+		if err != nil {
+			return err
+		}
+		for i := range tasks {
+			if tasks[i].ID == taskID {
+				appendAudit(&tasks[i], actor, AuditTriggered, nil, nowFn())
+				return saveTasks(tasks)
+			}
+		}
+		return &NotFoundError{ID: taskID}
+	})
 }
 
 // auditUpdate records the difference between the stored record and the record
@@ -162,6 +229,7 @@ func changedFields(before, after Task) []string {
 	add(CanonicalOnComplete(before.OnComplete) != CanonicalOnComplete(after.OnComplete), "on_complete")
 	add(before.BudgetGated != after.BudgetGated, "budget_gated")
 	add(before.ProjectPath != after.ProjectPath, "project_path")
+	add(before.Host != after.Host, "host")
 	add(before.Program != after.Program, "program")
 	add(before.Enabled != after.Enabled, "enabled")
 	return fields
@@ -183,15 +251,28 @@ func changedFields(before, after Task) []string {
 //     and the surface-parity inventory, which already declared them "never a client
 //     input"). scheduleReference prefers a nonzero LastRunAt over CreatedAt, so a
 //     forged future run time suppresses detection the same way — a task that has
-//     never run claiming it just did.
+//     never run claiming it just did. LastRunID / LastRunStartedAt key the run that
+//     status describes (RecordRunStatus).
+//   - LastRunTarget: the session a delivery's verdict was stamped against (#6590).
+//     A restarted daemon re-arms an unproven send's re-verification on it, so a
+//     forged title could credit another session's turn to this task (#7059).
 //   - DroppedEvents: watcher-owned delivery history. A forged value would claim
 //     af discarded source events that it never observed.
+//   - SandboxOwner: daemon-stamped provenance (#5571 W3.5). A client-supplied
+//     value would forge which credential a task's deliveries are held to: the
+//     run path refuses a sandbox-created task with no target session forever, and
+//     every delivery is re-authorized against the stored owner. AddTaskChecked
+//     re-stamps the field from its sandboxOwner parameter after this reset, so
+//     only the daemon's credential can supply it.
+//   - RepoID: resolved by the daemon at bind time (Task.RepoID). AddTaskChecked
+//     re-derives it from ProjectPath after this reset.
 //   - CreatedAt: the fallback reference for a task that has never run. Absent, no
 //     verdict can be derived at all and the task reports healthy forever; dated in
 //     the future, detection is off until then.
 //
 // So the rule is stated once, positively: a create supplies the task's DEFINITION,
-// and the store supplies its history. The creation stamp is clamped rather than
+// and the store supplies its history. TestTaskFieldsAreClassifiedForCreate holds
+// every Task field to one side of that line, so a new field cannot skip it. The creation stamp is clamped rather than
 // rejected because no client agrees with this clock to the second — a remote
 // --daemon-url caller stamps its own — and refusing an add over a second of skew
 // is a worse bargain than correcting a value that is never legitimately in the
@@ -205,7 +286,11 @@ func (t *Task) resetStoreOwnedFields(now time.Time) {
 	t.Audit = nil
 	t.LastRunAt = nil
 	t.LastRunStatus = ""
+	t.LastRunTarget = ""
+	t.LastRunID, t.LastRunStartedAt = "", nil
 	t.DroppedEvents = 0
+	t.SandboxOwner = ""
+	t.RepoID = ""
 	if t.CreatedAt.IsZero() || t.CreatedAt.After(now) {
 		t.CreatedAt = now
 	}

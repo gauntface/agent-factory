@@ -1,6 +1,8 @@
 package bugreport
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/url"
 	"os"
 	"os/user"
@@ -311,11 +313,13 @@ func (r *redactor) noteSession(d *session.InstanceData) {
 	r.noteWorktreeRoot(d.Worktree.WorktreePath)
 	for _, tab := range d.Tabs {
 		r.noteTmuxName(tab.TmuxName)
+		r.noteTmuxName(tab.SandboxTmux)
 	}
 	// PendingTabs is the durability staging area for metadata-only rows. It uses
 	// the same TabData shape as Tabs, so its names need the same log treatment.
 	for _, tab := range d.PendingTabs {
 		r.noteTmuxName(tab.TmuxName)
+		r.noteTmuxName(tab.SandboxTmux)
 	}
 	// A pending-teardown handle names a tmux session the same way a live tab
 	// does, and the retry logs it on every daemon start until the kill is
@@ -370,6 +374,16 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// to diagnose the session shape, and unlike ordinary snapshots instances.json
 	// carries it specifically so teardown can resume after restart.
 	d.RuntimeCleanup = nil
+	// ArchivedWorkspace names the host alias, the session directory on that host
+	// and the branch of a preserved off-box workspace (#5571 W8.5). Whether the
+	// archive published is diagnosable from the archive report; the locators are not.
+	d.ArchivedWorkspace = nil
+	// Placement (#5571 W6.4) is a derived projection of fields this redactor
+	// already handles: Host is the redacted host pick, Location a workspace or
+	// worktree path, and Kind/Backend restate BackendType. Dropping it, rather than
+	// redacting it field by field, keeps a second copy of those locators out of the
+	// bundle.
+	d.Placement = nil
 	if d.Title != "" {
 		d.Title = redactedMarker
 	}
@@ -400,6 +414,14 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Account != "" {
 		d.Account = redactedMarker
 	}
+	// Host is the listed host a session was placed on (#5571 W6.3). The operator
+	// names it, and the name can carry an internal hostname, so it never reaches a
+	// shared bundle verbatim. A stable digest placeholder keeps reports
+	// correlatable — two sessions on one host read as the same host — without
+	// naming the machine. An unset host stays unset.
+	if d.Host != "" {
+		d.Host = redactedHostPlaceholder(d.Host)
+	}
 	// AccountAgent is the namespace Account was selected in (#4430 round 4).
 	// af only writes the credential-boundary agent enum there — the same value
 	// PendingAccountSwap.AccountAgent keeps — so it stays legible next to the
@@ -421,6 +443,15 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// presence. None of them needs the label to be readable.
 	if d.LimitAccount != "" {
 		d.LimitAccount = redactedMarker
+	}
+	// LimitResetEvidence is the reset clause the banner parse consumed (#6765)
+	// — provider free text that embeds whatever timezone name the agent
+	// rendered (e.g. "reset at 2pm (America/New_York)"), which identifies the
+	// operator's locale. The marker keeps the fact triage reads — a phrase WAS
+	// or was not paired with the stored reset — and drops the clause; the
+	// instant it produced stays legible in LimitResetAt beside it.
+	if d.LimitResetEvidence != "" {
+		d.LimitResetEvidence = redactedMarker
 	}
 	if d.PendingAccountSwap != nil {
 		if d.PendingAccountSwap.From != "" {
@@ -453,17 +484,99 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		// reporting.
 		redactAccountSwapMission(d.PendingAccountSwap)
 	}
+	// The in-flight off-box swap record (#7793) names the same user-picked
+	// account labels as the pending pair above — From and To take their
+	// marker for the same reason. SwapID stays verbatim: accountSwapID is
+	// crypto-random hex af mints itself, classified in verbatimInstanceFields,
+	// and it is the only handle triage has to pair a fenced row with the
+	// agent-server's terminal record for it.
+	if d.OffBoxSwapInFlight != nil {
+		if d.OffBoxSwapInFlight.From != "" {
+			d.OffBoxSwapInFlight.From = redactedMarker
+		}
+		if d.OffBoxSwapInFlight.To != "" {
+			d.OffBoxSwapInFlight.To = redactedMarker
+		}
+		// Each skip entry names a declared config file the stage could not
+		// place — the user's own sandbox_agent_config text — so the list
+		// takes the same marker as the account labels.
+		for i := range d.OffBoxSwapInFlight.AgentConfigSkipped {
+			d.OffBoxSwapInFlight.AgentConfigSkipped[i] = redactedMarker
+		}
+		// Notice is the takeover brief the record carries so a reconciled
+		// commit can owe it (#7799) — the same rendered free text as
+		// PendingHandoffMission below, embedding the user's prompt.
+		if d.OffBoxSwapInFlight.Notice != "" {
+			d.OffBoxSwapInFlight.Notice = redactedMarker
+		}
+	}
 	// Agent beside it stays verbatim — it is the bounded agent enum, classified
 	// as such in verbatimInstanceFields, and it is what makes the redacted
 	// account labels legible as "two claude accounts" rather than two opaque
-	// markers.
+	// markers. Evidence is the reset clause the stored ResetAt parsed from
+	// (#6959) — the same provider free text as LimitResetEvidence above, down
+	// to the rendered timezone name, so it takes the same marker.
 	for i := range d.AccountLimitObservations {
 		if d.AccountLimitObservations[i].Account != "" {
 			d.AccountLimitObservations[i].Account = redactedMarker
 		}
+		if d.AccountLimitObservations[i].Evidence != "" {
+			d.AccountLimitObservations[i].Evidence = redactedMarker
+		}
+	}
+	// LimitBannerPrefix and LastLimitWall.BannerPrefix are pane content
+	// captured above the wall's banner — the same class the typed path marks
+	// elsewhere. LastLimitWall's Evidence and Account take the same markers
+	// as their live-claim and ledger spellings above (#6959); its Agent stays
+	// verbatim as the bounded enum.
+	if d.LimitBannerPrefix != "" {
+		d.LimitBannerPrefix = redactedMarker
+	}
+	if d.LastLimitWall != nil {
+		if d.LastLimitWall.Account != "" {
+			d.LastLimitWall.Account = redactedMarker
+		}
+		if d.LastLimitWall.Evidence != "" {
+			d.LastLimitWall.Evidence = redactedMarker
+		}
+		if d.LastLimitWall.BannerPrefix != "" {
+			d.LastLimitWall.BannerPrefix = redactedMarker
+		}
 	}
 	if d.Prompt != "" {
 		d.Prompt = redactedMarker
+	}
+	// Unreachable.Error is free-text transport detail — ssh errors name the
+	// user-supplied host/user/port and can embed a dial path — so it takes the
+	// free-text trade. Since stays: an outage duration is the triage-relevant
+	// fact and a timestamp is structural.
+	if d.Unreachable != nil && d.Unreachable.Error != "" {
+		d.Unreachable.Error = redactedMarker
+	}
+	// CallbackUnavailable is a reason string minted from an error — mint
+	// refusals and revalidation failures can embed the operator's configured
+	// callback endpoint or sandbox host detail (e.g. the callback_url an
+	// operator wrote), which is the same class of user-chosen text as Account.
+	if d.CallbackUnavailable != "" {
+		d.CallbackUnavailable = redactedMarker
+	}
+	// SetupHookFailed is the same class: the note names the retained hook log
+	// path under the operator's AF home and can quote a tail of the failed
+	// command's output — user-chosen text, not a minted enum.
+	if d.SetupHookFailed != "" {
+		d.SetupHookFailed = redactedMarker
+	}
+	// AgentConfigSkipped entries each name an operator-declared agent:file and
+	// the reason af could not place it (#6337): the reason quotes the file's
+	// path under the operator's agent home, which is the same class of
+	// user-meaningful path as the tab names above. Each entry takes the marker
+	// so the COUNT of skipped files survives for triage — "af skipped 2 of the
+	// declared files" is the actionable fact — while no operator path rides
+	// the bundle.
+	for i := range d.AgentConfigSkipped {
+		if d.AgentConfigSkipped[i] != "" {
+			d.AgentConfigSkipped[i] = redactedMarker
+		}
 	}
 	// PendingHandoffMission is a rendered takeover brief that embeds the user's
 	// free-text prompt/goal verbatim — the same sensitivity class as Prompt. It
@@ -473,10 +586,27 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		d.PendingHandoffMission = redactedMarker
 	}
 	// The agent writes the attention reason as free text about the user's work.
-	if d.Attention != nil && d.Attention.Reason != "" {
+	// Origin is an enum the daemon writes from a constant when it raises a
+	// request itself (#7635), and "who raised this" is worth having in a
+	// report — but this reads the row as it is on disk, so only a value af
+	// knows passes. Anything else in the field is not af's and is marked.
+	if d.Attention != nil && (d.Attention.Reason != "" || !knownAttentionOrigin(d.Attention.Origin)) {
 		attention := *d.Attention
-		attention.Reason = redactedMarker
+		if attention.Reason != "" {
+			attention.Reason = redactedMarker
+		}
+		if !knownAttentionOrigin(attention.Origin) {
+			attention.Origin = redactedMarker
+		}
 		d.Attention = &attention
+	}
+	// DialogHoldFlagged is the key of a held launch-dialog pane (#7635): a
+	// digest of the pane's process id and of what the pane showed. A local
+	// gate mints it, but a sandbox's agent server sends its own, and af only
+	// checks that one for shape. It is a value a host authored, derived from
+	// pane content, and a report needs no more than "a pane was flagged".
+	if d.DialogHoldFlagged != "" {
+		d.DialogHoldFlagged = redactedMarker
 	}
 	if d.Worktree.SessionName != "" {
 		d.Worktree.SessionName = redactedMarker
@@ -507,12 +637,36 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		redactTabData(&d.PendingTabs[i])
 	}
 	if d.AgentConversation != nil {
-		d.AgentConversation.ID = ""
+		clearConversationIDs(d.AgentConversation)
 	}
 	// Path is the session's own absolute path. See collapsePathField.
 	d.Path = r.collapsePathField(d.Path)
 	d.Worktree.RepoPath = r.collapsePathField(d.Worktree.RepoPath)
 	d.Worktree.WorktreePath = r.collapsePathField(d.Worktree.WorktreePath)
+	// RuntimeServerSocket is a filesystem path with user-chosen text in it —
+	// TMUX_TMPDIR, a username, a lane scratch dir (#7469). It takes Path's
+	// trade; the pid/StartID pair and tmux's machine-minted session id beside
+	// it stay verbatim.
+	d.RuntimeServerSocket = r.collapsePathField(d.RuntimeServerSocket)
+	// The prune tombstone and its durable intent (#5189). The two paths are the
+	// archived worktree's location and its renamed sibling: WorktreePath's own
+	// treatment. LeafName is git's registration directory name, derived from the
+	// worktree directory (so from the session title): redacted. The nonces are
+	// random occupancy proofs, not user text, but they exist to be unguessable
+	// evidence, so a shared bundle does not carry them. Branch and Head stay
+	// verbatim under the same policies as Branch and BaseCommitSHA.
+	if d.ArchiveNonce != "" {
+		d.ArchiveNonce = redactedMarker
+	}
+	if d.PruneIntent != nil {
+		d.PruneIntent.WorktreePath = r.collapsePathField(d.PruneIntent.WorktreePath)
+		d.PruneIntent.TombstonePath = r.collapsePathField(d.PruneIntent.TombstonePath)
+		for _, f := range []*string{&d.PruneIntent.LeafName, &d.PruneIntent.LeafNonce, &d.PruneIntent.Nonce} {
+			if *f != "" {
+				*f = redactedMarker
+			}
+		}
+	}
 	if d.Worktree.RelocationRecovery != nil {
 		d.Worktree.RelocationRecovery.AlternatePath =
 			r.collapsePathField(d.Worktree.RelocationRecovery.AlternatePath)
@@ -525,6 +679,19 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// log tail's treatment instead (#3588). Attempts is a count and survives.
 	if d.LostRestoreFailure != nil {
 		d.LostRestoreFailure.Error = r.scrubDiagnostic(d.LostRestoreFailure.Error)
+	}
+	// Worktree.MissingReason is af-minted prose around the worktree path that
+	// vanished (#5102) — the same user-meaningful path WorktreePath carries, in a
+	// sentence. Rebuild it from af's own forms with that path given the
+	// WorktreePath treatment, so triage still reads which shape of disappearance
+	// it was. Text that is not one of af's forms has no known structure to keep
+	// and collapses whole, as an unparseable ArchiveWarning does.
+	if d.Worktree.MissingReason != "" {
+		if rebuilt, ok := session.RewriteWorktreeMissingReasonPath(d.Worktree.MissingReason, r.collapsePathField); ok {
+			d.Worktree.MissingReason = rebuilt
+		} else {
+			d.Worktree.MissingReason = redactedMarker
+		}
 	}
 	// LostRestoreWait.Error is the same class of af-authored string quoting an
 	// environmental failure (daemon/lostrestore.go stores the error that armed
@@ -619,14 +786,14 @@ func redactTabData(tab *session.TabData) {
 	if tab.TmuxName != "" {
 		tab.TmuxName = redactedMarker
 	}
+	// SandboxTmux is the sandbox's tmux session name for an off-box tab: the same
+	// title-bearing name, on another host.
+	if tab.SandboxTmux != "" {
+		tab.SandboxTmux = redactedMarker
+	}
 	// A proposal slug is user-chosen, like a tab name, and names the work.
 	if tab.Proposal != "" {
 		tab.Proposal = redactedMarker
-	}
-	// Only the two push modes af writes are kept, so a hand-edited value cannot
-	// carry user text into a shared report.
-	if tab.PushMode != "" && tab.PushMode != "auto" && tab.PushMode != "manual" {
-		tab.PushMode = redactedMarker
 	}
 	// An account label, the same fact InstanceData.Account is redacted for
 	// (#4506 review).
@@ -649,7 +816,7 @@ func redactTabData(tab *session.TabData) {
 		}
 	}
 	if tab.Conversation != nil {
-		tab.Conversation.ID = ""
+		clearConversationIDs(tab.Conversation)
 	}
 	// Handoffs[].From is the same AgentConversationData under a different name,
 	// carrying an id with the same resume semantics — so it is the same policy,
@@ -703,7 +870,6 @@ func (r *redactor) redactTask(t task.Task) redactedTask {
 	r.noteTitle(t.TargetSession)
 	rt := redactedTask{
 		ID:            t.ID,
-		Name:          t.Name,
 		CronExpr:      t.CronExpr,
 		ProjectPath:   r.collapsePathField(t.ProjectPath),
 		Program:       redactProgram(t.Program),
@@ -713,6 +879,11 @@ func (r *redactor) redactTask(t task.Task) redactedTask {
 	}
 	if t.TargetSession != "" {
 		rt.TargetSession = redactedMarker
+	}
+	if t.Name != "" {
+		// The name is free text the user typed (a client, codename or person),
+		// like a tab name, so it is dropped rather than shipped (#4318).
+		rt.Name = redactedMarker
 	}
 	if strings.TrimSpace(t.Prompt) != "" {
 		rt.HasPrompt = true
@@ -740,4 +911,17 @@ func (r *redactor) redactTasks(tasks []task.Task) []redactedTask {
 		out = append(out, r.redactTask(t))
 	}
 	return out
+}
+
+// redactedHostPlaceholder maps a listed-host name to "[host:<8 hex>]", a stable
+// digest so the same host reads the same across a report without being named.
+func redactedHostPlaceholder(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return "[host:" + hex.EncodeToString(sum[:4]) + "]"
+}
+
+// knownAttentionOrigin reports whether origin is a value af itself writes: no
+// origin (the agent's own request), or one of the daemon's constants.
+func knownAttentionOrigin(origin string) bool {
+	return origin == "" || origin == session.AttentionOriginDialogHold
 }

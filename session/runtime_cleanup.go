@@ -40,6 +40,54 @@ type SandboxRuntimeCleanupData struct {
 	SSHCommand string `json:"ssh_command"`
 	SessionDir string `json:"session_dir"`
 	RemotePID  string `json:"remote_pid,omitempty"`
+	// RemoteAddr, AgentServerVersion and TokenRef are the reattach half of the
+	// runtime identity (#5571 W1.1): the agent-server's own loopback address on
+	// the sandbox (the banner's addr — the destination an `ssh -L` forward has
+	// to re-dial), the version the remote binary reported, and the opaque
+	// reference the daemon's runtime-identity key derives the expected bearer
+	// token from. The token itself is NEVER persisted — deriving it needs the
+	// 0600 key the daemon keeps in its AF home. All three are absent on rows
+	// written before W1.1 (and on docker/hook rows), which reload inert
+	// exactly as before.
+	RemoteAddr         string `json:"remote_addr,omitempty"`
+	AgentServerVersion string `json:"agent_server_version,omitempty"`
+	TokenRef           string `json:"token_ref,omitempty"`
+	// LaunchScript is the command that started the agent-server (W1.4), so a
+	// crashed one can be relaunched after proof it is dead. No secret in it: the
+	// token and callback credential live in the 0600 env files it sources.
+	LaunchScript string `json:"launch_script,omitempty"`
+	// AdoptPending records that a restarted agent-server is running but has not
+	// yet adopted its surviving workspace (W1.4). A reattach that finds the
+	// server responsive finishes the adoption instead of binding a server that
+	// holds no session.
+	AdoptPending bool `json:"adopt_pending,omitempty"`
+	// CallbackRef and CallbackReverse are the callback half of the runtime
+	// identity (#5571 W3.6): the reference the sandbox's callback credential
+	// derives from and the `-R` spec its forward uses. Neither is a secret — the
+	// credential is re-derived from the daemon's key — and both are absent when no
+	// callback was granted or the row predates this field.
+	CallbackRef     string `json:"callback_ref,omitempty"`
+	CallbackReverse string `json:"callback_reverse,omitempty"`
+	// LaunchUnconfirmed is set when an agent-server was launched but its pid was
+	// never obtained (#5571 W8.6): reap then refuses to remove the directory without
+	// stopping a server that may still run, across a daemon restart too.
+	LaunchUnconfirmed bool `json:"launch_unconfirmed,omitempty"`
+	// AccountSyncHost is the listed host (global `hosts`) that licensed the
+	// session's synced account (W7.3), recorded only when one was synced. A
+	// reattach after a daemon restart rebuilds the account workspace from it and
+	// the row's account (#5948); empty on rows with no account.
+	AccountSyncHost string `json:"account_sync_host,omitempty"`
+	// PanePathDir is the colon-free pane-PATH indirection this provision staged
+	// for a ':'-bearing session dir (#7770) — the link path itself, which lives
+	// outside the session dir under a per-uid .af-path root or an
+	// unpredictable mktemp root (#7787) nothing can re-derive. The teardown
+	// removes the link and its empty parent; a restart re-ensures it for the
+	// persisted launch — and persists the fresh path, with the launch script,
+	// when the recorded root fails verification and a new one is minted.
+	// Empty when the session dir needed no indirection and on rows predating
+	// the field, which teardown handles by removing nothing — the same
+	// pre-field leak posture as the reattach fields above.
+	PanePathDir string `json:"pane_path_dir,omitempty"`
 }
 
 type DockerRuntimeCleanupData struct {
@@ -47,12 +95,25 @@ type DockerRuntimeCleanupData struct {
 	// EngineID is Docker's stable, non-secret daemon ID. Empty means a legacy
 	// tombstone that cannot be targeted safely and must fail closed.
 	EngineID string `json:"engine_id,omitempty"`
+	// StagingDir is the BASE NAME of the provision's staged-payload directory
+	// under <af-home>/docker-staging/ (#7577 item 2) — never a path. A teardown
+	// rebuilt after a daemon restart re-roots it under the af-owned staging
+	// root and only accepts the Slugify(title)+"-"+hex shape provisioning
+	// mints, so the field can remove exactly what this session created and a
+	// tampered or stale record degrades to the pre-field leak rather than
+	// naming a directory af does not own.
+	StagingDir string `json:"staging_dir,omitempty"`
 }
 
 type SSHRuntimeCleanupData struct {
 	Config     config.SSHConfig `json:"config"`
 	SessionDir string           `json:"session_dir"`
 	RemotePID  string           `json:"remote_pid,omitempty"`
+	// HostName is the listed host (global `hosts`) the session was placed on, or
+	// empty for a session built from the repo's own ssh settings. Config above is
+	// the resolved copy the reap composes from, so a later edit to the host list
+	// cannot redirect a teardown; this records the operator's name for it (W6.3).
+	HostName string `json:"host_name,omitempty"`
 	// DialAddress is the literal address this session was provisioned on: the one
 	// thing the record knows and no re-resolution can recover. Without it, reaping a
 	// multi-address name could reach a DIFFERENT machine, find nothing, report
@@ -94,6 +155,28 @@ type SSHRuntimeCleanupData struct {
 	// sshPinnedCleanupTarget.
 	DialAddress         string `json:"dial_address,omitempty"`
 	HostKeyVerification string `json:"host_key_verification,omitempty"`
+	// The same reattach identity as SandboxRuntimeCleanupData carries (#5571
+	// W1.1) — see its fields for the contract.
+	RemoteAddr         string `json:"remote_addr,omitempty"`
+	AgentServerVersion string `json:"agent_server_version,omitempty"`
+	TokenRef           string `json:"token_ref,omitempty"`
+	LaunchScript       string `json:"launch_script,omitempty"`
+	AdoptPending       bool   `json:"adopt_pending,omitempty"`
+	// CallbackRef and CallbackReverse are the callback half of the runtime
+	// identity (#5571 W3.6): the reference the sandbox's callback credential
+	// derives from and the `-R` spec its forward uses. Neither is a secret — the
+	// credential is re-derived from the daemon's key — and both are absent when no
+	// callback was granted or the row predates this field.
+	CallbackRef     string `json:"callback_ref,omitempty"`
+	CallbackReverse string `json:"callback_reverse,omitempty"`
+	// LaunchUnconfirmed is set when an agent-server was launched but its pid was
+	// never obtained (#5571 W8.6): reap then refuses to remove the directory without
+	// stopping a server that may still run, across a daemon restart too.
+	LaunchUnconfirmed bool `json:"launch_unconfirmed,omitempty"`
+	// PanePathDir is the colon-free pane-PATH indirection this provision staged
+	// for a ':'-bearing session dir (#7770) — see SandboxRuntimeCleanupData for
+	// the contract, which the shared provisioner applies identically here.
+	PanePathDir string `json:"pane_path_dir,omitempty"`
 }
 
 type HookRuntimeCleanupData struct {
@@ -126,6 +209,13 @@ type HookRuntimeCleanupData struct {
 
 type runtimeCleanupProvider interface {
 	runtimeCleanupData() *RuntimeCleanupData
+	// clearRuntimeCleanupData drops the backend's immutable cleanup identity in
+	// place. It is called only after a confirmed reap (Instance.resetRemoteRuntime)
+	// so a later checkpoint cannot publish a teardown handle for a runtime af has
+	// already reaped, and a restart cannot rebuild one to act on a resource it no
+	// longer owns. The reaper itself is the provisioner's, not this field, so
+	// clearing it does not affect a teardown still bound to runtimeTeardown.
+	clearRuntimeCleanupData()
 }
 
 var (
@@ -174,6 +264,12 @@ func (b *dockerBackend) runtimeCleanupData() *RuntimeCleanupData {
 	return &RuntimeCleanupData{Docker: &v}
 }
 
+func (b *dockerBackend) clearRuntimeCleanupData() {
+	if b != nil {
+		b.cleanup = nil
+	}
+}
+
 func (b *sshBackend) runtimeCleanupData() *RuntimeCleanupData {
 	if b == nil || b.cleanup == nil || b.cleanup.SessionDir == "" {
 		return nil
@@ -182,12 +278,24 @@ func (b *sshBackend) runtimeCleanupData() *RuntimeCleanupData {
 	return &RuntimeCleanupData{SSH: &v}
 }
 
+func (b *sshBackend) clearRuntimeCleanupData() {
+	if b != nil {
+		b.cleanup = nil
+	}
+}
+
 func (b *sandboxBackend) runtimeCleanupData() *RuntimeCleanupData {
 	if b == nil || b.cleanup == nil || b.cleanup.SessionDir == "" {
 		return nil
 	}
 	v := *b.cleanup
 	return &RuntimeCleanupData{Sandbox: &v}
+}
+
+func (b *sandboxBackend) clearRuntimeCleanupData() {
+	if b != nil {
+		b.cleanup = nil
+	}
 }
 
 func (b *HookBackend) runtimeCleanupData() *RuntimeCleanupData {
@@ -200,10 +308,23 @@ func (b *HookBackend) runtimeCleanupData() *RuntimeCleanupData {
 	return &RuntimeCleanupData{Hook: &v}
 }
 
+func (b *HookBackend) clearRuntimeCleanupData() {
+	if b != nil {
+		b.cleanup = nil
+	}
+}
+
 // restoreRuntimeCleanup rebuilds only a teardown-capable backend. It does not
 // dial, run docker, or invoke hook scripts while loading storage; the returned
 // closure performs that I/O later when finishUserKill processes the tombstone.
 func restoreRuntimeCleanup(title, backendType string, data *RuntimeCleanupData) (Backend, func() error, error) {
+	return restoreRuntimeCleanupWithAccount(title, backendType, data, restoredAccount{})
+}
+
+// restoreRuntimeCleanupWithAccount is restoreRuntimeCleanup for a row that
+// carries a synced account: the sandbox's account workspace is rebuilt from the
+// row (#5948).
+func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCleanupData, account restoredAccount) (Backend, func() error, error) {
 	if data == nil {
 		return nil, nil, fmt.Errorf("no runtime cleanup handle was stored")
 	}
@@ -237,6 +358,7 @@ func restoreRuntimeCleanup(title, backendType string, data *RuntimeCleanupData) 
 			containerID:        data.Docker.ContainerID,
 			engineID:           data.Docker.EngineID,
 			verifyEngineOnReap: true,
+			stagingDir:         restoredDockerStagingDir(title, data.Docker.StagingDir),
 		}
 		teardown := p.reap
 		return &dockerBackend{
@@ -245,6 +367,10 @@ func restoreRuntimeCleanup(title, backendType string, data *RuntimeCleanupData) 
 			cleanup: &DockerRuntimeCleanupData{
 				ContainerID: p.containerID,
 				EngineID:    p.engineID,
+				// Re-persist the staging name so a session surviving a second
+				// restart can still reach its staged-payload dir for teardown;
+				// the field stores the base name, never the path.
+				StagingDir: dockerStagingRecordName(p.stagingDir),
 			},
 		}, teardown, nil
 	case "ssh":
@@ -278,6 +404,17 @@ func restoreRuntimeCleanup(title, backendType string, data *RuntimeCleanupData) 
 		p := newSSHSandboxProvisioner(ProvisionSpec{Title: title}, sshCmd, "", "")
 		p.sessionDir = data.SSH.SessionDir
 		p.remotePID = data.SSH.RemotePID
+		// The W1.1 identity rides the handle back into the live provisioner: the
+		// token ref re-binds the reap's process check, and remote_addr/version are
+		// what a reattach keys on. All three are empty on pre-W1.1 rows.
+		p.remoteAddr = data.SSH.RemoteAddr
+		p.agentServerVersion = data.SSH.AgentServerVersion
+		p.tokenRef = data.SSH.TokenRef
+		p.launchScript, p.adoptPending = data.SSH.LaunchScript, data.SSH.AdoptPending
+		p.panePathDir = data.SSH.PanePathDir
+		p.restoreCallbackIdentity(data.SSH.CallbackRef, data.SSH.CallbackReverse)
+		p.launchAttempted = data.SSH.LaunchUnconfirmed
+		p.restoreAccountWorkspace(account, data.SSH.HostName, accountSyncTargetOf(legacyCfg))
 		// The accept-new store is prepared inside each ATTEMPT, never here: this
 		// function composes a closure while persisted instances are being loaded,
 		// and a transiently unwritable AF home must not be captured as a permanently
@@ -307,11 +444,23 @@ func restoreRuntimeCleanup(title, backendType string, data *RuntimeCleanupData) 
 		}
 		cleanup := *data.Sandbox
 		p := &sandboxProvisioner{
-			spec:       ProvisionSpec{Title: title},
-			sshCmd:     data.Sandbox.SSHCommand,
-			sessionDir: data.Sandbox.SessionDir,
-			remotePID:  data.Sandbox.RemotePID,
+			spec:               ProvisionSpec{Title: title},
+			sshCmd:             data.Sandbox.SSHCommand,
+			sessionDir:         data.Sandbox.SessionDir,
+			remotePID:          data.Sandbox.RemotePID,
+			remoteAddr:         data.Sandbox.RemoteAddr,
+			agentServerVersion: data.Sandbox.AgentServerVersion,
+			tokenRef:           data.Sandbox.TokenRef,
+			launchScript:       data.Sandbox.LaunchScript,
+			adoptPending:       data.Sandbox.AdoptPending,
+			panePathDir:        data.Sandbox.PanePathDir,
 		}
+		p.restoreCallbackIdentity(data.Sandbox.CallbackRef, data.Sandbox.CallbackReverse)
+		p.launchAttempted = data.Sandbox.LaunchUnconfirmed
+		// A sandbox command names no listed entry's machine, so there is no target
+		// a send could be checked against: the workspace can be read back and
+		// removed, and nothing more is sent to it.
+		p.restoreAccountWorkspace(account, data.Sandbox.AccountSyncHost, accountSyncTarget{})
 		teardown := p.reap
 		return &sandboxBackend{
 			provisioner: p,
@@ -377,9 +526,141 @@ func restoreRuntimeCleanup(title, backendType string, data *RuntimeCleanupData) 
 	}
 }
 
-func unavailableRuntimeCleanup(title, backendType string, cause error) func() error {
+// unavailableRuntimeCleanup is the teardown a reload installs when the row's
+// persisted cleanup handle cannot be rebuilt. The workspace state is genuinely
+// unknown — the record must be retained rather than deleted — but the cause is
+// also unhealable by retrying: the same persisted handle fails every rebuild,
+// so the refusal composes ErrCleanupHandleUnusable into the unknown-state
+// class and the daemon's paced retry retires the record instead of looping the
+// same answer (#2737). And because #6791 requires every refusal on this path to
+// name a way out that actually works, the message ends with the manual steps —
+// repair the persisted handle, or remove what it names and drop the row.
+//
+// The SAME closure answers every caller that reaches this teardown, not just
+// kill: restore and recover reach it through reapRemoteRuntimeForReplacement,
+// archive through as.Kill. So the way out cannot be chosen by which path
+// happened to invoke it — it is chosen by the row's live state instead: the
+// kill outcome is named only once the tombstone is durable (MarkUserKilled
+// runs before Instance.Kill reaches teardown), and a row whose kill is not
+// recorded gets the outcome that is true for it (#6791 re-review).
+func unavailableRuntimeCleanup(instance *Instance, data InstanceData, cause error) func() error {
+	id, title, backendType := data.ID, data.Title, data.BackendType
 	return func() error {
-		return fmt.Errorf("%w: session %q is tombstoned for backend %q, but its durable cleanup handle is unavailable (%v); retaining the record rather than claiming its off-box workspace was reaped",
-			ErrWorkspaceStateUnknown, title, backendType, cause)
+		// Live state, not the load-time snapshot: the tombstone may have been
+		// committed after load (an explicit kill persists it before teardown),
+		// and the workspace/handle may have been updated since.
+		instance.mu.RLock()
+		committed := instance.userKilled
+		ws, handle := instance.archivedWorkspace, instance.failedRuntimeCleanup
+		instance.mu.RUnlock()
+		if handle == nil {
+			handle = data.RuntimeCleanup
+		}
+		if ws == nil {
+			ws = data.ArchivedWorkspace
+		}
+		var lead string
+		if committed {
+			lead = fmt.Sprintf("session %q is tombstoned for backend %q, but its durable cleanup handle could not be rebuilt (%v); retaining the record rather than claiming its off-box workspace was reaped. ",
+				title, backendType, cause)
+		} else {
+			lead = fmt.Sprintf("session %q's recorded cleanup handle for backend %q could not be rebuilt (%v), so af cannot prove its runtime's state; not proceeding on a guess. ",
+				title, backendType, cause)
+		}
+		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed)}
+	}
+}
+
+// cleanupRecordManualWayOut names the steps an operator can still take when af
+// cannot rebuild a session's off-box cleanup handle (#6791). No verb covers a
+// handle that cannot be rebuilt, so the way out is the record itself, edited by
+// hand: repair the persisted handle so the next daemon start rebuilds it, or
+// remove the off-box resource it names and drop the row. The ordering is the
+// only one that works: every af surface respawns the daemon it cannot find
+// (the TUI's snapshot poll runs EnsureDaemon, and so does every `af` CLI call),
+// so the TUIs and stray `af` runs are silenced FIRST, the daemon is stopped
+// AFTER them, and `af daemon status` — which starts nothing — re-verifies the
+// stop immediately before the save. Skip either and a respawned daemon flushes
+// its in-memory copy over the file, losing the repair or resurrecting a
+// deleted row with no signal it happened (#6791 review item 1).
+//
+// committedKill selects the post-restart outcome. The kill path shows this
+// after the tombstone is already durable, so a repaired row's kill finishes on
+// the next poll — restore is impossible for it, and EVERY ending removes the
+// resource, which is why its keep-work warning leads. A preserved row still
+// holding its workspace can keep the work through adoption, so its warning
+// sits inside the destructive branches instead — and it names `remote_pid` as
+// what a repair needs, because a handle without one still cannot prove the
+// recorded server stopped and restore refuses again. A plain row (nothing
+// preserved to adopt) gets the outcome that is true for it: once the handle
+// rebuilds, the teardown af just refused runs and the restore it blocked works
+// — remote_pid is not its completeness criterion (#6791 review items 2-4,
+// re-review item 1). Restore is the only verb that reaches it there: `af
+// sessions archive` refuses this row's shape at its live-client gate before
+// and after a repair (a rebuilt handle still loads with no client), so naming
+// it would be a dead end (#6940).
+func cleanupRecordManualWayOut(id, title string, ws *ArchivedWorkspaceData, handle *RuntimeCleanupData, committedKill bool) string {
+	home := "the AF home (~/.agent-factory, or $AGENT_FACTORY_HOME when set)"
+	if dir, err := config.GetConfigDir(); err == nil {
+		home = dir
+	}
+	resource := cleanupResourceDescription(ws, handle)
+	keepWork := "it may hold work that was never pushed — copy what you want to keep out of it first"
+	if ws != nil && ws.Dir != "" {
+		host := "its host"
+		if ws.Host != "" {
+			host = fmt.Sprintf("host %q", ws.Host)
+		}
+		keepWork = fmt.Sprintf("it holds the session's unpushed work — copy the directory or push its branch on %s first if you want to keep it", host)
+	}
+	preamble, edit, outcome := "", "", ""
+	switch {
+	case committedKill:
+		preamble = fmt.Sprintf(" Every ending below removes %s: %s.", resource, keepWork)
+		edit = fmt.Sprintf("either repair this session's `runtime_cleanup` entry, or remove %s yourself and delete that row", resource)
+		outcome = fmt.Sprintf("the kill you ran is already recorded, so with a repaired handle it finishes on the daemon's next poll — or run `af sessions kill %q` to retry it now; with the row deleted there is nothing left to reap", title)
+	case ws != nil:
+		edit = fmt.Sprintf("either repair this session's `runtime_cleanup` entry — restore can use it only if it carries enough for af to prove the recorded server stopped, meaning the `remote_pid` of the agent-server af left running — or, to give the session up (%s), remove %s yourself and delete that row", keepWork, resource)
+		outcome = fmt.Sprintf("retry `af sessions restore %q`. If af still cannot prove the server stopped it refuses again; removal is then — %s — `af sessions kill %q`, which reaps %s", title, keepWork, title, resource)
+	default:
+		edit = fmt.Sprintf("either repair this session's `runtime_cleanup` entry so the handle is complete again, or — %s — remove %s yourself and delete that row", keepWork, resource)
+		outcome = fmt.Sprintf("the teardown af just refused can then run, so retry `af sessions restore %q`; or, to give the session up — %s — `af sessions kill %q` removes it, reaping %s", title, keepWork, title, resource)
+	}
+	// The glob stays outside the quotes so it still expands; only the home
+	// prefix is quoted, so a path containing a space still works.
+	glob := strconv.Quote(home) + "/instances/*/instances.json"
+	return fmt.Sprintf("To move on, edit the row by hand — no af verb covers a handle that cannot be rebuilt.%s\n"+
+		"  1. Quit every af TUI and pause anything else that runs `af` — each one restarts the daemon.\n"+
+		"  2. Send SIGTERM to the pid `af daemon status` names and wait for it to exit; the exit flushes this row over the file, so nothing af-related may run while you edit.\n"+
+		"  3. In the `instances/*/instances.json` file under %s that contains the row whose id is %q — `grep -l %q %s` names it — %s.\n"+
+		"  4. Right before saving, run `af daemon status` again — if a daemon is back, repeat from step 1 or its exit overwrites your edit.\n"+
+		"  5. Start af; %s",
+		preamble, home, id, id, glob, edit, outcome)
+}
+
+// cleanupResourceDescription names the off-box resource a row's cleanup
+// identity points at, so a refusal can tell the operator exactly what to remove
+// by hand when af cannot drive the reap itself. The preserved-workspace record
+// wins when present — it is the resource the row exists to protect — and the
+// rejected handle's own fields are the fallback (a tombstoned row may name a
+// resource and still be unreadable for want of an engine id or host).
+func cleanupResourceDescription(ws *ArchivedWorkspaceData, handle *RuntimeCleanupData) string {
+	switch {
+	case ws != nil && ws.Dir != "" && ws.Host != "":
+		return fmt.Sprintf("its preserved workspace at %s on host %q", ws.Dir, ws.Host)
+	case ws != nil && ws.Dir != "":
+		return fmt.Sprintf("its preserved workspace at %s on its host", ws.Dir)
+	case handle != nil && handle.SSH != nil && handle.SSH.Config.Host != "":
+		return fmt.Sprintf("session directory %s on host %q", handle.SSH.SessionDir, handle.SSH.Config.Host)
+	case handle != nil && handle.SSH != nil && handle.SSH.SessionDir != "":
+		return fmt.Sprintf("session directory %s on its host", handle.SSH.SessionDir)
+	case handle != nil && handle.Sandbox != nil && handle.Sandbox.SessionDir != "":
+		return fmt.Sprintf("session directory %s on the host its ssh command reaches", handle.Sandbox.SessionDir)
+	case handle != nil && handle.Docker != nil && handle.Docker.ContainerID != "":
+		return fmt.Sprintf("container %s", handle.Docker.ContainerID)
+	case handle != nil && handle.Hook != nil && handle.Hook.Slug != "":
+		return fmt.Sprintf("the resource its hook delete_cmd names (slug %q)", handle.Hook.Slug)
+	default:
+		return "whatever off-box resource the row's runtime_cleanup or archived_workspace fields name"
 	}
 }

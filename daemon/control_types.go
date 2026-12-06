@@ -1,7 +1,8 @@
 package daemon
 
 import (
-	"github.com/sachiniyer/agent-factory/config"
+	"time"
+
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -58,6 +59,9 @@ type CreateSessionRequest struct {
 	// spawned.
 	TaskID     string `json:"-"`
 	TaskRepoID string `json:"-"`
+	// TaskTargetSession marks a reusable target_session the task may not reap
+	// via on_complete (#7880). Daemon-internal like TaskID: gob loopback only.
+	TaskTargetSession bool `json:"-"`
 	// TaskOrigin marks every daemon-internal automated create, including a
 	// legacy targeted task with neither retained RepoID nor per-run ownership.
 	// Unlike TaskID it is not persisted on the session and never affects
@@ -71,10 +75,19 @@ type CreateSessionRequest struct {
 	// intact. Incompatible with ForceRemote.
 	InPlace     bool `json:"in_place"`
 	ForceRemote bool `json:"force_remote"`
+	// ValidateFirst asks the daemon to run the create's host-owned checks —
+	// the explicit account against ITS registry and the backend-aware local
+	// prerequisites — before the title is reserved. A remote client cannot run
+	// them (they are answers about the daemon's host), and reserving first can
+	// rename an existing archive for a create that is then refused (#5744).
+	ValidateFirst bool `json:"validate_first,omitempty"`
 	// Backend explicitly selects the session's runtime (the `--backend` create
 	// flag): one of local|docker|ssh|hook. Empty resolves from the repo's
 	// `backend` config key, defaulting to local.
 	Backend string `json:"backend,omitempty"`
+	// Host picks a listed host (the global `hosts` table) for the session — the
+	// `--host` create flag. It selects the ssh runtime; empty means no pick.
+	Host string `json:"host,omitempty"`
 
 	// allowReserved lets the daemon's own root-agent ensure loop (#1106)
 	// create the reserved "root" title that reserveCreate rejects for
@@ -82,6 +95,21 @@ type CreateSessionRequest struct {
 	// unexported fields, so no RPC client (TUI, CLI, API) can ever set it —
 	// only in-process daemon code can.
 	allowReserved bool
+
+	// rootCommitGuard, when set, is the root-agent create's commit check
+	// (rootCommitRefusalLocked). reserveCreate runs it under m.mu right after
+	// its delete-fence check and before it reserves the title — the section
+	// DeleteProject's fence installation is serialized against — so a root
+	// create whose carry a delete retired while it was in flight never commits
+	// (#7182). Unexported for allowReserved's reason.
+	rootCommitGuard func() error
+
+	// recreateOutcome, when set on a heal's create, receives what its launch
+	// did to the carried conversation: the classification the replacement's
+	// note was made from (Instance.NoteRecreateContext), so the daemon's log
+	// line reports the same answer the row shows (#7226 review R1). Unexported
+	// for allowReserved's reason.
+	recreateOutcome *session.RootRecreateContext
 
 	// resumeConversation carries a reaped record's provider conversation into its
 	// replacement (#2616). Set only by the root-agent ensure loop, which — unlike
@@ -128,6 +156,13 @@ type CreateSessionRequest struct {
 	// its siblings: a client-settable one would let a caller stamp any session
 	// with a history-loss warning.
 	pendingRecreateNotice session.RootRecreateContext
+
+	// configSnapshot is the project config the root heal read BEFORE it reaped
+	// the dead root's record (#7084): the create answers every instance-scoped
+	// config read from it, so it cannot refuse on an unknown config after the
+	// carried conversation and tab roster are already gone. Unexported like its
+	// siblings — it is daemon state, never a client's.
+	configSnapshot *session.RestoreContext
 }
 
 type CreateSessionResponse struct {
@@ -160,6 +195,9 @@ type KillSessionRequest struct {
 
 type KillSessionResponse struct {
 	OK bool `json:"ok"`
+	// KeptBranch is a branch af does not own that the worktree was on when the
+	// kill ran; it and its commits are left in the repo (#6233).
+	KeptBranch session.KeptBranch `json:"kept_branch,omitempty"`
 	MutationOutcome
 }
 
@@ -176,12 +214,22 @@ type ArchiveSessionRequest struct {
 	// follow-up). Retained TUI actions send it; one-shot CLI callers resolve by
 	// {Title, RepoID}.
 	ID string `json:"id"`
+	// Push publishes an off-box session's branch to origin before its sandbox is
+	// reaped. The default (false) publishes nothing: the agent stops and the
+	// workspace stays on its host, owned by the archived row (#5571 W8.5).
+	// docker and hook sessions keep no host directory to leave in place, so they
+	// push whatever this says.
+	Push bool `json:"push,omitempty"`
 }
 
 type ArchiveSessionResponse struct {
 	OK bool `json:"ok"`
 	// ArchivedPath is the new on-disk location of the relocated worktree.
 	ArchivedPath string `json:"archived_path"`
+	// ArchivedWorkspace says where an off-box session's work lives after the
+	// archive: the preserved directory on its host, or the pushed branch (#5571
+	// W8.5). Absent for a local archive.
+	ArchivedWorkspace *session.ArchivedWorkspaceData `json:"archived_workspace,omitempty"`
 	// Warning is the FLAT, pre-#3036 wire field, retained for the one direction
 	// the envelope structurally cannot serve: gob encodes the embedded
 	// MutationOutcome as a NESTED field, so a NEWER daemon answering an OLDER
@@ -264,6 +312,14 @@ type SendPromptRequest struct {
 	// manual send-prompt leaves it false because an operator may need to answer a
 	// limit or credits picker in that pane.
 	TaskOrigin bool `json:"-"`
+	// TaskID is daemon-internal provenance naming the task whose delivery this
+	// send carried. A send that lands unproven — sent-unverified or
+	// could-not-confirm — arms the daemon's re-verification feed against this
+	// task's run status, so its positive turn evidence can later promote the
+	// recorded verdict (#6590, #6819). Like TaskOrigin it rides the gob
+	// loopback only — excluded from HTTP/JSON so a client cannot claim a
+	// task's verdict.
+	TaskID string `json:"-"`
 }
 
 type SendPromptResponse struct {
@@ -282,6 +338,10 @@ type DeliverPromptRequest struct {
 	RepoPath string `json:"repo_path"`
 	Program  string `json:"program"`
 	Prompt   string `json:"prompt"`
+	// Host picks a listed host for the session this call CREATES when the target
+	// does not exist (#5571 W6.3); ignored when the prompt lands in an existing
+	// session. Same semantics and validation as CreateSessionRequest.Host.
+	Host string `json:"host,omitempty"`
 	// TaskRepoID is the task's retained project binding. Like CreateSession's
 	// TaskID, it is daemon-internal provenance carried over GOB and excluded from
 	// HTTP/JSON so a client cannot forge task authority. DeliverPrompt compares it
@@ -290,6 +350,17 @@ type DeliverPromptRequest struct {
 	// retain a provable not-attempted outcome without claiming TaskID ownership.
 	TaskRepoID string `json:"-"`
 	TaskOrigin bool   `json:"-"`
+	// TaskID is daemon-internal provenance naming the task whose delivery this
+	// prompt is. DeliverPrompt copies it onto the send it builds so an
+	// unproven verdict — sent-unverified or sent-unconfirmed — can arm the
+	// daemon's re-verification feed for that task's run status (#6590, #6819).
+	// Daemon-internal like TaskRepoID: it rides the gob loopback only.
+	TaskID string `json:"-"`
+	// SandboxOwner is the sandbox session that created the task being delivered
+	// (task.Task.SandboxOwner, #5571 W3.5). Daemon-internal like TaskRepoID: it
+	// rides the gob loopback only. When set the delivery is re-authorized against
+	// the owner's project and NEVER auto-creates its target.
+	SandboxOwner string `json:"-"`
 	// DeferWhileAttached is set by the automated task-delivery path (cron +
 	// watch) so DeliverPrompt holds the send when a TUI is attached full-screen
 	// to an existing target session, rather than pasting a prompt + Enter into a
@@ -304,6 +375,16 @@ type DeliverPromptRequest struct {
 // when this call created the target session, "sent" when it sent into an
 // existing session, and "parked: usage limit" when task provenance made it skip
 // a limit-reached target — the same vocabulary deliverTaskPrompt records.
+//
+// DeliverPrompt auto-creates its target through the same Manager.CreateSession
+// the createSession handler reaches, so it inherits the same committed-outcome
+// contract: a create that provisioned a sandbox but could not confirm its
+// teardown/startup is a durable mutation, not a clean failure a caller may
+// freely retry. The response stays successful on that committed path so the
+// marker rides the envelope and callDaemon's CommittedOutcome() carrier check
+// reconstructs it — mirroring CreateSession/KillSession/ArchiveSession and the
+// other mutating handlers (#3357). VALUE embed, never a pointer: gob elides
+// zero values (see control_expect_gob_test.go and #1700).
 type DeliverPromptResponse struct {
 	Status         string                       `json:"status"`
 	DeliveryStatus session.PromptDeliveryStatus `json:"delivery_status"`
@@ -311,6 +392,21 @@ type DeliverPromptResponse struct {
 	// initial prompt is already owned by resume, from an existing limited target
 	// whose watch event still needs queue replay.
 	PromptRetained bool `json:"prompt_retained,omitempty"`
+	// SessionID is the stable identity of the session this call CREATED — empty
+	// when it sent into an existing target — so the caller's task-status write
+	// can be keyed to the run (#5661). Daemon-internal provenance like TaskID:
+	// gob loopback only, never the public HTTP/JSON envelope (#7880). gob
+	// encodes exported fields regardless of json tags and elides zero values,
+	// so the identity travels intact while json drops it.
+	SessionID string `json:"-"`
+	// SessionCreatedAt is the creation time of the session this call CREATED,
+	// ordering its run. Zero unless SessionID is set. Gob loopback only.
+	SessionCreatedAt time.Time `json:"-"`
+	// LastPromptDeliveryStatus is the created session's own verdict on its
+	// initial prompt (#5278): PromptNotDelivered means the prompt provably never
+	// landed, recorded as a failed run rather than "started". Gob loopback only.
+	LastPromptDeliveryStatus session.PromptDeliveryStatus `json:"-"`
+	MutationOutcome
 }
 
 // CreateTabRequest asks the daemon to spawn a tab in the target session's
@@ -452,8 +548,9 @@ type CloseTabResponse struct {
 // actually applied. A NewName that sanitizes to nothing is an error, not a
 // silent fall back to a default.
 //
-// Only tabs that display their name can be renamed — web, process and VS Code
-// tabs (session.TabKindRenameable). The agent and shell tabs render fixed labels
+// Only tabs that display their name can be renamed — web, process, VS Code
+// and docs tabs (session.TabKindRenameable). The agent and shell tabs render
+// fixed labels
 // ("Agent"/"Terminal") on every
 // surface, so renaming them would be a no-op and is refused. Remote sessions'
 // tabs are fixed by their hook config, and an archived session's tabs are inert
@@ -583,6 +680,9 @@ type PingRequest struct{}
 // reports through Ping. It is deliberately narrower than config.Config: status
 // only needs the listener/auth values that can differ after a supported
 // hand-edit, and Ping must never become a general config or secret export.
+// One overlay is not boot state: RequireToken also reads true while the #5183
+// upgrade-probation token floor is armed, because that is what the control
+// listener enforces.
 type DaemonBootConfig struct {
 	ListenAddr           string `json:"listen_addr"`
 	RequireToken         bool   `json:"require_token"`
@@ -597,6 +697,27 @@ type PingResponse struct {
 	// safe account-aware admission rules. Older daemons omit the field, decode
 	// as false, and therefore never receive the destructive mutation.
 	AccountHandoff bool `json:"account_handoff,omitempty"`
+	// HostPick is an affirmative capability: this daemon honors
+	// CreateSessionRequest.Host (#5571 W6.3). A daemon that predates the field
+	// decodes the request without it and silently creates the session on the repo's
+	// default backend, so a client sending a host pick must see true here first.
+	// Older daemons omit the field and decode as false.
+	HostPick bool `json:"host_pick,omitempty"`
+	// DeliverHostPick and TaskHost are the same capability for the other two wire
+	// fields a pick rides on: DeliverPromptRequest.Host (send-prompt --create) and
+	// Task.Host / TaskUpdate.Host. Separate bits because a daemon from between the
+	// two releases honors one and silently drops the other.
+	DeliverHostPick bool `json:"deliver_host_pick,omitempty"`
+	TaskHost        bool `json:"task_host,omitempty"`
+	// ConfigHostsEdit: the daemon honors SetConfigValueRequest.HostsEdit. An older
+	// daemon drops the field, so an edit must see true here first.
+	ConfigHostsEdit bool `json:"config_hosts_edit,omitempty"`
+	// (The guarded-rebind capability is its wire method instead of a Ping bit —
+	// #4888 review: RebindProjectGuarded exists only on daemons that enforce
+	// the expected_root/expected_checkout_id pair, so a guarded send is refused
+	// by a pre-guard daemon rather than applied unconditionally, and no probe
+	// is consulted since a Ping answered by one daemon can never vouch for
+	// the one a proxy might route the mutation to.)
 	// Version is the af build version the responding daemon is running, so a
 	// client can compare it against its own and detect skew (#1044). It rides
 	// Ping because Ping is the one RPC that answers throughout the daemon's
@@ -627,12 +748,23 @@ type PingResponse struct {
 	// synthetic test server with no manager). A pointer preserves the difference
 	// between an older daemon and the valid false value of RequireToken.
 	BootConfig *DaemonBootConfig `json:"boot_config,omitempty"`
+	// RefusedHosts lists the Host names the daemon's browser-facing listeners
+	// have refused recently (hostguard.go), most recent first, so `af doctor` can
+	// name the network.allowed_hosts line a proxied name needs. Additive: an older
+	// daemon omits it and doctor reports nothing.
+	RefusedHosts []RefusedHost `json:"refused_hosts,omitempty"`
 }
 
-type ShutdownRequest struct{}
+type ShutdownRequest struct {
+	// Restart says the stopper starts this daemon's successor itself, so
+	// requests refused during the stop are retried into it (#7474). Additive:
+	// an older client sends none and is a final stop, which is what a stop
+	// without it has always meant since #7440; an older daemon ignores it.
+	Restart bool `json:"restart,omitempty"`
+}
 type ShutdownResponse struct {
 	OK bool `json:"ok"`
-	// PID is the acknowledging daemon's process id (#5007). RequestShutdown
+	// PID is the acknowledging daemon's process id (#5007). RequestRestartShutdown
 	// cross-checks it against the PID the pre-shutdown Ping reported on the
 	// same connection and drops the target on a mismatch; it never uses it
 	// alone, because a PID learned only from the ack cannot be pinned before
@@ -650,164 +782,4 @@ type ReleaseUpgradeProbationRequest struct {
 }
 type ReleaseUpgradeProbationResponse struct {
 	OK bool `json:"ok"`
-}
-
-// SpawnConfigAgentRequest asks the daemon to start a config agent in a bare tmux
-// session at AF home — no Instance, no worktree, no branch, and no row in the
-// session list.
-//
-// Every field is a PLAIN VALUE, deliberately. The control socket is net/rpc gob,
-// which elides zero-value fields, so a *bool false or a *string "" would arrive
-// as nil (#1700): optional-pointer fields on this plane need a JSON-backed codec
-// to survive. Nothing here is optional, so the hazard cannot apply.
-type SpawnConfigAgentRequest struct {
-	// Program is the fully resolved command to run (program_overrides already
-	// applied by the caller, which is also what preflighted it).
-	Program string `json:"program"`
-	// Prompt is the briefing, delivered over a tmux paste buffer after the agent
-	// is ready. Unbounded: it is streamed via stdin, not passed as an argument.
-	Prompt string `json:"prompt"`
-}
-
-// SpawnConfigAgentResponse returns the tmux session name AND the absolute socket
-// path the client attaches to.
-//
-// SocketPath is a PLAIN STRING, deliberately, and for the same reason the
-// request's fields are: the control socket is net/rpc gob, which elides
-// zero-value fields, so a *string would arrive as nil when empty (#1700). A
-// missing socket path is a legitimate value here — the daemon returns it empty
-// when it could not resolve the socket, and the attach then falls back to its
-// default socket — so it must transmit as "" rather than be laundered into nil.
-type SpawnConfigAgentResponse struct {
-	SessionName string `json:"session_name"`
-	// SocketPath is the absolute tmux server socket the session lives on, so the
-	// client can pin it with `tmux -S <path> attach-session` (#2019). Empty when
-	// the daemon could not resolve it; the attach falls back to the default socket.
-	SocketPath string `json:"socket_path"`
-}
-
-// ReapConfigAgentRequest tears down a config-agent session once the client is
-// done with it.
-type ReapConfigAgentRequest struct {
-	SessionName string `json:"session_name"`
-}
-
-// ReapConfigAgentResponse is empty: reaping either succeeded or errored.
-type ReapConfigAgentResponse struct{}
-
-// -- Config (the web config editor's read/write pair) --
-//
-// config.toml is NOT daemon-owned state. Unlike instances.json (the #960
-// single-writer model), it is a file the README tells users to hand-edit, read
-// by af and the daemon at startup and guarded by a file lock rather than by
-// daemon ownership. These RPCs originally existed for REACH, not arbitration:
-// the web UI is a browser and cannot touch the user's disk, so it asks the
-// daemon to run the config.SetGlobalConfigValue call other clients ran in their
-// own process. Since #3231 the TUI and `af config set` route through the same
-// RPC while a daemon is running — not for ownership, but so the lifecycle
-// admission gate answers identically for every surface — and write locally only
-// when no daemon answers the socket. There is still no daemon-side copy of
-// config, no cache to invalidate, and no writer to serialize against beyond the
-// lock every writer already takes.
-
-// GetConfigRequest asks for the config manifest zipped with the user's live
-// values — every user-facing global key, whether it is settable, and what it is
-// set to now. There is no key filter: the manifest is ~20 entries and the editor
-// renders all of them.
-type GetConfigRequest struct{}
-type GetConfigResponse struct {
-	Entries []config.ConfigEntry `json:"entries"`
-	// Path is the config.toml the values were read from, so the UI can tell the
-	// user which file it is editing (a user with AF_HOME set is otherwise left
-	// guessing).
-	Path string `json:"path"`
-}
-
-// SetConfigValueRequest sets one key, exactly as `af config set key value` does.
-// Value is the raw string form; the daemon hands it to the same validator, so an
-// invalid value is rejected here with the identical message rather than being
-// written and discovered at the next startup.
-type SetConfigValueRequest struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
-type SetConfigValueResponse struct {
-	// Result is config.SetResult verbatim — key, canonical value, path, and
-	// RequiresRestart — so the web UI echoes what was actually written rather
-	// than what it believes it sent.
-	Result *config.SetResult `json:"result"`
-	// RestartNotice is the per-key effect notice (config.EffectNotice, #2480): the
-	// one sentence a save surface shows the user, stating whether this key is live
-	// now, waits for the next daemon start, or is a client-side key af picks up on
-	// its next launch. The web form renders it verbatim. Named RestartNotice for
-	// wire/back-compat; it is no longer a single canned "restart to apply" string.
-	RestartNotice string `json:"restart_notice"`
-	// Applied and Pending report the ApplyConfig outcome (#2480): the daemon
-	// applies the write to itself in place, so a save surface can say what took
-	// effect rather than telling the user to restart. Applied keys are live now;
-	// Pending keys (root_agents/root_agent until #2216, branch_prefix) take effect
-	// on the next daemon start.
-	Applied []string `json:"applied"`
-	Pending []string `json:"pending"`
-	// Warnings carries apply-time notices: tokenless-network exposure, listener
-	// rebind failures, and failed/unconfirmed live-apply details. On a failed or
-	// unconfirmed apply it also retains Result.Warnings, since ApplyConfig did not
-	// return its normal warning set. The web form renders this complete set.
-	Warnings []string `json:"warnings,omitempty"`
-	// ListenerAddr is where the daemon is ACCEPTING right now for a listener key
-	// (network.listen_addr / network.preview_listen_addr) — "" for every other key,
-	// and for a listener that is not bound. It exists because moving a listener is
-	// the one config write that can cost the caller the connection it is talking
-	// over (#3722): the reply has to name the address the operator must re-target
-	// to, or they are left rediscovering it by hand — and, after a rebind that
-	// FAILED, it names the address still serving rather than the one config now
-	// asks for, which is what the deferred notice beside it is about.
-	ListenerAddr string `json:"listener_addr,omitempty"`
-	// ApplyOutcome is appended to preserve every established response member's
-	// wire order. It lets automation distinguish applied, deferred, no-daemon,
-	// failed, and unconfirmed saves without parsing RestartNotice or Warnings.
-	ApplyOutcome config.ApplyStatus `json:"apply_outcome,omitempty"`
-}
-
-// UnsetConfigValueRequest clears one globally unsettable migrated setting.
-// It is a separate RPC from SetConfigValue so an older daemon cannot mistake
-// an additive "unset" bit for a request to set an empty value.
-type UnsetConfigValueRequest struct {
-	Key string `json:"key"`
-}
-
-type UnsetConfigValueResponse struct {
-	Result        *config.UnsetResult `json:"result"`
-	RestartNotice string              `json:"restart_notice"`
-	Applied       []string            `json:"applied"`
-	Pending       []string            `json:"pending"`
-	Warnings      []string            `json:"warnings,omitempty"`
-	// ListenerAddr as in SetConfigValueResponse. Unsetting a listener key restores
-	// its DEFAULT address, which rebinds the socket exactly as a set does — so the
-	// two verbs report it identically or one of them is the surface that quietly
-	// does not (#3397 is that lesson, on this same pair of handlers).
-	ListenerAddr string `json:"listener_addr,omitempty"`
-	// Keep this additive field last for the same wire-order contract as set.
-	ApplyOutcome config.ApplyStatus `json:"apply_outcome,omitempty"`
-}
-
-// ApplyConfigRequest asks the running daemon to apply the on-disk global config
-// to itself in place (#2480). The config was already written (by `af config set`,
-// the web form's SetConfigValue, or a hand-edit); this only makes the running
-// daemon reflect it without a restart or session loss.
-type ApplyConfigRequest struct{}
-
-// ApplyConfigResponse reports which changed keys took effect live versus which
-// are still pending a restart, plus save-time warnings (#2480 PR2).
-type ApplyConfigResponse struct {
-	Applied []string `json:"applied"`
-	Pending []string `json:"pending"`
-	// Warnings carries the tokenless-network exposure notice and any listener rebind
-	// failure so a pre-#3231 `af config set` (which applies via the ApplyConfig poke)
-	// can print them.
-	Warnings []string `json:"warnings,omitempty"`
-	// FailedListenerKeys names the socket keys (listen_addr / preview_listen_addr)
-	// whose live rebind failed, so the CLI can report THAT key's change as deferred
-	// rather than falsely applied.
-	FailedListenerKeys []string `json:"failed_listener_keys,omitempty"`
 }

@@ -3,11 +3,12 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // errSessionNotFound classifies only a resolver's authoritative miss. Its text
@@ -23,7 +24,7 @@ var errSessionNotFound = errors.New("not found")
 // request's own (possibly stale) id under a cross-repo title collision (#1592
 // Phase 5 follow-up).
 func (m *Manager) KillSession(req KillSessionRequest) (session.InstanceData, error) {
-	return m.killSessionRequestedBy(req, "internal daemon caller", nil)
+	return m.killSessionRequestedBy(req, "internal daemon caller", nil, nil)
 }
 
 // sessionTeardownGuard is an extra precondition a caller may attach to a
@@ -55,7 +56,7 @@ func (m *Manager) runSessionTeardownGuard(guard sessionTeardownGuard, key string
 	return guard(current)
 }
 
-func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester string, guard sessionTeardownGuard) (session.InstanceData, error) {
+func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester string, guard sessionTeardownGuard, register requesterTargetRegistrar) (session.InstanceData, error) {
 	instance, repoID, title, resolvedID, data, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
 		return session.InstanceData{}, err
@@ -127,6 +128,10 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	}
 	defer opLock.Unlock()
 
+	// Re-derive the requester's set under this lock, from the claim taken
+	// (#7760): a serialized-ahead restore or committed archive moved it.
+	rederiveRequesterTargetsUnderLock(register, repoID, req.Title, instance, data)
+
 	// From here the kill has exclusive admission. The tombstone below is its
 	// commit point; until that write succeeds, every guard leaves the session
 	// unchanged. Every later step is individually
@@ -143,6 +148,10 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		m.info().Printf("kill of session %q skipped: current instance identity changed before teardown", req.Title)
 		return resolved, nil
 	}
+	// The pending-prune fence is asked HERE, inside the claim and the op lock (#5189).
+	if err := m.killPruneFence(repoID, title, instance); err != nil {
+		return session.InstanceData{}, err
+	}
 	// The caller's own precondition, asked here and nowhere earlier: this line
 	// sits inside both the killsInFlight claim (registered above, before the
 	// op-lock acquire) and the op-lock, which together are the fence every
@@ -154,6 +163,7 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	// Admission belongs before the commit point and before AgentServer.Kill closes
 	// brokers or the local backend tears panes down. Cleanup's later backstop can
 	// retain a record, but it cannot undo teardown that already happened.
+	var admissionDischargedRecovery *sessiongit.RelocationRecovery
 	if instance != nil {
 		// A direct kill of an archived session may be the first operation to
 		// learn its origin repo is gone (#3176). Nothing failed before this
@@ -167,7 +177,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 			return session.InstanceData{}, fmt.Errorf("kill of session %q was not started: %w", req.Title, prepErr)
 		}
 		stage.set("validating destruction admission")
-		if admissionErr := instance.ValidateWorktreeDestructionAdmission(); admissionErr != nil {
+		// The returned record is any in-memory discharge the tombstone still
+		// owes persistence; the failed-tombstone branch below reinstates it.
+		var admissionErr error
+		admissionDischargedRecovery, admissionErr = admitWorktreeDestruction(instance)
+		if admissionErr != nil {
 			return session.InstanceData{}, fmt.Errorf(
 				"kill of session %q was not started because its worktree relocation is unresolved; nothing was changed: %w",
 				req.Title, admissionErr,
@@ -209,6 +223,7 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	// because the failure stops here.
 	stage.set("persisting kill tombstone")
 	if err := m.persistKillTombstone(repoID, instance, data); err != nil {
+		m.rollbackDischargedAdmission(instance, admissionDischargedRecovery, req.Title)
 		return session.InstanceData{}, fmt.Errorf("kill of session %q was not started: its kill intent could not be recorded, and tearing the session down without that record risks it being restored later; the session was not torn down — retry the kill: %w", req.Title, err)
 	}
 	// Past the commit point. Every error below leaves the kill durably recorded
@@ -269,7 +284,10 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		// on disk with this record as its only handle, so dropping the record would
 		// orphan it and take away the only handle the user has to retry through. The
 		// tombstone is already durable, so the kill stays committed: finishUserKill
-		// retries it on every poll until it succeeds, with no daemon restart needed.
+		// retries it on every poll until it succeeds, with no daemon restart needed
+		// — unless the failure can never heal by retrying (CleanupHandleUnusable),
+		// in which case the retry is retired and the message must not promise one
+		// (#2737, #6791).
 		//
 		// A KNOWN-state error must NOT retain, or the message it prints is a lie. A
 		// remote (docker/ssh/hook) session's Kill joins the in-sandbox /v1/agent/kill
@@ -290,8 +308,7 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		teardownErr = instance.KillTrustingOwnLifecycleLock()
 		restoreCheckpoint()
 		if session.TeardownStateUnknown(teardownErr) {
-			m.warn().Printf("kill of session %q could not complete its teardown; the record is kept and the daemon will retry it: %v", req.Title, teardownErr)
-			return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact; the kill is recorded and will be retried automatically: %w", req.Title, teardownErr)}
+			return resolved, m.retainedKillTeardownError(req.Title, teardownErr)
 		}
 		// Checkpoint the settled live teardown BEFORE either fallible tail step.
 		// CleanupClaimedRepoGone consumes its in-memory recovery record after the
@@ -432,6 +449,15 @@ func (m *Manager) SendPrompt(req SendPromptRequest) error {
 // It performs no extra wait: local tmux and remote agent-server paths return
 // the observation their existing submit already made.
 func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDeliveryStatus, error) {
+	return m.sendPromptGuarded(req, nil)
+}
+
+// sendPromptGuarded is SendPromptWithStatus with an optional send guard. The
+// guard runs under the target's op lock on the instance the send is about to
+// reach and may refuse it; a sandbox-created task uses it to pin the delivery to
+// the session it authorized (#5571 W3.5). It is an argument, not a request
+// field: the request is wire data and stays comparable.
+func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
 	if req.Prompt == "" {
 		return session.PromptCouldNotConfirm, fmt.Errorf("prompt is required")
 	}
@@ -459,7 +485,7 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
 	if killing {
-		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q is being deleted; prompt not delivered", req.Title))
+		return session.PromptCouldNotConfirm, notAttempted(tearingDownError{title: req.Title})
 	}
 
 	opLock := m.opLockFor(key)
@@ -471,7 +497,7 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 	_, killing = m.killsInFlight[key]
 	m.mu.Unlock()
 	if killing {
-		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q is being deleted; prompt not delivered", req.Title))
+		return session.PromptCouldNotConfirm, notAttempted(tearingDownError{title: req.Title})
 	}
 	if current == nil {
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q was deleted; prompt not delivered", req.Title))
@@ -483,11 +509,19 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 		instance = current
 	}
 	if instance.IsTearingDown() {
-		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q is being deleted; prompt not delivered", req.Title))
+		return session.PromptCouldNotConfirm, notAttempted(tearingDownError{title: req.Title})
+	}
+	if guard != nil {
+		if gerr := guard(instance, repoID); gerr != nil {
+			return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("%w; %s", gerr, notDeliveredMarker))
+		}
 	}
 	releaseObservationFence := func() {}
 	releaseLimitFence := func() {}
-	if req.TaskOrigin {
+	// Automated deliveries (task spawns) take the authoritative usage-limit
+	// fence; a manual send-prompt may be answering the limit picker itself.
+	automated := req.TaskOrigin
+	if automated {
 		// The per-instance fence lets any older pane snapshot publish its derived
 		// liveness before this check. The manager fence orders the final read with
 		// direct limit publication, while this session's op lock and observation
@@ -500,19 +534,48 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 		m.accountLimitMu.Lock()
 		releaseLimitFence = m.accountLimitMu.Unlock
 	}
-	livenessErr := taskPromptTargetLivenessError(req.Title, instance.GetLiveness(), req.TaskOrigin)
+	livenessErr := taskPromptTargetLivenessError(req.Title, instance.GetLiveness(), automated)
 	releaseLimitFence()
 	if livenessErr != nil {
 		releaseObservationFence()
 		return session.PromptCouldNotConfirm, notAttempted(livenessErr)
+	}
+	// The row can still project a live liveness while the runtime underneath is
+	// conclusively gone — the stale-Ready state #8024 left send-prompt answering
+	// with tmux's raw exit status (#8025). There is deliberately no liveness
+	// PRE-check here: the probe the poll uses conflates any non-timeout
+	// has-session failure with absence, so it cannot refuse without being able
+	// to refuse a live session (#8025 property 2). The send is attempted
+	// exactly as today, and the refusal below fires only on ErrSessionGone —
+	// produced solely when tmux's own answer to THIS delivery command proves
+	// the absence (submitCommandError's tmuxProvedSessionAbsent classification).
+	// A successful send is the user's answer to an attention request. Capture the
+	// request BEFORE transport: an agent that raises a new one while the prompt
+	// is in flight is asking a question the user never saw, and the keyed clear
+	// must leave it alone.
+	answered := instance.Attention()
+	// Liveness cannot express "owed a stale-pane teardown": a committed retry
+	// restores LiveRunning/LiveReady for its owner, and the pane this would
+	// reach may still be bound to the deleted inode. The durable flag is the
+	// fence — refused here rather than in the liveness guard so the rejection
+	// carries notAttempted and the watch path refunds the rate slot (#5371
+	// review). Recovery owns the row and retries through its own seam.
+	if instance.RebuildTeardownPending() {
+		releaseObservationFence()
+		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf(
+			"target session %q still owes the teardown of the runtime its rebuilt worktree replaced; prompt not delivered; its recovery retries on its own", req.Title))
 	}
 	// Deliver through the agent-server (#1592 Phase 2 PR4), not the tmux-shaped
 	// Backend method — the daemon's delivery path is runtime-agnostic. SendPrompt
 	// is the reliable command path automated deliveries need. This crosses the
 	// socket, so its failure is ambiguous ("never sent" vs "sent, reply lost") and
 	// is deliberately NOT tagged notAttempted — an ambiguous failure stays charged.
-	status, err := instance.SendPromptWithEvidence(req.Prompt, nowFunc)
+	confirmation := beginSendConfirmation(instance)
+	var attemptedAt time.Time
+	status, err := instance.SendPromptWithEvidence(req.Prompt, sendAttemptClock(confirmation, &attemptedAt))
 	releaseObservationFence()
+	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
+	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
 	// Delivery evidence changes the row even when liveness does not. Publish it
 	// immediately so list clients can distinguish a confirmed miss from #3162's
 	// honest could-not-confirm instead of waiting for the status poll.
@@ -529,370 +592,27 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 		if errors.Is(err, session.ErrDischargeRefusedDelivery) {
 			return status, notAttempted(err)
 		}
+		// ErrSessionGone is the OTHER send-path error that is not ambiguous
+		// (#8025): the tmux layer surfaces it only when tmux's own answer to
+		// this very delivery proved the session gone — so the paste provably
+		// reached no pane, the attempt delivered nothing, and the honest verdict
+		// is the named not-running refusal rather than tmux's raw exit status.
+		if errors.Is(err, tmux.ErrSessionGone) {
+			return status, notAttempted(sessionNotRunningPromptRefusal(req.Title))
+		}
 		return status, fmt.Errorf("failed to send prompt: %w", err)
 	}
+	if !req.TaskOrigin && status == session.PromptDelivered {
+		// A delivered prompt is the user's answer, same as a keystroke into the
+		// pane — and the only answer a client with no PTY input can send. Task
+		// deliveries are automation, not the user, and PromptNotDelivered (which
+		// returns nil) means the answer never arrived. The ambiguous nil-error
+		// verdicts (PromptSentUnverified, PromptCouldNotConfirm) prove the RPC
+		// completed, not that the pane received the text, so they must not clear
+		// the request — only a proven delivery settles the obligation.
+		if answered != nil {
+			m.queueAttentionClear(instance, answered.SetAt)
+		}
+	}
 	return status, nil
-}
-
-func promptTargetLivenessError(title string, liveness session.Liveness) error {
-	switch liveness {
-	case session.LiveLost:
-		return fmt.Errorf("target session %q is Lost; prompt not delivered; recover it first", title)
-	case session.LiveDead:
-		return fmt.Errorf("target session %q is Dead; prompt not delivered; recover it first", title)
-	case session.LiveArchived:
-		// Archived sessions have no live tmux to deliver into (#1529): without
-		// this case the prompt falls through to a confusing backend error. Point
-		// at the off-ramp, mirroring the TUI's interactiveGuard message. The
-		// restore command embeds the title, so it goes through shellsuggest — a title
-		// with spaces or shell metacharacters must not turn a copy-pasted
-		// `af sessions restore ...` into the wrong target or a second command, and a
-		// title beginning with "-" must not be parsed as a flag by af itself (#3432).
-		return fmt.Errorf("target session %q is Archived; prompt not delivered; restore it first (%s)", title, shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, title))
-	}
-	return nil
-}
-
-// taskPromptTargetLivenessError extends the ordinary target guard only for an
-// automated task delivery. LiveLimitReached is intentionally allowed by the
-// manual helper above: typing into a limit or credits picker can be the only way
-// for an operator to recover the lane. A scheduler has no such intent, and its
-// keystrokes can cancel an agent's own timed auto-continue.
-func taskPromptTargetLivenessError(title string, liveness session.Liveness, taskOrigin bool) error {
-	if taskOrigin && liveness == session.LiveLimitReached {
-		return fmt.Errorf("%w: target session %q is at a usage limit; prompt not delivered", errTargetLimitReached, title)
-	}
-	return promptTargetLivenessError(title, liveness)
-}
-
-// agentServerForStream resolves the /v1/sessions/{id}/stream target to its cached
-// agent-server for the WS PTY broker (#1592 Phase 2 PR5). The route multiplexes
-// two authoritative request shapes: TUI/CLI send {title}+repo_id, while Web sends
-// a globally unique stable id with no repo_id. Presence of repo_id selects the
-// title namespace; only the unscoped shape tries stable identity first. Both
-// return the tracked instance's cached agent-server singleton whose ring
-// buffer/subscribers persist.
-func (m *Manager) agentServerForStream(idOrTitle, repoID string) (session.AgentServer, *session.Instance, error) {
-	instance, resolvedRepoID, title, err := m.resolveStreamSession(idOrTitle, repoID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if instance == nil {
-		return nil, nil, fmt.Errorf("session %q not found", idOrTitle)
-	}
-	// Reject a new subscription while a kill is in flight for this session, the
-	// same killsInFlight gate SendPrompt checks (#1632). Streaming previously
-	// skipped it, so a Subscribe could race KillSession's teardown; the
-	// agent-server's closed latch is the structural backstop (it refuses to
-	// resurrect a broker), and this makes the daemon reject the dial up front
-	// rather than opening a stream that immediately EOFs.
-	key := daemonInstanceKey(resolvedRepoID, title)
-	m.mu.Lock()
-	_, killing := m.killsInFlight[key]
-	m.mu.Unlock()
-	if killing {
-		return nil, nil, fmt.Errorf("session %q is being deleted", title)
-	}
-	return instance.AgentServer(), instance, nil
-}
-
-// resolveStreamSession returns the instance, its resolved repoID, and its title —
-// the last so the killsInFlight gate keys off the real title even when Web used a
-// stable id. Both request shapes consult the daemon's already-restored map
-// directly: Preview is a repaint hot path, so re-scanning every persisted session
-// before each capture makes its latency grow with the whole session history. A
-// miss refreshes exactly once, using the SAME streamTarget authority in both
-// phases: repo-scoped title lookup never detours through the global ID namespace,
-// while an unscoped Web ID gets first refusal after refresh before legacy title
-// fallback (#2187/#2279 review).
-func (m *Manager) resolveStreamSession(idOrTitle, repoID string) (*session.Instance, string, string, error) {
-	target := authoritativeStreamTarget(idOrTitle, repoID)
-	m.mu.Lock()
-	if instance, rid, title := m.trackedStreamSessionLocked(target); instance != nil {
-		m.mu.Unlock()
-		return instance, rid, title, nil
-	}
-	m.mu.Unlock()
-	instance, resolvedRepoID, _, err := m.findSessionByStableID(target.stableID, target.title, target.repoID)
-	if instance == nil {
-		return nil, resolvedRepoID, target.title, err
-	}
-	return instance, resolvedRepoID, instance.Title, err
-}
-
-// streamTarget makes the route's two authority shapes mutually exclusive. A
-// scoped target can carry only {repo,title}; an unscoped target may carry the
-// stable-id interpretation of the same opaque segment. No resolver phase can
-// accidentally give a foreign global ID precedence over an explicit repo scope.
-type streamTarget struct {
-	stableID string
-	title    string
-	repoID   string
-}
-
-func authoritativeStreamTarget(idOrTitle, repoID string) streamTarget {
-	target := streamTarget{title: idOrTitle, repoID: repoID}
-	if repoID == "" {
-		target.stableID = idOrTitle
-	}
-	return target
-}
-
-// trackedStreamSessionLocked resolves only facts already materialized in
-// m.instances. The caller holds m.mu. The streamTarget, rather than this helper,
-// decides the namespace so the hot path and post-refresh path cannot drift.
-// trackedStreamSession resolves idOrTitle against the ALREADY-RESTORED instance map
-// and nothing else — no disk read, no refresh, no fallback. It is for callers that
-// must not let a lookup miss turn into I/O, because the lookup is reachable by an
-// untrusted peer: /v1/preview-auth's mint guard is a GET that a cross-origin page can
-// drive under the tokenless-loopback default, so a refreshing miss path there is an
-// amplifier rather than a convenience (#2833 review).
-//
-// Callers that legitimately need a session the daemon has not tracked yet keep using
-// resolveStreamSession; this is deliberately the weaker, cheaper question.
-func (m *Manager) trackedStreamSession(idOrTitle string) *session.Instance {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	instance, _, _ := m.trackedStreamSessionLocked(authoritativeStreamTarget(idOrTitle, ""))
-	return instance
-}
-
-func (m *Manager) trackedStreamSessionLocked(target streamTarget) (*session.Instance, string, string) {
-	if target.repoID != "" {
-		if instance := m.instances[daemonInstanceKey(target.repoID, target.title)]; instance != nil {
-			return instance, target.repoID, instance.Title
-		}
-		return nil, "", ""
-	}
-	if instance, rid := m.trackedSessionByIDLocked(target.stableID); instance != nil {
-		return instance, rid, instance.Title
-	}
-	return nil, "", ""
-}
-
-// trackedSessionByIDLocked resolves one stable identity in the materialized
-// instance map. The caller holds m.mu. Stream hot-path lookup and post-refresh
-// lookup share it so the stable namespace cannot drift between the two phases.
-func (m *Manager) trackedSessionByIDLocked(id string) (*session.Instance, string) {
-	if id == "" {
-		return nil, ""
-	}
-	for key, instance := range m.instances {
-		if instance != nil && instance.ID == id {
-			rid, _ := splitDaemonInstanceKey(key)
-			return instance, rid
-		}
-	}
-	return nil, ""
-}
-
-// resolveActionSession resolves a session mutation target by the caller-supplied
-// stable id FIRST — the retained clients' collision-proof key — and falls back
-// to {title, repoID} only when NO id is given (legacy/one-shot CLI callers).
-// Resolving by id is what stops a duplicate title across repos from targeting the
-// WRONG session on a destructive action: findSession with an empty repoID returns
-// the first title match in nondeterministic map order (#1592 Phase 5 follow-up).
-//
-// A supplied id is AUTHORITATIVE — it uniquely names one session. If it is not
-// tracked in memory (the session was killed/archived out from under a stale client
-// rail), this returns a clear "not found" error rather than falling back to a title
-// match: an empty-repoID title lookup could resolve a DIFFERENT same-title session
-// in another repo and operate on it — the exact destructive cross-repo collision
-// this fix closes, just re-entered through a stale id. Erroring keeps a stale id
-// from ever silently retargeting; the id-less title path stays for legacy/CLI.
-//
-// Its ID-addressed arm mirrors the unscoped Web stream shape; repo-scoped stream
-// callers deliberately take the title arm instead. It returns the resolved
-// instance, its repoID, its canonical title, its stable id, and (for the title
-// path) its on-disk data — so the caller keys teardown, storage, AND the lifecycle
-// event off the session actually resolved, never the request's own (possibly
-// stale) id/title.
-func (m *Manager) resolveActionSession(id, title, repoID string) (*session.Instance, string, string, string, *session.InstanceData, error) {
-	if id != "" {
-		m.mu.Lock()
-		if err := m.refreshLocked(); err != nil {
-			m.mu.Unlock()
-			return nil, "", "", "", nil, err
-		}
-		for key, instance := range m.instances {
-			if instance.ID != "" && instance.ID == id {
-				rid, _ := splitDaemonInstanceKey(key)
-				resolvedTitle := instance.Title
-				m.mu.Unlock()
-				return instance, rid, resolvedTitle, instance.ID, nil, nil
-			}
-		}
-		m.mu.Unlock()
-		return nil, "", "", "", nil, fmt.Errorf("session with id %q %w", id, errSessionNotFound)
-	}
-	// Legacy/CLI path: no id supplied, resolve by {title, repoID}.
-	instance, resolvedRepoID, data, err := m.findSession(title, repoID)
-	if err != nil {
-		return nil, "", "", "", nil, err
-	}
-	resolvedID := ""
-	if instance != nil {
-		resolvedID = instance.ID
-	} else if data != nil {
-		resolvedID = data.ID
-	}
-	return instance, resolvedRepoID, title, resolvedID, data, nil
-}
-
-func (m *Manager) findSession(title, repoID string) (*session.Instance, string, *session.InstanceData, error) {
-	return m.findSessionByStableID("", title, repoID)
-}
-
-// findSessionByStableID performs findSession's refresh exactly once, then gives
-// stableID first refusal on the refreshed map before any title lookup. Passing an
-// empty stableID preserves findSession's title-only behavior. The stream route
-// supplies stableID only for its unscoped shape; this both prevents a newly
-// restored Web ID from being reinterpreted as somebody else's title (#2187) and
-// prevents a scoped TUI title from being reinterpreted as a foreign ID (#2279
-// review).
-// collectTitleRepoPaths is the disk half of findSession's cross-project
-// ambiguity guard. A package var so tests can drive each of its three outcomes
-// — matches found, gaps reported, enumeration failed — in isolation: the
-// daemon's load gate refuses an unreadable record before findSession runs, so
-// the gap branch is otherwise unreachable from a fixture and would go untested.
-// Mirrors branchesHeldByWorktrees' precedent. Production never reassigns it.
-var collectTitleRepoPaths = collectTitleRepoPathsOnDisk
-
-func (m *Manager) findSessionByStableID(stableID, title, repoID string) (*session.Instance, string, *session.InstanceData, error) {
-	if title == "" {
-		return nil, "", nil, fmt.Errorf("session title is required")
-	}
-
-	m.mu.Lock()
-	if err := m.refreshLocked(); err != nil {
-		m.mu.Unlock()
-		return nil, "", nil, err
-	}
-	if instance, rid := m.trackedSessionByIDLocked(stableID); instance != nil {
-		m.mu.Unlock()
-		return instance, rid, nil, nil
-	}
-	if repoID != "" {
-		key := daemonInstanceKey(repoID, title)
-		if instance := m.instances[key]; instance != nil {
-			m.mu.Unlock()
-			return instance, repoID, nil, nil
-		}
-	} else {
-		// Unscoped: titles are unique per-repo, so collect every match rather
-		// than returning the first one the map walk happens to reach. One match
-		// resolves; several are ambiguous and must not be silently picked
-		// between — a kill/archive would otherwise hit an arbitrary repo's
-		// session (the collision resolveActionSession's id-first path avoids).
-		var matched *session.Instance
-		var matchedRepoID string
-		var matchRepoIDs, repoPaths []string
-		for key, instance := range m.instances {
-			if instance == nil || instance.Title != title {
-				continue
-			}
-			rid, _ := splitDaemonInstanceKey(key)
-			if matched == nil {
-				matched, matchedRepoID = instance, rid
-			}
-			matchRepoIDs = append(matchRepoIDs, rid)
-			repoPaths = append(repoPaths, instance.Path)
-		}
-		if len(session.DedupeSorted(matchRepoIDs)) > 1 {
-			m.mu.Unlock()
-			return nil, "", nil, session.AmbiguousTitleError(title, repoPaths)
-		}
-		if matched != nil {
-			m.mu.Unlock()
-			// One live match is NOT proof the title is unique. A second repo's row
-			// is skipped during refresh when it cannot be restored (worktree/tmux
-			// gone), so it never reaches m.instances — and resolving here would let
-			// an unscoped kill/archive hit this repo while the daemon-down disk path
-			// would refuse to guess. Union the persisted rows before resolving.
-			paths, gaps, err := collectTitleRepoPaths(title)
-			if err != nil {
-				// Could not enumerate repos at all — strictly LESS evidence than
-				// a single unreadable file, so it cannot fail open while that
-				// case refuses (#3479). Resolving here is what an unscoped
-				// kill/archive would then act on.
-				return nil, "", nil, fmt.Errorf("cannot resolve session %q without a project scope: the cross-project ambiguity check could not run, so another project may hold this title too; scope the command with --repo <path>: %w", title, err)
-			}
-			repos := map[string]string{matchedRepoID: matched.Path}
-			for rid, p := range paths {
-				repos[rid] = p
-			}
-			// A collision the readable repos DID show is definitive — no unread
-			// file can make a title that is provably held twice unique again —
-			// so this answer wins over the gap refusal below.
-			if len(repos) > 1 {
-				all := make([]string, 0, len(repos))
-				for _, p := range repos {
-					all = append(all, p)
-				}
-				return nil, "", nil, session.AmbiguousTitleError(title, all)
-			}
-			// Nothing readable holds it twice, but the check may not have seen
-			// everything — in which case uniqueness is unproven rather than
-			// established.
-			//
-			// A gap in the MATCHED project is not such a case. Ambiguity is
-			// defined across distinct repo IDs, and the live match already
-			// establishes this project's identity, so its own unreadable file
-			// cannot conceal a second project and must not refuse an operation
-			// it cannot affect. Same exclusion hookSlugOwnerInOtherRepos makes
-			// for its own repo (#3476).
-			blocking := make([]config.RepoInstancesSkip, 0, len(gaps))
-			for _, gap := range gaps {
-				if gap.RepoID == matchedRepoID {
-					continue
-				}
-				blocking = append(blocking, gap)
-			}
-			if len(blocking) > 0 {
-				return nil, "", nil, fmt.Errorf("cannot resolve session %q without a project scope: %s, and any of them may hold this title too; scope the command with --repo <path>, or %s",
-					title, config.DescribeRepoInstancesSkips(blocking), config.RepoInstancesSkipRemedy(blocking))
-			}
-			return matched, matchedRepoID, nil, nil
-		}
-	}
-	m.mu.Unlock()
-
-	data, rid, err := findInstanceDataByTitle(title, repoID)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	instance, restoreErr := fromInstanceDataForRefresh(*data)
-	if restoreErr != nil {
-		return nil, rid, data, nil
-	}
-	// Give it the daemon-backed credential minter (#3068). A disk-loaded instance
-	// has none — FromInstanceData cannot know about the daemon — and without this
-	// a restore would provision its replacement sandbox with no callback at all,
-	// silently, which is the ordinary case after a daemon restart.
-	attachSandboxCredentials(m, instance)
-
-	// We built `instance` from disk with m.mu released, so a concurrent
-	// refresh (or another RPC) may have restored and registered the canonical
-	// Instance for this session during the window (#867). Returning our freshly
-	// built duplicate would hand the caller an *untracked* Instance: SendPrompt
-	// would leak its restore-time attach PTY, and KillSession would call
-	// instance.Kill() — tearing down the tmux session and worktree that the
-	// canonical, still-tracked Instance shares. Re-acquire the lock and:
-	//   - if a tracked Instance now exists, drop our duplicate (closing only
-	//     its attach resources, never the shared session) and operate on the
-	//     tracked one; otherwise
-	//   - register our Instance so callers operate on a tracked Instance, just
-	//     as the refresh loop would have, instead of an orphan.
-	key := daemonInstanceKey(rid, title)
-	m.mu.Lock()
-	if tracked := m.instances[key]; tracked != nil {
-		m.mu.Unlock()
-		if err := instance.CloseAttachOnly(); err != nil {
-			m.warn().Printf("findSession %q: closing duplicate instance attach failed: %v", title, err)
-		}
-		return tracked, rid, data, nil
-	}
-	m.instances[key] = instance
-	m.mu.Unlock()
-	return instance, rid, data, nil
 }
