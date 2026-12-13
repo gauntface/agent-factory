@@ -1,6 +1,13 @@
 package session
 
-import "github.com/sachiniyer/agent-factory/log"
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
+)
 
 // The sandbox callback credential's binding to a RUNTIME's lifetime (#3068).
 //
@@ -42,6 +49,21 @@ type SandboxCredential struct {
 	// URL and Token are injected into the sandbox as AF_DAEMON_URL and
 	// AF_DAEMON_TOKEN. Empty when no credential was granted.
 	URL, Token string
+	// Ref is the opaque reference Token derives from (W3.6); see
+	// ProvisionSpec.CallbackRef.
+	Ref string
+	// Socket is the daemon-side socket the -R forward for URL terminates on
+	// (ProvisionSpec.CallbackSocket).
+	Socket string
+	// UnavailableReason says WHY no credential was granted, in the mint's own
+	// refusal text. A sandbox whose credential could not be issued still
+	// provisions — a session without callback is strictly more useful than no
+	// session — but the reason is not allowed to die here: it rides
+	// ProvisionResult onto the instance's durable record, where every surface
+	// shows it as "af callback unavailable: <reason>". Empty when a credential
+	// was granted (or when the kind never injects one — nothing was lost, so
+	// there is nothing to explain).
+	UnavailableReason string
 	// Revalidate reports whether the grant still holds. Provisioning is the long
 	// window — an ssh clone and a binary copy — and a listener move or an auth
 	// posture change inside it revokes the credential and closes its URL while the
@@ -73,6 +95,44 @@ type SandboxCredentials interface {
 	// Revoke drops the session's credential. Idempotent — every teardown path
 	// calls it and none should fail for it.
 	Revoke()
+	// MarkMintSkipped records that this provision deliberately ran no Mint: the
+	// repo-config probe that decides whether a hook sandbox takes a callback
+	// went unanswered, so mintForProvision degraded to callback-less (#8438).
+	// The daemon records it exactly as it records a refused mint (#8327), so
+	// its provision-time clone fetch can tell "no grant because the mint never
+	// ran" from "no grant because it was revoked" — both otherwise leave the
+	// session holding nothing. Revoke clears the record: a teardown is not a
+	// skip.
+	MarkMintSkipped()
+}
+
+// CallbackRestorer is the optional half of SandboxCredentials a daemon-backed
+// minter implements to survive a restart (#5571 W3.6): RestoreCallback
+// re-registers, for this session, the credential derived from a ref the row
+// persisted, so the sandbox's already-delivered AF_DAEMON_TOKEN keeps working
+// without a re-provision. Optional so a minter that cannot (a test double)
+// simply leaves the callback down.
+type CallbackRestorer interface {
+	RestoreCallback(ref string) error
+}
+
+// PushCredentialSource is the optional half of SandboxCredentials that answers
+// the ONE credential request that runs before its session's callback carrier
+// exists (#5571): a provision_cmd hook sandbox's clone. Only the daemon
+// implements it; the request is in-process (the daemon's own provision loop on
+// its own seam), so none of the route's carrier checks apply — the daemon is
+// the carrier. Its other gates are the route's, re-checked live per call: the
+// session's row exists (a pending create included — the clone runs before the
+// row commits), the session's project licenses hook sandboxes
+// (hook_credentials.push), the clone URL is an HTTPS GitHub origin, and no
+// taint blocks it. The token is handed back only, never persisted: it crosses
+// the provisioner's own encrypted channel into the clone's environment.
+type PushCredentialSource interface {
+	// PushCredentialForProvision answers the credential for a clone of
+	// cloneURL — always the session's recorded origin by construction — while
+	// its session is still being provisioned. The clone authenticates as
+	// GitHub's token placeholder ("x-access-token") with the returned token.
+	PushCredentialForProvision(ctx context.Context, cloneURL string) (password string, err error)
 }
 
 // mintForProvision fills spec's callback fields for a kind that provisions a
@@ -86,14 +146,66 @@ type SandboxCredentials interface {
 // site, that site immediately drifted on live-config, ordering, and revalidation.
 //
 // A kind that does not inject a callback, or a session with no daemon behind it,
-// returns a zero credential and leaves spec untouched. A mint that REFUSES is
-// propagated: the refusals exist for postures where a credential could not be
-// enforced or could not be dialled, and provisioning a sandbox that will silently
-// fail to call back is the outcome this feature exists to prevent.
-func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials) (SandboxCredential, error) {
-	if !kind.InjectsSandboxCallback() {
+// returns a zero credential and leaves spec untouched. A mint that REFUSES
+// degrades rather than failing the create: the refusals exist for postures where
+// a credential could not be enforced or could not be dialled, but a session with
+// no callback is still the better outcome than no session (#5571 W3.1). What
+// must NOT survive is the silence — provisioning a sandbox that quietly cannot
+// call back is the outcome this feature exists to prevent — so the refusal text
+// comes back in UnavailableReason and the caller records it on the instance,
+// where every surface renders it.
+func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials) SandboxCredential {
+	return mintForProvisionWithProbe(spec, kind, creds, hookUsesProvisionCmd)
+}
+
+// MintForProvisionWithProbeForTest runs mintForProvision with usesProvisionCmd
+// standing in for the hook provision_cmd probe, so a test outside this package
+// can drive the real degrade branch against the daemon's own credentials object
+// without swapping a package global other tests read (#8438).
+func MintForProvisionWithProbeForTest(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials, usesProvisionCmd func(string) (bool, error)) SandboxCredential {
+	return mintForProvisionWithProbe(spec, kind, creds, usesProvisionCmd)
+}
+
+func mintForProvisionWithProbe(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials, usesProvisionCmd func(string) (bool, error)) SandboxCredential {
+	injects := kind.InjectsSandboxCallback()
+	if !injects && kind == BackendHook {
+		// A provision_cmd hook sandbox is provisioned by the same machinery as
+		// ssh/sandbox — af clones the workspace, stages the binary and runs the
+		// supervised tunnel itself — so the callback is injected the same way.
+		// launch_cmd is the other hook form and gets nothing: its script owns
+		// the transport and the workspace.
+		uses, err := usesProvisionCmd(spec.RepoRoot)
+		if err != nil {
+			// The probe went UNANSWERED after retries: "slow is not absent"
+			// (config.ResolveWentUnanswered), so this is NOT the "this kind
+			// never had a callback" early return below. The provision's OWN
+			// independent resolve may succeed where the mint's just failed,
+			// run the provision_cmd contract, and leave the sandbox with no
+			// callback env and no push-credential seam — the silence this file
+			// exists to prevent. Attach the push seam (the clone needs the
+			// GitHub token regardless of the callback's availability, #8267)
+			// and degrade loudly: provisioning still proceeds, but the reason
+			// rides ProvisionResult onto the instance's durable record, where
+			// every surface renders it.
+			reason := fmt.Sprintf("could not resolve the repo config to determine whether this hook uses provision_cmd after %d attempts, so no callback credential was minted: %v", hookProbeAttempts, err)
+			log.WarningLog.Printf("provisioning a %s sandbox with no callback credential: %s", kind, reason)
+			if creds != nil {
+				spec.PushCredentialSource, _ = creds.(PushCredentialSource)
+				// No Mint runs on this branch, so the daemon holds neither a
+				// grant nor a refusal for the session, and its provision-time
+				// fetch would read that empty state as a revocation and refuse
+				// the clone's token. Record the skip so the fetch treats it
+				// like an infrastructure refusal; every other gate on the
+				// fetch still applies (#8438).
+				creds.MarkMintSkipped()
+			}
+			return SandboxCredential{UnavailableReason: reason}
+		}
+		injects = uses
+	}
+	if !injects {
 		// This kind never had a callback; nothing is lost and nothing to say.
-		return SandboxCredential{}, nil
+		return SandboxCredential{}
 	}
 	if creds == nil {
 		// A kind that WOULD take a credential, with nothing able to mint one. Said
@@ -107,14 +219,86 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 		// the log is the difference between "this build has no callback here" and
 		// "this session silently lost one".
 		log.WarningLog.Printf("provisioning a %s sandbox with no callback credential: nothing is available to mint one, so its agent will not be able to call af", kind)
-		return SandboxCredential{}, nil
+		return SandboxCredential{UnavailableReason: "the daemon attached no callback credential minter to this session"}
 	}
+	// The provision-time credential seam rides the same gate: only a
+	// hook-provisioned clone reads it, and only the daemon implements it.
+	// Attached BEFORE the mint so a refusal still exposes the fetch — the
+	// clone needs the GitHub token regardless of the callback's availability,
+	// and the degrade contract says a refused mint produces a callback-less
+	// session, not a failed provision (#8267).
+	spec.PushCredentialSource, _ = creds.(PushCredentialSource)
 	cred, err := creds.Mint()
 	if err != nil {
-		return SandboxCredential{}, err
+		return SandboxCredential{UnavailableReason: err.Error()}
 	}
-	spec.CallbackURL, spec.CallbackToken = cred.URL, cred.Token
-	return cred, nil
+	spec.CallbackURL, spec.CallbackToken, spec.CallbackSocket, spec.CallbackRef = cred.URL, cred.Token, cred.Socket, cred.Ref
+	// The runtime must be able to re-check the grant before it commits the env
+	// to the host — the post-provision revalidation the caller runs is already
+	// too late to keep a dead token out of the launched server's environment
+	// (#5571 W3.1, PR #5577 review).
+	spec.CallbackRevalidate = cred.Revalidate
+	return cred
+}
+
+// hookProbeAttempts is how many times the hook provision_cmd probe asks the
+// repo config before reporting unknown. Only unanswered attempts are repeated;
+// an answer — including "this config is invalid" — is final on the first try.
+// Mirrors the launch-class resolver's budget (launchConfigResolveAttempts).
+// Package vars so tests can drive the loop without sleeping.
+var (
+	hookProbeAttempts   = 3
+	hookProbeRetryPause = 250 * time.Millisecond
+)
+
+// hookUsesProvisionCmd reports whether a BackendHook provision will run the
+// remote_hooks provision_cmd contract — the only hook form whose workspace af
+// provisions, so the only one a callback can be injected into. A repo config
+// that ANSWERS — resolved or not-a-repo — returns a definite bool: an answered
+// non-provision_cmd says false, and the provision's own resolve hits the same
+// deterministically and reports its own error. An UNANSWERED resolve — the
+// transient "git never answered" class the codebase otherwise classifies and
+// retries (config.ResolveWentUnanswered, #3500) — is retried a bounded number
+// of times before returning the error, so mintForProvision can degrade loudly
+// rather than fabricate "no provision_cmd" and leave the sandbox silently
+// without a callback or push seam. A var so a test can place hook creates
+// without files.
+var hookUsesProvisionCmd = func(repoRoot string) (bool, error) {
+	return resolveHookProvisionCmd(repoRoot, resolveRepoConfig)
+}
+
+// resolveHookProvisionCmd is the retry-and-classify loop behind
+// hookUsesProvisionCmd, extracted so a test can drive it against a stubbed
+// resolver without swapping the whole gate. An answered resolve — success or a
+// real error about the path — is final on the first try; only unanswered
+// attempts are repeated, mirroring resolveProjectConfig in
+// session/program_resolution.go.
+func resolveHookProvisionCmd(repoRoot string, resolve func(string) (*config.ResolvedConfig, error)) (bool, error) {
+	attempts := hookProbeAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var unanswered error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 && hookProbeRetryPause > 0 {
+			time.Sleep(hookProbeRetryPause)
+		}
+		resolved, err := resolve(repoRoot)
+		if err == nil {
+			if resolved == nil || resolved.RemoteHooks == nil {
+				return false, nil
+			}
+			return resolved.RemoteHooks.UsesProvisionCmd(), nil
+		}
+		if !config.ResolveWentUnanswered(err) {
+			// An answered failure (not a repo, invalid config): the provision
+			// hits the same resolution deterministically and reports its own
+			// error, so false is correct here.
+			return false, nil
+		}
+		unanswered = err
+	}
+	return false, unanswered
 }
 
 // revalidateAfterProvision re-checks a credential once the sandbox it was minted

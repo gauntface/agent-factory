@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
 func TestHookProgressBailoutRetriesWithoutRestart(t *testing.T) {
@@ -96,15 +97,12 @@ func TestHookProgressNeverResumesClaimedEntryAfterPreCommandCrash(t *testing.T) 
 	}
 	bin := t.TempDir()
 	syncEntered := filepath.Join(t.TempDir(), "sync-entered")
-	if err := os.WriteFile(filepath.Join(bin, "sync"), []byte("#!/bin/sh\ntouch \"$SYNC_ENTERED\"\nwhile :; do sleep 1; done\n"), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "sync"), []byte("#!/bin/sh\ntouch \"$SYNC_ENTERED\"\n"+testguard.BoundedSpin(time.Second, 5*time.Minute)+"\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	claim := exec.Command("sh", p.command(0, p.Commands[0])...)
 	claim.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "SYNC_ENTERED="+syncEntered)
-	claim.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := claim.Start(); err != nil {
-		t.Fatal(err)
-	}
+	testguard.StartGroupProcess(t, claim)
 	waitForPath(t, syncEntered, 5*time.Second)
 	if state, err := p.entryState(0); err != nil || state != hookEntryStarted {
 		t.Fatalf("pre-command crash fixture state = %v, %v; want durable started claim", state, err)
@@ -181,7 +179,17 @@ func TestHookProgressLeaseOpenIsBoundedUnderProgressLock(t *testing.T) {
 		}
 		return originalOpen(path, flags, mode)
 	}
-	useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond)
+	// The stalled lease open keeps a compressed bound, narrowed exactly to the
+	// flights armed inside the progress lock's callback; the real lock open
+	// and acquire before it keep the completion bound so reaching the stall
+	// never depends on the clock.
+	originalLockHook := hookProgressLockAcquired
+	var compressedOnce sync.Once
+	hookProgressLockAcquired = func() {
+		compressedOnce.Do(func() { useRelocationIdentityTimeoutForTest(t, 50*time.Millisecond) })
+		originalLockHook()
+	}
+	t.Cleanup(func() { hookProgressLockAcquired = originalLockHook })
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
 		hookProgressOpenLeaseFile = originalOpen
@@ -195,7 +203,7 @@ func TestHookProgressLeaseOpenIsBoundedUnderProgressLock(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(relocationTimeoutObservationBudget):
 		t.Fatal("lease open did not reach the stalled seam")
 	}
 	select {
@@ -203,7 +211,7 @@ func TestHookProgressLeaseOpenIsBoundedUnderProgressLock(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("bounded lease error = %v, want deadline exceeded", err)
 		}
-	case <-time.After(3 * relocationIdentityTimeout):
+	case <-time.After(3 * relocationIdentityTimeout.Load()):
 		releaseOnce.Do(func() { close(release) })
 		<-result
 		t.Fatal("stalled lease open retained the progress lock past its bound")

@@ -1,6 +1,11 @@
 package daemon
 
-import "github.com/sachiniyer/agent-factory/session"
+import (
+	"context"
+	"errors"
+
+	"github.com/sachiniyer/agent-factory/session"
+)
 
 // The daemon's implementation of session.SandboxCredentials (#3068).
 //
@@ -45,14 +50,15 @@ func (c *sandboxCredentials) Mint() (session.SandboxCredential, error) {
 	// window opened — the fence comparing equal on both sides while the config it
 	// guards was already stale (#3065 review).
 	fence := c.manager.sandboxTokens.invalidationCount()
-	grant, err := c.manager.mintSandboxCallbackFenced(fence, c.manager.Config(), c.sessionID)
+	grant, err := c.manager.mintSandboxCallbackFenced(fence, c.sessionID)
 	if err != nil {
 		return session.SandboxCredential{}, err
 	}
 	registry := &c.manager.sandboxTokens
 	return session.SandboxCredential{
-		URL:   grant.URL,
-		Token: grant.Token,
+		Token:  grant.Token,
+		Ref:    grant.Ref,
+		Socket: grant.Socket,
 		// Carries the fence with it, so whoever provisions can re-check it after —
 		// the create path and the replacement path both do, through the same
 		// helper. The first version handed back only url+token, and the fence it
@@ -61,9 +67,46 @@ func (c *sandboxCredentials) Mint() (session.SandboxCredential, error) {
 			if grant.stillValid(registry) {
 				return nil
 			}
-			return errSandboxCallbackInvalidated(grant.URL)
+			return errSandboxCallbackInvalidated(grant.Socket)
 		},
 	}, nil
+}
+
+// RestoreCallback re-registers the credential derived from ref for this session
+// (session.CallbackRestorer, #5571 W3.6). A restarted daemon has an empty
+// registry, but the sandbox still holds the secret it was given; the row
+// persisted only the non-secret ref, so deriving it again from the daemon's
+// runtime-identity key yields the same secret and nothing is re-delivered. A
+// missing key is an error, never a fresh key: a new key could only derive a
+// credential the sandbox does not hold. So is a callback endpoint that is not
+// bound.
+func (c *sandboxCredentials) RestoreCallback(ref string) error {
+	if c == nil || c.manager == nil {
+		return nil
+	}
+	// A credential is only worth registering while the endpoint its -R forward
+	// terminates on is bound (#5897): sshd accepts a forward to a socket nobody
+	// listens on, so without this the callback would be reported restored with
+	// every call dead. Refusing here surfaces the reason on the row (W3.1).
+	if _, err := c.manager.sandboxEndpointOrRefusal(); err != nil {
+		return err
+	}
+	_, err := c.manager.sandboxTokens.adopt(c.sessionID, ref, false)
+	return err
+}
+
+// PushCredentialForProvision is the daemon's session.PushCredentialSource
+// (#5571): the one credential answer given before the session's callback
+// carrier exists — the provision_cmd hook sandbox's clone. The request is
+// in-process, made by the daemon's own provision loop, so it needs none of the
+// route's carrier proof; its gates are pushCredentialForProvision's. The token
+// it hands back travels only into the clone's environment, never to disk,
+// argv, logs or the provision record.
+func (c *sandboxCredentials) PushCredentialForProvision(ctx context.Context, cloneURL string) (string, error) {
+	if c == nil || c.manager == nil {
+		return "", errors.New("no daemon is attached to answer a provision-time credential request")
+	}
+	return c.manager.pushCredentialForProvision(ctx, c.sessionID, cloneURL)
 }
 
 // Revoke drops this session's credential. Idempotent, and a no-op for a session
@@ -73,6 +116,19 @@ func (c *sandboxCredentials) Revoke() {
 		return
 	}
 	c.manager.sandboxTokens.revoke(c.sessionID)
+}
+
+// MarkMintSkipped records that this session's provision ran no mint because
+// its repo-config probe went unanswered (session.SandboxCredentials, #8438).
+// It is recorded as a refused mint (#8327): the provision-time clone fetch then
+// answers on its remaining gates — row live, licence on, no unconfirmed ledger
+// entry, the auto-push fence — instead of reading the empty registry as a
+// revocation. revoke clears it, so a teardown still withholds.
+func (c *sandboxCredentials) MarkMintSkipped() {
+	if c == nil || c.manager == nil {
+		return
+	}
+	c.manager.sandboxTokens.markMintRefused(c.sessionID)
 }
 
 // attachSandboxCredentials gives an instance the daemon-backed minter, so a

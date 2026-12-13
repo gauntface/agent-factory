@@ -82,8 +82,9 @@ instead of `[::]`, when browsing on this machine; keep the reported port. An
 empty `network.listen_addr` disables the web listener. See [Web client](docs/web.md)
 for configuration and remote access.
 
-The browser header offers **Sessions**, **Tasks** and **Config**, plus
-**Light · Dark · System** for appearance (System follows your OS). The selected
+The browser header offers **Sessions**, **Tasks** and **Config**; **Theme**
+(Light · Dark · System) lives in **Config**'s **This browser** section, and
+System follows your OS. The selected
 terminal says **Keyboard** while it owns input; `ctrl+]` returns to navigation.
 After viewing the session in the browser, return to TUI navigation, press `a`
 and confirm with Enter to archive it.
@@ -98,7 +99,7 @@ and confirm with Enter to archive it.
 - **Task** — a prompt the daemon delivers on its own, on a cron schedule or on
   each line a watch command prints.
 - **Account** — a named credential home for an agent, so a session can be pinned
-  to a specific Claude, Codex, or Gemini login instead of your default one.
+  to a specific Claude, Codex, Gemini, or Devin login instead of your default one.
 
 Each of those is one page in [Concepts](docs/concepts.md).
 

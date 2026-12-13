@@ -157,82 +157,166 @@ func procUptime() (time.Duration, error) {
 // StartedAt is deliberately left zero here: it needs boot time, which is a
 // per-snapshot fact rather than a per-process one. snapshot() fills it in.
 func readProc(pid int) (Process, error) {
+	p, _, err := readProcStat(pid)
+	return p, err
+}
+
+// readProcStat is readProc plus the process group id, stat field 5, taken
+// from the same read so the two describe one instance. groupMembers uses it.
+func readProcStat(pid int) (Process, int, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return Process{}, err
+		return Process{}, 0, err
 	}
+	return parseStat(pid, data)
+}
+
+// pfKthread is PF_KTHREAD from include/linux/sched.h, the task flag the kernel
+// sets on every kernel thread. Its value has not changed since it was added.
+const pfKthread = 0x00200000
+
+// parseStat is readProcStat's parse of one /proc/<pid>/stat line, separate so
+// a test can pin it on lines no live process on the runner would produce.
+func parseStat(pid int, data []byte) (Process, int, error) {
 	open := bytes.IndexByte(data, '(')
 	close_ := bytes.LastIndexByte(data, ')')
 	if open < 0 || close_ < open || close_+2 > len(data) {
-		return Process{}, fmt.Errorf("malformed stat for pid %d", pid)
+		return Process{}, 0, fmt.Errorf("malformed stat for pid %d", pid)
 	}
 	comm := string(data[open+1 : close_])
 	fields := strings.Fields(string(data[close_+2:]))
 	// fields[0] is stat field 3 (state); stat field N lives at fields[N-3].
 	const (
 		idxPPID  = 4 - 3
+		idxPGRP  = 5 - 3
 		idxSID   = 6 - 3
+		idxFlags = 9 - 3
 		idxStart = 22 - 3
 	)
 	if len(fields) <= idxStart {
-		return Process{}, fmt.Errorf("truncated stat for pid %d", pid)
+		return Process{}, 0, fmt.Errorf("truncated stat for pid %d", pid)
 	}
 	// Z is the zombie state; X/x is EXIT_DEAD, the sliver between the two halves
 	// of teardown. Neither will ever run again or answer a signal.
 	switch fields[0] {
 	case "Z", "X", "x":
-		return Process{}, ErrProcessExited
+		return Process{}, 0, ErrProcessExited
 	}
 	ppid, err := strconv.Atoi(fields[idxPPID])
 	if err != nil {
-		return Process{}, fmt.Errorf("bad ppid for pid %d: %w", pid, err)
+		return Process{}, 0, fmt.Errorf("bad ppid for pid %d: %w", pid, err)
+	}
+	pgrp, err := strconv.Atoi(fields[idxPGRP])
+	if err != nil {
+		return Process{}, 0, fmt.Errorf("bad pgrp for pid %d: %w", pid, err)
 	}
 	sid, err := strconv.Atoi(fields[idxSID])
 	if err != nil {
-		return Process{}, fmt.Errorf("bad sid for pid %d: %w", pid, err)
+		return Process{}, 0, fmt.Errorf("bad sid for pid %d: %w", pid, err)
+	}
+	flags, err := strconv.ParseUint(fields[idxFlags], 10, 64)
+	if err != nil {
+		return Process{}, 0, fmt.Errorf("bad flags for pid %d: %w", pid, err)
 	}
 	start, err := strconv.ParseUint(fields[idxStart], 10, 64)
 	if err != nil {
-		return Process{}, fmt.Errorf("bad starttime for pid %d: %w", pid, err)
+		return Process{}, 0, fmt.Errorf("bad starttime for pid %d: %w", pid, err)
 	}
 	return Process{
-		PID:     pid,
-		PPID:    ppid,
-		SID:     sid,
-		StartID: start,
-		Comm:    comm,
-	}, nil
+		PID:          pid,
+		PPID:         ppid,
+		SID:          sid,
+		StartID:      start,
+		Comm:         comm,
+		KernelThread: flags&pfKthread != 0,
+	}, pgrp, nil
 }
 
 // readCPUTime returns pid's cumulative user+system CPU from /proc/<pid>/stat
 // fields 14 and 15.
 func readCPUTime(pid int) (time.Duration, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	u, s, _, _, err := readCPUTimes(pid)
 	if err != nil {
 		return 0, err
 	}
+	return ticksToDuration(u + s), nil
+}
+
+// readCPUClock is the including-children CPU read plus the starttime in the
+// same /proc/<pid>/stat parse — and unlike parseStat it does NOT filter zombies:
+// a zombie's stat still answers and its clock is final, which is exactly
+// the "exited but unreaped" evidence the idle-pause probe needs.
+func readCPUClock(pid int) (ProcClock, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ProcClock{}, err
+	}
 	close_ := bytes.LastIndexByte(data, ')')
 	if close_ < 0 || close_+2 > len(data) {
-		return 0, fmt.Errorf("malformed stat for pid %d", pid)
+		return ProcClock{}, fmt.Errorf("malformed stat for pid %d", pid)
 	}
 	fields := strings.Fields(string(data[close_+2:]))
-	// stat field N lives at fields[N-3]; 14 is utime and 15 is stime.
+	// stat field N lives at fields[N-3]: 14 utime, 15 stime, 16 cutime,
+	// 17 cstime, 22 starttime.
 	const (
-		idxUtime = 14 - 3
-		idxStime = 15 - 3
+		idxUtime  = 14 - 3
+		idxStime  = 15 - 3
+		idxCutime = 16 - 3
+		idxCstime = 17 - 3
+		idxStart  = 22 - 3
 	)
-	if len(fields) <= idxStime {
-		return 0, fmt.Errorf("truncated stat for pid %d", pid)
+	if len(fields) <= idxStart {
+		return ProcClock{}, fmt.Errorf("truncated stat for pid %d", pid)
 	}
-	utime, err := strconv.ParseUint(fields[idxUtime], 10, 64)
+	var u, s, cu, cs, start uint64
+	for idx, dst := range map[int]*uint64{
+		idxUtime: &u, idxStime: &s, idxCutime: &cu, idxCstime: &cs, idxStart: &start,
+	} {
+		if *dst, err = strconv.ParseUint(fields[idx], 10, 64); err != nil {
+			return ProcClock{}, fmt.Errorf("bad stat field %d for pid %d: %w", idx+3, pid, err)
+		}
+	}
+	return ProcClock{StartID: start, CPU: ticksToDuration(u + s + cu + cs), Kids: ticksToDuration(cu + cs)}, nil
+}
+
+func readCPUTimes(pid int) (utime, stime, cutime, cstime uint64, err error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0, fmt.Errorf("bad utime for pid %d: %w", pid, err)
+		return 0, 0, 0, 0, err
 	}
-	stime, err := strconv.ParseUint(fields[idxStime], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("bad stime for pid %d: %w", pid, err)
+	close_ := bytes.LastIndexByte(data, ')')
+	if close_ < 0 || close_+2 > len(data) {
+		return 0, 0, 0, 0, fmt.Errorf("malformed stat for pid %d", pid)
 	}
-	return time.Duration(float64(utime+stime) / clkTck * float64(time.Second)), nil
+	fields := strings.Fields(string(data[close_+2:]))
+	// stat field N lives at fields[N-3]; 14 is utime, 15 stime, 16 cutime,
+	// 17 cstime.
+	const (
+		idxUtime  = 14 - 3
+		idxStime  = 15 - 3
+		idxCutime = 16 - 3
+		idxCstime = 17 - 3
+	)
+	if len(fields) <= idxCstime {
+		return 0, 0, 0, 0, fmt.Errorf("truncated stat for pid %d", pid)
+	}
+	if utime, err = strconv.ParseUint(fields[idxUtime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad utime for pid %d: %w", pid, err)
+	}
+	if stime, err = strconv.ParseUint(fields[idxStime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad stime for pid %d: %w", pid, err)
+	}
+	if cutime, err = strconv.ParseUint(fields[idxCutime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad cutime for pid %d: %w", pid, err)
+	}
+	if cstime, err = strconv.ParseUint(fields[idxCstime], 10, 64); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("bad cstime for pid %d: %w", pid, err)
+	}
+	return utime, stime, cutime, cstime, nil
+}
+
+func ticksToDuration(ticks uint64) time.Duration {
+	return time.Duration(float64(ticks) / clkTck * float64(time.Second))
 }
 
 // readUID returns the uid owning pid, from the ownership of its /proc
@@ -274,11 +358,11 @@ func readArgv(pid int) ([]string, error) {
 	}
 	argv := splitNUL(data)
 	if len(argv) == 0 {
-		// Kernel threads and reaped-but-unwaited zombies have an empty
-		// cmdline. Nothing to classify; say so rather than returning a
-		// zero-length argv that reads as a successful parse. ErrNoArgv marks it
-		// as that POSITIVE finding, so a scan can skip it without confusing it
-		// with an argv it was refused (see ProcessesMatchingArgv).
+		// Kernel threads, zombies, and live processes mid-execve or mid-exit
+		// have an empty cmdline (see ErrNoArgv for each, and for how long).
+		// Nothing to classify yet; say so rather than returning a zero-length
+		// argv that reads as a successful parse. ErrNoArgv is never a
+		// classification. ErrNoArgv's doc says what each caller does with it.
 		return nil, fmt.Errorf("%w: pid %d", ErrNoArgv, pid)
 	}
 	return argv, nil
@@ -336,6 +420,32 @@ func sameMountNamespace(pid int) (same, known bool) {
 		return false, false
 	}
 	return os.SameFile(target, self), true
+}
+
+// SameFileView reports whether pid provably sees the same filesystem af
+// does: the same mount namespace (/proc/<pid>/ns/mnt's identity against
+// ours) and the same root (/proc/<pid>/root's dentry against ours) — a
+// mount namespace can hold a chroot, so both proofs are required (#7695).
+// Only on both is a socket path spelling the kernel recorded in that
+// process's view guaranteed to name the same file af's own filesystem walk
+// would reach. Any failed read is false, never same: a holder whose view
+// cannot be established is an unknown, and the row it holds stays a
+// possible owner. Identity is per dentry and namespace inode, both
+// view-independent kernel facts — procfs answers them for the target's
+// view without interpreting it.
+func SameFileView(pid int) bool {
+	if same, known := sameMountNamespace(pid); !known || !same {
+		return false
+	}
+	target, err := os.Stat(fmt.Sprintf("/proc/%d/root", pid))
+	if err != nil {
+		return false
+	}
+	self, err := os.Stat("/proc/self/root")
+	if err != nil {
+		return false
+	}
+	return os.SameFile(target, self)
 }
 
 // linuxWorkingDirPath removes procfs's annotation from an unlinked cwd. The

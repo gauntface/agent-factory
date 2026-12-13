@@ -41,9 +41,28 @@ type AddTaskRequest struct {
 	// human reading the trail, not an authentication claim: every caller that can
 	// reach this RPC can already write the task store.
 	Actor string `json:"actor,omitempty"`
+	// ValidatePath asks THIS daemon to check the task's project path on its own
+	// host before storing it (#5859): the path must be a git repository here. It is
+	// opt-in because the daemon has always stored unresolved paths for callers that
+	// validated on their own machine; a REMOTE client cannot (the path is on the
+	// daemon's host), so the apiclient sets it for every remote target.
+	ValidatePath bool `json:"validate_path,omitempty"`
+	// SessionID is the caller's session claim — the stable id of the af session
+	// whose pane ran the add (#8235 PR 3) — resolved the way
+	// CreateSessionRequest.SessionID is so the daemon records it as the task's
+	// added_by, the record a task-spawned session's parent_id hangs from.
+	// Empty for an operator add (TUI, web, a terminal outside any session).
+	SessionID string `json:"session_id,omitempty"`
 }
 type AddTaskResponse struct {
 	OK bool `json:"ok"`
+	// Task is the record as stored — ID, expanded ProjectPath and bound RepoID
+	// included (W9.7 follow-up). A client that keeps a local view of the task
+	// list updates it from THIS, not from the request it sent, so a path the
+	// daemon expanded or a binding it resolved is the one the client scopes by.
+	// Absent from daemons that predate it, and from a committed-with-warning
+	// reply (an error carries no body).
+	Task *task.Task `json:"task,omitempty"`
 	MutationOutcome
 }
 
@@ -55,8 +74,8 @@ type AddTaskResponse struct {
 // edit another client made to a different field. This replaces the prior
 // full-struct read-modify-write, which re-applied every user field from the
 // caller's possibly-stale copy. Daemon-owned fields (LastRunAt/LastRunStatus/
-// DroppedEvents/CreatedAt) are never patchable — their dedicated task-store
-// operations stay their writers.
+// DroppedEvents/TargetLostRefusals/CreatedAt) are never patchable — their
+// dedicated task-store operations stay their writers.
 //
 // Expect optionally carries the project the caller authorized the id against,
 // re-verified under the same lock — see task.ProjectExpectation.
@@ -67,6 +86,9 @@ type UpdateTaskRequest struct {
 	// Actor is the surface this patch came from — see AddTaskRequest.Actor. It is
 	// what makes "who disabled this task, and when?" answerable at all (#3623).
 	Actor string `json:"actor,omitempty"`
+	// ValidatePath: see AddTaskRequest.ValidatePath. It applies only when the
+	// patch changes the project path.
+	ValidatePath bool `json:"validate_path,omitempty"`
 }
 
 // UpdateTaskResponse returns the merged record the write produced, so the CLI
@@ -110,7 +132,26 @@ type RestartTaskResponse struct {
 type TriggerTaskRequest struct {
 	ID     string                  `json:"id"`
 	Expect task.ProjectExpectation `json:"expect,omitempty"`
+	// Actor is the surface this manual fire came from — see
+	// AddTaskRequest.Actor. The daemon records it as a `triggered` entry in the
+	// task's audit trail (#6318), which is what makes "who ran this
+	// off-schedule?" answerable. Scheduled cron and watch-line fires carry no
+	// actor and write no entry — they are not actor actions.
+	Actor string `json:"actor,omitempty"`
 }
+
+// TriggerTask fires a task through RunTask, whose deliver path can reach
+// Manager.CreateSession's committed auto-create via DeliverPrompt's
+// absent-target branch (#3357): a sandbox was provisioned but its
+// teardown/startup could not be confirmed, so the recorded-for-inspection row
+// is durable. net/rpc flattens a returned error to a plain string, and the
+// legacy task-CRUD prefixes do not cover a trigger's deliver outcome, so the
+// marker would not survive for callDaemon to classify. The committed outcome
+// rides this envelope so callDaemon's CommittedOutcome() carrier check
+// reconstructs it — mirroring CreateSession/KillSession/ArchiveSession and the
+// DeliverPrompt handler (#3357). VALUE embed, never a pointer: gob elides zero
+// values (see control_expect_gob_test.go and #1700).
 type TriggerTaskResponse struct {
 	OK bool `json:"ok"`
+	MutationOutcome
 }

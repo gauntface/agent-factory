@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -65,12 +66,29 @@ type ProjectConfig struct {
 	// LimitAccountCandidates replaces the global account-swap candidate list for
 	// this project. It is machine-local identity policy, never checked in.
 	LimitAccountCandidates []string `toml:"limit_account_candidates,omitempty"`
-	// RootAgent is the personal per-project root-agent profile (#2216 Phase 6):
-	// whether THIS project keeps an always-ensured root session on this machine,
-	// and the command it runs. It is the highest-precedence root-agent layer, so
-	// it can enable, disable, or reprogram a root the global default or a legacy
-	// root_agents entry set — see config.ResolveRootAgent.
+	// RootAgent stays decodable so a stored [root_agent] table keeps this file
+	// valid — the removed feature's keys load but are inert (#8247), and the
+	// table is stripped from the allowlist-checked shape before the personal
+	// key check so a stale one cannot reject the file.
 	RootAgent RootAgent `toml:"root_agent,omitempty"`
+	// AccountHandoff is the personal per-project [account_handoff] layer
+	// (#6776): the leaves the resolution's MergeTableByField reads come from the
+	// file's own shape, so a project can pin just the leaves it overrides. It is
+	// machine-local identity policy, never checked in — like
+	// limit_account_candidates. The decode is seeded with the compiled defaults
+	// before unmarshal so the per-leaf checks see a complete table rather than
+	// zero values for unwritten leaves; ordering is checked on the merged
+	// result, not here.
+	AccountHandoff AccountHandoffConfig `toml:"account_handoff,omitempty"`
+	// HookCredentials is the personal per-project [hook_credentials] layer
+	// (#5571): whose credentials a provision_cmd sandbox may borrow is
+	// identity policy, so it lives beside account_handoff — machine-local,
+	// never checked in — and merges leaf-wise over the global table.
+	HookCredentials HookCredentialsConfig `toml:"hook_credentials,omitempty"`
+
+	// unknownLeaves lists the structured-table leaves the typed decode dropped
+	// because no field matches them; see UnknownLeaves.
+	unknownLeaves []InRepoUnknownLeaf
 
 	// setKeys records which top-level keys were present in the file so the
 	// resolver can distinguish "set to an empty value" from "absent", exactly as
@@ -87,16 +105,17 @@ func (c *ProjectConfig) IsSet(key string) bool {
 	return c != nil && c.setKeys[key]
 }
 
-// RootAgentLayer extracts the personal per-project [root_agent] singleton layer,
-// or nil when the personal config did not declare [root_agent]. Presence of
-// `enabled` comes from the decoded shape so an explicit `enabled=false` (a
-// disabling override) is distinguished from absence.
-func (c *ProjectConfig) RootAgentLayer() *RootAgentLayer {
+// UnknownLeaves reports the structured-table leaves the personal config's
+// typed decode dropped because no field matches them, sorted by table then
+// key. Empty for a clean file. Mirrors InRepoConfig.UnknownLeaves so af doctor
+// and tests can list personal unknown leaves the same way they list in-repo
+// [docker]/[ssh] ones; unlike the warning, which is emitted once per process,
+// this is reported on every load.
+func (c *ProjectConfig) UnknownLeaves() []InRepoUnknownLeaf {
 	if c == nil {
 		return nil
 	}
-	shape, _ := c.source.topLevel("root_agent")
-	return rootAgentLayerFromShape(c.RootAgent, shape)
+	return append([]InRepoUnknownLeaf(nil), c.unknownLeaves...)
 }
 
 // projectPersonalAllowedKeys is the manifest-derived allowlist of keys a
@@ -104,6 +123,23 @@ func (c *ProjectConfig) RootAgentLayer() *RootAgentLayer {
 // inRepoAllowedKeys. Adding SourceProjectPersonal to a manifest entry admits its
 // key here with no second list to maintain.
 var projectPersonalAllowedKeys = manifestKeysForSource(SourceProjectPersonal)
+
+// projectPersonalAllowedTableLeaves mirrors inRepoAllowedTableLeaves for the
+// structured tables this loader admits. account_handoff is the only
+// structured (struct-typed) table whose Sources admit SourceProjectPersonal —
+// program_overrides and default_accounts are free-form maps keyed by agent
+// name, so their leaves are dynamic, not struct fields — so this map has one
+// entry. The set is derived from AccountHandoffConfig's struct tags the same
+// way inRepoAllowedTableLeaves derives DockerConfig/SSHConfig leaves, so
+// adding a field to the table automatically admits it here. An unknown/typo'd
+// leaf earns a loud warn-only warning in parseProjectConfig via the shared
+// #4599 warnUnknownTableLeaf machinery, matching the in-repo [docker]/[ssh]
+// surface and the global strict probe — without it a typo'd leaf would be
+// silently dropped with no diagnostic.
+var projectPersonalAllowedTableLeaves = map[string]map[string]bool{
+	"account_handoff":  tableLeavesForType(reflect.TypeOf(AccountHandoffConfig{})),
+	"hook_credentials": tableLeavesForType(reflect.TypeOf(HookCredentialsConfig{})),
+}
 
 // projectDir returns the per-project directory <AF home>/<registry>/<id>,
 // validating the id first so it is always safe as a path component.
@@ -152,8 +188,8 @@ func LoadProjectConfig(id string) (*ProjectConfig, error) {
 	}
 	// A stored per-project branch_prefix is inert until #4539 — say so once per
 	// file per process rather than on every daemon-driven reload. Not every
-	// consumer resolves (the daemon's root-agent snapshot reads this file
-	// directly), so the warning lives at the load itself; the global value it
+	// consumer resolves (the migrate sweep and the daemon's session loads read
+	// this file directly), so the warning lives at the load itself; the global value it
 	// names comes from a strictly read-only load, never a materializing one.
 	// The resolver is passed lazily so the once-per-file memo answers before a
 	// repeated load re-reads the global config (#5026).
@@ -186,6 +222,20 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 		warnRemovedAutoYesValue(value, "personal project config "+prettyPath)
 		delete(metadata.shape, "auto_yes")
 	}
+	if value, present := metadata.shape["backlog"]; present {
+		// The removed Backlog table (#6662): warn when it did something, strip it
+		// either way.
+		warnRemovedBacklogValue(value, "personal project config "+prettyPath)
+		delete(metadata.shape, "backlog")
+	}
+	if value, present := metadata.shape["root_agent"]; present {
+		// The removed root agent (#8247): the notice fires once per file per
+		// process, and the key is stripped from the allowlist-checked shape so
+		// a stale table cannot reject the file — it decodes into the inert
+		// RootAgent field below, same as any unreferenced field.
+		warnRemovedRootAgentValue(value, "personal project config "+prettyPath)
+		delete(metadata.shape, "root_agent")
+	}
 	for key := range metadata.shape {
 		if !isProjectPersonalKey(key) {
 			return nil, fmt.Errorf("personal project config %s: %q cannot be set per project (allowed keys: %s)",
@@ -193,7 +243,44 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 		}
 	}
 
-	var cfg ProjectConfig
+	// Warn on unknown/typo'd leaves under the personal structured tables —
+	// the same #4599 machinery the in-repo loader uses for [docker]/[ssh].
+	// The top-level allowlist above admits these tables, but the typed decode
+	// below uses Go's non-strict unmarshalling, which silently discards any
+	// leaf not on the struct. A hand-edited `modde = 'live'` would otherwise
+	// parse with err = nil and yield a present-but-contributing-nothing leaf
+	// with no diagnostic: the global surface already warns via its strict
+	// DisallowUnknownFields probe, so the personal layer was the one surface
+	// with no leaf-level check. Walk each allowed table's sub-table and warn
+	// via warnUnknownTableLeaf for any leaf not in the struct-tag-derived
+	// allowlist. Per the owner's "warn now, reject later" decision the config
+	// still loads; only the silent drop of genuine typos is removed. The
+	// memoized one-per-(file,table,leaf) warning avoids repeating on the
+	// daemon's repeated loads. Case folding matches the typed decoder: the
+	// shape key's casing is preserved from the file, the lookup lowercases
+	// it so a spelling the decode accepts loads cleanly and the warning lands
+	// on genuine typos.
+	var unknownLeaves []InRepoUnknownLeaf
+	for table, allowed := range projectPersonalAllowedTableLeaves {
+		raw, present := metadata.shape[table]
+		if !present {
+			continue
+		}
+		sub, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for leaf := range sub {
+			if !allowed[strings.ToLower(leaf)] {
+				unknownLeaves = append(unknownLeaves, warnUnknownTableLeaf("personal project config", "personal", prettyPath, table, leaf, allowed))
+			}
+		}
+	}
+
+	cfg := ProjectConfig{
+		AccountHandoff:  defaultAccountHandoffConfig(),
+		HookCredentials: defaultHookCredentialsConfig(),
+	}
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return nil, tomlParseError("personal project config "+prettyPath, err)
 	}
@@ -203,6 +290,7 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	}
 	cfg.setKeys = presentKeys
 	cfg.source = metadata
+	cfg.unknownLeaves = sortInRepoUnknownLeaves(unknownLeaves)
 
 	if cfg.IsSet("default_program") {
 		if err := ValidateProgramEnum(
@@ -237,7 +325,6 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	shellValues := shellValueSet{}
 	shellValues.addMap("program_overrides", cfg.ProgramOverrides, nil, "")
 	shellValues.add("on_archive_command", cfg.OnArchiveCommand)
-	shellValues.add("root_agent.program", cfg.RootAgent.Program)
 	shellValues.warnExecSeparator(prettyPath)
 
 	normalizedCandidates, err := normalizeLimitAccountCandidates(cfg.LimitAccountCandidates)
@@ -245,6 +332,16 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
 	}
 	cfg.LimitAccountCandidates = normalizedCandidates
+	// Per-leaf validation only — never ordering. A personal file's unwritten
+	// leaves inherit from the global layer, not the compiled defaults, so
+	// checking prefer_below < move_idle < wall against the seeded defaults
+	// would reject an override that is valid in context and still miss two
+	// individually-valid layers merging into an invalid chain. Ordering binds
+	// the EFFECTIVE table and is checked on the merged result in
+	// materializeResolution.
+	if err := validateAccountHandoffFields(cfg.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
+	}
 	return &cfg, nil
 }
 
@@ -367,6 +464,14 @@ func projectForWorkspaceContext(parent context.Context, root string) (Project, b
 	if err != nil {
 		return Project{}, false, &projectRegistryReadError{err: err}
 	}
+	// The checkout probe only exists to match this workspace against a
+	// registered project. With none registered there is nothing for its answer
+	// to match, so the lookup is settled — absent — before any git runs. Asking
+	// anyway let a slow probe turn that knowable absence into an unknown, and an
+	// unknown refuses the user's launches (#7077).
+	if len(projects) == 0 {
+		return Project{}, false, nil
+	}
 	ctx, cancel := context.WithTimeout(parent, registeredProjectScanTimeout)
 	defer cancel()
 	checkoutID, ok, err := checkoutIDForWorkspaceContext(ctx, root)
@@ -409,12 +514,99 @@ func listProjectsWithoutRootProbes() ([]Project, error) {
 }
 
 func checkoutIDForWorkspaceContext(parent context.Context, root string) (string, bool, error) {
+	// One attempt gets a fixed probe slice of the caller's budget; a slice that
+	// lapses while the caller's own deadline is still live failed an attempt,
+	// not the lookup — slow is not absent (#6746). The retry runs under the
+	// caller's remaining budget rather than another fixed slice: the slice
+	// already proved too short, and the scan's spare time is exactly what a
+	// loaded box needs. A boundless caller (context.Background) stated no
+	// budget to spend, so it keeps the single-attempt contract — the probe
+	// error's completion channel is how it waits on a parked read anyway.
 	ctx, cancel := context.WithTimeout(parent, registeredProjectProbeTimeout)
-	defer cancel()
+	id, ok, err := checkoutIDProbeAttempt(ctx, parent, root)
+	cancel()
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && callerBudgetRemains(parent) {
+		id, ok, err = checkoutIDProbeAttempt(parent, parent, root)
+	}
+	if err == nil {
+		return id, ok, nil
+	}
+	// Git's answer is not the only way to settle the marker question: a path
+	// with no .git entry cannot be a checkout at all, so it carries no
+	// checkout marker. That is independent filesystem evidence, the same
+	// shortcut projectRootHasCheckoutIDContext takes when its binding probe
+	// fails — a registered project's root always has a .git entry. The stat
+	// is parked and waited on under the caller's remaining budget like the
+	// marker read itself: a workspace on an unresponsive filesystem must not
+	// turn this last observation into an unbounded in-process block. When it
+	// cannot answer in time — and on every other outcome — the probe's
+	// unknown stays unknown and propagates.
+	wait := parent
+	if _, bounded := wait.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(wait, registeredProjectProbeTimeout)
+		defer cancel()
+	}
+	obs := observeWorkspaceGitEntry(root)
+	select {
+	case <-obs.done:
+	case <-wait.Done():
+		select {
+		case <-obs.done:
+		default:
+			return "", false, err
+		}
+	}
+	if errors.Is(obs.err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	return "", false, err
+}
+
+// callerBudgetRemains reports whether the caller's context is both bounded and
+// still live — the only state in which spending more of its budget is honest.
+// A boundless caller stated no budget, and an expired one has none left.
+func callerBudgetRemains(ctx context.Context) bool {
+	_, bounded := ctx.Deadline()
+	return bounded && ctx.Err() == nil
+}
+
+// workspaceGitEntryFlights bounds an unresponsive .git observation to one
+// uncancellable os.Lstat per root — the same contract
+// checkoutMarkerReadFlights gives marker reads. Callers may time out
+// independently, and a later probe joins the parked stat instead of stranding
+// another goroutine on the same dead filesystem.
+var workspaceGitEntryFlights sync.Map
+
+type workspaceGitEntryObservation struct {
+	done chan struct{}
+	err  error
+}
+
+func observeWorkspaceGitEntry(root string) *workspaceGitEntryObservation {
+	obs := &workspaceGitEntryObservation{done: make(chan struct{})}
+	actual, loaded := workspaceGitEntryFlights.LoadOrStore(root, obs)
+	if loaded {
+		return actual.(*workspaceGitEntryObservation)
+	}
+	go func() {
+		if workspaceGitEntryHookForTest != nil {
+			workspaceGitEntryHookForTest()
+		}
+		_, obs.err = os.Lstat(filepath.Join(root, ".git"))
+		// Delete before waking waiters, same as the marker flight: a waiter
+		// that immediately re-probes must not consume this stale observation.
+		workspaceGitEntryFlights.CompareAndDelete(root, obs)
+		close(obs.done)
+	}()
+	return obs
+}
+
+func checkoutIDProbeAttempt(ctx, parent context.Context, root string) (string, bool, error) {
 	cmd := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-common-dir")
-	// This probe runs under registeredProjectProbeTimeout inside the scan's own
-	// budget, so its drain allowance is derived from that deadline rather than
-	// from the unbounded default (#3503).
+	// This probe runs under registeredProjectProbeTimeout inside the caller's
+	// own budget, so its drain allowance is derived from that deadline rather
+	// than from the unbounded default (#3503).
 	cmd.WaitDelay = repoProbeWaitDelay(ctx)
 	out, err := cmd.Output()
 	if err != nil {
@@ -432,30 +624,46 @@ func checkoutIDForWorkspaceContext(parent context.Context, root string) (string,
 		return "", false, err
 	}
 	flight := checkoutMarkerRead(filepath.Join(commonDir, checkoutMarkerDirName, markerName))
+	id, ok, err := awaitCheckoutMarkerRead(ctx, root, flight)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !callerBudgetRemains(parent) {
+		return id, ok, err
+	}
+	// The probe's slice lapsed with the uncancellable read still parked: the
+	// deadline ended this attempt's wait, never the read. Spend the caller's
+	// remaining budget on the answer already in flight rather than reporting
+	// it dead and leaving the next probe to wait on the same read anyway
+	// (#6746).
+	return awaitCheckoutMarkerRead(parent, root, flight)
+}
+
+// awaitCheckoutMarkerRead waits on one parked marker read under waitCtx. The
+// read is uncancellable, so the deadline ends only the WAIT — the returned
+// error still carries the flight's completion, the caller's handle for
+// listening longer. A read finishing as the deadline lands wins: its result
+// is preferred over reporting the tie as a timeout.
+func awaitCheckoutMarkerRead(waitCtx context.Context, root string, flight *checkoutMarkerReadFlight) (string, bool, error) {
 	select {
 	case <-flight.done:
-		marker := flight.result
-		if marker.err != nil {
-			return "", false, &checkoutMarkerProbeError{err: marker.err}
-		}
-		return marker.id, marker.exists, nil
-	case <-ctx.Done():
-		// Prefer a completed read when it raced the deadline. Only a reader that
-		// is still alive belongs in the error's completion handle.
+		return checkoutMarkerFlightResult(flight)
+	case <-waitCtx.Done():
 		select {
 		case <-flight.done:
-			marker := flight.result
-			if marker.err != nil {
-				return "", false, &checkoutMarkerProbeError{err: marker.err}
-			}
-			return marker.id, marker.exists, nil
+			return checkoutMarkerFlightResult(flight)
 		default:
 			return "", false, &checkoutMarkerProbeError{
-				err:        fmt.Errorf("read checkout marker for %s: %w", root, ctx.Err()),
+				err:        fmt.Errorf("read checkout marker for %s: %w", root, waitCtx.Err()),
 				completion: flight.done,
 			}
 		}
 	}
+}
+
+func checkoutMarkerFlightResult(flight *checkoutMarkerReadFlight) (string, bool, error) {
+	marker := flight.result
+	if marker.err != nil {
+		return "", false, &checkoutMarkerProbeError{err: marker.err}
+	}
+	return marker.id, marker.exists, nil
 }
 
 func checkoutMarkerProbeFailure(ctx context.Context, root string, err error) error {
@@ -482,9 +690,6 @@ func ResolveRegisteredProjectRepoID(parent context.Context, project Project) (st
 // still agree. Keeping the identity root with the ID matters for bare
 // repositories addressed through linked worktrees.
 func ResolveRegisteredProjectRepo(parent context.Context, project Project) (*RepoContext, bool) {
-	if registeredProjectProofRaceHookForTest != nil {
-		registeredProjectProofRaceHookForTest()
-	}
 	ctx, cancel := context.WithTimeout(parent, registeredProjectProbeTimeout)
 	defer cancel()
 	root := project.Root
@@ -515,8 +720,12 @@ func ResolveRegisteredProjectRepo(parent context.Context, project Project) (*Rep
 // checkout-identity, and lock failures are returned before fn runs.
 //
 // Identity-changing operations use this to keep their final personal-policy
-// read and durable identity checkpoint atomic with af config set/unset
-// --project. The ordinary resolver intentionally remains a point-in-time read.
+// read and in-memory identity selection atomic with af config set/unset
+// --project. The durable identity checkpoint is deliberately NOT inside the
+// atomic region: it runs after this lock is released so its persist can take
+// the per-repo start lock without spanning the fence <-> start-lock order
+// (#6874), and the pre-spawn re-admission covers the window that opens
+// (#6880). The ordinary resolver intentionally remains a point-in-time read.
 func WithProjectConfigLockForRoot(root string, fn func() error) error {
 	project, found, err := projectForRoot(root)
 	if err != nil {
@@ -573,8 +782,26 @@ func ResolveProjectSelector(selector string) (Project, error) {
 	if markerExists {
 		for _, p := range projects {
 			if sameProjectIdentity(checkoutID, binding.relativeRoot, p.CheckoutID, p.RelativeRoot) {
-				if !projectRootUsesGitCommonDir(p.Root, binding.gitCommonDir) {
-					return Project{}, fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, p.Root, binding.root)
+				// A recorded root that no longer carries this checkout's
+				// marker cannot host a competing copy, so it is not a
+				// duplicate even when its path has been reused by an
+				// unrelated git repository with a different common
+				// directory. The registry's own writers gate the
+				// duplicate-marker verdict on this same prescreen
+				// (oldRootHasMarker); the selector matches and never
+				// mutates, so it must not refuse what they accept.
+				oldRootHasMarker, err := projectRootHasCheckoutID(p.Root, checkoutID)
+				if err != nil {
+					return Project{}, fmt.Errorf("checkout marker %s matches project %s, but af could not confirm whether the recorded root %s still hosts it: %w", checkoutID, p.ID, p.Root, err)
+				}
+				if oldRootHasMarker {
+					competes, err := projectRootCompetesByGitCommonDir(p.Root, binding.gitCommonDir)
+					if err != nil {
+						return Project{}, fmt.Errorf("checkout marker %s matches project %s, but af could not confirm whether the recorded root %s still hosts it: %w", checkoutID, p.ID, p.Root, err)
+					}
+					if competes {
+						return Project{}, fmt.Errorf("checkout marker %s appears at both %s and %s — move or remove one copy; af will not choose between them", checkoutID, p.Root, binding.root)
+					}
 				}
 				return p, nil
 			}
@@ -584,17 +811,7 @@ func ResolveProjectSelector(selector string) (Project, error) {
 		binding.root, selector)
 }
 
-// registeredProjectProofRaceHookForTest, when non-nil, runs at the top of
-// ResolveRegisteredProjectRepoID. Its callers resolve the same path a moment
-// earlier, and the window between those two probes is where the same MARKED
-// checkout can come to resolve under a different identity — its common
-// directory moved (#3530 review id 3919604357). Nothing else can hold that
-// window open.
-var registeredProjectProofRaceHookForTest func()
-
-// SetRegisteredProjectProofRaceHookForTest installs hook for the duration of a
-// test in another package, and clears it afterwards.
-func SetRegisteredProjectProofRaceHookForTest(t interface{ Cleanup(func()) }, hook func()) {
-	registeredProjectProofRaceHookForTest = hook
-	t.Cleanup(func() { registeredProjectProofRaceHookForTest = nil })
-}
+// workspaceGitEntryHookForTest delays the parked .git stat inside
+// observeWorkspaceGitEntry, standing in for a workspace on an unresponsive
+// filesystem — the shape no local path can reproduce.
+var workspaceGitEntryHookForTest func()

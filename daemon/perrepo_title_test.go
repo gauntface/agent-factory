@@ -219,7 +219,7 @@ func TestHookNameNamespaceIsGlobalAcrossRepos(t *testing.T) {
 	t.Run("concurrent create in another repo is refused", func(t *testing.T) {
 		manager.mu.Lock()
 		manager.reservedRemoteNames[session.Slugify(existingTitle)] = struct{}{}
-		err := manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, newTitle, "claude", runtimeNamespaceRemoteHook, false, nil, false)
+		err := manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, newTitle, "claude", runtimeNamespaceRemoteHook, nil, false)
 		delete(manager.reservedRemoteNames, session.Slugify(existingTitle))
 		manager.mu.Unlock()
 		if err == nil {
@@ -241,7 +241,7 @@ func TestHookNameNamespaceIsGlobalAcrossRepos(t *testing.T) {
 		manager.instances[daemonInstanceKey(repoA.ID, existingTitle)] = inst
 		// No reservation entry — the create in repo A has SETTLED. This is the
 		// sequential case the repo-filtered scan used to let through.
-		err = manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, newTitle, "claude", runtimeNamespaceRemoteHook, false, nil, false)
+		err = manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, newTitle, "claude", runtimeNamespaceRemoteHook, nil, false)
 		delete(manager.instances, daemonInstanceKey(repoA.ID, existingTitle))
 		manager.mu.Unlock()
 		if err == nil {
@@ -267,7 +267,7 @@ func TestHookNameNamespaceIsGlobalAcrossRepos(t *testing.T) {
 		t.Cleanup(func() { _ = config.SaveRepoInstances(repoA.ID, json.RawMessage("[]")) })
 
 		manager.mu.Lock()
-		err = manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, newTitle, "claude", runtimeNamespaceRemoteHook, false, nil, false)
+		err = manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, newTitle, "claude", runtimeNamespaceRemoteHook, nil, false)
 		manager.mu.Unlock()
 		if err == nil {
 			t.Fatalf("a persisted hook session in another repo must block the name")
@@ -316,7 +316,7 @@ func TestHookNameNamespaceIsGlobalAcrossRepos(t *testing.T) {
 
 	t.Run("a free hook name is still allowed", func(t *testing.T) {
 		manager.mu.Lock()
-		err := manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, "totally-unused", "claude", runtimeNamespaceRemoteHook, false, nil, false)
+		err := manager.validateTitleAvailableLocked(repoB.ID, repoB.Root, "totally-unused", "claude", runtimeNamespaceRemoteHook, nil, false)
 		manager.mu.Unlock()
 		if err != nil {
 			t.Fatalf("an unused hook name must be available: %v", err)
@@ -402,6 +402,71 @@ func TestFindSessionReportsAmbiguousTitleAcrossRepos(t *testing.T) {
 	}
 	if inst == nil || inst.Path != repoBPath {
 		t.Errorf("scoped lookup must return repo B's session, got path %v", inst)
+	}
+}
+
+// TestFindInstanceDataByTitle_UnscopedMissExplainsNoScope pins the #6882
+// none-held half on the daemon's title resolution, the shared lookup every
+// routed verb (kill/archive/restore/send-prompt/tab verbs/handoff) falls
+// through to when its in-memory set misses. An unscoped search that already
+// covered every project must not collapse to a bare "not found" — the request
+// carried no repo scope, so the miss says no project holds the title and how
+// to scope the next request.
+func TestFindInstanceDataByTitle_UnscopedMissExplainsNoScope(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+
+	// A held title exists elsewhere so the miss is a real all-projects search.
+	rows, err := json.Marshal([]session.InstanceData{{Title: "someone-else", Path: "/repos/alpha"}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := config.SaveRepoInstances("repo-alpha", rows); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	_, _, err = findInstanceDataByTitle("ghost", "")
+	if err == nil {
+		t.Fatal("a title held by no project must not resolve")
+	}
+	if !errors.Is(err, errSessionNotFound) {
+		t.Fatalf("a clean miss must still classify as errSessionNotFound, got: %v", err)
+	}
+	for _, want := range []string{"held by no project", "--repo"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the unscoped miss must contain %q, got: %v", want, err)
+		}
+	}
+}
+
+// TestFindInstanceDataByTitle_ScopedMissStaysBare pins the counterpart: a
+// repo-scoped miss keeps its bare not-found shape — the no-scope explanation
+// only applies where the request actually had no scope.
+func TestFindInstanceDataByTitle_ScopedMissStaysBare(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+
+	rows, err := json.Marshal([]session.InstanceData{{Title: "someone-else", Path: "/repos/alpha"}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := config.SaveRepoInstances("repo-alpha", rows); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	_, _, err = findInstanceDataByTitle("ghost", "repo-alpha")
+	if err == nil {
+		t.Fatal("a scoped miss must still error")
+	}
+	if got := err.Error(); got != `instance "ghost" not found` {
+		t.Errorf("a scoped miss must keep its bare not-found shape, got: %v", got)
+	}
+	if !errors.Is(err, errSessionNotFound) {
+		t.Errorf("a clean scoped miss must still classify as errSessionNotFound, got: %v", err)
+	}
+	// The CLI recognizes this miss by ScopedInstanceMissText once net/rpc has
+	// flattened it to text (#7092), so the exported text and the resolver's
+	// actual error must be the same string.
+	if got, want := err.Error(), ScopedInstanceMissText("ghost"); got != want {
+		t.Errorf("the scoped miss must be exactly ScopedInstanceMissText: got %q, want %q", got, want)
 	}
 }
 

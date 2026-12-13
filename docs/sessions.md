@@ -57,16 +57,16 @@ Sometimes you don't want a new worktree — you want an agent in the repo you're
 already sitting in, on the branch you already have checked out. `af sessions
 create --here` (alias `--in-place`) does exactly that: the agent runs in the
 repo root at its current branch, **no worktree or branch is created**, and
-killing the session never removes your working tree or branch. This is also how
-the always-on [root agent](configuration.md#root-agents-always-ensured)
-attaches to a repo.
+killing the session never removes your working tree or branch.
 
 ## Local and remote
 
 Everything above describes **local** sessions — worktrees on the machine running
-`af`. Sessions can also run on a **remote** backend you define, through
-[remote hooks](remote-hooks.md): your `launch_cmd` provisions a workspace and
-exposes an `af agent-server`, while `delete_cmd` tears that workspace down. The
+`af`. Sessions can also run on an **off-box** backend: a container (`docker`),
+a host you name (`ssh`), your own ssh command (`sandbox`, see
+[backends](backends.md#sandbox-backend)), or [remote hooks](remote-hooks.md),
+where your `launch_cmd` provisions a workspace and exposes an `af agent-server`
+and `delete_cmd` tears that workspace down. The
 session shows up in the same sidebar with the same Agent tab, attach, and kill
 experience. The worktree-isolation model is the same; only the machine changes.
 

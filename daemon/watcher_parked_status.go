@@ -9,9 +9,10 @@ import (
 )
 
 // updateWatchTaskStatus is the one task-store write seam used by watch event
-// outcomes and watcher lifecycle status. Tests count calls here to prove a held
-// queue head causes no full-store rewrite on retry.
-var updateWatchTaskStatus = task.UpdateTaskStatus
+// outcomes and watcher lifecycle status. It stamps the delivery's session
+// title as the verdict's LastRunTarget (#6590). Tests count calls here to
+// prove a held queue head causes no full-store rewrite on retry.
+var updateWatchTaskStatus = task.UpdateTaskStatusForTarget
 
 // watchDeliveryOptions carries queue-owned occurrence state into the delivery
 // hook. Only replay has a cursor to identify; live delivery passes the zero
@@ -24,6 +25,11 @@ type watchDeliveryOptions struct {
 	// no queue identity yet, so it defers the task-store write until enqueue
 	// succeeds and the drainer supplies this callback on its immediate replay.
 	commitParkedStatus func(writeStatus func() error) (bool, error)
+	// onTargetLostMarked publishes a refusal's stamped "target-lost" verdict
+	// through the watcher's status transaction (#8150): RecordTargetLostRefusal
+	// already wrote the durable row, so the hook retires the in-memory terminal
+	// overlay that would otherwise hide the marker on daemon-backed listings.
+	onTargetLostMarked func()
 }
 
 // watchTargetLimitError preserves the ordinary sentinel contract while telling
@@ -49,6 +55,7 @@ func (w *taskWatcher) deliverQueuedEvent(ev queuedEvent, cursor eventQueueCursor
 		commitParkedStatus: func(writeStatus func() error) (bool, error) {
 			return w.commitParkedStatus(cursor, writeStatus)
 		},
+		onTargetLostMarked: w.publishTargetLostMark,
 	}
 	if options.parkedStatusRecorded {
 		// The head's parked occurrence is already durable, so its retry skips
@@ -83,8 +90,9 @@ func (w *taskWatcher) reconcileRecordedParkedHead(cursor eventQueueCursor) {
 	}
 	if _, err := w.commitParkedStatus(cursor, func() error {
 		// nil preserves the occurrence's original LastRunAt — this is a
-		// republish of the parked outcome, not a new run.
-		_, err := updateWatchTaskStatus(w.taskID, nil, TaskStatusLimitParked)
+		// republish of the parked outcome, not a new run, so the recorded
+		// LastRunTarget is preserved with it.
+		_, err := updateWatchTaskStatus(w.taskID, nil, TaskStatusLimitParked, w.targetSession)
 		return err
 	}); err != nil {
 		log.WarningLog.Printf("watch task %s: could not republish the recorded park over a stale terminal status: %v", w.taskID, err)
@@ -151,4 +159,17 @@ func (w *taskWatcher) commitParkedStatus(cursor eventQueueCursor, writeStatus fu
 	w.terminalStatus = ""
 	w.mu.Unlock()
 	return true, nil
+}
+
+// publishTargetLostMark retires a latched terminal overlay under statusMu so
+// a refusal's freshly stamped "target-lost" row verdict is what daemon-backed
+// listings show (#8150) — the same overlay retirement commitParkedStatus runs
+// for a newer parked outcome, minus the store write RecordTargetLostRefusal
+// already committed under the task-file lock.
+func (w *taskWatcher) publishTargetLostMark() {
+	w.statusMu.Lock()
+	defer w.statusMu.Unlock()
+	w.mu.Lock()
+	w.terminalStatus = ""
+	w.mu.Unlock()
 }

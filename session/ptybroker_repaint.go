@@ -12,6 +12,9 @@ import (
 	"fmt"
 	"strings"
 
+	xansi "github.com/charmbracelet/x/ansi"
+
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/terminal"
 )
 
@@ -31,6 +34,14 @@ type PaneSnapshot struct {
 	CursorRow int
 	CursorCol int
 	HasCursor bool
+	// CursorVisible is the pane's DECTCEM (?25) state — whether the application
+	// is showing the cursor. HasVisibility distinguishes a truthful "hidden"
+	// from a source that cannot report it (the remote REST preview's joined-
+	// content shape). A fresh subscriber did not observe the app's earlier
+	// ?25h/?25l, so the repaint restores it exactly as it restores the cursor
+	// position and ownership modes.
+	CursorVisible bool
+	HasVisibility bool
 	// Modes are the ownership-affecting terminal modes that were already active
 	// before this subscriber existed. HasModes distinguishes a truthful all-off
 	// primary-screen snapshot from a source that cannot report modes.
@@ -79,6 +90,9 @@ func (b *ptyBroker) adoptSnapshotSize(snap PaneSnapshot, genBefore uint64) {
 	}
 	if b.hasSize && b.rows == snap.Rows && b.cols == snap.Cols {
 		return
+	}
+	if ptyBrokerTrace {
+		log.InfoLog.Printf("pty trace: broker %p adopt snapshot %dx%d gen=%d", b, snap.Rows, snap.Cols, b.resizeGen+1)
 	}
 	b.rows, b.cols = snap.Rows, snap.Cols
 	b.hasSize = true
@@ -130,6 +144,17 @@ func buildRepaint(snap PaneSnapshot) []byte {
 		out = append(out, []byte(fmt.Sprintf("\x1b[%d;1H\x1b[K", i+1))...)
 		out = append(out, line...)
 	}
+	if snap.HasVisibility {
+		// Restore DECTCEM (?25) before positioning the cursor: a fresh
+		// subscriber did not observe the app's earlier ?25h/?25l, so without
+		// this the emulator keeps its default visible cursor even when the app
+		// hid it — a phantom overlay until the app's next visibility transition.
+		if snap.CursorVisible {
+			out = append(out, []byte("\x1b[?25h")...)
+		} else {
+			out = append(out, []byte("\x1b[?25l")...)
+		}
+	}
 	if snap.HasCursor {
 		out = append(out, []byte(fmt.Sprintf("\x1b[%d;%dH", snap.CursorRow+1, snap.CursorCol+1))...)
 	}
@@ -144,9 +169,75 @@ func buildRepaintSnapshot(snap PaneSnapshot) repaintSnapshot {
 	}
 }
 
+// paneDeadMarker is the line tmux draws on a held dead pane's last row
+// (remain-on-exit-format's default: "Pane is dead (status N, <time>)"). Only
+// the prefix is synthesized — matching the text every check for the marker
+// already makes (FinishedPaneOutput).
+const paneDeadMarker = "Pane is dead"
+
+// deadPaneScreen shapes a held dead pane's full-buffer capture into the screen
+// the repaint should paint (#5330): the command's last output with the marker
+// directly beneath it, at most paneH lines.
+//
+// Directly beneath is what lets a pane of any height show both (#7061). The
+// buffer does not have them together: capture-pane keeps the visible grid's
+// blank rows, and tmux draws the marker (server_destroy_pane) by moving to the
+// last row, scrolling the grid up one and drawing there. A command that printed
+// less than a screenful therefore leaves its output, a run of blank rows, then
+// the marker — a pane height plus one, with the output's first row pushed into
+// history. Cutting that to its last paneH rows dropped the output entirely for a
+// one-line command, and any shorter view of what remained (a viewer crops the
+// tab's grid into its box, #4480) could hold the output or the marker, never
+// both. So the blank rows between them go, and the screen is cut from the tail
+// of what is left: a short command's rows start at the top, as a terminal shows
+// them, and a long one keeps its newest rows above the marker.
+//
+// tmux draws the marker only after collecting the pane's root. On the shapes
+// where it never did — the Ubuntu lost-SIGCHLD case (#4682), or a pane still
+// dying when the capture ran — the buffer is the raw pre-death screen and the
+// marker is synthesized in the same place.
+func deadPaneScreen(capture string, paneH int) []byte {
+	lines := strings.Split(strings.TrimSuffix(capture, "\n"), "\n")
+	if paneH <= 0 {
+		// No measured height: the caller passed the visible grid, which is pane
+		// height by construction.
+		paneH = len(lines)
+	}
+	lines = trimBlankRows(lines)
+	marker := paneDeadMarker
+	// tmux draws its marker on the last row and nothing follows it, so only the
+	// last row holding anything can be the marker. Output above it that happens
+	// to open with the same words is output.
+	if n := len(lines); n > 0 && isDeadPaneMarker(lines[n-1]) {
+		marker = lines[n-1]
+		lines = trimBlankRows(lines[:n-1])
+	}
+	lines = append(lines[:len(lines):len(lines)], marker)
+	if len(lines) > paneH {
+		lines = lines[len(lines)-paneH:]
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// trimBlankRows drops the trailing rows that hold nothing visible. capture-pane
+// -e closes each row's styles at the row's end, so a dropped row carries no
+// style state the rows after it depend on.
+func trimBlankRows(lines []string) []string {
+	for len(lines) > 0 && strings.TrimSpace(xansi.Strip(lines[len(lines)-1])) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+// isDeadPaneMarker reports whether a captured row is tmux's dead-pane marker —
+// drawn left-aligned, so the stripped row's leading text is the check.
+func isDeadPaneMarker(line string) bool {
+	return strings.HasPrefix(xansi.Strip(strings.TrimSpace(line)), paneDeadMarker)
+}
+
 // snapshotHasRepaintState keeps authoritative metadata from disappearing merely
 // because the grid is blank. A fresh primary-screen pane can have no printable
 // cells while its all-false mode snapshot is exactly what resolves ownership.
 func snapshotHasRepaintState(snap PaneSnapshot) bool {
-	return len(snap.Screen) > 0 || snap.HasCursor || snap.HasModes
+	return len(snap.Screen) > 0 || snap.HasCursor || snap.HasModes || snap.HasVisibility
 }

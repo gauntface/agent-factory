@@ -59,6 +59,12 @@ type PreviewRequest struct {
 	// typo deserves the roster rather than a silent empty capture.
 	TabName string `json:"tab_name,omitempty"`
 	Full    bool   `json:"full"`
+	// Rows asks for the pane's rows as drawn instead of joined logical lines
+	// (#7406). Joining glues a row readline filled exactly to the pane width
+	// onto the output printed below it, so a renderer must not get it. Only the
+	// TUI's render path sets it; `af sessions preview` keeps joined lines, and a
+	// server without the capability answers joined, as before.
+	Rows bool `json:"rows,omitempty"`
 }
 
 // PreviewResponse carries the captured content, or Gone=true when the session's
@@ -87,6 +93,14 @@ type PreviewResponse struct {
 	// session really did die mid-capture. Carrying the fact is the alternative to
 	// inferring it.
 	TabGone bool `json:"tab_gone,omitempty"`
+	// TabPaneGone also NARROWS Gone, for the third cause: the addressed tab
+	// RESOLVES (it is in the roster) but its own tmux session is gone — a process
+	// tab restored without a pane, or whose command exited (#4647). The session's
+	// agent tab is unaffected, so a client must not say the session stopped. It is
+	// never set for the agent tab (slot 0), whose runtime IS the session's: there a
+	// plain Gone is accurate. Gone is always set alongside it, so a client that
+	// only knows Gone behaves exactly as before.
+	TabPaneGone bool `json:"tab_pane_gone,omitempty"`
 	// LinesAbove / LinesAboveKnown carry how much scrollback sits ABOVE the captured
 	// region, so a visible-screen capture can say it was partial (#3169).
 	//
@@ -159,7 +173,11 @@ func (s *controlServer) Preview(req PreviewRequest, resp *PreviewResponse) error
 	if tabID == "" {
 		return fmt.Errorf("session %q tab %d has no stable identity; reload the session before previewing it", req.Title, tab)
 	}
-	snapshot, err := as.PreviewByID(tabID, req.Full)
+	preview := as.PreviewByID
+	if rp, ok := as.(session.RowsPreviewer); ok && req.Rows {
+		preview = rp.PreviewRowsByID
+	}
+	snapshot, err := preview(tabID, req.Full)
 	if err != nil {
 		if errors.Is(err, session.ErrTabGone) {
 			resp.Gone, resp.TabGone = true, true
@@ -167,6 +185,7 @@ func (s *controlServer) Preview(req PreviewRequest, resp *PreviewResponse) error
 		}
 		if errors.Is(err, tmux.ErrSessionGone) {
 			resp.Gone = true
+			resp.TabPaneGone = tab != 0
 			return nil
 		}
 		return err

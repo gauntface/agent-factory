@@ -17,8 +17,6 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/sockpath"
 	"github.com/sachiniyer/agent-factory/log"
-	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/task"
 )
 
 var ensureDaemonMu sync.Mutex
@@ -83,7 +81,8 @@ func IsDaemonUpgradeProbationErr(err error) bool {
 // and HTTP/TUI transports use this predicate so a new admission phase cannot
 // become retryable on one transport while failing immediately on the other.
 func IsDaemonAdmissionRetryable(err error) bool {
-	return IsDaemonStartingErr(err) || IsDaemonUpgradeProbationErr(err) || IsDaemonQuiescingErr(err)
+	return IsDaemonStartingErr(err) || IsDaemonUpgradeProbationErr(err) || IsDaemonQuiescingErr(err) ||
+		IsDaemonRestartingErr(err)
 }
 
 // DaemonSocketPath returns the Unix socket path used by the local control
@@ -110,6 +109,29 @@ func DaemonSocketPath() (string, error) {
 // EnsureDaemon starts the daemon if the control socket is not already serving.
 func EnsureDaemon() error {
 	return ensureDaemonWithLauncherUntil(launchDaemonProcessFn, time.Time{})
+}
+
+// EnsureDaemonUntil is EnsureDaemon with an admission deadline that bounds the
+// WHOLE ensure phase — mutex acquisition, the initial control-socket ping, and
+// any spawn-then-ready wait. The public zero-deadline EnsureDaemon relies on
+// every inner dial being bounded by daemonDialTimeout, but the RPC read after a
+// successful dial is unbounded without a non-zero deadline: pingDaemonUntil →
+// callDaemonNoEnsureAttemptBefore gates conn.SetDeadline on !deadline.IsZero(),
+// so against a control socket that accepts the connection and never services the
+// RPC, client.Call blocks forever — and the unbounded lockEnsureDaemonUntil
+// holds ensureDaemonMu against every later daemon operation in the process.
+//
+// The runtime-files probe floors its deadline for the same reason ("a wedged
+// listener ... would make the dial succeed and client.Call block forever");
+// callDaemon bounds its whole admission phase at daemonAdmissionRetryWait.
+// EnsureDaemonUntil gives a caller that fronts a user-visible deadline of its
+// own — the TUI's HTTP transport, whose conflict refresh promises its
+// rebindConflictRefreshTimeout re-arms the form — the same bound, so a wedged
+// control socket cannot leave the ensure phase parked on the ping or holding
+// the mutex. A zero deadline is forwarded unchanged and keeps EnsureDaemon's
+// historical unbounded behavior for the callers that still rely on it.
+func EnsureDaemonUntil(deadline time.Time) error {
+	return ensureDaemonWithLauncherUntil(launchDaemonProcessFn, deadline)
 }
 
 var launchDaemonProcessAtFn = launchDaemonProcessAt
@@ -141,6 +163,11 @@ func ensureDaemonWithPolicyUntil(launch func() error, preferUnit bool, deadline 
 
 	if err := pingDaemonUntil(deadline); err == nil {
 		return nil
+	}
+	// A daemon that is stopping or restarting never ensures a daemon from
+	// inside itself (#7474): its unanswered socket is its own stop.
+	if refusal := inProcessDaemonEnsureRefusal(); refusal != nil {
+		return refusal
 	}
 	if admissionDeadlineExpired(deadline) {
 		return daemonAdmissionDeadlineError()
@@ -259,19 +286,22 @@ func ensureDaemonAdHocUntil(launch func() error, deadline time.Time) error {
 		return daemonAdmissionDeadlineError()
 	}
 
-	// No auth-posture pre-flight here any more (#2168 Phase 0). This used to load
-	// the config and return the #2090 refusal before spawning, because a spawned
-	// daemon's stderr is discarded (startDaemonChild) and the refusal would
-	// otherwise reach the user only as the 5s "did not become ready" timeout
-	// below. There is nothing left to pre-flight: a tokenless network bind starts
-	// and serves, so this path can no longer predict a startup failure — and
-	// keeping the check would turn the very config the owner chose to allow into
-	// an `af` that refuses to run at all.
+	// No auth-posture pre-flight here (#2168 Phase 0, kept through #5137). This
+	// used to load the config and return the #2090 refusal before spawning,
+	// because a spawned daemon's stderr is discarded (startDaemonChild) and the
+	// refusal would otherwise reach the user only as the 5s "did not become
+	// ready" timeout below. There is still nothing to pre-flight: #5137 scopes
+	// the refusal to the TCP LISTENER — the daemon starts and its unix sockets
+	// work under every config — so this path can no longer predict a startup
+	// failure, and keeping the check would turn a listener posture into an `af`
+	// that refuses to run at all.
 	//
-	// The exposure is still reported, on surfaces the user is actually looking
-	// at: `af config set` warns at write time, the daemon warns once when the
-	// listener binds (startHTTPServer), and `af doctor` / `af daemon status`
-	// carry a row for it.
+	// The posture is still reported, on surfaces the user is actually looking
+	// at: `af config set` refuses the unsafe write outright (or warns when the
+	// opt-in makes it a real exposure), the daemon logs the refused bind at
+	// ERROR and reports the exposure notice when it binds an opted-in listener
+	// (startHTTPServer), and `af doctor` / `af daemon status` carry a row for
+	// each.
 
 	// Scope the spawn marker to this launch before the launcher runs: a
 	// stubbed or early-failing launcher must not let a marker from an earlier
@@ -484,7 +514,7 @@ func callDaemonNoEnsureAttemptBefore(method string, req any, resp any, deadline 
 		if committed := committedFromLegacyRPCError(err); committed != nil {
 			return daemonCallAttempt{err: committed, requestStarted: true}
 		}
-		return daemonCallAttempt{err: err, requestStarted: true}
+		return daemonCallAttempt{err: lifecycleRefusalFromRPCError(err), requestStarted: true}
 	}
 	// A committed mutation answers OK and reports itself in the response
 	// envelope: net/rpc reduces a concrete error to rpc.ServerError and keeps
@@ -540,368 +570,3 @@ var _ apiproto.MutationCommittedError = (*rpcMutationCommittedError)(nil)
 func (e *rpcMutationCommittedError) Error() string           { return e.err.Error() }
 func (e *rpcMutationCommittedError) Unwrap() error           { return e.err }
 func (e *rpcMutationCommittedError) MutationCommitted() bool { return true }
-
-// CreateSession asks the daemon to create, start, and persist a session.
-func CreateSession(req CreateSessionRequest) (*session.InstanceData, error) {
-	var resp CreateSessionResponse
-	err := callDaemon("CreateSession", req, &resp)
-	// callDaemon classifies the committed outcome generically; keep the payload
-	// on that path — a retained failed create (#3233) still has a durable row
-	// the CLI may need to report. Only a clean failure has nothing to return.
-	if err != nil && !isMutationCommitted(err) {
-		return nil, err
-	}
-	return &resp.Instance, err
-}
-
-// ListBackends asks the daemon which runtimes a create against req.RepoPath may
-// select, and which one an unspecified create resolves to. It is the read that
-// makes CreateSession's Backend field choosable rather than guessable, and it
-// answers from the same controlServer.ListBackends the web's picker reaches over
-// /v1/ListBackends — one catalog, two transports, so the CLI and the web can
-// never describe a repo's backends differently.
-//
-// Read-only: it provisions nothing and dials nothing. Like every other CLI
-// control call it goes to the LOCAL daemon, which is the daemon that would serve
-// the create it describes.
-func ListBackends(req ListBackendsRequest) (ListBackendsResponse, error) {
-	var resp ListBackendsResponse
-	if err := callDaemon("ListBackends", req, &resp); err != nil {
-		return ListBackendsResponse{}, err
-	}
-	return resp, nil
-}
-
-// CreateTab asks the daemon to spawn, persist, and report a new tab on an
-// existing session. Returning the response object keeps the daemon-minted ID
-// together with its resolved and tmux names across the gob transport.
-func CreateTab(req CreateTabRequest) (CreateTabResponse, error) {
-	var resp CreateTabResponse
-	err := callDaemon("CreateTab", req, &resp)
-	// callDaemon classifies the committed outcome generically; keep the payload
-	// on that path — a spawned tab whose rollback could not prove it absent
-	// (#3237) still has a minted identity the CLI must report so the survivor
-	// can be targeted. Only a clean failure has nothing to return.
-	if err != nil && !isMutationCommitted(err) {
-		return CreateTabResponse{}, err
-	}
-	return resp, err
-}
-
-// CloseTab asks the daemon to close a non-agent tab on an existing session and
-// returns the resolved name of the tab that was closed. It is the close-side
-// counterpart of CreateTab.
-func CloseTab(req CloseTabRequest) (string, error) {
-	var resp CloseTabResponse
-	if err := callDaemon("CloseTab", req, &resp); err != nil {
-		return "", err
-	}
-	return resp.Name, nil
-}
-
-// RenameTab asks the daemon to relabel one tab of an existing session. It
-// returns the RESOLVED name — sanitized and collision-suffixed — which is what
-// the tab is actually called afterwards, so callers print that rather than the
-// name that was requested.
-func RenameTab(req RenameTabRequest) (string, error) {
-	var resp RenameTabResponse
-	if err := callDaemon("RenameTab", req, &resp); err != nil {
-		return "", err
-	}
-	return resp.Name, nil
-}
-
-// ReorderTab asks the daemon to move one tab within a session's roster,
-// returning the moved tab's name and its final index.
-func ReorderTab(req ReorderTabRequest) (string, int, error) {
-	var resp ReorderTabResponse
-	if err := callDaemon("ReorderTab", req, &resp); err != nil {
-		return "", 0, err
-	}
-	return resp.Name, resp.Index, nil
-}
-
-// The TUI's control + read path moved onto the HTTP apiclient in #1592 Phase 2
-// PR3, so the net/rpc client wrappers only the TUI called — PauseStatusPoll, ResumeStatusPoll
-// (here) and ResumeFromLimit /
-// SnapshotWithAlarms (in limit.go / snapshot.go) — are gone.
-// The controlServer handlers stay: the gob control socket still SERVES every
-// verb for CLI/internal callers; only the TUI-only Go client wrappers were
-// removed. The sessions read (SnapshotNoSpawn) moved to apiclient in Phase 2
-// PR2; ListTasksNoSpawn below remains the CLI's non-spawning, instances-only
-// read on net/rpc.
-
-// ErrDaemonUnavailable signals that a non-spawning daemon read (e.g.
-// ListTasksNoSpawn) found no reachable, ready daemon: the control socket is
-// absent/refused or the daemon is still restoring instances (#829). It is the
-// CLI read path's cue to fall back to reading off disk — never to spawn a
-// daemon or to surface a transient RPC error from a read-only command
-// (#1029 PR 2).
-var ErrDaemonUnavailable = errors.New("daemon not available")
-
-// PreviewSessionSnapshot captures one session tab through the daemon's sole
-// Preview handler and returns the WHOLE response, mirroring
-// apiclient.PreviewSnapshot on the remote side. Unlike ListTasksNoSpawn,
-// previewing a live terminal is an active read: it ensures the daemon is
-// running and waits through daemon warm-up, just like the other session control
-// calls.
-//
-// It returns everything because both transports already decode every field and
-// only the old narrowing wrappers threw them away — so a caller that needs to
-// know a capture was partial (#3169) had no way to ask, on either path. That
-// narrowing wrapper (PreviewSession) kept no callers once api/sessions.go moved
-// here, and #3734 removed it.
-func PreviewSessionSnapshot(req PreviewRequest) (PreviewResponse, error) {
-	var resp PreviewResponse
-	if err := callDaemon("Preview", req, &resp); err != nil {
-		return PreviewResponse{}, err
-	}
-	return resp, nil
-}
-
-// KillSession asks the daemon to kill a session and remove it from storage.
-//
-// callDaemon classifies the committed outcome generically. On the committed
-// path the kill's durable tombstone landed but a post-commit
-// teardown/storage/delete follow-up failed, and the tombstoned row is retained
-// for the asynchronous reap — that is NOT a clean failure a caller may freely
-// retry. Preserve the committed error (do not swallow it as nil) so the CLI's
-// apiclient.IsMutationCommitted branch reports it as success-with-warning,
-// the way ArchiveSession preserves its committed error for the same outcome
-// class (#3252).
-func KillSession(req KillSessionRequest) error {
-	var resp KillSessionResponse
-	err := callDaemon("KillSession", req, &resp)
-	if err != nil && !isMutationCommitted(err) {
-		return err // clean failure → caller hard-fails
-	}
-	return err // success (nil) OR committed path → caller classifies via IsMutationCommitted
-}
-
-// ArchiveSession asks the daemon to archive a session (#1028) and returns the
-// relocated worktree's new path.
-func ArchiveSession(req ArchiveSessionRequest) (string, error) {
-	var resp ArchiveSessionResponse
-	err := callDaemon("ArchiveSession", req, &resp)
-	// callDaemon classifies the committed outcome generically. Keep the payload
-	// on that path: the archive IS durable, and the CLI still has to report
-	// where it landed. Only a clean failure has no path to report.
-	if err != nil && !isMutationCommitted(err) {
-		return "", err
-	}
-	return resp.ArchivedPath, err
-}
-
-// RestoreSession asks the daemon to restore an archived, Lost, or Dead session.
-func RestoreSession(req RestoreSessionRequest) (string, error) {
-	var resp RestoreSessionResponse
-	err := callDaemon("RestoreSession", req, &resp)
-	if err != nil && !isMutationCommitted(err) {
-		return "", err
-	}
-	return resp.WorktreePath, err
-}
-
-// DeleteProject asks the daemon to delete a project (#1735): archive its live
-// sessions (restorable), tear down any in-place ones, and drop its root_agents
-// opt-in. Returns how many sessions were archived and how many were torn down.
-func DeleteProject(req DeleteProjectRequest) (DeleteProjectResponse, error) {
-	var resp DeleteProjectResponse
-	err := callDaemon("DeleteProject", req, &resp)
-	// Keep the payload on the committed path, as ArchiveSession does: the
-	// deletion IS durable, and api/projects.go prints the archived/killed counts
-	// and deregistration state from exactly this response.
-	if err != nil && !isMutationCommitted(err) {
-		return DeleteProjectResponse{}, err
-	}
-	return resp, err
-}
-
-// RegisterProject asks the daemon to register a git checkout as a durable,
-// sessionless project (#2456). The daemon resolves req.Path on its OWN
-// filesystem (expand ~, git root, validate) and persists to the #2355 registry;
-// registering a known checkout is an idempotent success. Returns the resolved
-// durable identity.
-func RegisterProject(req RegisterProjectRequest) (config.Project, error) {
-	var resp RegisterProjectResponse
-	if err := callDaemon("RegisterProject", req, &resp); err != nil {
-		return config.Project{}, err
-	}
-	return resp.Project, nil
-}
-
-// RebindProject asks the daemon to move a registered project's stable identity
-// to the checkout at req.Path (`af projects rebind`) — the same single-writer
-// registry path RegisterProject takes, so a running client is told through
-// projects.changed rather than discovering the move on a later read.
-func RebindProject(req RebindProjectRequest) (config.Project, error) {
-	var resp RebindProjectResponse
-	if err := callDaemon("RebindProject", req, &resp); err != nil {
-		return config.Project{}, err
-	}
-	return resp.Project, nil
-}
-
-// SetAttention asks the daemon to set or clear a session's attention request
-// (`af sessions attention`).
-func SetAttention(req SetAttentionRequest) (SetAttentionResponse, error) {
-	var resp SetAttentionResponse
-	if err := callDaemon("SetAttention", req, &resp); err != nil {
-		return SetAttentionResponse{}, err
-	}
-	return resp, nil
-}
-
-// SetProjectColor asks the daemon to set or clear a registered project's
-// display color (`af projects color`).
-func SetProjectColor(req SetProjectColorRequest) (config.Project, error) {
-	var resp SetProjectColorResponse
-	if err := callDaemon("SetProjectColor", req, &resp); err != nil {
-		return config.Project{}, err
-	}
-	return resp.Project, nil
-}
-
-// SendPromptWithStatus asks the daemon to send a prompt and returns the
-// delivery observation made by the runtime's existing bounded submit path.
-func SendPromptWithStatus(req SendPromptRequest) (session.PromptDeliveryStatus, error) {
-	var resp SendPromptResponse
-	if err := callDaemon("SendPrompt", req, &resp); err != nil {
-		return session.PromptCouldNotConfirm, err
-	}
-	if !resp.Status.Valid() {
-		// A pre-upgrade daemon has no Status field. Its nil RPC result proves
-		// only that submission returned, so never manufacture "delivered".
-		return session.PromptCouldNotConfirm, nil
-	}
-	return resp.Status, nil
-}
-
-// DeliverPromptWithStatus asks the daemon to deliver a prompt to a target
-// session, auto-creating it when missing, and returns both the task lifecycle
-// status ("started", "sent", or a task-only park) and the delivery
-// observation. Unlike a bare CreateSession-then-SendPrompt, the whole
-// create-or-send decision runs under the daemon's per-target lock, so
-// concurrent deliveries to the same shared target never drop a prompt (#865).
-// Older daemons omit DeliveryStatus, which is honest could-not-confirm rather
-// than an inferred success.
-func DeliverPromptWithStatus(req DeliverPromptRequest) (string, session.PromptDeliveryStatus, error) {
-	result, err := deliverPromptForTaskRPC(req)
-	return result.status, result.deliveryStatus, err
-}
-
-// ListTasksNoSpawn returns the daemon's authoritative task list WITHOUT
-// starting a daemon (#1029 PR 3). It dials the existing control socket only if
-// it is already serving and returns ErrDaemonUnavailable otherwise, so a
-// read-only CLI command (tasks list/get) falls back to reading tasks.json off
-// disk rather than ever launching a daemon. Task reads do not depend on the
-// instance restore, so there is no warm-up starting-error window to wait out
-// here.
-func ListTasksNoSpawn() ([]task.Task, error) {
-	var resp ListTasksResponse
-	if err := callDaemonNoEnsure("ListTasks", ListTasksRequest{}, &resp); err != nil {
-		return nil, ErrDaemonUnavailable
-	}
-	return resp.Tasks, nil
-}
-
-// AddTask asks the daemon to append a task and re-arm its schedule set. Like
-// every callDaemon path it ensures the daemon is running first, so adding a task
-// also brings the scheduler up — a task is not schedulable without a running
-// daemon.
-// actor names the calling surface for the task's audit trail (#3623); pass
-// task.ActorUnknown from a caller that has no surface to name.
-func AddTask(t task.Task, actor task.Actor) error {
-	var resp AddTaskResponse
-	return callDaemon("AddTask", AddTaskRequest{Task: t, Actor: string(actor)}, &resp)
-}
-
-// UpdateTask asks the daemon to apply a field-level patch to the task with the
-// given id and re-arm its schedule, returning the merged record (#1700). Only
-// the patch's non-nil fields are written, so a single-field edit never clobbers
-// a concurrent edit another client made to a different field.
-// actor names the calling surface for the task's audit trail (#3623).
-func UpdateTask(id string, update task.TaskUpdate, expect task.ProjectExpectation, actor task.Actor) (task.Task, error) {
-	var resp UpdateTaskResponse
-	if err := callDaemon("UpdateTask", UpdateTaskRequest{ID: id, Update: update, Expect: expect, Actor: string(actor)}, &resp); err != nil {
-		return task.Task{}, err
-	}
-	return resp.Task, nil
-}
-
-// RemoveTask asks the daemon to delete a task and re-arm its schedule.
-func RemoveTask(id string, expect task.ProjectExpectation) error {
-	var resp RemoveTaskResponse
-	return callDaemon("RemoveTask", RemoveTaskRequest{ID: id, Expect: expect}, &resp)
-}
-
-// RestartTask asks the daemon to stop and replace one enabled watch command,
-// waiting until the old process tree is gone and the replacement has started.
-func RestartTask(id string, expect task.ProjectExpectation) error {
-	var resp RestartTaskResponse
-	return callDaemon("RestartTask", RestartTaskRequest{ID: id, Expect: expect}, &resp)
-}
-
-// TriggerTask asks the daemon to fire a task now through the shared RunTask
-// firing path (the same entrypoint the in-daemon scheduler uses). Replaces the
-// old in-process daemon.RunTask CLI call so CLI, TUI, and scheduler triggers all
-// converge on one daemon-owned firing path (#1169-class fix).
-func TriggerTask(id string, expect task.ProjectExpectation) error {
-	var resp TriggerTaskResponse
-	return callDaemon("TriggerTask", TriggerTaskRequest{ID: id, Expect: expect}, &resp)
-}
-
-// ListAccounts reads the registered accounts and their logged-in state from the
-// daemon that owns them.
-func ListAccounts(req ListAccountsRequest) (ListAccountsResponse, error) {
-	var resp ListAccountsResponse
-	if err := callDaemon("ListAccounts", req, &resp); err != nil {
-		return ListAccountsResponse{}, err
-	}
-	return resp, nil
-}
-
-// RegisterAccount creates an account's credential directory through the daemon,
-// without logging in.
-func RegisterAccount(req RegisterAccountRequest) (RegisterAccountResponse, error) {
-	var resp RegisterAccountResponse
-	if err := callDaemon("RegisterAccount", req, &resp); err != nil {
-		return RegisterAccountResponse{}, err
-	}
-	return resp, nil
-}
-
-// AccountLogin asks the daemon to open an agent's own login flow in a bare tmux
-// session scoped to one account, registering the account if it does not exist.
-//
-// callDaemon carries the warm-up retry and EnsureDaemon, so running the verb on
-// a box whose daemon is not up yet starts it and waits rather than failing —
-// which matters here because a login is often the very first thing a new install
-// does.
-func AccountLogin(req AccountLoginRequest) (AccountLoginResponse, error) {
-	var resp AccountLoginResponse
-	if err := callDaemon("AccountLogin", req, &resp); err != nil {
-		return AccountLoginResponse{}, err
-	}
-	return resp, nil
-}
-
-// SpawnConfigAgent asks the daemon to start a config agent in a bare tmux session
-// and returns the session name AND the absolute socket path to attach to.
-// callDaemon carries the warm-up retry, so pressing the hotkey while the daemon
-// is still starting waits rather than failing. The socket path may be empty (the
-// daemon could not resolve it); the attach then falls back to the default socket.
-func SpawnConfigAgent(req SpawnConfigAgentRequest) (string, string, error) {
-	var resp SpawnConfigAgentResponse
-	if err := callDaemon("SpawnConfigAgent", req, &resp); err != nil {
-		return "", "", err
-	}
-	return resp.SessionName, resp.SocketPath, nil
-}
-
-// ReapConfigAgent tears down a config-agent session once the caller is done with
-// it. The daemon's own shutdown reap is the backstop if this never arrives.
-func ReapConfigAgent(sessionName string) error {
-	var resp ReapConfigAgentResponse
-	return callDaemon("ReapConfigAgent", ReapConfigAgentRequest{SessionName: sessionName}, &resp)
-}

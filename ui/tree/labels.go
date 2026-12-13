@@ -49,6 +49,18 @@ func TabGlyph(kind session.TabKind) string {
 // target in every consumer of TabLabels.
 var placeholderTabLabels = []string{"Agent"}
 
+// DisplayTitle is the instance's session title, or "new session" for the
+// create flow's still-unnamed naming draft (#6711) — the one instance whose
+// Title is legitimately empty. Every surface that names an instance identity
+// to the user (the pane header, the — cursor: hint) shares this fallback so an
+// untitled draft can never print as a bare leading separator.
+func DisplayTitle(inst *session.Instance) string {
+	if inst == nil || inst.Title == "" {
+		return "new session"
+	}
+	return inst.Title
+}
+
 // TabLabels returns the display labels for an instance's tab slots — the
 // single source of truth shared by the TabbedWindow's header, the sidebar
 // tree (#1024 PR 3), and the 1-9 jump keys, so slot numbering can never
@@ -105,6 +117,31 @@ func TabLabelAt(instance *session.Instance, idx int) (string, bool) {
 		}
 	}
 	return label, true
+}
+
+// TabTextAt is TabLabelAt without the kind glyph, for callers that quote the
+// tab's text rather than display its row: a confirmation reading `Delete tab
+// "Terminal"` means the tab named Terminal, while `"› Terminal"` quotes the
+// presentation layer's decoration as if it were part of the name (#4630). The
+// collision prefix follows the same rule as TabLabelAt — slot number only when
+// another tab shares the text — and it is computed on the TEXT, since two tabs
+// of different kinds can carry one text under different glyphs. It reports
+// false under the same conditions as TabLabelAt.
+func TabTextAt(instance *session.Instance, idx int) (string, bool) {
+	if instance == nil {
+		return "", false
+	}
+	tabs := instance.GetTabs()
+	if idx < 0 || idx >= len(tabs) {
+		return "", false
+	}
+	text := textForTab(tabs[idx])
+	for candidateIdx, candidate := range tabs {
+		if candidateIdx != idx && textForTab(candidate) == text {
+			return fmt.Sprintf("%d %s", idx+1, text), true
+		}
+	}
+	return text, true
 }
 
 // labelForTab is the kind glyph, a space, then the tab's text. Every consumer

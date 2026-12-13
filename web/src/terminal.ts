@@ -74,13 +74,54 @@ import type { StreamEndpoint } from "./stream_endpoint.js";
 import { terminalSurface } from "./components.js";
 import { currentXtermTheme } from "./theme.js";
 import { terminalLinkHandler } from "./terminal_links.js";
+import {
+  stepTerminalFontSize,
+  subscribeTerminalFontSizes,
+  terminalFontSizeFor,
+} from "./terminal-font.js";
+
+// ── #6964 stray-writer trace (opt-in diagnostics) ─────────────────────────────
+// The shared PTY is last-resize-wins, so ONE stray OpResize — from any client's
+// fit machinery, or adopted broker-side — un-writes a concession, and the echo
+// it produces names no author. A page opts in by setting window.__afTermDiag
+// (the selftest installs it with addInitScript before the bundle's first fit);
+// every arm, delivery, decision and write of this terminal's resize machinery
+// then lands on window.__afTermTrace with a performance.now() stamp and the
+// stack-trimmed call site, so a late write names the code that produced it.
+// Production never sets the flag: diag() reads one property and returns.
+interface TermDiagEntry {
+  t: number;
+  id: number;
+  ev: string;
+  d?: unknown;
+  site: string;
+}
+interface TermDiagHost {
+  __afTermDiag?: boolean;
+  __afTermTrace?: TermDiagEntry[];
+}
+let termDiagSeq = 0;
+const TERM_DIAG_LIMIT = 4000;
+
+/** Trims an Error stack to the three frames under diag(): [0] is "Error",
+ *  [1] termDiagSite, [2] diag() itself — what follows is the event's call site,
+ *  which is what names the armer behind an arm or the signal behind a fit. */
+function termDiagSite(): string {
+  const stack = new Error().stack ?? "";
+  return stack
+    .split("\n")
+    .slice(3, 6)
+    .map((line) => line.trim().replace(/^at /, "").replace(/\s*\(.*$/, ""))
+    .join("<-");
+}
 
 /** The attach terminal's connection state, surfaced for a small status line. */
 export type TerminalStatus = "connecting" | "open" | "reconnecting" | "exited";
 
 export interface TerminalCallbacks {
   /** Fired on every connection-state change, for the pane's status indicator. */
-  onStatus(status: TerminalStatus): void;
+  /** `retryAt` (epoch ms) accompanies a "reconnecting" that has an attempt scheduled (#6430). */
+  onStatus(status: TerminalStatus, retryAt?: number): void;
   /** Fired when the terminal gains/loses the keyboard (xterm's helper textarea
    *  focus/blur), so index.ts can keep its nav-vs-terminal mode (#1693) in sync
    *  with real DOM focus — e.g. a mouse click straight into the terminal. */
@@ -113,9 +154,49 @@ const BACKOFF_MAX_MS = 10_000;
 // Debounce the fit→OpResize send so dragging a window edge sends one resize on
 // settle, not one per animation frame. The server echoes the winning size back.
 const RESIZE_DEBOUNCE_MS = 120;
+
+/** The timer twin every scheduled activation fit arms alongside its rAF. rAF
+ *  callbacks starve outright on a page the compositor has parked — exactly the
+ *  state a multi-client strand needs repair during — while timers still fire
+ *  (throttled, not dropped), so the reclaim cannot be lost with the frame. */
+const VISIBLE_FIT_TIMER_MS = 250;
+
+/** Bound on how many delivered attempts a scheduled fit may retry when xterm
+ *  cannot yet measure the host (metrics mid-invalidation, element mid-move).
+ *  The no-polling design still holds: a genuinely hidden pane reports settled
+ *  and the intersection observer owns its retry — this covers only a host that
+ *  HAS geometry whose measurement failed transiently. */
+const VISIBLE_FIT_MAX_ATTEMPTS = 60;
+
+/** A foreign authoritative echo that repeats the same grid inside this window is
+ *  an insistent writer — a live peer whose host genuinely disagrees, or the
+ *  broker re-adopting a pane's tmux-measured size on every repaint capture.
+ *  Last-resize-wins lets it prevail rather than ping-ponging resize frames
+ *  between clients forever. The same grid repeated after the window is a fresh
+ *  contest: one stale write must not strand an active pane's grid for good. */
+const FOREIGN_ECHO_YIELD_MS = 1500;
+
 // How many wrapped rows either side of the pressed one a long press will read. It
 // bounds work done synchronously in touchstart for EVERY touch; see snapshotPress.
 const TOUCH_PRESS_MAX_ROWS = 32;
+
+// The default cell pitch halves at the phone breakpoint (#5492): 13px gives a
+// ~390px viewport only ~50 columns, so agent TUIs wrap or truncate; at phone
+// pixel densities 6.5px stays legible. The breakpoint is the ONE the mobile
+// layout already uses — (max-width: 768px), the same media query ui.ts,
+// terminal-keybar.ts, and appbarControls() hold — so the terminal crosses
+// with the rest of the shell rather than on a width of its own.
+//
+// Since #5500 those defaults are only the fallback: the persisted
+// web.terminal_font_size_* config values (already landed by the time a
+// terminal is constructed — connect() awaits the config read) are what this
+// returns, and terminal-font.ts holds them and the shared subscription.
+
+/** The xterm font size for a viewport's device class — the persisted value,
+ *  or the #5492 defaults when the config carries none. */
+export function terminalFontSize(phone: boolean): number {
+  return terminalFontSizeFor(phone);
+}
 
 /** A long press resolved at touchstart: the flattened wrapped block, the index the
  *  finger landed on, and the grid it was all read against. */
@@ -222,6 +303,11 @@ export class AttachTerminal {
   private midLineTimer: number | null = null;
   private readonly ro: ResizeObserver;
   private readonly io: IntersectionObserver;
+  private readonly diagId = ++termDiagSeq;
+  // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
+  // appbarControls() hold the same query. It picks the halved default pitch
+  // (#5492) at construction, and its "change" listener re-fits across it.
+  private readonly phone = window.matchMedia("(max-width: 768px)");
 
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -231,6 +317,35 @@ export class AttachTerminal {
   private reconnectTimer: number | null = null;
   private resizeTimer: number | null = null;
   private visibleFitFrame: number | null = null;
+  private visibleFitTimer: number | null = null;
+  private visibleFitAttempts = 0;
+  /** Stamped into every armed fit delivery and advanced on each concession.
+   *  cancelVisibleFitFrame clears the armed handles, but a callback the browser
+   *  already dispatched — an rAF mid-flight, a debounce timer on its way to the
+   *  queue — cannot be recalled: it lands ~one frame after the yield and would
+   *  refit the emulator off the authoritative grid and write the conceded size
+   *  back out (#6964). A delivery stamped before the concession does nothing at
+   *  all: it must not even touch the pair's handles, which may already point at
+   *  newer work. */
+  private fitEpoch = 0;
+  /** Whether this page is currently unpaintable, detected the only way the
+   *  platform exposes it: a scheduled fit whose armed rAF never ran and whose
+   *  250ms timer had to deliver instead. An occluded page keeps
+   *  visibilityState='visible' while its frames starve — document.hidden is
+   *  not a sufficient probe — so the starved frame IS the parked signal. A
+   *  parked page must never write the shared PTY grid: with no user present its
+   *  resizes cannot be activations, and a parked client stealing the grid is
+   *  the multi-window hazard the reclaim semantics exist to prevent. Cleared by
+   *  any genuinely page-coupled signal — a delivered frame, an observer
+   *  callback, window focus, or a TRUSTED input event.
+   *
+   *  Null until the first probe delivery classifies the page — UNKNOWN, not
+   *  "not parked": a socket that opens inside the probe window (the onopen
+   *  force-resize included) must not let a write through on the default, or a
+   *  terminal constructed on an occluded page would stamp its grid onto the
+   *  shared PTY before its frames had a chance to starve. Every signal that
+   *  writes a boolean here IS itself a classification. */
+  private parked: boolean | null = null;
   private viewportRestoreFrame: number | null = null;
   private readonly mouseOverride: TerminalMouseOverride;
   private readonly mouseCaptureHint: HTMLDivElement;
@@ -302,18 +417,77 @@ export class AttachTerminal {
   // an authoritative echo that matches is a no-op.
   private lastRows = 0;
   private lastCols = 0;
+  // A force write that could not leave — dropped before the parked
+  // classification landed, or withheld by a parked/hidden page — is still owed
+  // as a CLAIM, not just as a size: the flush that eventually carries it is an
+  // ordinary deduped write, and applyEchoedSize credits lastRows/lastCols from
+  // every echo. When the subscribe replay carries the same grid the claim was
+  // about to assert (the pane's own fit already matched the authority), the
+  // credit lands first and the deferred write dedups to nothing — the claim
+  // evaporates without a frame ever reaching the broker (#6635, run
+  // 42361281090: B's subscribe claim never produced its echo). The flag rides
+  // onto the next write attempt and survives until ANY frame leaves, a yield
+  // concedes it, or a new socket starts the epoch over.
+  private owedForceResize = false;
+  // When this pane last re-contested each foreign authoritative grid. A repeat
+  // of the same foreign grid inside FOREIGN_ECHO_YIELD_MS is an insistent
+  // writer and wins unchallenged; anything else gets one reclaim. The history
+  // is per-grid, not last-only: alternating peers (three visible clients
+  // fitting the shared PTY to different hosts) would otherwise overwrite each
+  // other's contest record and reclaim every echo — an indefinite resize
+  // ping-pong. Entries older than the window are pruned on each use.
+  private contestedEchoes = new Map<string, number>();
+  // Whether this connection has consumed its subscribe admission — the FIRST
+  // delivered echo after (re)connect, divergent or not. The broker replays the
+  // current authority to every fresh subscriber, so that echo is the grid the
+  // world already had, not a contested answer to a claim this pane had not yet
+  // made. Recording it would let the peer's FIRST real answer to our claim read
+  // as a repeat inside the yield window — the activation would stand down to
+  // the grid it was meant to take (#6635, the #2347 recurrence). Spending it
+  // only on a divergent echo has the mirror defect: a pane that already owns
+  // the authority sees its replay as a no-op, so the peer's first real write
+  // takes the admission's pass instead, leaves the contest record un-seeded,
+  // and the peer's counter reads as a fresh sighting this pane re-claims —
+  // landing on the peer as the repeat it then yields to (#6635, the
+  // 2026-11-06 recurrence).
+  private admittedEcho = false;
   // A peer resize can temporarily collapse this client's scrollback (for example,
   // 60 lines fit in a peer's 111-row grid). Anchor the actual visible buffer line,
   // not a one-time distance from the bottom: output can keep arriving while this
   // client is inactive. Null means no peer-owned grid is pending reconciliation.
   private pendingViewport: PendingViewportAnchor | null = null;
   private exited = false;
+  private unsubscribeFontSizes: (() => void) | null = null;
 
   // A peer is allowed to resize the one shared PTY and every client obeys that
   // authoritative echo. When this window becomes active again, its visible host
   // becomes the local writer: refit once instead of leaving a peer-sized emulator in
   // an unchanged container until the user physically resizes the window (#2347).
-  private readonly onWindowFocus = (): void => this.scheduleVisibleFit();
+  //
+  // A user-coupled activation does two things, not one: it un-parks the page
+  // AND starts a new contest epoch. contestedEchoes timestamps are wall-clock
+  // only, so a foreign grid echoed again inside FOREIGN_ECHO_YIELD_MS reads as
+  // an insistent writer no matter when the sighting was recorded — including
+  // sightings from BEFORE this activation, which are not answers to the claim
+  // it is about to produce but the previous contest's echoes arriving late.
+  // Counting them stands the fresh activation down to the very write it was
+  // meant to take (#6635, run 42370084465: the counter-echo landed ~16ms after
+  // the activation claim, ~820ms after the pre-claim sighting, and the yield
+  // branch stranded the pane on the peer's rows). Only signals the platform
+  // ties to a user qualify — trusted input, window focus, a real visibility
+  // or phone-boundary change. Observer and layout deliveries (Intersection-
+  // Observer, ResizeObserver, the scheduled-fit pair) wake a page without
+  // user intent and must not erase a concession another client just won.
+  private noteActivation(): void {
+    this.diag("activate");
+    this.parked = false;
+    this.contestedEchoes.clear();
+  }
+  private readonly onWindowFocus = (): void => {
+    this.diag("sig-wfocus");
+    this.noteActivation();
+    this.scheduleVisibleFit();
+  };
   private readonly onWindowBlur = (): void => {
     // A modifier released in another tab/window never sends this terminal keyup.
     this.mouseOverrideKeyHeld = false;
@@ -323,15 +497,32 @@ export class AttachTerminal {
   };
   private readonly onVisibilityChange = (): void => {
     if (document.visibilityState === "visible") {
+      this.diag("sig-vis");
+      this.noteActivation();
       this.scheduleVisibleFit();
     } else {
       this.mouseOverrideKeyHeld = false;
     }
   };
+  // A crossing of the phone boundary re-picks the default pitch (#5492) —
+  // rotation past 768px, or a desktop window dragged narrow and back.
+  private readonly onPhoneChange = (): void => {
+    this.diag("sig-phone");
+    // A media-query change cannot evaluate without layout — the page is awake,
+    // and the viewport change that triggered it is a real user resize.
+    this.noteActivation();
+    this.applyDeviceFontSize();
+  };
   // Entering a pane is the earliest reliable activation signal for side-by-side
   // clients: reconcile before the wheel gesture arrives so xterm can consume that
   // first gesture rather than making the user scroll twice.
-  private readonly onPointerEnter = (): void => this.fitVisibleHost();
+  private readonly onPointerEnter = (event: PointerEvent): void => {
+    this.diag("sig-enter", { trusted: event.isTrusted });
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
+    this.fitVisibleHost();
+  };
   // A scroll can target an already-focused window after another client resized the
   // PTY without the pointer ever leaving this pane. Capture repairs that less-common
   // path; pointer entry above handles the ordinary first gesture. The pending-peer
@@ -341,6 +532,7 @@ export class AttachTerminal {
       // The touch→wheel bridge's synthetics are not a user scroll (#4982).
       return;
     }
+    this.noteActivation();
     // A real wheel is a new scroll intent — the coast must not fight it.
     this.stopCoast();
     this.handleUserScroll("wheel");
@@ -435,6 +627,9 @@ export class AttachTerminal {
     event.preventDefault();
   };
   private readonly onTouchMove = (event: TouchEvent): void => {
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     this.handleUserScroll("touch");
     const touch = event.touches[0];
     const moved = event.touches.length !== 1 ||
@@ -502,6 +697,13 @@ export class AttachTerminal {
     // lifts — so this is what tells onMouseDownCapture below whether the click it is
     // about to rewrite came from a finger.
     this.lastPointerWasTouch = event.pointerType === "touch";
+    // A press is an activation wherever it lands: a click-to-focus on an
+    // already-hovered pane produces no fresh pointerenter, so the contest
+    // epoch must be marked here or a stale yield window can stand the
+    // reclaim down (#6635).
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     // Any fresh pointer press is new scroll intent: a mouse/pen down on a hybrid
     // device, or a second finger, must not fight a touch flick still coasting.
     this.stopCoast();
@@ -578,11 +780,13 @@ export class AttachTerminal {
     if (this.pendingViewport === null) {
       return;
     }
-    const plan = terminalUserScrollPlan(source, this.visibleFitFrame !== null);
+    this.diag("sig-scroll", { src: source });
+    const plan = terminalUserScrollPlan(source,
+      this.visibleFitFrame !== null || this.visibleFitTimer !== null);
     if (plan.cancelScheduledVisibleFit) {
       this.cancelTouchLongPress();
-    this.disposeTouchPressMarker();
-    this.cancelVisibleFitFrame();
+      this.disposeTouchPressMarker();
+      this.cancelVisibleFitFrame();
     }
     this.fitVisibleHost();
     // fitVisibleHost schedules from the pre-input revision. xterm consumes the
@@ -597,12 +801,15 @@ export class AttachTerminal {
     private readonly endpoint: StreamEndpoint,
     private readonly cb: TerminalCallbacks,
   ) {
+    this.diag("ctor", { cls: container.className });
     this.mouseOverride = terminalMouseOverride(navigator.platform);
     this.term = new Terminal({
       allowProposedApi: true,
       cursorBlink: true,
       fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
-      fontSize: 13,
+      // Half the desktop pitch at phone width (#5492); the "change" listener
+      // below re-picks it if the viewport crosses the breakpoint.
+      fontSize: terminalFontSize(this.phone.matches),
       // Born in the active theme (theme.ts derives the xterm palette from the same
       // tokens as the CSS chrome); setTheme() re-applies live on a toggle.
       theme: terminalSurface(container, currentXtermTheme()),
@@ -631,7 +838,13 @@ export class AttachTerminal {
       // block a desktop Ctrl+V produces — and the delivery hold reads the
       // PASTE_START wrapper as a draft (web/src/delivery_hold.ts).
       (data) => (this.stopCoast(), this.term.paste(data)),
-      () => this.scheduleVisibleFit(), () => this.term.modes.applicationCursorKeysMode);
+      () => { this.diag("sig-keybar"); this.scheduleVisibleFit(); }, () => this.term.modes.applicationCursorKeysMode,
+      // The keybar's A−/A+ keys step the device class's shared size (#5500) —
+      // this terminal is one subscriber among the panes that pick it up.
+      stepTerminalFontSize);
+    // A stepped or re-read font size refits through the same path a breakpoint
+    // crossing takes: new metrics → fit → OpResize, so the PTY's grid follows.
+    this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
     this.mouseCaptureHint.className = "af-mouse-capture-hint";
     this.mouseCaptureHint.setAttribute("role", "status");
@@ -731,7 +944,13 @@ export class AttachTerminal {
 
     // Re-fit + re-announce size whenever the container changes (window resize,
     // rail collapse, devtools). Debounced; the server echo reconciles multi-writer.
-    this.ro = new ResizeObserver(() => this.scheduleFit());
+    // An observer delivery cannot happen on a page that is not being painted —
+    // both are rendering-step signals, so either one clears the parked flag.
+    this.ro = new ResizeObserver(() => {
+      this.diag("sig-ro");
+      this.parked = false;
+      this.scheduleFit();
+    });
     this.ro.observe(container);
 
     // ResizeObserver alone cannot express two important transitions:
@@ -739,10 +958,13 @@ export class AttachTerminal {
     //     host already has its final border-box; and
     //   * a peer's authoritative resize changes xterm's grid, not this host's box.
     // Intersection/activation schedule a one-frame-later fit at those boundaries.
-    // A zero-size hidden pane is rejected by fitVisibleHost and retried when it
-    // intersects; there is no polling timer.
+    // A zero-size hidden pane is rejected by fitVisibleHost and refit when it
+    // intersects; the scheduled attempt retries only a measurable host that
+    // still cannot be read, never a hidden one — it is not a poller.
     this.io = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.target === container && entry.isIntersecting)) {
+        this.diag("sig-io");
+        this.parked = false;
         this.scheduleVisibleFit();
       }
     });
@@ -750,6 +972,7 @@ export class AttachTerminal {
     window.addEventListener("focus", this.onWindowFocus);
     window.addEventListener("blur", this.onWindowBlur);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.phone.addEventListener("change", this.onPhoneChange);
     container.addEventListener("pointerenter", this.onPointerEnter);
     container.addEventListener("wheel", this.onWheel, { capture: true, passive: true });
     container.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: true });
@@ -801,6 +1024,7 @@ export class AttachTerminal {
     window.removeEventListener("focus", this.onWindowFocus);
     window.removeEventListener("blur", this.onWindowBlur);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.phone.removeEventListener("change", this.onPhoneChange);
     this.container.removeEventListener("pointerenter", this.onPointerEnter);
     this.container.removeEventListener("wheel", this.onWheel, true);
     this.container.removeEventListener("touchstart", this.onTouchStart, true);
@@ -813,11 +1037,26 @@ export class AttachTerminal {
     this.container.removeEventListener("mousedown", this.onMouseDownCapture, true);
     this.container.removeEventListener("copy", this.onCopy);
     this.endHandedOffDrag();
+    this.unsubscribeFontSizes?.();
+    this.unsubscribeFontSizes = null;
     this.closeSocket();
     // term.dispose() never calls the link handler's leave(), so drop a link
     // tooltip the pointer was resting on.
     this.container.removeAttribute("title");
-    this.term.dispose();
+    // xterm's Viewport queues work it never cancels — a setTimeout in its
+    // constructor and an rAF in reset() — and those callbacks reach
+    // syncScrollArea(), which reads a renderer that dispose() already tore
+    // down (xtermjs/xterm.js#5011). Draining a task and then a frame before
+    // disposing lets every callback queued ahead of ours fire while the
+    // renderer still exists, so no ordering can hand it a dead one (#6588).
+    // The fallback timer covers a parked page whose rAF is starved; a second
+    // dispose() is a no-op.
+    const term = this.term;
+    term.element?.remove();
+    window.setTimeout(() => {
+      window.requestAnimationFrame(() => term.dispose());
+      window.setTimeout(() => term.dispose(), 200);
+    }, 0);
   }
 
   private applicationOwnsMouse(): boolean {
@@ -1222,7 +1461,7 @@ export class AttachTerminal {
    *  into rows. Falls back to a font-size estimate before the first row exists. */
   private rowHeight(): number {
     const renderedRow = this.container.querySelector<HTMLElement>(".xterm-rows > div");
-    return renderedRow?.getBoundingClientRect().height ?? (this.term.options.fontSize ?? 13) * 1.2;
+    return renderedRow?.getBoundingClientRect().height ?? (this.term.options.fontSize ?? terminalFontSizeFor(this.phone.matches)) * 1.2;
   }
 
   private handleHistoryWheel(event: WheelEvent): boolean {
@@ -1248,6 +1487,7 @@ export class AttachTerminal {
   /** Gives the terminal the keyboard (focuses xterm's helper textarea) so typed
    *  keys reach the agent — the attach half of the #1693 nav/attach model. */
   focus(): void {
+    this.diag("sig-focus");
     this.fitVisibleHost();
     this.term.focus();
   }
@@ -1256,6 +1496,7 @@ export class AttachTerminal {
    *  Coalesced onto the next painted frame so CSS has settled; the measurable-host
    *  gate in fitVisibleHost keeps hidden or zero-sized panes inert. */
   refit(): void {
+    this.diag("sig-refit");
     this.scheduleVisibleFit();
   }
 
@@ -1278,6 +1519,7 @@ export class AttachTerminal {
     if (this.stopped) {
       return;
     }
+    this.diag("connect");
     this.cb.onStatus(this.everOpened ? "reconnecting" : "connecting");
     // Reconnects replay the gap from our cursor; the first connect omits ?since so
     // the broker starts at the live tail and sends a one-shot screen repaint. The
@@ -1293,15 +1535,32 @@ export class AttachTerminal {
     }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    // A new socket is a new contest epoch: the first delivered echo on it is
+    // the subscribe admission, and sighting history from the dead connection
+    // cannot say whether a grid is being insisted on now. The claim ledger
+    // restarts too — a force write still owed from the old socket is owed to
+    // the dead connection, and onopen's own force-send re-raises it if the
+    // classification withholds again.
+    this.contestedEchoes.clear();
+    this.admittedEcho = false;
+    this.owedForceResize = false;
 
     ws.onopen = () => {
       this.retry = 0;
       this.everOpened = true;
       this.exited = false;
+      this.diag("open");
       this.cb.onStatus("open");
       // Push our current size on (re)connect so a server that came up after us, or
       // a resize we did while disconnected, is reflected. The echo reconciles it.
-      this.sendResize(this.term.rows, this.term.cols, true);
+      // Only a pane with a measurable host owns a grid to assert: a session-first
+      // sibling hidden under CSS carries a stale emulator size, and force-sending
+      // it would revert the ACTIVE pane's grid through the broker's
+      // last-resize-wins echo (#6215). Its ordinary activation refit claims the
+      // grid when it becomes visible again.
+      if (this.container.clientWidth > 0 && this.container.clientHeight > 0) {
+        this.sendResize(this.term.rows, this.term.cols, true);
+      }
       // …then hand over anything typed before this socket existed. After the size
       // so a full-screen program sizes itself before the keystrokes arrive.
       this.flushPendingInput();
@@ -1410,8 +1669,8 @@ export class AttachTerminal {
       return;
     }
     this.ws = null;
-    this.cb.onStatus("reconnecting");
     const delay = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
+    this.cb.onStatus("reconnecting", Date.now() + delay);
     this.retry += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -1439,23 +1698,143 @@ export class AttachTerminal {
 
   // --- resize ----------------------------------------------------------------
 
-  /** Fits on the next painted frame, after visibility/layout changes have settled.
-   *  Repeated activation signals coalesce into one frame; unlike the resize debounce,
-   *  this is not a time guess and never repeats on its own. */
-  private scheduleVisibleFit(): void {
-    if (this.stopped || this.visibleFitFrame !== null) {
+  /** Re-derives the default pitch from the phone breakpoint (#5492). A real
+   *  crossing re-assigns xterm's fontSize — its option setter re-measures cell
+   *  metrics synchronously — then refits on the next painted frame, where the
+   *  changed grid goes out as an ordinary OpResize. The size guard keeps a
+   *  repeated call from scheduling a no-op fit. */
+  private applyDeviceFontSize(): void {
+    const size = terminalFontSize(this.phone.matches);
+    if (this.term.options.fontSize === size) {
       return;
     }
-    this.visibleFitFrame = window.requestAnimationFrame(() => {
+    this.diag("sig-font", { size });
+    this.term.options.fontSize = size;
+    this.scheduleVisibleFit();
+  }
+
+  /** Fits on the next painted frame, after visibility/layout changes have settled.
+   *  Repeated activation signals coalesce into one scheduled attempt; unlike the
+   *  resize debounce, this is not a time guess and never repeats on its own.
+   *
+   *  The attempt is delivered two ways: the frame, and a timer armed beside it.
+   *  A page the compositor has parked — exactly what a stranded multi-client pane
+   *  looks like, with a peer's tab holding the screen — starves rAF outright, and
+   *  a frame that never fires would leave visibleFitFrame set forever, coalescing
+   *  every later activation into a no-op. The timer still fires on that page, so
+   *  the reclaim cannot be lost with the frame. */
+  private scheduleVisibleFit(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
+    this.queueVisibleFit();
+  }
+
+  /** Arms the delivery pair. The frame side is RE-armed, not trusted: an armed
+   *  handle is only a promise — the callback can already have been eaten by a
+   *  parked epoch, leaving a latched handle that would suppress every later
+   *  trigger — the strand. cancelAnimationFrame on a dead handle is a no-op,
+   *  and re-requesting a live one just moves the fit to the next frame. The
+   *  timer side coalesces: one live timer is enough to verify the frame. */
+  private queueVisibleFit(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.diag("arm-pair", { attempts: this.visibleFitAttempts });
+    const epoch = this.fitEpoch;
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
+    }
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
+    if (this.visibleFitTimer === null) {
+      this.visibleFitTimer = window.setTimeout(() => this.onVisibleFit(false, epoch), VISIBLE_FIT_TIMER_MS);
+    }
+  }
+
+  /** Arms ONLY the frame probe — the wake detector for a resize this page is
+   *  not allowed to write yet. A parked or hidden page defers rAF until it
+   *  paints again, so a queued frame costs nothing while withheld and its
+   *  delivery IS the reactivation. The timer twin is never armed here: on a
+   *  withheld write its delivery can change nothing — it would fit, suppress,
+   *  and re-arm forever, a perpetual 250ms poll on a dormant page.
+   *
+   *  The probe carries a fit budget too: a transient measurement bail on the
+   *  wake frame must retry through the delivery pair like any scheduled fit.
+   *  Seeding here covers the arms that happen outside a fit — a suppressed
+   *  force-send on a parked page — where no budget is running; a fit that
+   *  withholds mid-flight instead preserves its own, because onVisibleFit no
+   *  longer zeroes the attempts while a probe is armed. Without either, the
+   *  first wake bail decremented below zero and stranded the owed write until
+   *  an unrelated activation signal. A live budget is left alone: the probe
+   *  borrows it rather than extending it. */
+  private armWakeProbe(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.diag("arm-wake");
+    if (this.visibleFitAttempts <= 0) {
+      this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
+    }
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
+    }
+    const epoch = this.fitEpoch;
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
+  }
+
+  /** Whichever of the twin triggers delivers first runs the fit and drops the
+   *  other. The channel the delivery arrived on is the parked detector: the
+   *  timer only wins when the frame armed beside it starved, so a timer
+   *  delivery marks the page parked and this fit writes nothing. A fit that
+   *  still cannot measure the host retries within the attempt budget — a
+   *  transient bail used to be FINAL, which is how one bad instant could strand
+   *  the pane on a peer's grid permanently. */
+  private onVisibleFit(deliveredByFrame: boolean, epoch: number): void {
+    // A delivery stamped before the latest concession does NOTHING: the claim
+    // it carried was forfeited, so it may not write, refit, reclassify the
+    // page, or clear the pair's handles — which by now may hold newer work.
+    if (epoch !== this.fitEpoch) {
+      this.diag("stale-fit", { epoch, fitEpoch: this.fitEpoch });
+      return;
+    }
+    this.parked = !deliveredByFrame;
+    if (this.visibleFitTimer !== null) {
+      window.clearTimeout(this.visibleFitTimer);
+      this.visibleFitTimer = null;
+    }
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
       this.visibleFitFrame = null;
-      this.fitVisibleHost();
-    });
+    }
+    if (this.stopped) {
+      return;
+    }
+    const settled = this.fitVisibleHost();
+    this.diag("fire", { ch: deliveredByFrame ? "raf" : "timer", ok: settled });
+    if (settled || --this.visibleFitAttempts <= 0 || this.container.isConnected === false) {
+      // A frame still armed is the wake probe a withheld write queued inside
+      // this fit — its delivery retries a transient bail through the delivery
+      // pair like any scheduled fit, so the budget it runs on is preserved
+      // rather than zeroed with this fit's. Nothing armed means truly done.
+      if (this.visibleFitFrame === null) {
+        this.visibleFitAttempts = 0;
+      }
+      return;
+    }
+    this.queueVisibleFit();
   }
 
   /** Drops activation work queued before a direct user scroll. Leaving that frame
    * alive lets it run after the input fit and rebase the restore onto the new user
    * revision, which makes the first gesture appear inert. */
   private cancelVisibleFitFrame(): void {
+    this.diag("cancel");
+    this.visibleFitAttempts = 0;
+    if (this.visibleFitTimer !== null) {
+      window.clearTimeout(this.visibleFitTimer);
+      this.visibleFitTimer = null;
+    }
     if (this.visibleFitFrame === null) {
       return;
     }
@@ -1466,34 +1845,52 @@ export class AttachTerminal {
   /** Reconciles xterm's grid with this host only when the host is measurable and the
    *  FitAddon proposes a real change. A peer-owned MsgResize remains authoritative
    *  while this client is inactive; activation/wheel makes this client the newest
-   *  writer once, without a resize-echo ping-pong between visible clients. */
-  private fitVisibleHost(): void {
+   *  writer once, without a resize-echo ping-pong between visible clients.
+   *
+   *  Returns whether the pane reached a settled answer — measured the host and
+   *  either fit or decided no fit was due. False means the measurement itself
+   *  failed (xterm metrics mid-invalidation, the element mid-move, a detach
+   *  between proposal and fit): a transient the scheduled path retries within
+   *  its attempt budget. A zero-size pane reports settled — it is genuinely
+   *  hidden, and the intersection observer already owns refitting it when it
+   *  comes back. */
+  private fitVisibleHost(): boolean {
     if (this.stopped) {
-      return;
+      return true;
+    }
+    const host = { width: this.container.clientWidth, height: this.container.clientHeight };
+    this.diag("fit", { w: host.width, h: host.height });
+    if (host.width <= 0 || host.height <= 0) {
+      return true;
     }
     let proposed;
     try {
       proposed = this.fit.proposeDimensions();
     } catch {
-      return; // xterm has not painted metrics yet, or the container detached
+      return false; // xterm has not painted metrics yet, or the element detached
     }
-    const host = { width: this.container.clientWidth, height: this.container.clientHeight };
-    if (!hasVisibleTerminalGeometry(host, proposed)) {
-      return;
+    if (proposed === undefined) {
+      return false;
     }
     const needsFit = shouldRefitVisibleTerminal(host, { rows: this.term.rows, cols: this.term.cols }, proposed);
     if (needsFit) {
       try {
         this.fit.fit();
       } catch {
-        return; // container detached between proposal and fit
+        return false; // detached between proposal and fit
       }
-      this.sendResize(this.term.rows, this.term.cols, false);
     }
+    // Deduped internally: a no-op when the PTY already knows this grid. The
+    // important case is a grid that diverged while this page was parked — a
+    // parked fit is local-only (sendResize refuses the wire write), so the
+    // first fit after an unpark must flush the owed resize even when xterm
+    // itself needed no refit.
+    this.sendResize(this.term.rows, this.term.cols, false);
     // A second peer can already have returned xterm to this host's local grid. No
     // fit is needed in that case, but its reflow still displaced the saved line.
     this.scheduleViewportRestore(this.term.rows, this.term.cols);
     this.connectAfterInitialFit();
+    return true;
   }
 
   /** Restores the pre-peer reading position after xterm has rendered its new grid.
@@ -1509,6 +1906,7 @@ export class AttachTerminal {
     const scheduledUserScroll = this.userScrollRevision;
     this.viewportRestoreFrame = window.requestAnimationFrame(() => {
       this.viewportRestoreFrame = null;
+      this.diag("vp-fire", { r: rows, c: cols });
       if (this.stopped || this.term.rows !== rows || this.term.cols !== cols) {
         return;
       }
@@ -1553,64 +1951,271 @@ export class AttachTerminal {
   }
 
   private scheduleFit(): void {
+    this.diag("arm-ro");
+    const epoch = this.fitEpoch;
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
     }
     this.resizeTimer = window.setTimeout(() => {
       this.resizeTimer = null;
-      if (this.stopped) {
+      this.diag("fire-ro");
+      // The debounce is armed on an observer signal, not through the pair — a
+      // concession cannot recall it by handle either, so it carries the same
+      // epoch: a delivery queued before the yield must not fit the pane's
+      // former grid back over the one just conceded.
+      if (this.stopped || epoch !== this.fitEpoch) {
         return;
       }
-      this.fitVisibleHost();
+      // A resize that lands while xterm cannot measure (renderer metrics mid-
+      // invalidation, the element mid-move) gets no second observer event: the
+      // box has already changed. Dropping the failed fit here left the old grid in
+      // place until an unrelated signal (#6215, a phone's keyboard open/close). A
+      // failed measurement hands off to the scheduled path's retry budget.
+      if (!this.fitVisibleHost()) {
+        this.scheduleVisibleFit();
+      }
     }, RESIZE_DEBOUNCE_MS);
   }
 
   /** Sends an OpResize for the given size unless it's unchanged. `force` re-sends
-   *  even an unchanged size (used on connect to (re)assert our size to the server). */
+   *  even an unchanged size (used on connect to (re)assert our size to the server).
+   *  A parked page never writes the shared grid: its fit still runs so xterm's
+   *  DOM stays honest, but no OpResize may leave — an unpainted page's resize
+   *  cannot be an activation, and it must not steal a live visible peer's grid.
+   *  document.visibilityState covers hidden pages; `parked` covers occluded
+   *  pages that still report 'visible' while their frames starve.
+   *
+   *  An owed write re-arms only a channel that can change its outcome.
+   *  Withheld on a parked/hidden page, that is the frame probe alone — its
+   *  delivery IS the reactivation, and it costs nothing while queued. The
+   *  timer twin is never armed for a withheld write (each tick would just
+   *  fit-and-withhold again — a perpetual poll), and a dead socket arms
+   *  nothing at all: the connect path force-sends the current size on open.
+   *  lastRows/lastCols are only credited once send() reports the frame
+   *  actually left — crediting a dropped write would erase the divergence
+   *  marker and silence every later attempt (the phantom-sent strand). */
   private sendResize(rows: number, cols: number, force: boolean): void {
     if (rows <= 0 || cols <= 0) {
       return;
     }
-    if (!force && rows === this.lastRows && cols === this.lastCols) {
+    // Before the first probe delivery, parked is UNKNOWN — this may be an
+    // occluded page still reporting visibilityState='visible'. The write
+    // defers to whichever twin delivers first: that fit carries or withholds
+    // the size. Nothing extra is armed (the constructor's pair already is),
+    // and lastRows/lastCols stay un-credited so the classified fit converges
+    // on its own — except a force write, whose claim semantics the deferred
+    // deduped flush would lose to an intervening echo credit (the field note).
+    if (this.parked === null) {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "unclassified" });
       return;
     }
-    this.lastRows = rows;
-    this.lastCols = cols;
-    this.send(encode(resizeFrame(rows, cols)));
+    if (this.parked ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")) {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "withheld" });
+      this.retryOwedResize(rows, cols);
+      return;
+    }
+    force ||= this.owedForceResize;
+    if (!force && rows === this.lastRows && cols === this.lastCols) {
+      this.diag("send", { r: rows, c: cols, f: force, out: "dedupe" });
+      return;
+    }
+    if (this.send(encode(resizeFrame(rows, cols)))) {
+      this.lastRows = rows;
+      this.lastCols = cols;
+      this.owedForceResize = false;
+      this.diag("send", { r: rows, c: cols, f: force, out: "wire" });
+      return;
+    }
+    this.diag("send", { r: rows, c: cols, f: force, out: "dropped" });
+    // The socket could not carry the frame. It stays owed — lastSent is
+    // deliberately NOT touched — and the connect path force-sends the current
+    // size on open: socket-open is the only channel that can change this
+    // outcome, so nothing here is armed — a dead socket never polls.
+  }
+
+  /** Keeps the wake probe armed while a resize is owed — withheld by a
+   *  parked/hidden page. Self-limiting: the check re-reads the divergence,
+   *  so a converged grid stops re-arming — UNLESS the owed write is a claim,
+   *  which has no wire-visible effect to converge against and must still
+   *  reach the broker (owedForceResize). Re-arms ONLY the frame probe —
+   *  the channel whose delivery can change the outcome; arming the timer
+   *  would just fit-and-withhold again on every tick. */
+  private retryOwedResize(rows: number, cols: number): void {
+    if (this.owedForceResize || rows !== this.lastRows || cols !== this.lastCols) {
+      this.armWakeProbe();
+    }
   }
 
   /** Applies the server's authoritative size to xterm without echoing it back out
    *  as an OpResize (which would ping-pong). Records it as our last-known size so a
    *  later identical local fit doesn't re-send. */
   private applyEchoedSize(rows: number, cols: number): void {
+    this.diag("echo", { r: rows, c: cols });
     this.lastRows = rows;
     this.lastCols = cols;
-    if (rows !== this.term.rows || cols !== this.term.cols) {
-      // Capture only the FIRST peer-owned resize in a run. Further peer echoes may
-      // already have collapsed/reflowed the buffer, but the first boundary still
-      // knows where this client was reading in its own grid. The active-host fit
-      // consumes and clears this value before its own echo comes back.
-      if (this.pendingViewport === null) {
-        const buffer = this.term.buffer.active;
-        const atBottom = buffer.viewportY >= buffer.baseY;
-        let marker: IMarker | null = null;
-        if (!atBottom) {
-          try {
-            marker = this.term.registerMarker(viewportMarkerOffset(buffer));
-          } catch {
-            // Alternate buffers cannot register markers; the absolute line below
-            // is still safer than a bottom distance that grows stale with output.
-          }
-        }
-        this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
-      }
-      this.cancelViewportRestoreFrame();
-      try {
-        this.term.resize(cols, rows);
-      } catch {
-        // ignore an out-of-range size from a racing peer
-      }
+    // The subscribe admission is spent by the first DELIVERED echo — the
+    // broker's replay of the authority the PTY already had — whether or not it
+    // moves this emulator. A pane that already owns the grid sees its replay
+    // as a no-op; leaving the flag to a divergent echo would hand it to the
+    // peer's first real write, which then takes the free pass without seeding
+    // the contest record.
+    const admitted = this.admittedEcho;
+    this.admittedEcho = true;
+    if (rows === this.term.rows && cols === this.term.cols) {
+      return;
     }
+    // Capture only the FIRST peer-owned resize in a run. Further peer echoes may
+    // already have collapsed/reflowed the buffer, but the first boundary still
+    // knows where this client was reading in its own grid. The active-host fit
+    // consumes and clears this value before its own echo comes back.
+    if (this.pendingViewport === null) {
+      const buffer = this.term.buffer.active;
+      const atBottom = buffer.viewportY >= buffer.baseY;
+      let marker: IMarker | null = null;
+      if (!atBottom) {
+        try {
+          marker = this.term.registerMarker(viewportMarkerOffset(buffer));
+        } catch {
+          // Alternate buffers cannot register markers; the absolute line below
+          // is still safer than a bottom distance that grows stale with output.
+        }
+      }
+      this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
+      this.diag("vp-cap", { atBottom });
+    }
+    if (this.container.clientWidth <= 0 || this.container.clientHeight <= 0) {
+      // A pane that cannot be measured cannot contest: the echo applies
+      // verbatim, wire authority with no live host to answer for it.
+      this.diag("echo-hidden", { r: rows, c: cols });
+      this.applyForeignEchoToEmulator(rows, cols);
+      return;
+    }
+    // A measurable visible host owns its grid, so a contested echo never
+    // resizes the emulator: the same-task reassert refits to the local grid
+    // anyway, and the foreign grid it carried is never painted (#6215) — the
+    // resize was pure churn, an invisible grow↔shrink pair that drags the
+    // buffer's scrollback into the screen and back, where a badly timed shrink
+    // can drop it for good (#6964). The foreign grid reaches the emulator only
+    // when the pane CONCEDES to it — or while the host cannot be measured at
+    // this instant, where the retry pair owns the reclaim and the echo applies
+    // verbatim until it lands. The contest bookkeeping is unchanged: the same
+    // foreign grid echoed again inside the yield window is an insistent
+    // writer and last-resize-wins lets it prevail rather than ping-pong.
+    //
+    // Except the admission echo itself: the broker's replay of the authority
+    // the PTY already had, delivered before our claim could possibly be on
+    // the wire. It earns the same refit, but it is no sighting of a
+    // contested write: counting it makes the peer's first real answer to our
+    // claim look like a repeat, and the activation yields to the grid it was
+    // meant to take (#6635).
+    if (!admitted) {
+      this.diag("echo-admit", { r: rows, c: cols });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    const now = Date.now();
+    const key = `${rows}x${cols}`;
+    const last = this.contestedEchoes.get(key);
+    if (last === undefined || now - last >= FOREIGN_ECHO_YIELD_MS) {
+      for (const [k, at] of this.contestedEchoes) {
+        if (now - at >= FOREIGN_ECHO_YIELD_MS) {
+          this.contestedEchoes.delete(k);
+        }
+      }
+      this.contestedEchoes.set(key, now);
+      this.diag("echo-contest", { key, dt: last === undefined ? -1 : Math.round(now - last) });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    this.diag("echo-yield", { key, dt: Math.round(now - last) });
+    // The pane yielded to an insistent writer: the foreign grid is
+    // authoritative now, and this is the only place it reaches the emulator.
+    // Whatever is still armed — the deferred wire half of a forfeited
+    // reclaim, a parked page's wake probe, an rAF or debounce callback the
+    // browser already dispatched — was queued to re-assert the grid just
+    // conceded. Delivered now it would refit the emulator off the
+    // authoritative grid and write the conceded size back out — as would a
+    // force write still owed from before the concession. The epoch advances
+    // with the concession: anything stamped before it dies on arrival.
+    this.cancelVisibleFitFrame();
+    this.fitEpoch += 1;
+    this.owedForceResize = false;
+    this.applyForeignEchoToEmulator(rows, cols);
+  }
+
+  /** Applies a foreign grid the pane has accepted as authoritative — the
+   *  yielded concession, a pane too hidden to contest, or the transient
+   *  apply while an unmeasurable host's reclaim retries through the pair. A
+   *  contested echo never reaches this: reassertHostFit refits the emulator
+   *  in the same task, so resizing here would only churn the buffer. */
+  private applyForeignEchoToEmulator(rows: number, cols: number): void {
+    this.cancelViewportRestoreFrame();
+    try {
+      this.term.resize(cols, rows);
+    } catch {
+      // ignore an out-of-range size from a racing peer
+    }
+  }
+
+  /** Re-asserts this host's fit after a foreign echo moved the emulator — in
+   *  the same task, not on a scheduled frame. A measurable visible host owns
+   *  its grid, so the emulator is refit before the echo handler returns and
+   *  the foreign size is never painted: a grid that does not fit its host is
+   *  not merely ugly for a frame, it is a lie anything can read (the #6215
+   *  flake sampled one as this pane's own baseline). A host that cannot be
+   *  measured at this instant — xterm's metrics mid-invalidation, the element
+   *  mid-move — falls back to the scheduled-fit pair, which retries within
+   *  its attempt budget like any other failed measurement.
+   *
+   *  The wire reclaim is a different matter: a stale `parked === false`
+   *  cannot clear it. Every flag-clearing signal is trusted input or a
+   *  rendering-step delivery — neither can arrive on an occluded page — but
+   *  a resize echo is a NETWORK event and can land exactly there, where
+   *  visibilityState still reads 'visible' and frames have already starved.
+   *  Writing on that stale 'live' would resize the shared PTY out from under
+   *  the active peer — the violation the parked latch exists to prevent. So
+   *  a `false` reading is downgraded to unclassified before the fit: the
+   *  local refit still runs at once, while the write defers to the delivery
+   *  pair, whose first delivery classifies the page and flushes whatever is
+   *  owed (a starved twin marks the page parked and the wake probe alone
+   *  owns the flush — never a timer poll). */
+  private reassertHostFit(): boolean {
+    this.diag("reassert", { parked: this.parked });
+    if (this.parked === false) {
+      this.parked = null;
+    }
+    const settled = this.fitVisibleHost();
+    if (!settled || this.parked === null) {
+      // An unmeasured host retries through the pair as before; a write
+      // deferred by the unclassified latch arms nothing of its own —
+      // sendResize trusts "the constructor's pair" — so this path owes the
+      // classification pair explicitly: its delivery both classifies the
+      // page and carries the withheld grid out.
+      this.scheduleVisibleFit();
+    }
+    return settled;
+  }
+
+  /** Appends one #6964 trace entry when the page opted in — see the module
+   *  header above. Every arm, delivery, decision and write of the resize
+   *  machinery funnels here so a late OpResize names its producer. */
+  private diag(ev: string, d?: unknown): void {
+    const w = (globalThis as { window?: TermDiagHost }).window;
+    if (w === undefined || w.__afTermDiag !== true) {
+      return;
+    }
+    const trace = w.__afTermTrace ?? (w.__afTermTrace = []);
+    if (trace.length >= TERM_DIAG_LIMIT) {
+      return;
+    }
+    trace.push({ t: holdClockMs(), id: this.diagId, ev, d, site: termDiagSite() });
   }
 
   /** Writes a frame if the socket can carry one right now. Returns whether it

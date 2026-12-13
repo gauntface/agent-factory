@@ -81,7 +81,7 @@ func TestPrepareLaunchConversationSeedsClaudeSessionID(t *testing.T) {
 	inst := &Instance{ID: id, Title: "worker"}
 	inst.SetTmuxSession(tmux.NewTmuxSession("worker", tmux.ProgramClaude))
 
-	got := prepareLaunchConversation(inst, "claude --model sonnet")
+	got := prepareLaunchConversation(inst, "claude --model sonnet", inst.ID)
 
 	require.Equal(t, "claude --model sonnet --session-id "+id, got)
 	conv := inst.AgentConversation()
@@ -112,7 +112,7 @@ func TestPrepareLaunchConversationResumesCarriedConversation(t *testing.T) {
 	}
 	inst.SetTmuxSession(tmux.NewTmuxSession("root", tmux.ProgramClaude))
 
-	got := prepareLaunchConversation(inst, "claude --dangerously-skip-permissions")
+	got := prepareLaunchConversation(inst, "claude --dangerously-skip-permissions", inst.ID)
 
 	require.Equal(t, "claude --dangerously-skip-permissions --resume "+priorID, got)
 	require.Equal(t, priorID, inst.AgentConversation().ID,
@@ -124,9 +124,9 @@ func TestPrepareLaunchConversationResumesCarriedConversation(t *testing.T) {
 
 // TestPrepareLaunchConversationIgnoresCarriedConversationForAnotherAgent: the
 // carry is only honored when the program will actually run the agent that owns
-// the conversation. A root handed off to another agent, or a root_agents
-// program pointed at one, must launch fresh rather than have a codex id
-// handed to claude.
+// the conversation. A session handed off to another agent, or a custom program
+// pointed at one, must launch fresh rather than have a codex id handed to
+// claude.
 func TestPrepareLaunchConversationIgnoresCarriedConversationForAnotherAgent(t *testing.T) {
 	const instanceID = "5299e00d-1111-4222-8333-f7045e07a242"
 	inst := &Instance{
@@ -140,15 +140,15 @@ func TestPrepareLaunchConversationIgnoresCarriedConversationForAnotherAgent(t *t
 	}
 	inst.SetTmuxSession(tmux.NewTmuxSession("root", tmux.ProgramClaude))
 
-	got := prepareLaunchConversation(inst, "claude --dangerously-skip-permissions")
+	got := prepareLaunchConversation(inst, "claude --dangerously-skip-permissions", inst.ID)
 
 	require.Equal(t, "claude --dangerously-skip-permissions --session-id "+instanceID, got)
 	require.Equal(t, instanceID, inst.AgentConversation().ID)
 	require.Equal(t, tmux.ProgramClaude, inst.AgentConversation().Agent)
 }
 
-// TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone: a root_agents
-// program that already pins its own --resume/--session-id owns the decision.
+// TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone: a custom program
+// that already pins its own --resume/--session-id owns the decision.
 // ResumeProgramWithConversationID refuses to add a second one, so the launch
 // falls through with the command untouched and no conversation recorded.
 func TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone(t *testing.T) {
@@ -162,7 +162,7 @@ func TestPrepareLaunchConversationLeavesAUserPinnedResumeAlone(t *testing.T) {
 	}
 	inst.SetTmuxSession(tmux.NewTmuxSession("root", tmux.ProgramClaude))
 
-	got := prepareLaunchConversation(inst, "claude --resume pinned-by-the-user")
+	got := prepareLaunchConversation(inst, "claude --resume pinned-by-the-user", inst.ID)
 
 	require.Equal(t, "claude --resume pinned-by-the-user", got)
 	require.False(t, inst.AgentConversation().HasID())

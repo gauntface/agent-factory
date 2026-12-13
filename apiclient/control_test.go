@@ -88,9 +88,42 @@ func TestControlRoundTrips(t *testing.T) {
 		c := routeServer(t, "ArchiveSession", func([]byte) apiproto.Envelope {
 			return apiproto.Success(daemon.ArchiveSessionResponse{ArchivedPath: "/arch/alpha"})
 		})
-		path, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		path, _, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
 		if err != nil || path != "/arch/alpha" {
 			t.Fatalf("ArchiveSession = %q, %v; want /arch/alpha", path, err)
+		}
+	})
+
+	t.Run("ArchiveSession returns workspace", func(t *testing.T) {
+		want := &session.ArchivedWorkspaceData{Host: "box1", Dir: "/home/agent/.agent-factory/sessions/alpha/worktree"}
+		c := routeServer(t, "ArchiveSession", func([]byte) apiproto.Envelope {
+			return apiproto.Success(daemon.ArchiveSessionResponse{
+				ArchivedPath:      "/arch/alpha",
+				ArchivedWorkspace: want,
+			})
+		})
+		path, ws, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		if err != nil || path != "/arch/alpha" {
+			t.Fatalf("ArchiveSession = %q, %v; want /arch/alpha", path, err)
+		}
+		if ws == nil || ws.Host != want.Host || ws.Dir != want.Dir {
+			t.Fatalf("ArchiveSession workspace = %+v, want %+v", ws, want)
+		}
+	})
+
+	t.Run("ArchiveSession returns the committed record", func(t *testing.T) {
+		c := routeServer(t, "ArchiveSession", func([]byte) apiproto.Envelope {
+			return apiproto.Success(daemon.ArchiveSessionResponse{
+				ArchivedPath: "/arch/alpha",
+				Instance:     session.InstanceData{ID: "sess_1", Title: "alpha", Status: session.Archived, Liveness: session.LiveArchived},
+			})
+		})
+		_, _, inst, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		if err != nil {
+			t.Fatalf("ArchiveSession: %v", err)
+		}
+		if inst.Title != "alpha" || inst.Liveness != session.LiveArchived {
+			t.Fatalf("ArchiveSession record = %+v, want the archived row (#8260)", inst)
 		}
 	})
 
@@ -107,7 +140,7 @@ func TestControlRoundTrips(t *testing.T) {
 				},
 			})
 		})
-		path, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
+		path, _, _, err := c.ArchiveSession(daemon.ArchiveSessionRequest{Title: "alpha"})
 		if path != "/arch/alpha" || !IsMutationCommitted(err) {
 			t.Fatalf("ArchiveSession = %q, %T %v; want path plus committed warning", path, err, err)
 		}
@@ -271,7 +304,7 @@ func TestControlRoundTrips(t *testing.T) {
 		c := routeServer(t, "ResumeFromLimit", func([]byte) apiproto.Envelope {
 			return apiproto.Success(daemon.ResumeFromLimitResponse{OK: true})
 		})
-		if err := c.ResumeFromLimit(daemon.ResumeFromLimitRequest{Title: "alpha"}); err != nil {
+		if _, err := c.ResumeFromLimit(daemon.ResumeFromLimitRequest{Title: "alpha"}); err != nil {
 			t.Fatalf("ResumeFromLimit: %v", err)
 		}
 	})
@@ -279,7 +312,7 @@ func TestControlRoundTrips(t *testing.T) {
 		c := routeServer(t, "ResumeFromLimit", func([]byte) apiproto.Envelope {
 			return apiproto.Success(daemon.ResumeFromLimitResponse{Reason: "another operation owns the retry"})
 		})
-		if err := c.ResumeFromLimit(daemon.ResumeFromLimitRequest{Title: "alpha"}); err == nil {
+		if _, err := c.ResumeFromLimit(daemon.ResumeFromLimitRequest{Title: "alpha"}); err == nil {
 			t.Fatal("ResumeFromLimit must not report success when the daemon performed no retry")
 		}
 	})
@@ -292,7 +325,7 @@ func TestControlRoundTrips(t *testing.T) {
 				},
 			})
 		})
-		err := c.ResumeFromLimit(daemon.ResumeFromLimitRequest{Title: "alpha"})
+		_, err := c.ResumeFromLimit(daemon.ResumeFromLimitRequest{Title: "alpha"})
 		if !IsMutationCommitted(err) {
 			t.Fatalf("ResumeFromLimit error = %T %v, want committed warning", err, err)
 		}
@@ -355,11 +388,12 @@ func TestTaskMutationsCarryProjectExpectation(t *testing.T) {
 			_ = json.Unmarshal(b, &got)
 			return apiproto.Success(daemon.TriggerTaskResponse{OK: true})
 		})
-		if err := c.TriggerTask("t-1", expect); err != nil {
+		if err := c.TriggerTask("t-1", expect, task.ActorTUI); err != nil {
 			t.Fatalf("TriggerTask: %v", err)
 		}
-		if got.ID != "t-1" || got.Expect != expect {
-			t.Fatalf("daemon saw id=%q expect=%+v; want id=t-1 expect=%+v", got.ID, got.Expect, expect)
+		if got.ID != "t-1" || got.Expect != expect || got.Actor != string(task.ActorTUI) {
+			t.Fatalf("daemon saw id=%q expect=%+v actor=%q; want id=t-1 expect=%+v actor=%q",
+				got.ID, got.Expect, got.Actor, expect, task.ActorTUI)
 		}
 	})
 }

@@ -100,7 +100,8 @@ func TestHookProvisionSSHCommandPinsVerification(t *testing.T) {
 		Host: "10.0.0.7", User: "af", Port: 2222, HostKey: provisionKey,
 	})
 
-	assert.Contains(t, cmd, "UserKnownHostsFile='/af/known_hosts'", "verification must use the pinned file")
+	assert.Contains(t, cmd, `UserKnownHostsFile="/af/known_hosts"`,
+		"verification must use the pinned file, double-quoted at the ssh config layer so a spaced path stays one file")
 	assert.Contains(t, cmd, "StrictHostKeyChecking=yes", "with strict checking, or the pin decides nothing")
 	assert.Contains(t, cmd, "GlobalKnownHostsFile=/dev/null",
 		"or a system-wide entry for a recycled address could satisfy the check instead of our key")
@@ -139,6 +140,7 @@ func TestHookProvisionSSHCommandEmitsOnlyKnownOptions(t *testing.T) {
 		"RemoteCommand":         "7.6",
 		"StrictHostKeyChecking": "1.2",
 		"BatchMode":             "1.2",
+		"ForwardAgent":          "1.2",
 	}
 
 	// BOTH shapes: a full record emits `-p` and `user@host`; a minimal one emits
@@ -237,7 +239,7 @@ func TestProvisionedSessionKeepsTheHookBackendIdentity(t *testing.T) {
 	p.hooks.DeleteCmd = "/bin/echo"
 	p.hooks.ProvisionCmd = "/bin/echo"
 
-	backend := p.provisionedBackend()
+	backend := p.provisionedBackend(nil)
 	assert.Equal(t, "remote", backend.Type(),
 		"a provision_cmd session must persist as a hook session, or restore looks for sandbox_ssh")
 

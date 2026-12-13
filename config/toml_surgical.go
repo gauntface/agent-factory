@@ -1,6 +1,7 @@
 package config
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -456,6 +457,77 @@ func deleteTOMLInlineTableMember(line, section, leaf string) (string, bool) {
 		body = body[:members[target-1].trimEnd] + body[member.trimEnd:]
 	}
 	return line[:start] + body + line[end:], true
+}
+
+// removeTOMLTopLevelTable excises a whole top-level table, in every spelling
+// TOML gives it: the `[table]` header with its body, `[table.<sub>]` headers
+// (each with its own body), `table.<dotted> = …` and `table = …` assignments
+// at the document root, and any `[[table]]` array-of-tables spelling. Comment
+// blocks attached to a removed header go with it (the same association rule
+// deleteTOMLScalarForMove uses); comments above the FIRST header in the file
+// stay, by that same rule.
+//
+// It reports removed=false when no spelling could be found — the decoded shape
+// claiming a presence the text does not carry means the two disagree about the
+// file, and claiming a removal would report the warning as over while the key
+// stays. The caller (af config migrate) turns that into the refusal every
+// unfindable key gets.
+func removeTOMLTopLevelTable(content, table string) (string, bool, error) {
+	data := []byte(content)
+
+	type tableBlock struct {
+		start  int
+		target bool
+	}
+	var (
+		parser       unstable.Parser
+		currentTable []string
+		currentBlock *tableBlock
+		ranges       []byteRange
+	)
+	parser.Reset(data)
+	for parser.NextExpression() {
+		expr := parser.Expression()
+		parts, firstKeyOffset := tomlExpressionKey(expr)
+		switch expr.Kind {
+		case unstable.Table, unstable.ArrayTable:
+			start, _ := wholeLineRange(data, firstKeyOffset, firstKeyOffset)
+			if currentBlock != nil && currentBlock.target {
+				end := leadingTableCommentStart(data, start, currentBlock.start)
+				ranges = append(ranges, byteRange{start: currentBlock.start, end: end})
+			}
+			isTarget := len(parts) >= 1 && parts[0] == table
+			blockStart := start
+			if isTarget && currentBlock != nil {
+				blockStart = leadingTableCommentStart(data, start, currentBlock.start)
+			}
+			currentTable = parts
+			currentBlock = &tableBlock{start: blockStart, target: isTarget}
+		case unstable.KeyValue:
+			// A `table… = …` spelling only defines the top-level table when it
+			// sits in the root block; inside another table it defines that
+			// table's nested value and is not ours.
+			if len(currentTable) == 0 && len(parts) >= 1 && parts[0] == table {
+				raw := expr.Raw
+				start, end := wholeLineRange(data, int(raw.Offset), int(raw.Offset+raw.Length))
+				ranges = append(ranges, byteRange{start: start, end: end})
+			}
+		}
+	}
+	if err := parser.Error(); err != nil {
+		return "", false, err
+	}
+	if currentBlock != nil && currentBlock.target {
+		ranges = append(ranges, byteRange{start: currentBlock.start, end: len(data)})
+	}
+	if len(ranges) == 0 {
+		return content, false, nil
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start > ranges[j].start })
+	for _, r := range ranges {
+		data = append(data[:r.start], data[r.end:]...)
+	}
+	return string(data), true, nil
 }
 
 // tomlRootScalarRawValue returns the value text of a root-block `leaf = …`

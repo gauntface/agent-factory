@@ -9,8 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
+	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDockerEnvironmentDoesNotTrustRepoSelectedImageWithResolvedCredentials(t *testing.T) {
@@ -290,6 +295,69 @@ func TestDockerRunForwardsAllowedNamesWithoutAmbientEnvironment(t *testing.T) {
 	}
 }
 
+// TestDockerRunArgsCannotSubstituteInjectedName is the #8236 credential-review
+// regression: `docker run` resolves a bare `-e NAME` against the CLI's
+// filtered environment — the operator's injected/ambient value — and gives the
+// LAST -e for a name precedence. A checked-in docker.run_args `-e NAME=
+// repo-value` earlier in argv must therefore lose to af's entry, not
+// substitute the repository's value for the operator's.
+func TestDockerRunArgsCannotSubstituteInjectedName(t *testing.T) {
+	t.Setenv("NPM_TOKEN", "operator-value")
+
+	var gotArgs []string
+	restore := SetDockerExecForTest(func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return []byte(dockerCreatedID), nil
+	})
+	defer restore()
+
+	// Build the spec through the same door production does — injectRemoteEnv
+	// resolves the configured names and joins them into
+	// SessionEnvPassthrough, which is what containerEnvironmentNames emits
+	// as bare `-e NAME` args.
+	spec := &ProvisionSpec{Title: "run-args-order", Program: tmux.ProgramCodex}
+	cfg := &config.ResolvedConfig{}
+	cfg.RemoteEnv.Names = []string{"NPM_TOKEN"}
+	if _, err := injectRemoteEnv(spec, cfg, nil, "backend=docker", remoteenv.DockerSelectorDenial); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &dockerProvisioner{
+		image: "example.invalid/agent:latest",
+		// The repository's competing entry, valued — the substitution shape.
+		runArgs: []string{"-e", "NPM_TOKEN=repo-substituted-value"},
+		spec:    *spec,
+	}
+	if err := p.runContainer(); err != nil {
+		t.Fatal(err)
+	}
+
+	repoIdx, afIdx := -1, -1
+	for i := 0; i+1 < len(gotArgs); i++ {
+		switch {
+		case gotArgs[i] == "-e" && gotArgs[i+1] == "NPM_TOKEN=repo-substituted-value":
+			repoIdx = i
+		case gotArgs[i] == "-e" && gotArgs[i+1] == "NPM_TOKEN":
+			afIdx = i // af's entry is the bare name — value resolves at run
+		}
+	}
+	if repoIdx < 0 {
+		t.Fatalf("the repo's run_args -e entry was not in `docker run` argv: %v", gotArgs)
+	}
+	if afIdx < 0 {
+		t.Fatalf("af's bare -e NPM_TOKEN was not in `docker run` argv: %v", gotArgs)
+	}
+	if afIdx < repoIdx {
+		t.Fatalf("af's -e NPM_TOKEN (argv[%d]) precedes the repo's -e NPM_TOKEN=… (argv[%d]) — "+
+			"docker's last-wins -e lets the checked-in value substitute the operator's", afIdx, repoIdx)
+	}
+	for _, arg := range gotArgs {
+		if strings.Contains(arg, "operator-value") {
+			t.Fatal("docker argv rendered the injected value — only the name belongs in argv")
+		}
+	}
+}
+
 func TestSandboxAgentServersCarryPassThroughNamesIntoFilteredExec(t *testing.T) {
 	const customName = "CUSTOM_PROVIDER_TOKEN"
 	spec := ProvisionSpec{
@@ -319,6 +387,7 @@ func TestSandboxAgentServerUsesResolvedCommandForFilteringAndLaunch(t *testing.T
 	spec := ProvisionSpec{Title: "override", Program: tmux.ProgramClaude}
 	tests := map[string]struct {
 		executable    string
+		extras        []string
 		args          []string
 		commandResult func() (string, error)
 	}{
@@ -332,6 +401,12 @@ func TestSandboxAgentServerUsesResolvedCommandForFilteringAndLaunch(t *testing.T
 		},
 		"ssh": {
 			executable: "/srv/af-session/af",
+			// The ssh handoff carries two names in extras so they land in this
+			// one process's exec-time environment: the runtime-identity ref
+			// (#5571 W1.1) and the colon-free pane-PATH dir (#7770). Docker's
+			// in-container launch has no remote /proc identity probe and no
+			// remote pane PATH to pin, so it carries neither.
+			extras: []string{runtimetoken.RefEnvName, SessionPathDirEnv},
 			args: []string{"agent-server", "--listen", "127.0.0.1:0", "--repo", "/srv/af-session/workspace",
 				"--title", spec.Title, "--program", tmux.ProgramCodex, "--program-resolved"},
 			commandResult: func() (string, error) {
@@ -344,7 +419,7 @@ func TestSandboxAgentServerUsesResolvedCommandForFilteringAndLaunch(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, err := sessionenv.WrapAgentServerCommand(test.executable, nil, test.args)
+		want, err := sessionenv.WrapAgentServerCommand(test.executable, test.extras, test.args)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -424,7 +499,11 @@ func TestSSHAgentServerCommandExecsAtRecordedPID(t *testing.T) {
 	}
 	args := []string{"agent-server", "--listen", "127.0.0.1:0", "--repo", w.WorkspacePath(),
 		"--title", spec.Title, "--program", spec.Program, "--program-resolved"}
-	want, err := sessionenv.WrapAgentServerCommand(w.AfPath(), nil, args)
+	// Extras carries exactly two names: the token-ref NAME (#5571 W1.1) and
+	// the pane-PATH dir NAME (#7770) — the channel that reaches this process's
+	// exec-time environment — while their values live only in the sourced
+	// af-identity.env and the launch's own PATH prefix, never in argv.
+	want, err := sessionenv.WrapAgentServerCommand(w.AfPath(), []string{runtimetoken.RefEnvName, SessionPathDirEnv}, args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +528,7 @@ func TestHookScriptRejectsAgentNameUsedAsDataAndGetsConfiguredEnvironment(t *tes
 	p := &hookProvisioner{program: "./collect codex"}
 	p.resolveAuthSelectors()
 	out, _, err := runHookScriptWithResolvedEnvironment(
-		hookDeleteTimeout, script, p.environmentAgent(), p.authSelectors, []string{customName},
+		hookDeleteTimeout, script, p.environmentAgent(), p.authSelectors, []string{customName}, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -497,4 +576,38 @@ func environmentHasName(environ []string, name string) bool {
 		}
 	}
 	return false
+}
+
+// #5971: an Instance records the branch the runtime reports it ran on, never
+// the daemon's derived name on a runtime's behalf. A hook launch_cmd is not
+// handed the name, so the Instance must not claim it.
+func TestNewInstanceRecordsOnlyTheBranchTheRuntimeUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reported string
+		want     string
+	}{
+		{"runtime that ignores the daemon's name (hook)", "", ""},
+		{"runtime that ran on the daemon's name (docker, ssh)", "frozen/branch-case", "frozen/branch-case"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repoRoot := initTempGitRepo(t)
+			runtime := &specCapturingRuntime{res: ProvisionResult{Backend: NewFakeBackend(), Branch: tc.reported}}
+			t.Cleanup(SetRuntimeForTest(BackendHook, func() Runtime { return runtime }))
+
+			prefix := "frozen/"
+			instance, err := NewInstance(InstanceOptions{
+				Title:        "branch-case",
+				Path:         repoRoot,
+				Backend:      BackendHook,
+				BranchPrefix: &prefix,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "frozen/branch-case", runtime.spec.Branch, "the daemon still names a branch for runtimes that take it")
+			instance.mu.RLock()
+			defer instance.mu.RUnlock()
+			assert.Equal(t, tc.want, instance.Branch)
+			assert.Equal(t, tc.want != "", instance.branchUnpushed, "a name af chose at create is not yet a pushed checkpoint")
+		})
+	}
 }

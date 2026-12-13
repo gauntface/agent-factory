@@ -12,8 +12,15 @@ import (
 // runtime (#4429), so the op axis is clear and only the obligation itself says
 // the work is unfinished.
 func missionOwingInstance(t *testing.T) *Instance {
+	return missionOwingInstanceTitled(t, "owing")
+}
+
+// missionOwingInstanceTitled is the titled form of missionOwingInstance: any
+// title the daemon admits at creation can reach this owed state, so the
+// refusal's shell-safety must hold for hostile titles and not just "owing".
+func missionOwingInstanceTitled(t *testing.T, title string) *Instance {
 	t.Helper()
-	inst, err := NewInstance(InstanceOptions{Title: "owing", Path: t.TempDir(), Program: "claude"})
+	inst, err := NewInstance(InstanceOptions{Title: title, Path: t.TempDir(), Program: "claude"})
 	require.NoError(t, err)
 	inst.SetBackend(NewFakeBackend())
 	inst.SetStartedForTest(true)
@@ -82,6 +89,33 @@ func TestIdleEdgeDoesNotEndTheRunWhileAMissionIsOwed(t *testing.T) {
 	})
 }
 
+// A restart-restored PAUSED row reads started=false — the reattach pass skips
+// suspended rows on purpose — and the handoff gate's started check must not
+// refuse it before the caller's ensureRemoteAwake wake can rebind the runtime
+// the handoff moves (#5571 W11). The paused marker is the proof a runtime
+// exists to replace; an unstarted row WITHOUT it still refuses.
+func TestHandoffAdmitsARestoredPausedRow(t *testing.T) {
+	inst, err := NewInstance(InstanceOptions{Title: "paused", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	inst.SetBackend(NewFakeBackend())
+	inst.SetStatusForTest(Running)
+	// started stays false — the daemon restart's reattach skipped this row.
+	inst.ReconcilePaused(&PausedData{Since: time.Now(), Reason: "idle for 10m"})
+
+	require.NoError(t, inst.ValidateRuntimeAction(RuntimeActionHandoff),
+		"a paused row's runtime is suspended on the host, not absent — the wake rebinds it")
+	require.NoError(t, inst.ValidateHandoffRuntimeAction("gemini", ""),
+		"the account-aware entry point admits it too")
+
+	// The same row without its marker is the plain not-running refusal.
+	unpaused, err := NewInstance(InstanceOptions{Title: "idle", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	unpaused.SetBackend(NewFakeBackend())
+	unpaused.SetStatusForTest(Running)
+	require.ErrorContains(t, unpaused.ValidateRuntimeAction(RuntimeActionHandoff),
+		"is not running and cannot be handed off")
+}
+
 // A second handoff must not start while the first one's mission is unresolved:
 // SetPendingHandoffMission would overwrite the mission and its verdict, and
 // nothing else records that obligation. The op axis cannot carry this, because
@@ -105,6 +139,47 @@ func TestHandoffRefusedWhileAMissionIsOwed(t *testing.T) {
 	require.True(t, inst.ClearPendingHandoffMission("continue the inherited work"))
 	require.NoError(t, inst.Transition(ObserveLiveness(LiveRunning)))
 	require.NoError(t, inst.ValidateRuntimeAction(RuntimeActionHandoff))
+}
+
+// TestHandoffRefusedWhileAMissionIsOwedSuggestsPasteSafeCommands is the
+// end-to-end form of the shellsuggest routing guard: it builds a real
+// mission-owing Instance under a hostile title and confirms the refusal the
+// locking ValidateRuntimeAction returns carries BOTH of the seam's shell-safe
+// commands — resend, and retire with --delivered before the option terminator
+// — rather than the raw bytes or a flag named only in prose. The production
+// path is Instance -> LifecycleView().ValidateRuntimeAction ->
+// runtimeActionRefusal.Error(), and a title is user-chosen, so the printed
+// remedy for an owed mission must not depend on the title being shell-safe.
+// See runtime_action_admit_test.go's
+// TestRuntimeAction_HandoffMissionRefusalSuggestsPasteSafeCommands for the
+// direct LifecycleView sweep across title shapes.
+func TestHandoffRefusedWhileAMissionIsOwedSuggestsPasteSafeCommands(t *testing.T) {
+	const title = "my session"
+	inst := missionOwingInstanceTitled(t, title)
+
+	err := inst.ValidateRuntimeAction(RuntimeActionHandoff)
+	require.Error(t, err)
+
+	// The refusal embeds the seam's commands verbatim: the title is quoted (so
+	// it survives as one positional argument) and the option terminator is
+	// present (so pflag does not parse it as a flag). The raw `v.Title` would
+	// have printed `af sessions retry-limit my session`, which cobra rejects
+	// with "accepts 1 arg(s), received 2".
+	require.Contains(t, err.Error(), "`af sessions retry-limit -- 'my session'`")
+	require.NotContains(t, err.Error(), "`af sessions retry-limit my session`",
+		"the raw spaced title must not reach the printed command")
+
+	// --delivered rides before the terminator inside the second command, not
+	// after the positional: `-- 'my session' --delivered` reads the flag as a
+	// second title and cobra refuses the paste (#7803, #7806 review).
+	require.Contains(t, err.Error(), "`af sessions retry-limit --delivered -- 'my session'`")
+	require.NotContains(t, err.Error(), "-- 'my session' --delivered",
+		"the retire flag must precede the `--` terminator, not follow the positional")
+
+	// The account-aware entry point reaches the same refusal text.
+	handoffErr := inst.ValidateHandoffRuntimeAction("gemini", "")
+	require.ErrorContains(t, handoffErr, "af sessions retry-limit -- 'my session'")
+	require.ErrorContains(t, handoffErr, "af sessions retry-limit --delivered -- 'my session'")
 }
 
 // Resolving an owed mission WITHOUT a resend must still let the run end. The
@@ -137,7 +212,7 @@ func TestResolvingAnIdleOwedMissionEndsTheRunOnTheNextIdlePoll(t *testing.T) {
 		require.NoError(t, inst.Transition(ObserveLiveness(LiveReady)))
 		require.True(t, inst.TaskRunActive(), "precondition: the owed notice held the idle edge")
 
-		require.NoError(t, inst.ConfirmPendingManualAccountSwapDelivery("work", "personal"))
+		require.NoError(t, inst.ConfirmPendingAccountSwapDelivery("work", "personal"))
 		require.NoError(t, inst.Transition(ObserveLiveness(LiveReady)))
 
 		require.False(t, inst.TaskRunActive(),

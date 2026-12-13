@@ -165,44 +165,6 @@ func SaveState(state *State) error {
 	})
 }
 
-// TrySaveState is SaveState without the wait: it takes the state lock with
-// TryWithFileLock and reports acquired=false rather than blocking when another
-// process holds it.
-//
-// It exists for the LAUNCH CRITICAL PATH. SaveState takes a blocking
-// WithFileLock with no timeout, and this repo has a documented bug class where
-// work moved in front of the TUI turns a benign lock into a launch hang — af
-// starting up while another af (or a daemon) holds state.json would simply never
-// draw. A marker write is not worth that risk: the cost of losing the lock race
-// is that onboarding is offered once more on the next launch, which is a far
-// better failure than a terminal that never comes back.
-//
-// Callers on the launch path must treat acquired=false as "skip this write",
-// never as an error to surface or retry.
-func TrySaveState(state *State) (bool, error) {
-	configDir, err := GetConfigDir()
-	if err != nil {
-		return false, fmt.Errorf("failed to get config directory: %w", err)
-	}
-	// See SaveState: ahead of the lock, so it needs the #3845 guard itself.
-	if err := MkdirAllUnderAFHome(configDir, 0755); err != nil {
-		return false, fmt.Errorf("failed to create config directory: %w", err)
-	}
-
-	statePath := filepath.Join(configDir, StateFileName)
-	return TryWithFileLock(statePath, func() error {
-		if err := refuseStateDowngrade(statePath); err != nil {
-			return err
-		}
-		state.SchemaVersion = StateSchemaVersion
-		data, err := json.MarshalIndent(state, "", "  ")
-		if err != nil {
-			return fmt.Errorf("failed to marshal state: %w", err)
-		}
-		return AtomicWriteFile(statePath, data, 0644)
-	})
-}
-
 // refuseStateDowngrade blocks a save that would downgrade/clobber a state.json
 // this binary must not overwrite. It fails closed on ambiguity: the write is
 // only allowed when the on-disk schema is definitively same-or-older (or
@@ -247,13 +209,24 @@ func refuseStateDowngrade(statePath string) error {
 	}
 }
 
-// onDiskStateSchemaVersion reports whether a state.json blob carries a
-// schema_version field and, if so, how it parses. present is false for a
-// structurally-corrupt blob (not a JSON object), a JSON array (legacy), or an
-// object lacking the field — with verr carrying the parse failure for the
-// corrupt case. present is true when the field exists; verr is then non-nil iff
-// the value could not be interpreted as a version integer.
-func onDiskStateSchemaVersion(data []byte) (present bool, version int, verr error) {
+// OnDiskSchemaVersion reports whether a JSON store blob carries a schema_version
+// field and, if so, how it parses. It is the generic form of the schema-version
+// probe refuseStateDowngrade uses for state.json: the same field name
+// (SchemaVersionField) and the same interpretation rules every versioned store
+// in the tree shares.
+//
+// present is false for a structurally-corrupt blob (not a JSON object), a JSON
+// array (legacy), or an object lacking the field — with verr carrying the parse
+// failure for the corrupt case. present is true when the field exists; verr is
+// then non-nil iff the value could not be interpreted as a version integer
+// (null, a string, a negative, an overflowing number, or any non-integer
+// type). Callers that must not clobber a file a newer binary may have written
+// — e.g. a shutdown checkpoint that rewrites instances.json wholesale — use
+// present && verr != nil as the "possibly newer, refuse to overwrite" signal,
+// mirroring refuseStateDowngrade's present-but-uninterpretable rule: a value
+// this binary cannot interpret may come from a newer af, so the remedy is to
+// upgrade rather than to repair from memory.
+func OnDiskSchemaVersion(data []byte) (present bool, version int, verr error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var root any
@@ -278,6 +251,16 @@ func onDiskStateSchemaVersion(data []byte) (present bool, version int, verr erro
 	}
 	version, verr = schemaVersionFromValue(value)
 	return true, version, verr
+}
+
+// onDiskStateSchemaVersion reports whether a state.json blob carries a
+// schema_version field and, if so, how it parses. present is false for a
+// structurally-corrupt blob (not a JSON object), a JSON array (legacy), or an
+// object lacking the field — with verr carrying the parse failure for the
+// corrupt case. present is true when the field exists; verr is then non-nil iff
+// the value could not be interpreted as a version integer.
+func onDiskStateSchemaVersion(data []byte) (present bool, version int, verr error) {
+	return OnDiskSchemaVersion(data)
 }
 
 // Per-repo instance file functions
@@ -524,6 +507,17 @@ func LoadAllRepoInstancesReportingSkipDetails() (map[string]json.RawMessage, []R
 	return result, skipped, err
 }
 
+// LoadAllRepoInstancesReportingSkipDetailsSilent is the no-log form of
+// LoadAllRepoInstancesReportingSkipDetails for read paths whose contract is
+// that af writes nothing: inside the daemon, WarningLog.Printf appends to
+// agent-factory.log, which is still an AF-home write attributable to the read
+// (#5136 Codex round 12). Skips carry the same detail through the caller's
+// warnings instead.
+func LoadAllRepoInstancesReportingSkipDetailsSilent() (map[string]json.RawMessage, []RepoInstancesSkip, error) {
+	result, skipped, _, err := loadAllRepoInstancesReportingMissing(nil)
+	return result, skipped, err
+}
+
 // LoadAllRepoInstancesReportingMissing is LoadAllRepoInstancesReportingSkipDetails
 // plus the repos whose directory exists but whose instances.json does not. Those
 // load as an empty "[]" like every other form reports them, and missing is the
@@ -531,6 +525,12 @@ func LoadAllRepoInstancesReportingSkipDetails() (map[string]json.RawMessage, []R
 // The daemon needs the difference: only a real read may clear a repo it skipped
 // at startup, and a deleted file is an omission, not a repair (#4783).
 func LoadAllRepoInstancesReportingMissing() (map[string]json.RawMessage, []RepoInstancesSkip, map[string]bool, error) {
+	return loadAllRepoInstancesReportingMissing(log.WarningLog.Printf)
+}
+
+// loadAllRepoInstancesReportingMissing is the shared body; warnf reports a
+// per-repo load failure (nil = silent — see the Silent variant above).
+func loadAllRepoInstancesReportingMissing(warnf func(string, ...any)) (map[string]json.RawMessage, []RepoInstancesSkip, map[string]bool, error) {
 	dir, err := instancesDirPath()
 	if err != nil {
 		return nil, nil, nil, err
@@ -553,7 +553,9 @@ func LoadAllRepoInstancesReportingMissing() (map[string]json.RawMessage, []RepoI
 		repoID := entry.Name()
 		data, fileMissing, err := loadRepoInstancesForAll(repoID)
 		if err != nil {
-			log.WarningLog.Printf("failed to load instances for repo %s: %v", repoID, err)
+			if warnf != nil {
+				warnf("failed to load instances for repo %s: %v", repoID, err)
+			}
 			// Best-effort: repoInstancesPath only fails on a repoID that is not
 			// a legal directory name, and String() falls back to the id then.
 			path, _ := repoInstancesPath(repoID)

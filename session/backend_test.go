@@ -3,12 +3,12 @@ package session
 import (
 	"errors"
 	"fmt"
-	stdlog "log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,6 +16,7 @@ import (
 	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/internal/watchlifeline"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/log/logtest"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -30,6 +31,11 @@ func TestMain(m *testing.M) {
 			Dir:   filepath.Join(os.Getenv("AGENT_FACTORY_HOME"), "accounts", agent, name),
 		}, nil
 	}
+	// Lets the test binary stand in for af as a watch lifeline, exactly as
+	// main.go does — and in main.go's order, before sessionenv: the
+	// sandbox-tunnel tests exec os.Args[0] with __watch-lifeline argv and this
+	// turns the child into the real lifeline.
+	watchlifeline.HandleExec()
 	sessionenv.HandleInternalExec()
 
 	// #837: fail the package loudly if any test touches the real config.json.
@@ -46,7 +52,22 @@ func TestMain(m *testing.M) {
 	// developer's real server.
 	restoreTmux := testguard.SandboxTmux()
 	log.Initialize(false)
+	goroutinesBefore := testguard.GoroutineBaseline()
 	code := m.Run()
+	// The launch-capability endpoint is a process-lifetime singleton the first
+	// account-scoped launch starts (#4731); stop it so its accept loop and sweep are
+	// not mistaken for a leak below.
+	sessionenv.ShutdownLaunchCapabilities()
+	// A product goroutine that outlives the whole package reads package-level state
+	// (a logger, a hook, a resolver) that a later test reassigns, and -race then
+	// blames the LATER test (#6088, and the log-pointer race that followed). Name
+	// the leaker here instead. The ptyBroker capture loops are a known family —
+	// many tests build a broker and never close it — so they are filtered; any
+	// other leaked family fails the package.
+	if leaked := leakedOutsideKnownFamilies(testguard.LeakedGoroutines(goroutinesBefore, 10*time.Second)); len(leaked) > 0 {
+		fmt.Fprintln(os.Stderr, "session tests leaked goroutines:", testguard.FormatLeaks(leaked))
+		code = 1
+	}
 	// The ssh ProxyCommand tests build af once for the whole package
 	// (afRelayBinary), so its temp directory is a package-lifetime resource and
 	// this is the only place that can remove it (#3842).
@@ -114,6 +135,8 @@ func TestBackendCapabilities(t *testing.T) {
 		TabManagement:    false,
 		TerminalTab:      true,
 		InteractiveInput: true,
+		LoopbackRelay:    true,
+		RemoteEditor:     true,
 		Handoff:          false,
 	}
 
@@ -150,6 +173,21 @@ func TestBackendCapabilities(t *testing.T) {
 			b:    &sshBackend{},
 			want: sandboxCaps,
 		},
+		{
+			name: "sandbox_ssh runtime — remote parity, no tab management",
+			b:    &sandboxBackend{},
+			want: sandboxCaps,
+		},
+	}
+
+	// The table above is hand-written, so pin that it covers the whole
+	// off-box family derived from the registry (W10.2).
+	covered := map[string]bool{}
+	for _, tt := range tests {
+		covered[tt.b.Type()] = true
+	}
+	for _, kind := range offBoxKinds() {
+		assert.True(t, covered[offBoxBackendType[kind]], "off-box backend %q has no row in the capabilities table", kind)
 	}
 
 	for _, tt := range tests {
@@ -294,7 +332,15 @@ func TestLocalBackendKillBestEffort_TmuxFails(t *testing.T) {
 			}
 			return errors.New("kill failed")
 		},
-		OutputFunc: func(*exec.Cmd) ([]byte, error) {
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			// The close post-kill probe runs has-session through the Output seam
+			// (probeSessionStrict); tmux's real absence answer is an *exec.ExitError
+			// carrying "can't find session: <name>", which is the only shape the
+			// strict probe accepts as positively confirmed absence — so the #967
+			// idempotent no-op still resolves to "gone" and deletion may proceed.
+			if strings.Contains(c.String(), "has-session") {
+				return nil, tmuxAbsentExitErr(hasSessionTargetName(c.Args))
+			}
 			return nil, nil
 		},
 	}
@@ -448,7 +494,14 @@ func TestLocalBackendKillBestEffort_BothFail(t *testing.T) {
 			}
 			return errors.New("kill failed")
 		},
-		OutputFunc: func(*exec.Cmd) ([]byte, error) {
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			// The close post-kill probe runs has-session through the Output seam
+			// (probeSessionStrict); the dead session answers with tmux's real
+			// absence diagnostic so the #967 idempotent no-op resolves to "gone"
+			// — see TestLocalBackendKillBestEffort_TmuxFails for the full rationale.
+			if strings.Contains(c.String(), "has-session") {
+				return nil, tmuxAbsentExitErr(hasSessionTargetName(c.Args))
+			}
 			return nil, nil
 		},
 	}
@@ -487,18 +540,21 @@ func TestLocalBackendKillBestEffort_BothFail(t *testing.T) {
 func captureWarningLog(t *testing.T) *logtest.Buffer {
 	t.Helper()
 	var buf logtest.Buffer
-	orig := log.WarningLog
-	log.WarningLog = stdlog.New(&buf, "WARNING: ", 0)
-	t.Cleanup(func() { log.WarningLog = orig })
+	log.CaptureOutput(t, log.WarningLog, "WARNING: ", &buf)
 	return &buf
 }
 
 // initTempGitRepo initializes an empty git repo in a temp directory and
 // returns its absolute path. Used by best-effort Kill tests that need a
 // real repo path for git worktree commands to dispatch against.
+//
+// CanonicalTempDir, not t.TempDir: tests compare this path against what a
+// subprocess reports (pwd in setup_commands, git's resolved paths), and on
+// macOS t.TempDir() hands back the /var/… spelling while the physical path
+// is /private/var/… (#6673, same fix createGitRepo took for #1918).
 func initTempGitRepo(t *testing.T) string {
 	t.Helper()
-	repoRoot := filepath.Join(t.TempDir(), "repo")
+	repoRoot := filepath.Join(testguard.CanonicalTempDir(t), "repo")
 	require.NoError(t, os.MkdirAll(repoRoot, 0755))
 	cmd := exec.Command("git", "init")
 	cmd.Dir = repoRoot
@@ -536,4 +592,26 @@ func writeScript(t *testing.T, dir, name, content string) string {
 	err := os.WriteFile(path, []byte("#!/bin/sh\n"+content), 0755)
 	require.NoError(t, err)
 	return path
+}
+
+// knownLeakedGoroutineFamilies are goroutines tests are known to leave behind.
+// Do not add to this list to silence a new leak: make the test wait for the
+// goroutine (a done channel in t.Cleanup) or inject the state it reads.
+var knownLeakedGoroutineFamilies = []string{
+	"session.(*ptyBroker).readLoop",
+	"session.(*ptyBroker).watchPaneDeath",
+}
+
+func leakedOutsideKnownFamilies(leaked []string) []string {
+	var out []string
+next:
+	for _, stack := range leaked {
+		for _, known := range knownLeakedGoroutineFamilies {
+			if strings.Contains(stack, known) {
+				continue next
+			}
+		}
+		out = append(out, stack)
+	}
+	return out
 }

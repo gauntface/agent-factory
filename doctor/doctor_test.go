@@ -22,6 +22,7 @@ import (
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/internal/testguard/fakedaemon"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -142,6 +143,12 @@ var errNoDaemon = errors.New("no daemon (test fake)")
 
 // snapshotOf builds a snapshot function restricted to the given pids (read
 // from the real /proc), so Run can never act outside the test's processes.
+// Each listed pid is reparented to init: the filtered table contains no real
+// ancestors, and a recorded parent the snapshot cannot show is exactly the
+// unverified-ancestry shape the kill arm must refuse (#6703) — so the honest
+// default fixture is a process whose parent is gone, the way a genuinely
+// reparented orphan's is. Tests that mean to stage ancestry overwrite the
+// PPID afterwards (see stageParent in orphan_ancestor_proof_test.go).
 func snapshotOf(t *testing.T, pids ...int) func() (map[int]proctree.Process, error) {
 	t.Helper()
 	return func() (map[int]proctree.Process, error) {
@@ -152,6 +159,7 @@ func snapshotOf(t *testing.T, pids ...int) func() (map[int]proctree.Process, err
 		out := map[int]proctree.Process{}
 		for _, pid := range pids {
 			if p, ok := full[pid]; ok {
+				p.PPID = 1
 				out[pid] = p
 			}
 		}
@@ -161,10 +169,10 @@ func snapshotOf(t *testing.T, pids ...int) func() (map[int]proctree.Process, err
 
 // spawnWithEnv starts a long-lived child owned by this test, with argv0 and
 // args controlling how its cmdline reads and env appended to the test's
-// environment. The child is a shell blocked on its `read` builtin against a
-// pipe this test holds open — a single process with NO descendants, so the
-// cleanup Kill can never orphan anything (a forked `sleep` here once leaked
-// the very orphans this suite hunts). Waits until the child's /proc environ
+// environment. The child is the arg-ignoring testguard/fakedaemon binary —
+// a single process with NO descendants, so the cleanup Kill can never
+// orphan anything (a forked `sleep` here once leaked the very orphans this
+// suite hunts). Waits until the child's /proc environ
 // is readable (the fork→exec window would otherwise race the scan).
 // It reads the child's environ through proctree, which since #1939 has a real
 // backend on both platforms we ship — so this runs on macOS rather than
@@ -174,8 +182,12 @@ func spawnWithEnv(t *testing.T, argv0 string, extraArgs []string, env map[string
 	t.Helper()
 	stdinR, stdinW, err := os.Pipe()
 	require.NoError(t, err)
-	args := append([]string{argv0, "-c", "read line"}, extraArgs...)
-	c := &exec.Cmd{Path: "/bin/sh", Args: args, Env: os.Environ(), Stdin: stdinR}
+	// The child is the arg-ignoring fakedaemon binary under a rewritten
+	// argv[0]: an [af --daemon] claim is an argv no shell can carry — every
+	// interpreter flag (-c) is a token af's own root-flag parse rejects,
+	// and the classifier under test mirrors that parse (#7494 item 3).
+	args := append([]string{argv0}, extraArgs...)
+	c := &exec.Cmd{Path: fakedaemon.Path(t), Args: args, Env: os.Environ(), Stdin: stdinR}
 	for k, v := range env {
 		c.Env = append(c.Env, k+"="+v)
 	}
@@ -213,6 +225,21 @@ func spawnWithEnv(t *testing.T, argv0 string, extraArgs []string, env map[string
 
 func alive(p proctree.Process) bool { return proctree.AliveSame(p) }
 
+// ambientTmuxEnv is the TMUX env var ("socket,serverPID,sessionIdx") a real
+// pane process inherits from tmux when its session lives on the same socket a
+// bare `tmux ls` resolves to in this test's isolated environment. A marked
+// orphan that carries it is corroborated against the ambient listing by
+// sessionDeathCorroborated (the record-absent kill arm): its TMUX socket agrees
+// with tmux.DefaultSocketPath, so the session's absence from the ambient
+// listing is proof of death rather than evidence the listing looked at the
+// wrong server. Use this to stage the production shape of a genuine orphan
+// (every pane process inherits TMUX from tmux) — without it the orphan has no
+// tmux server on record and the record-absent kill arm refuses it.
+func ambientTmuxEnv(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("%s,%d,0", tmux.DefaultSocketPath(), 1<<30)
+}
+
 func findByCheck(r *Report, check string) []Finding {
 	var out []Finding
 	for _, f := range r.Findings {
@@ -249,8 +276,14 @@ func TestOrphanedProcessDetectedAndFixed(t *testing.T) {
 	// nothing to do with the orphan this test is about. A real home is short.
 	home := testguard.SocketTempDir(t)
 	orphan := spawnWithEnv(t, "sh", nil, map[string]string{
-		"AF_SESSION": "af_doctor-dead-session",
-		"AF_HOME":    home,
+		"AF_SESSION":         "af_doctor-dead-session",
+		"AF_HOME":            home,
+		"AGENT_FACTORY_HOME": home,
+		// A genuine orphan inherited its session's TMUX env from tmux; the
+		// socket it names matches doctor's ambient listing, so the record-
+		// absent kill arm corroborates the session's death on the ambient
+		// server and arms the kill.
+		"TMUX": ambientTmuxEnv(t),
 	})
 
 	// Read-only pass: reported, not touched.
@@ -292,29 +325,40 @@ func TestOrphanWithoutProvenHomeSurvivesFix(t *testing.T) {
 
 	report, err := Run(testOptions(t, true, foreign.PID, unmarked.PID))
 	require.NoError(t, err)
-	findings := findByCheck(report, "orphaned-process")
-	require.Len(t, findings, 2)
-	for _, f := range findings {
-		require.Empty(t, f.FixAction, "without a proven home match the finding must be report-only: %s", f.Detail)
-		require.False(t, f.Fixed)
-	}
-	var foreignDetail, unmarkedDetail bool
-	for _, f := range findings {
-		if strings.Contains(f.Detail, "another agent-factory home") {
-			foreignDetail = true
-		}
-		if strings.Contains(f.Detail, "no readable home marker") {
-			unmarkedDetail = true
-		}
-	}
-	require.True(t, foreignDetail, "foreign-home orphan must say whose it is")
-	require.True(t, unmarkedDetail, "unmarked orphan must say why it is not killed")
+
+	require.Empty(t, findByCheck(report, "orphaned-process"),
+		"processes whose owning install cannot be established must not be counted among this home's orphans (#6704)")
+
+	foreignRow := findByCheck(report, "foreign-home-process")
+	require.Len(t, foreignRow, 1, "a foreign-home orphan must be reported under the foreign-home key")
+	require.Contains(t, foreignRow[0].Detail, "another agent-factory home",
+		"foreign-home orphan must say whose it is: %s", foreignRow[0].Detail)
+	require.Contains(t, foreignRow[0].Detail, "private tmux server",
+		"the foreign-marker row must keep the hedge that the other install's session may be live: %s",
+		foreignRow[0].Detail)
+	require.Empty(t, foreignRow[0].FixAction,
+		"without a proven home match the finding must be report-only: %s", foreignRow[0].Detail)
+	require.Equal(t,
+		"run `af doctor` with the owning AGENT_FACTORY_HOME active, or inspect manually",
+		foreignRow[0].Remediation, "the foreign-home remedy must be exactly the true one (#6716)")
+	require.False(t, foreignRow[0].Fixed)
+
+	unresolved := findByCheck(report, "foreign-home-unresolved")
+	require.Len(t, unresolved, 1, "a no-marker orphan must be reported as unproven, not counted as ours")
+	require.Contains(t, unresolved[0].Detail, "no readable AF_HOME marker",
+		"unmarked orphan must say why it is not killed: %s", unresolved[0].Detail)
+	require.Empty(t, unresolved[0].FixAction,
+		"without a proven home match the finding must be report-only: %s", unresolved[0].Detail)
+	require.Equal(t,
+		"inspect the process manually — no readable AF_HOME marker names an install",
+		unresolved[0].Remediation, "the no-marker remedy must be exactly the true one (#6716)")
+	require.False(t, unresolved[0].Fixed)
 
 	payload := BuildJSONReport(report, true, true)
 	require.Zero(t, payload.Summary.Unresolved,
 		"processes whose owning install cannot be established must stay visible without failing a health probe")
 	for _, row := range payload.Checks {
-		if row.Name == "orphaned-process" {
+		if row.Name == "foreign-home-processes" || row.Name == "foreign-home-unresolved" {
 			require.False(t, row.Actionable,
 				"an UNKNOWN ownership row cannot claim the run is unhealthy until the user changes something")
 		}
@@ -340,16 +384,21 @@ func TestMarkedProcessOfLiveSessionIsNeverKilled(t *testing.T) {
 	report, err := Run(testOptions(t, true, escapee.PID))
 	require.NoError(t, err)
 	require.Empty(t, findByCheck(report, "orphaned-process"))
-	escaped := findByCheck(report, "escaped-process")
-	require.Len(t, escaped, 1)
-	require.Empty(t, escaped[0].FixAction, "escaped processes of live sessions are report-only")
+	require.Empty(t, findByCheck(report, "escaped-process"),
+		"a process with no readable AF_HOME must not be attributed as an escapee of this install (#6704)")
+	unresolved := findByCheck(report, "foreign-home-unresolved")
+	require.Len(t, unresolved, 1,
+		"a marked process with no readable AF_HOME must land on the non-attributing row")
+	require.Contains(t, unresolved[0].Detail, "no readable AF_HOME marker",
+		"the finding must say what could not be read: %s", unresolved[0].Detail)
+	require.Empty(t, unresolved[0].FixAction, "escaped processes of live sessions are report-only")
 	require.True(t, alive(escapee), "process of a live session must never be killed")
 
 	payload := BuildJSONReport(report, true, false)
 	require.Zero(t, payload.Summary.Unresolved,
 		"a process merely observed outside a live pane tree is not an established health failure")
 	for _, row := range payload.Checks {
-		if row.Name == "escaped-processes" {
+		if row.Name == "foreign-home-unresolved" {
 			require.False(t, row.Actionable,
 				"inspection advice must remain visible without making the run fail")
 		}
@@ -459,10 +508,13 @@ func TestYoungProcessesExcludedFromEveryLeakPopulation(t *testing.T) {
 
 	escaped := spawnWithEnv(t, "sh", nil, map[string]string{
 		tmux.EnvMarkerSession: liveName,
+		tmux.EnvMarkerHome:    home,
+		"AGENT_FACTORY_HOME":  home,
 	})
 	orphaned := spawnWithEnv(t, "sh", nil, map[string]string{
 		tmux.EnvMarkerSession: "af_doctor-young-dead",
 		tmux.EnvMarkerHome:    home,
+		"AGENT_FACTORY_HOME":  home,
 	})
 	possible := spawnWithEnv(t, "sh", nil, map[string]string{
 		"TMUX": fmt.Sprintf("/tmp/af-doctor-young-dead-tmux,%d,0", 1<<30),
@@ -507,6 +559,7 @@ func TestUnknownProcessAgeIsReportedWithoutClaimingALeak(t *testing.T) {
 	candidate := spawnWithEnv(t, "sh", nil, map[string]string{
 		tmux.EnvMarkerSession: "af_doctor-age-unknown",
 		tmux.EnvMarkerHome:    home,
+		"AGENT_FACTORY_HOME":  home,
 	})
 	opts := testOptionsWithHome(t, home, false, candidate.PID)
 	opts.snapshot = func() (map[int]proctree.Process, error) {
@@ -813,7 +866,7 @@ func TestRenderShapes(t *testing.T) {
 	out := buf.String()
 	require.Contains(t, out, "Agent Factory Doctor")
 	require.Contains(t, out, "orphaned-processes")
-	require.Contains(t, out, "1 safe to clean")
+	require.Contains(t, out, "1 proven dead and safe to clean")
 	require.Contains(t, out, "leaked-tmux-session")
 	require.Contains(t, out, "FIXED stale-temp-home")
 	require.Contains(t, out, "1 fixable with `af doctor --fix`")
@@ -854,8 +907,13 @@ func TestOrphanSignalIdentityGuard(t *testing.T) {
 	// Socket-safe home: see TestOrphanedProcessDetectedAndFixed.
 	home := testguard.SocketTempDir(t)
 	orphan := spawnWithEnv(t, "sh", nil, map[string]string{
-		"AF_SESSION": "af_doctor-recycle",
-		"AF_HOME":    home,
+		"AF_SESSION":         "af_doctor-recycle",
+		"AF_HOME":            home,
+		"AGENT_FACTORY_HOME": home,
+		// The orphan lived on doctor's ambient server, so the record-absent
+		// kill arm corroborates its death and arms the fix closure this test
+		// exercises the identity guard of.
+		"TMUX": ambientTmuxEnv(t),
 	})
 
 	opts := testOptionsWithHome(t, home, false, orphan.PID)
@@ -1171,7 +1229,7 @@ func TestSummaryLeadsWithActionableCountMatchingUnresolved(t *testing.T) {
 	out := buf.String()
 
 	require.Contains(t, out, "47 issues require action")
-	require.Contains(t, out, "47 orphaned processes from dead sessions",
+	require.Contains(t, out, "47 marked processes from sessions absent from the live listing",
 		"the per-check row and the summary total must be the same arithmetic (#1979)")
 
 	idxCount := strings.Index(out, "issues require action")
@@ -1206,115 +1264,4 @@ func TestSummarizedMoreCountIsAnchoredNotOpportunistic(t *testing.T) {
 	}
 	require.Equal(t, 46, rollup.UnresolvedCount(),
 		"the real roll-up must still stand for every process it folded")
-}
-
-// TestDaemonUnauthenticatedListenerWarnsWithoutFailing is the #2168 Phase 0
-// doctor contract, and it flips the #2090 assertion that stood here.
-//
-// #2090 read a tokenless network bind as a daemon that could not start, so the
-// `daemon` row FAILED with "not running, and it cannot start". The daemon starts
-// now, by owner decision, so that row would be a fabricated negative — doctor
-// would be asserting a refusal that no longer happens. What remains true is the
-// exposure, and doctor is one of the few places a user will actually read it.
-//
-// Two properties, and the second is the one with teeth: the exposure gets its own
-// WARN row, and it is not a `problem` — `af doctor` must exit 0 on a posture the
-// owner decided users may choose. A Warn that still failed the run would be the
-// refusal wearing a different hat.
-func TestDaemonUnauthenticatedListenerWarnsWithoutFailing(t *testing.T) {
-	testguard.IsolateTmux(t)
-	opts := testOptions(t, false)
-
-	require.NoError(t, os.WriteFile(
-		filepath.Join(opts.ConfigDir, config.TomlConfigFileName),
-		[]byte("listen_addr = '0.0.0.0:8443'\nrequire_token = false\n"), 0600))
-
-	opts.daemonHealth = func() daemon.HealthStatus {
-		return daemon.HealthStatus{
-			SocketPath:    filepath.Join(opts.ConfigDir, "daemon.sock"),
-			SocketExists:  false, // simply not started yet
-			PingErr:       errNoDaemon,
-			HTTPListening: daemon.Undetermined(errNoDaemon),
-		}
-	}
-
-	report, err := Run(opts)
-	require.NoError(t, err)
-
-	// The daemon row is back to the plain truth: nothing is running, and it will
-	// start when asked. Under #2090 this row was a Fail.
-	daemonRows := findCheckRows(report, "daemon")
-	require.Len(t, daemonRows, 1)
-	require.Equal(t, StatusPass, daemonRows[0].Status,
-		"the daemon starts fine on this config now — doctor must not report a refusal that cannot happen")
-
-	// The exposure is still reported, on its own row, with the fix.
-	listenerRows := findCheckRows(report, "listener")
-	require.Len(t, listenerRows, 1)
-	require.Equal(t, StatusWarn, listenerRows[0].Status,
-		"an unauthenticated network listener is worth saying — as a warning, not a failure")
-	require.False(t, listenerRows[0].Problem,
-		"this posture is allowed since #2168 Phase 0, so it must not drive a nonzero `af doctor` exit")
-	require.Contains(t, listenerRows[0].Detail, "0.0.0.0:8443")
-	require.Contains(t, listenerRows[0].Detail, "DeliverPrompt",
-		"say what an unauthenticated peer can actually do, not just that auth is off")
-	require.Contains(t, listenerRows[0].Remediation, "network.require_token true")
-}
-
-// TestDaemonNotRunningStillPassesOnASafeConfig guards the other direction: the
-// exposure row must fire on the unsafe posture ONLY. An ordinary user who has just
-// not started a daemon yet gets the on-demand pass and no listener row at all.
-func TestDaemonNotRunningStillPassesOnASafeConfig(t *testing.T) {
-	testguard.IsolateTmux(t)
-	opts := testOptions(t, false)
-
-	require.NoError(t, os.WriteFile(
-		filepath.Join(opts.ConfigDir, config.TomlConfigFileName),
-		[]byte("listen_addr = '127.0.0.1:8443'\nrequire_token = false\n"), 0600))
-
-	opts.daemonHealth = func() daemon.HealthStatus {
-		return daemon.HealthStatus{
-			SocketPath:    filepath.Join(opts.ConfigDir, "daemon.sock"),
-			SocketExists:  false,
-			PingErr:       errNoDaemon,
-			HTTPListening: daemon.Undetermined(errNoDaemon),
-		}
-	}
-
-	report, err := Run(opts)
-	require.NoError(t, err)
-
-	rows := findCheckRows(report, "daemon")
-	require.Len(t, rows, 1)
-	require.Equal(t, StatusPass, rows[0].Status,
-		"the loopback default is safe — it must keep the on-demand pass")
-	require.Empty(t, findCheckRows(report, "listener"),
-		"nothing is exposed on the shipped default, so there is nothing to warn about")
-}
-
-// TestAuthenticatedNetworkListenerIsNotWarned pins that require_token = true is
-// untouched by #2168 Phase 0. A network bind that authenticates its peers is the
-// posture the docs recommend; warning about it would train users to ignore the
-// row that matters.
-func TestAuthenticatedNetworkListenerIsNotWarned(t *testing.T) {
-	testguard.IsolateTmux(t)
-	opts := testOptions(t, false)
-
-	require.NoError(t, os.WriteFile(
-		filepath.Join(opts.ConfigDir, config.TomlConfigFileName),
-		[]byte("listen_addr = '0.0.0.0:8443'\nrequire_token = true\n"), 0600))
-
-	opts.daemonHealth = func() daemon.HealthStatus {
-		return daemon.HealthStatus{
-			SocketPath:    filepath.Join(opts.ConfigDir, "daemon.sock"),
-			SocketExists:  false,
-			PingErr:       errNoDaemon,
-			HTTPListening: daemon.Undetermined(errNoDaemon),
-		}
-	}
-
-	report, err := Run(opts)
-	require.NoError(t, err)
-	require.Empty(t, findCheckRows(report, "listener"),
-		"a network bind with the token on is authenticated — no exposure to report")
 }

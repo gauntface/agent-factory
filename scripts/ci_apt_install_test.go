@@ -15,7 +15,7 @@ import (
 // it from being bypassed (#3774).
 //
 // The bug: `apt-get update` exits 100 when ANY configured source fails, so a
-// 403 from packages.microsoft.com — a repository the ubuntu-latest image ships
+// 403 from packages.microsoft.com — a repository the ubuntu-24.04 image ships
 // and this project never installs from — short-circuited the `&&` in six
 // workflow steps and reddened master's Build, the required Test check, and both
 // release preflights.
@@ -39,6 +39,18 @@ const aptStub = `#!/usr/bin/env bash
 	for a in "$@"; do line="$line$a"$'\x1f'; done
 	printf '%s\n' "$line"
 } >> "$APT_CALL_LOG"
+# APT_WEDGE_<sub> hangs that subcommand: "all" every call, N only the first N
+# calls (counted in a file), so a retry can succeed. exec so the process that
+# timeout signals is the sleeper itself, not a shell that leaves it behind.
+wedge_var="APT_WEDGE_$(echo "${1:-}" | tr a-z A-Z)"
+if [ -n "${!wedge_var:-}" ]; then
+	n_file="$APT_CALL_LOG.wedge.${1}"
+	n=$(( $(cat "$n_file" 2>/dev/null || echo 0) + 1 ))
+	echo "$n" > "$n_file"
+	if [ "${!wedge_var}" = all ] || [ "$n" -le "${!wedge_var}" ]; then
+		exec sleep 60
+	fi
+fi
 case "${1:-}" in
 update)
 	echo "Hit:1 http://azure.archive.ubuntu.com/ubuntu noble InRelease"
@@ -105,6 +117,16 @@ func runAptInstall(t *testing.T, env map[string]string, args ...string) aptRun {
 	for name, body := range map[string]string{"apt-get": aptStub, "sudo": sudoStub} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
 			t.Fatalf("write %s stub: %v", name, err)
+		}
+	}
+	// macOS has no GNU timeout. The script only ever runs on Linux runners, but
+	// the contract tests are hermetic, so give them a pass-through stand-in
+	// there (`timeout -k 10 N cmd…`); the wedge tests skip, since a stand-in
+	// cannot time anything out.
+	if _, err := exec.LookPath("timeout"); err != nil {
+		shim := "#!/usr/bin/env bash\nshift 3\nexec \"$@\"\n"
+		if werr := os.WriteFile(filepath.Join(binDir, "timeout"), []byte(shim), 0o755); werr != nil {
+			t.Fatalf("write timeout stub: %v", werr)
 		}
 	}
 	callLog := filepath.Join(tmp, "apt-calls.log")
@@ -206,6 +228,108 @@ func TestCIAptInstallStillFailsWhenBothUpdateAndInstallFail(t *testing.T) {
 	// the package could not be found.
 	if !strings.Contains(run.output, "403  Forbidden") {
 		t.Errorf("update errors missing from a double failure; output:\n%s", run.output)
+	}
+}
+
+// A wedged apt (#6457) must fail fast with a message that names the wedge, and
+// must have been retried first. Real `timeout` is used; only apt-get is stubbed.
+func wedgeEnv(t *testing.T, extra map[string]string) map[string]string {
+	t.Helper()
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("needs GNU timeout (not on macOS without coreutils)")
+	}
+	env := map[string]string{"APT_ATTEMPT_TIMEOUT": "1", "APT_ATTEMPTS": "2", "APT_RETRY_DELAY": "0"}
+	for k, v := range extra {
+		env[k] = v
+	}
+	return env
+}
+
+func TestCIAptInstallFailsFastAndNamesAWedgedInstall(t *testing.T) {
+	run := runAptInstall(t, wedgeEnv(t, map[string]string{"APT_WEDGE_INSTALL": "all"}), "zsh")
+	if run.err == nil {
+		t.Fatalf("a wedged install succeeded; output:\n%s", run.output)
+	}
+	if code := run.exitCode(t); code != 124 && code != 137 {
+		t.Errorf("exit code = %d, want timeout's 124/137", code)
+	}
+	if !strings.Contains(run.output, "WEDGED") {
+		t.Errorf("failure does not name the wedge; output:\n%s", run.output)
+	}
+	// update once, then install on both attempts.
+	if len(run.calls) != 3 {
+		t.Errorf("apt-get calls = %v, want update + 2 install attempts", run.calls)
+	}
+}
+
+func TestCIAptInstallRetriesAWedgeAndThenSucceeds(t *testing.T) {
+	run := runAptInstall(t, wedgeEnv(t, map[string]string{"APT_WEDGE_INSTALL": "1"}), "zsh")
+	if run.err != nil {
+		t.Fatalf("a single wedged attempt was not retried to success: %v\n%s", run.err, run.output)
+	}
+	if len(run.calls) != 3 {
+		t.Errorf("apt-get calls = %v, want update + 2 install attempts", run.calls)
+	}
+}
+
+func TestCIAptInstallSurvivesAWedgedUpdateWhenTheInstallWorks(t *testing.T) {
+	run := runAptInstall(t, wedgeEnv(t, map[string]string{"APT_WEDGE_UPDATE": "all"}), "zsh")
+	if run.err != nil {
+		t.Fatalf("a wedged advisory update failed the step: %v\n%s", run.err, run.output)
+	}
+	if !strings.Contains(run.output, "wedged") {
+		t.Errorf("wedged update not named; output:\n%s", run.output)
+	}
+}
+
+func TestCIAptInstallDoesNotRetryAnOrdinaryFailure(t *testing.T) {
+	run := runAptInstall(t, wedgeEnv(t, map[string]string{"APT_INSTALL_FAIL": "1"}), "zsh")
+	if run.err == nil || run.exitCode(t) != 100 {
+		t.Fatalf("want exit 100; err=%v\n%s", run.err, run.output)
+	}
+	if len(run.calls) != 2 {
+		t.Errorf("an ordinary failure was retried: %v", run.calls)
+	}
+	if strings.Contains(run.output, "WEDGED") {
+		t.Errorf("an ordinary failure was reported as a wedge; output:\n%s", run.output)
+	}
+}
+
+// Every workflow step that runs the wrapper needs its own timeout-minutes, so a
+// hang the script cannot bound (sudo itself) still cannot hold the job for the
+// 6h default.
+func TestEveryAptInstallStepHasATimeout(t *testing.T) {
+	root := filepath.Join(repoRoot(t), ".github", "workflows")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := 0
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(root, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(data), "\n")
+		for i, l := range lines {
+			if !strings.Contains(l, "run: scripts/ci-apt-install.sh") || strings.HasPrefix(strings.TrimSpace(l), "#") {
+				continue
+			}
+			sites++
+			indent := l[:len(l)-len(strings.TrimLeft(l, " "))]
+			ok := false
+			for j := i - 1; j >= 0 && strings.HasPrefix(lines[j], indent) && !strings.HasPrefix(lines[j][len(indent):], "- "); j-- {
+				if strings.HasPrefix(strings.TrimSpace(lines[j]), "timeout-minutes:") {
+					ok = true
+				}
+			}
+			if !ok {
+				t.Errorf("%s:%d: apt install step has no timeout-minutes (#6457)", e.Name(), i+1)
+			}
+		}
+	}
+	if sites < 6 {
+		t.Errorf("saw only %d call sites; the scan is looking in the wrong place", sites)
 	}
 }
 
@@ -469,5 +593,115 @@ func TestAptLintOverTheRealCIDefinitions(t *testing.T) {
 		t.Errorf("found %d ci-apt-install.sh call sites, want the 6 from #3774 "+
 			"(build.yml, pr.yml ×2, auto-release.yml, stable-release.yml, lifecycle.yml). "+
 			"If a step was removed on purpose, lower this number deliberately.", callSites)
+	}
+}
+
+// ── the same lint, over the images (#7096) ──────────────────────────────────
+//
+// scripts/container/Dockerfile.web-selftest builds on the Playwright image, which
+// ships a NodeSource apt source the image never installs from. That is the
+// runner's #3774 problem inside an image build, and #7096 moved the image's apt
+// layers onto ci-apt-install.sh (testbox.sh puts the script in every build
+// context). The lint above only read .github/, so nothing stopped the next
+// package from being added as a bare `apt-get update && apt-get install`.
+//
+// The scope is every Dockerfile that COPYs the wrapper in. Once an image has
+// the wrapper, a direct apt-get call in it has no excuse, and the rule is the
+// one the workflows already follow. Dockerfiles that do not copy it in yet
+// (Dockerfile.test, Dockerfile.session) are out of scope until they do. The
+// note in ci-apt-install.sh says why, and when to move them.
+
+// copiesAptWrapper reports whether a Dockerfile COPYs or ADDs ci-apt-install.sh
+// into the image. Comment lines never match: their first field is `#`.
+func copiesAptWrapper(dockerfile string) bool {
+	for _, line := range strings.Split(dockerfile, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch strings.ToUpper(fields[0]) {
+		case "COPY", "ADD":
+			for _, f := range fields[1:] {
+				if filepath.Base(f) == "ci-apt-install.sh" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func TestCopiesAptWrapper(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"COPY into the image", "FROM x\nCOPY ci-apt-install.sh /usr/local/lib/agent-factory/ci-apt-install.sh\n", true},
+		{"ADD works the same way", "FROM x\nadd ci-apt-install.sh /opt/\n", true},
+		{"a comment that names it", "FROM x\n# COPY ci-apt-install.sh would go here\nRUN apt-get update\n", false},
+		{"a RUN that names it is not a copy", "FROM x\nRUN echo ci-apt-install.sh\n", false},
+		{"no mention at all", "FROM x\nRUN apt-get update\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := copiesAptWrapper(tc.content); got != tc.want {
+				t.Fatalf("copiesAptWrapper = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAptLintOverTheContainerImagesThatCarryTheWrapper(t *testing.T) {
+	dir := filepath.Join(repoRoot(t), "scripts", "container")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	files := map[string]string{}
+	dockerfiles := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "Dockerfile") {
+			continue
+		}
+		dockerfiles++
+		data, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if copiesAptWrapper(string(data)) {
+			files[filepath.Join("scripts", "container", e.Name())] = string(data)
+		}
+	}
+	if dockerfiles == 0 {
+		t.Fatalf("no Dockerfiles found under %s — the scan is looking in the wrong place", dir)
+	}
+
+	// Anti-vacuity, and the guard on the image #7096 is about. If
+	// Dockerfile.web-selftest stops copying the wrapper in, it has gone back to a
+	// bare apt-get update against a base with a source it never installs from.
+	webSelftest := filepath.Join("scripts", "container", "Dockerfile.web-selftest")
+	content, ok := files[webSelftest]
+	if !ok {
+		t.Fatalf("%s no longer COPYs ci-apt-install.sh. Its Playwright base ships a NodeSource "+
+			"apt source it never installs from, so its apt layers must go through the wrapper (#7096).", webSelftest)
+	}
+
+	if findings := lintAptUsage(files); len(findings) > 0 {
+		t.Fatalf("container images call apt-get outside the wrapper:\n  %s", strings.Join(findings, "\n  "))
+	}
+
+	// The lint above is also satisfied by an image that installs nothing. The
+	// web-selftest image installs in two layers (the daemon's tools, then ffmpeg),
+	// and both must run the wrapper.
+	runs := 0
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.EqualFold(fields[0], "RUN") && strings.Contains(line, "ci-apt-install.sh ") {
+			runs++
+		}
+	}
+	if runs < 2 {
+		t.Errorf("%s runs ci-apt-install.sh in %d layer(s), want its 2 apt layers (#7096)", webSelftest, runs)
 	}
 }

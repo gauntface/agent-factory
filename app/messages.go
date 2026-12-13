@@ -1,6 +1,7 @@
 package app
 
 import (
+	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -72,6 +73,9 @@ type projectDeletedMsg struct {
 type projectAddedMsg struct {
 	root string
 	err  error
+	// byURL marks a git-URL registration (W9.10): its failure is reported to the
+	// user, since no optimistic switch already happened.
+	byURL bool
 }
 
 // projectReboundMsg reports completion of an async rebind-project (the picker's
@@ -93,6 +97,28 @@ type projectReboundMsg struct {
 	name            string
 	root            string
 	err             error
+}
+
+// rebindConflictSnapshotMsg carries the cross-repo session snapshot fetched
+// OFF the event loop after a "rebound elsewhere" refusal (#4888 review): local
+// API calls carry no response deadline, so a stalled one must not freeze Update
+// while the refused rebind waits to re-arm. token and projectID re-check reply
+// ownership at apply time — the picker that asked may be gone or replaced —
+// and refusal carries the daemon's own text for the re-arm when the fresh list
+// no longer names the record.
+type rebindConflictSnapshotMsg struct {
+	token     uint64
+	projectID string
+	refusal   error
+	data      []session.InstanceData
+	// skipped is the skipped set on the same all-repos response (#6986): the
+	// retained set is written from it alongside data, never from a later read.
+	skipped  []daemon.SkippedRepo
+	fetchErr error
+	// mutationSeq is the project-mutation count the conflict fetch was created
+	// at — the same read-start bookkeeping snapshotFetchedMsg.mutationSeq
+	// applies to the regular poll (#7522 review).
+	mutationSeq uint64
 }
 
 // instanceArchivedMsg / instanceRestoredMsg report completion of an async
@@ -119,6 +145,12 @@ type runOnEventLoopMsg struct {
 }
 
 type instanceStartedMsg struct {
+	// repoID and repoRoot name the project the create was submitted in, read on
+	// the event loop at submit. Its reply is applied to that project only: one
+	// that lands after the TUI switched elsewhere never touches the store, which
+	// by then holds another project's rows (#7381).
+	repoID    string
+	repoRoot  string
 	draft     *sessionStartRequest
 	rawPrompt string
 	instance  *session.Instance

@@ -12,11 +12,24 @@ import (
 )
 
 func (m *home) handleQuit() (tea.Model, tea.Cmd) {
+	m.quitAttempted = true
 	// Save any dirty task/hooks state. On failure the panes were reloaded to
 	// match disk; abort the quit and surface the error so the user sees the
 	// dropped edit instead of losing it silently on the way out.
 	if err := m.saveContentPaneState(); err != nil {
-		return m, m.handleError(err)
+		// The first refusal aborts the quit and says why. An identical failure on
+		// the very next quit means the user chose to leave: a save that keeps
+		// failing must not make the TUI impossible to exit, so the unsaved edits
+		// are discarded and the quit goes through (#5860).
+		if m.quitSaveFailure != err.Error() {
+			m.quitSaveFailure = err.Error()
+			return m, m.handleError(fmt.Errorf("%w — press the quit key again to discard the unsaved edits and quit", err))
+		}
+		m.discardUnsavedPaneEdits()
+	}
+	m.quitSaveFailure = ""
+	if notice := m.takePendingPaneNotice(); notice != "" {
+		return m, m.showTransientMessage(notice)
 	}
 	// The save may have dropped a draft whose task was deleted (#4798). Its
 	// notice is otherwise raised by the next snapshot poll, which never comes
@@ -27,6 +40,14 @@ func (m *home) handleQuit() (tea.Model, tea.Cmd) {
 	// A kept edit whose save could not be confirmed is never re-sent on the
 	// way out (#4824), so leaving drops it; say so once before letting go.
 	if notice := m.automations.TaskPane().TakeUnconfirmedQuitNotice(); notice != "" {
+		return m, m.showTransientMessage(notice)
+	}
+	// A retarget that moved a task out of the active project sink its row from
+	// the pane (#1836). The save landed; without this notice leaving looks
+	// like the task was dropped. Drained last because a deleted-draft or an
+	// unconfirmed-edit notice names lost work, which is more urgent to surface
+	// before quitting than a retarget that succeeded.
+	if notice := m.automations.TaskPane().TakeCrossRepoRetargetNotice(); notice != "" {
 		return m, m.showTransientMessage(notice)
 	}
 	m.flushTUIViewStateBestEffort()
@@ -47,6 +68,38 @@ func (m *home) handleQuit() (tea.Model, tea.Cmd) {
 	m.closeAllLiveTermPanes()
 	m.quitting = true
 	return m, cleanQuitCmd()
+}
+
+// invalidateQuitConfirmationAfter drops an armed discard confirmation when the
+// input it wraps was anything but another quit attempt. The confirmation is the
+// user's answer to the edits that failed to save, so any input in between — a
+// keystroke that resumes editing, a click — may change that edit set, and a
+// later identical error must warn again instead of discarding edits the user
+// never saw refused (#5898). Dismissing the task-save recovery notice is NOT such
+// input — it leaves the unsaved edit in place, so Update returns for it before
+// this is armed and the confirmation survives to the next quit. Call as `defer m.invalidateQuitConfirmationAfter()()`.
+func (m *home) invalidateQuitConfirmationAfter() func() {
+	if m.quitSaveFailure == "" {
+		return func() {}
+	}
+	m.quitAttempted = false
+	return func() {
+		if !m.quitAttempted {
+			m.quitSaveFailure = ""
+		}
+	}
+}
+
+// beginUserInput is the shared prologue of a key or mouse message. An input
+// that merely dismisses the recovery notice is consumed by it (dismissed) and
+// touches nothing else, the quit confirmation included; any other input runs
+// with the confirmation disarmed afterwards unless it was itself a quit.
+func (m *home) beginUserInput() (dismissed bool, end func()) {
+	if m.recovery != nil {
+		m.recovery = nil
+		return true, func() {}
+	}
+	return false, m.invalidateQuitConfirmationAfter()
 }
 
 // saveContentPaneState persists any changes from the hooks/task panes and
@@ -71,7 +124,23 @@ func (m *home) saveContentPaneState() error {
 	failedEdit := false
 
 	hp := m.hooksPane
-	if hp.IsDirty() {
+	if hp.IsDirty() && isRemoteTarget() {
+		// No save can ever commit this edit (the pane is read-only remotely, so this
+		// is a safety net for one that got dirty anyway). Returning an error would
+		// abort quit and every task action on every attempt (#5860), so discard it,
+		// say so once, and carry on: nothing is lost that could have been kept.
+		hp.Discard()
+		m.pendingPaneNotice = errRemoteHooksSave().Error() + " — the unsaved hook edit was discarded"
+	} else if hp.IsDirty() && m.repoRoot == "" {
+		// Registry mode (#2477): no active project, so SaveInRepoPostWorktreeCommands
+		// would hard-fail with "repo root is required to save in-repo config" on
+		// every attempt — the cycle the read-only gate at showHooksOverlay exists to
+		// prevent. This is the safety net for a pane that got dirty anyway (a stale
+		// state, or a path the open gate did not cover): mirror the remote branch —
+		// discard the unsaveable edit, say so once, and do not trap quit (#5860).
+		hp.Discard()
+		m.pendingPaneNotice = registryHooksReadOnlyReason() + " — the unsaved hook edit was discarded"
+	} else if hp.IsDirty() {
 		// Hook edits are written to the in-repo .agent-factory/config.json —
 		// the canonical location for post_worktree_commands since #800. The
 		// legacy ~/.agent-factory/repos/<id>/config.json stays untouched as a
@@ -85,6 +154,12 @@ func (m *home) saveContentPaneState() error {
 			// the recovery note above) so the in-memory edit survives for retry.
 			saveErr = errors.Join(saveErr, fmt.Errorf("failed to save hooks: %w", err))
 		} else {
+			// The write committed what the pane holds: advance its baseline
+			// so the pane is clean (#6790). Without this it stayed dirty for
+			// the session — every later Esc or quit re-saved the in-memory
+			// list over hooks added on disk in the meantime, and the re-read
+			// on open was skipped as a dirty-pane guard.
+			hp.MarkSaved()
 			m.store.SetHookCount(len(hp.GetCommands()))
 		}
 	}
@@ -113,8 +188,42 @@ func (m *home) saveContentPaneState() error {
 	// open — the #1700 clobber, of which #1213's whole-task guard was only a
 	// partial fix. A patch that turns out empty (edited then reverted) is a
 	// harmless no-op the daemon still validates.
+	//
+	// retargetCandidates tracks edits that changed ProjectPath so the reload
+	// below can tell which ones crossed repos. AcknowledgeSavedEdit advances
+	// the pane's baseline but does NOT touch s.tasks, so the post-edit name is
+	// still on the in-memory row right here — capture it before the reload
+	// replaces the pane's list with the active scope's rows.
+	type retargetCandidate struct{ id, name, newPath string }
+	var retargetCandidates []retargetCandidate
+	// recordRetargetIfMoved queues a ProjectPath change for the post-reload
+	// cross-repo notice. The save has committed the edit (nil error or
+	// IsMutationCommitted), so the post-edit name is still on the in-memory
+	// row right here — AcknowledgeSavedEdit advances the baseline but does not
+	// touch s.tasks, so the name must be captured before the reload replaces
+	// the pane's list. Record it for both outcomes: a committed-with-warning
+	// save landed the binding too, and the active-scope reload below drops the
+	// row either way, so without a candidate the warning branch would leave the
+	// user with a generic "failed to save task" and no idea where it went.
+	recordRetargetIfMoved := func(edit task.TaskEdit) {
+		if edit.Update.ProjectPath == nil {
+			return
+		}
+		name := edit.ID
+		for _, t := range sp.GetTasks() {
+			if t.ID == edit.ID {
+				if t.Name != "" {
+					name = t.Name
+				}
+				break
+			}
+		}
+		retargetCandidates = append(retargetCandidates, retargetCandidate{edit.ID, name, *edit.Update.ProjectPath})
+	}
 	for _, edit := range sp.ConsumeDirty() {
-		if err := updateTaskThroughDaemon(edit.ID, edit.Update, edit.Expect); err != nil {
+		err := updateTaskThroughDaemon(edit.ID, edit.Update, edit.Expect)
+		m.noteRemoteUpdate(edit.ID, edit.Update, edit.Expect, err)
+		if err != nil {
 			if updateProvedTaskDeleted(err, edit.ID) {
 				// Another writer deleted the task (`af tasks remove`), so no
 				// retry can ever land this edit; retaining it retried the save
@@ -129,6 +238,10 @@ func (m *home) saveContentPaneState() error {
 				// failed. Keep surfacing that failure, but advance this task's
 				// baseline so a later edit is diffed against durable state.
 				sp.AcknowledgeSavedEdit(edit.ID)
+				// The binding change committed with the task, so the reload
+				// below drops a retargeted row the same way — record it so the
+				// cross-repo notice still names where it landed.
+				recordRetargetIfMoved(edit)
 			} else if mutationOutcomeUnknown(err) {
 				// The update may have landed with only its reply lost (#4824).
 				// The draft is kept, since only a positive not-found may drop one
@@ -151,12 +264,18 @@ func (m *home) saveContentPaneState() error {
 			continue
 		}
 		sp.AcknowledgeSavedEdit(edit.ID)
+		// A ProjectPath patch retargets the task's project binding. The save
+		// committed it; the reload below decides whether the new binding
+		// stayed in the active project or moved it elsewhere.
+		recordRetargetIfMoved(edit)
 	}
 	for _, tsk := range sp.ConsumeDeleted() {
 		// tsk is the record as the pane displayed it; pin its project binding
 		// so a delete authorized under this project cannot land on a task
 		// another client rebound elsewhere while the pane was open (#3230).
-		if err := removeTaskThroughDaemon(tsk.ID, task.ExpectProject(tsk)); err != nil {
+		err := removeTaskThroughDaemon(tsk.ID, task.ExpectProject(tsk))
+		m.noteRemoteRemove(tsk, err)
+		if err != nil {
 			if apiclient.IsMutationCommitted(err) {
 				// The durable removal landed and the reload below will project
 				// it. Keep the schedule failure visible without telling the user
@@ -183,15 +302,61 @@ func (m *home) saveContentPaneState() error {
 	// reload is unconditional because SetTasks keeps the drafts of failed edits
 	// (#4487); skipping it while one was retained hid a task whose deletion
 	// failed alongside it (#4257).
-	tasks, err := task.LoadTasksForCurrentRepo()
+	//
+	// Scope the reload by the TUI's ACTIVE project (m.repoRoot/m.repoID), not
+	// the process cwd, so an edit saved after an in-place project switch
+	// (#1461) keeps the switched-to project's rows rather than being clobbered
+	// by the launch repo's list — the same scope the snapshot poll reads. A
+	// retarget that crossed repos is intentionally outside this list and is
+	// surfaced below so the silent drop does not look like a failed save
+	// (#1836, mirroring the cross-repo create path's notice in home_tasks.go).
+	tasks, err := m.activeTasks(m.repoRoot, m.repoID)
 	if err == nil {
 		m.store.SetTasks(tasks)
 		sp.SetTasks(tasks)
 		// The task count feeds the rail's automations-section height (#1126);
 		// reflow so an add/delete grows or shrinks the section immediately.
 		m.relayout()
+		// A retargeted task whose ID the reloaded list no longer carries moved
+		// out of the active scope: the save committed and the task lives at its
+		// new project, but the pane drops its row. Echo the new binding the way
+		// the CLI does (#1891) — without this, the silent drop looks like a
+		// failed save and the user re-edits a task they can no longer see.
+		// Subdirectory/path retargets that stay in the active repo stay in the
+		// list and produce no notice.
+		if len(retargetCandidates) > 0 {
+			inScope := make(map[string]bool, len(tasks))
+			for _, t := range tasks {
+				inScope[t.ID] = true
+			}
+			for _, rc := range retargetCandidates {
+				if inScope[rc.id] {
+					continue
+				}
+				sp.RecordCrossRepoRetarget(rc.name, rc.newPath)
+			}
+		}
 	} else {
 		saveErr = errors.Join(saveErr, fmt.Errorf("failed to reload tasks after save: %w", err))
+		// The reload failed, so the in-scope list above is unavailable to
+		// classify each retarget. The save already committed the new
+		// ProjectPath, and the next successful snapshot poll will drop a
+		// cross-repo retarget's row from the pane — without recording the
+		// notice here, the task vanishes with no explanation (the same #1836
+		// silent drop this change exists to surface). Classify the destination
+		// directly from the committed path: a retarget whose newPath resolves
+		// to a different repo than the active scope has left the pane, so echo
+		// its binding the way the successful-reload branch does. A same-repo
+		// subdirectory retarget resolves to the same id and produces no
+		// notice, matching the in-scope check above; with no active scope
+		// (registry mode) every retarget leaves the pane and is announced,
+		// matching the empty list LoadTasksForKnownRepo returns there.
+		for _, rc := range retargetCandidates {
+			if m.repoID != "" && sameScopeAfterSave(m, rc.newPath) {
+				continue
+			}
+			sp.RecordCrossRepoRetarget(rc.name, rc.newPath)
+		}
 	}
 	if failedEdit {
 		m.recovery = &recoveryNotice{"Cannot save task", "Your changes are retained. " + saveErr.Error(), "Press any key to continue."}
@@ -220,3 +385,13 @@ func updateProvedTaskDeleted(err error, id string) bool {
 // hooks-save failure deterministically — without relying on filesystem
 // permission tricks that a root test runner would bypass (#1001).
 var saveInRepoPostWorktreeCommandsFn = config.SaveInRepoPostWorktreeCommands
+
+// sameScopeAfterSave reports whether a saved task path still belongs to the
+// active project. Remotely the path is on the daemon's host and is compared
+// textually; a local git probe of it would describe the wrong machine.
+func sameScopeAfterSave(m *home, newPath string) bool {
+	if isRemoteTarget() {
+		return newPath == m.repoRoot
+	}
+	return config.RepoIDForPath(newPath) == m.repoID
+}

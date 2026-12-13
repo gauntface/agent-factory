@@ -8,8 +8,11 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/task"
 )
 
@@ -77,6 +80,15 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 		return err
 	}
 	defer unlock()
+	// A remote client sends the project path as typed (W9.7); ~ is the DAEMON
+	// host's home, and every later reader (the repo-id binding, the runner's
+	// git check) needs the expanded form.
+	req.Task.ProjectPath = config.ExpandTilde(req.Task.ProjectPath)
+	if req.ValidatePath {
+		if err := validateTaskProjectPath(req.Task.ProjectPath); err != nil {
+			return err
+		}
+	}
 	var validate func(task.Task) error
 	targetLocked := false
 	if s.manager != nil {
@@ -87,15 +99,30 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 				s.manager.taskTargetMu.Unlock()
 			}
 		}()
-		repoID := taskRepoIDForValidation(req.Task.ProjectPath)
-		validation := s.manager.prepareTaskTargetValidation(
-			repoID, req.Task.TargetSession, req.Task.Enabled,
-		)
 		validate = func(candidate task.Task) error {
-			return s.manager.validateEnabledTaskTarget(candidate, validation)
+			return s.manager.validateEnabledTaskTarget(candidate)
 		}
 	}
-	created, err := task.AddTaskChecked(req.Task, taskActor(ctx, req.Actor), validate)
+	// The sandbox owner is the daemon's credential, never the caller's:
+	// resetStoreOwnedFields clears any client-supplied value and AddTaskChecked
+	// re-stamps this one. An empty owner is an operator-created task.
+	owner, _ := sandboxOwner(ctx)
+	// addedBy is the session-side provenance a task-spawned session parents
+	// under (#8235 PR 3): the credential's owner for a sandbox add, else the
+	// caller's session claim — resolved against the daemon's own rows like a
+	// create's claim, never the client's bytes. An unresolved claim refuses
+	// the add rather than recording an operator add for a pane-side caller.
+	addedBy := owner
+	if addedBy == "" && req.SessionID != "" && s.manager != nil {
+		_, _, _, id, _, err := s.manager.resolveActionSession(req.SessionID, "", "")
+		if err != nil {
+			return &mailError{http.StatusNotFound, fmt.Sprintf(
+				"%s %q is not tracked by the daemon — it may have been killed or archived; run outside a session to add the task as the operator (%v)",
+				CreateCallerMissLead, req.SessionID, err)}
+		}
+		addedBy = id
+	}
+	created, err := task.AddTaskChecked(req.Task, taskActor(ctx, req.Actor), validate, owner, addedBy)
 	if targetLocked {
 		s.manager.taskTargetMu.Unlock()
 		targetLocked = false
@@ -104,6 +131,7 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 		return err
 	}
 	resp.OK = true
+	resp.Task = &created
 	// The task-file write is the durable commit. Publish it before the
 	// non-transactional scheduler/watch reload so other clients never remain
 	// stale when that follow-up fails.
@@ -117,8 +145,11 @@ func (s *controlServer) addTask(ctx context.Context, req AddTaskRequest, resp *A
 		// into an error envelope carrying the shared committed code — which is
 		// what every existing consumer reads. The envelope covers the handlers
 		// that answer OK; these answer with an error (#3036).
+		// Carries the stored id: an error has no response body, and a caller that
+		// did not choose the id (a sandbox credential's add) could otherwise never
+		// address the task that now exists (#5890).
 		return &mutationCommittedError{err: fmt.Errorf(
-			"%s %w", taskAddCommittedErrorPrefix, reloadErr)}
+			"%s %w", taskAddCommittedErrorPrefix, reloadErr), storedID: created.ID}
 	}
 	return nil
 }
@@ -132,6 +163,15 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 		return err
 	}
 	defer unlock()
+	if req.Update.ProjectPath != nil {
+		expanded := config.ExpandTilde(*req.Update.ProjectPath)
+		req.Update.ProjectPath = &expanded
+		if req.ValidatePath {
+			if err := validateTaskProjectPath(expanded); err != nil {
+				return err
+			}
+		}
+	}
 	var validate func(task.Task) (string, error)
 	targetLocked := false
 	if s.manager != nil {
@@ -157,23 +197,6 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 			legacyPath = existing.ProjectPath
 			legacyRepoID = taskRepoIDForValidation(legacyPath)
 		}
-		validationRepoID := existing.RepoID
-		if req.Update.ProjectPath != nil {
-			validationRepoID = taskRepoIDForValidation(*req.Update.ProjectPath)
-		} else if validationRepoID == "" {
-			validationRepoID = legacyRepoID
-		}
-		validationTarget := existing.TargetSession
-		if req.Update.TargetSession != nil {
-			validationTarget = *req.Update.TargetSession
-		}
-		validationEnabled := existing.Enabled
-		if req.Update.Enabled != nil {
-			validationEnabled = *req.Update.Enabled
-		}
-		validation := s.manager.prepareTaskTargetValidation(
-			validationRepoID, validationTarget, validationEnabled,
-		)
 		validateTargetRelationship := req.Update.Enabled != nil ||
 			req.Update.TargetSession != nil || req.Update.ProjectPath != nil
 		validate = func(candidate task.Task) (string, error) {
@@ -181,7 +204,7 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 				candidate.RepoID = legacyRepoID
 			}
 			if validateTargetRelationship {
-				if err := s.manager.validateEnabledTaskTarget(candidate, validation); err != nil {
+				if err := s.manager.validateEnabledTaskTarget(candidate); err != nil {
 					return "", err
 				}
 			}
@@ -222,6 +245,13 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 }
 
 func (s *controlServer) RemoveTask(req RemoveTaskRequest, resp *RemoveTaskResponse) error {
+	return s.removeTask(req, resp, nil)
+}
+
+// removeTask is RemoveTask with an optional admission predicate evaluated on the
+// record loaded under the tasks-file lock, so a scoped caller's authorization is
+// atomic with the delete (#5889).
+func (s *controlServer) removeTask(req RemoveTaskRequest, resp *RemoveTaskResponse, admit func(task.Task) error) error {
 	if err := s.requireMutationAdmission(); err != nil {
 		return err
 	}
@@ -230,7 +260,7 @@ func (s *controlServer) RemoveTask(req RemoveTaskRequest, resp *RemoveTaskRespon
 		return err
 	}
 	defer unlock()
-	if err := task.RemoveTask(req.ID, req.Expect); err != nil {
+	if err := task.RemoveTaskChecked(req.ID, req.Expect, admit); err != nil {
 		return err
 	}
 	resp.OK = true
@@ -251,19 +281,51 @@ func (s *controlServer) RemoveTask(req RemoveTaskRequest, resp *RemoveTaskRespon
 	return nil
 }
 
-// TriggerTask fires a task NOW through the shared RunTask firing path — the same
+// TriggerTask is the net/rpc entry point; the HTTP route calls triggerTask
+// directly so the request context (and with it the transport the audit actor
+// falls back to) survives. Same split as AddTask/UpdateTask.
+func (s *controlServer) TriggerTask(req TriggerTaskRequest, resp *TriggerTaskResponse) error {
+	return s.triggerTask(context.Background(), req, resp)
+}
+
+// triggerTask fires a task NOW through the shared RunTask firing path — the same
 // entrypoint the in-daemon scheduler uses (#1029 PR 3). This unifies the CLI
 // `af tasks trigger`, the TUI run-now, and the cron scheduler on one
 // daemon-owned firing path, replacing the old in-process daemon.RunTask CLI call
 // (#1169-class fix). RunTask preserves the guards: watch tasks and disabled
 // tasks are refused.
-func (s *controlServer) TriggerTask(req TriggerTaskRequest, resp *TriggerTaskResponse) error {
+func (s *controlServer) triggerTask(ctx context.Context, req TriggerTaskRequest, resp *TriggerTaskResponse) error {
 	if err := s.requireMutationAdmission(); err != nil {
 		return err
 	}
-	if err := RunTask(req.ID, req.Expect); err != nil {
-		return err
+	runErr := RunTask(req.ID, req.Expect)
+	if runErr != nil {
+		// A committed auto-create inside RunTask's deliver path (#3357) durably
+		// recorded its session/workspace, so the marker must survive the net/rpc
+		// hop that would otherwise flatten it to a plain rpc.ServerError string.
+		// The legacy task-CRUD prefixes do not cover a trigger's deliver outcome,
+		// so callDaemon could not reclassify it; record it in the envelope so the
+		// CommittedOutcome() carrier check reconstructs it the way CreateSession,
+		// KillSession, and DeliverPrompt already do. A genuine failure returns
+		// unchanged.
+		if !resp.record(runErr) {
+			return runErr
+		}
+	} else {
+		resp.OK = true
 	}
-	resp.OK = true
+	// The fire is admitted — cleanly, or committed past the point of no return —
+	// so record who asked for it in the task's own audit trail (#6318). Only
+	// this client-facing handler writes the entry: the scheduler's cron fires
+	// and a watch task's line fires go through RunTask directly and are not
+	// actor actions, and a REFUSED trigger (a disabled task, a watch task, a
+	// bad expectation) returns above with nothing recorded, the same rule
+	// every other rejected mutation follows. A trail write that fails is
+	// logged, not returned: the run it describes has already committed, and
+	// surfacing it as an error would tell the caller the fire did not happen
+	// when it did.
+	if err := task.RecordTaskTrigger(req.ID, taskActor(ctx, req.Actor)); err != nil {
+		log.WarningLog.Printf("task %q fired but its triggered audit entry could not be recorded: %v", req.ID, err)
+	}
 	return nil
 }

@@ -86,7 +86,10 @@ func (s *Service) scanLocked(repos map[string]bool, tabs map[string]map[string][
 	}
 	for repoID := range repos {
 		store, err := Open(repoID)
-		if err != nil || !store.initialized() {
+		if err != nil {
+			continue
+		}
+		if ok, err := store.present(); err != nil || !ok {
 			continue
 		}
 		watched := s.watchedSlugsLocked(store, repoID, tabs[repoID])
@@ -135,13 +138,13 @@ func changedFiles(previous, current map[string]fileStat) []string {
 
 func docStats(store *Store, slug string) map[string]fileStat {
 	out := map[string]fileStat{}
-	entries, err := os.ReadDir(store.SlugPath(slug))
+	entries, err := store.readSlugDir(slug)
 	if err != nil {
 		return out
 	}
 	for _, e := range entries {
 		base, ok := strings.CutSuffix(e.Name(), ".md")
-		if e.IsDir() || !ok || !namePattern.MatchString(base) {
+		if !e.Type().IsRegular() || !ok || !namePattern.MatchString(base) {
 			continue
 		}
 		if info, err := e.Info(); err == nil {
@@ -184,7 +187,7 @@ func (s *Service) watchedSlugsLocked(store *Store, repoID string, tabs map[strin
 // attachmentsLocked reads the attach refs again only when the loose ref folder
 // or packed-refs changed, so an idle poll costs two stats per project.
 func (s *Service) attachmentsLocked(store *Store, repoID string) map[string]string {
-	gitDir := filepath.Join(store.Dir(), ".git")
+	gitDir := store.gitDir()
 	stamp := refsStamp{
 		dir:    statPath(filepath.Join(gitDir, filepath.FromSlash(attachRefPrefix))),
 		packed: statPath(filepath.Join(gitDir, "packed-refs")),
@@ -209,7 +212,7 @@ func (s *Service) seen(r *resolved, slug, file string) {
 	if known == nil {
 		return
 	}
-	info, err := os.Stat(filepath.Join(r.store.SlugPath(slug), file))
+	info, err := r.store.statDoc(slug, file)
 	if errors.Is(err, fs.ErrNotExist) {
 		delete(known, file)
 		return
@@ -222,7 +225,6 @@ func (s *Service) seen(r *resolved, slug, file string) {
 // committed records a doc the daemon committed and publishes the change.
 func (s *Service) committed(r *resolved, slug, file, commit string, author Author) {
 	s.seen(r, slug, file)
-	s.markUnsentStale(r.repoID, slug, "")
 	ids, _ := s.attachedTo(r, slug)
 	s.mu.Lock()
 	for _, id := range s.lastSet[r.repoID][slug] {

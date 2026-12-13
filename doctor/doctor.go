@@ -43,6 +43,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 )
 
@@ -156,6 +157,28 @@ func (r *Report) addAdvisoryFinding(f Finding) {
 	r.Findings = append(r.Findings, f)
 }
 
+// hasActionableFindingByCheck reports whether the run already recorded an
+// actionable finding whose Check slug matches any of checks. Detectors that
+// share an underlying probe use it to avoid double-counting one failure: a
+// later detector skips its own finding when an earlier one already reported
+// the same root cause (#6995 review).
+func (r *Report) hasActionableFindingByCheck(checks ...string) bool {
+	if len(checks) == 0 {
+		return false
+	}
+	for _, f := range r.Findings {
+		if !f.Actionable || f.Fixed {
+			continue
+		}
+		for _, c := range checks {
+			if f.Check == c {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // UnresolvedCount returns how many underlying issues remain un-remediated
 // (whether automated or manual). Advisory observations are intentionally
 // excluded: the count is the health-probe boundary and may only include
@@ -214,10 +237,19 @@ type Options struct {
 	// working directory (defaultRemoteConfig); tests inject a hermetic resolver.
 	remoteConfig func() (*config.RemoteHooks, string, error)
 
+	// checkHosts asks the daemon to probe the listed hosts; defaults to
+	// daemon.CheckHost. Tests inject a fake: doctor's tests never dial a host.
+	checkHosts func(daemon.CheckHostRequest) (daemon.CheckHostResponse, error)
+
 	// inRepoUnknownLeaves lists the unknown [docker]/[ssh] leaves in the
 	// current repo's in-repo config (#4599). Defaults to loading the repo of
 	// the current working directory; tests inject a hermetic list.
 	inRepoUnknownLeaves func() []config.InRepoUnknownLeaf
+
+	// removedRootAgentKeyFiles lists the config files still holding removed
+	// root-agent keys (#8247). Defaults to config.RemovedRootAgentKeyFiles,
+	// which sweeps the af home; tests inject a hermetic list.
+	removedRootAgentKeyFiles func() ([]string, error)
 
 	// The skew checks' injection points (#1044). Every one of them reaches for
 	// real daemon/system state, so each is a func field the tests replace with
@@ -308,7 +340,14 @@ type scanContext struct {
 	// selfAncestors holds our own PID and every ancestor — never proposed
 	// for a kill, no matter what markers they carry.
 	selfAncestors map[int]bool
-	// The run's ONE tmux session listing, memoized by tmuxSessions.
+	// The run's ONE tmux session listing, memoized by tmuxSessions — a union
+	// map from each live session name to every socket it was listed on, covering
+	// the daemon's recorded socket PLUS every prior socket generation the
+	// record names (#6339). A restart can move the daemon to a new socket
+	// while its previous server and sessions stay alive on the old one, so a
+	// name's absence is evidence of death only once EVERY socket the daemon
+	// has recorded has been listed; one unlistable prior generation makes the
+	// whole run blind.
 	//
 	// tmuxErr non-nil means BLIND, not "no sessions are live" — the same
 	// distinction snap/snapErr carry for the process table, and for the same
@@ -320,9 +359,22 @@ type scanContext struct {
 	// Memoized rather than re-listed per check so one run cannot see two
 	// different worlds — a check that disagrees with the row reporting the
 	// listing is worse than either answer alone.
-	tmuxNames   []string
+	tmuxLive    map[string][]string
 	tmuxErr     error
 	tmuxScanned bool
+	// socketSessions memoizes the run's per-socket tmux listings: the union
+	// build fills it for the recorded and prior sockets, the ambient listing
+	// the rm -rf home guards union in is socket "", and the orphaned-process
+	// kill arm adds the socket each marked process's own TMUX env names
+	// (#6339). Sharing one memo means a process's corroboration reads the
+	// same per-socket view the union did.
+	socketSessions map[string]socketListing
+	// paneCaptures memoizes the run's per-(session,socket) pane-tree captures:
+	// every marked process on the same session shares one capture — a full
+	// process-table read plus a bounded tmux round-trip — instead of paying it
+	// per process (#6339). The error is held alongside the result for the same
+	// reason socketListing holds its own.
+	paneCaptures map[string]paneCapture
 	// daemons memoizes the run's daemon scan (see daemonProcs); daemonsScanned
 	// distinguishes "scanned, found none" from "not scanned yet".
 	daemons        []daemonProc
@@ -359,6 +411,24 @@ type scanContext struct {
 	autostartInstalled bool
 	autostartScopeErr  error
 	autostartScoped    bool
+	// The daemon's recorded tmux server socket, memoized once per run so the
+	// session listing, pane-tree capture, and home-marker reads all pin to
+	// the server that actually hosts this home's sessions — not the one
+	// doctor's own $TMUX/$TMUX_TMPDIR resolves. See recordedSocket.
+	recordedServerState         tmux.ServerState
+	recordedServerStateOK       bool
+	recordedServerStateErr      error
+	recordedServerStateResolved bool
+	// The run's ONE repository-context probe, memoized by repoProbe so the
+	// default profile's repo header, worktree-mode row, and agent-config row
+	// share one observation of git rather than three that can disagree when
+	// the probe is flaky. A first probe that fails while a later one succeeds
+	// would otherwise leave the header saying "repo not inspectable" while
+	// the agent checks PASS and the run exits 0 — the worktree check skipped
+	// on a probe the agent checks never saw fail (#6995 review).
+	repo       *config.RepoContext
+	repoErr    error
+	repoProbed bool
 }
 
 // applyDefaults resolves every zero-valued option to its production default.
@@ -459,6 +529,7 @@ func Run(opts Options) (*Report, error) {
 
 	cfg := checkConfigAndStorage(ctx, report)
 	checkInRepoUnknownLeaves(ctx, report)
+	checkRemovedRootAgentKeys(ctx, report)
 	checkEnvironment(ctx, report, cfg)
 
 	// A failed snapshot is recorded, never discarded: checkProcessInspection
@@ -494,6 +565,7 @@ func Run(opts Options) (*Report, error) {
 	// Before every check that reads the session list, so its silence is
 	// explained before it is read rather than after.
 	checkTmuxInspection(ctx, report)
+	checkTmuxRecordCurrency(ctx, report)
 	checkOrphanedProcesses(ctx, report)
 	checkRunawayChildren(ctx, report)
 	checkLeakedTmuxSessions(ctx, report)
@@ -513,6 +585,9 @@ func Run(opts Options) (*Report, error) {
 	checkTaskSchedules(ctx, report)
 	checkRemoteSetup(ctx, report)
 	checkOrphanedHookHosts(ctx, report)
+	checkListedHosts(ctx, report, cfg, health)
+	checkPendingAccountSwaps(ctx, report, health)
+	checkKillNeedsOperator(ctx, report, health)
 
 	if ctx.opts.Fix {
 		for i := range report.Findings {

@@ -56,22 +56,27 @@ function contrast(a: Rgb, b: Rgb): number {
 const INK_DARK = "#1f1f1f";
 const INK_LIGHT = "#ffffff";
 
-/** Whichever of near-black or white has more contrast on color. */
+/** Whichever of near-black or white has more contrast on color. In the
+ *  mid-luminance band where neither reaches 4.5:1, true black or white does. */
 export function markInk(color: string): string {
   const c = rgb(color);
-  return contrast(c, rgb(INK_DARK)) >= contrast(c, rgb(INK_LIGHT)) ? INK_DARK : INK_LIGHT;
+  const dark = contrast(c, rgb(INK_DARK));
+  const light = contrast(c, rgb(INK_LIGHT));
+  if (Math.max(dark, light) >= 4.5) return dark >= light ? INK_DARK : INK_LIGHT;
+  return contrast(c, [0, 0, 0]) >= light ? "#000000" : INK_LIGHT;
 }
 
-/** color, moved toward black or white until it reaches 4.5:1 against surface, so it
- *  stays legible as accent text on that surface and as a fill behind surface text. */
-export function projectAccent(color: string, surface: string): string {
+/** color, moved toward black or white until it reaches 4.5:1 against every surface
+ *  it can sit on, so it stays legible as accent text there and as a fill behind
+ *  surface text. The surfaces share one theme, so the first sets the direction. */
+export function projectAccent(color: string, ...surfaces: [string, ...string[]]): string {
   const c = rgb(color);
-  const s = rgb(surface);
-  const target: Rgb = luminance(s) > 0.5 ? [0, 0, 0] : [255, 255, 255];
+  const s = surfaces.map(rgb);
+  const target: Rgb = luminance(s[0]) > 0.5 ? [0, 0, 0] : [255, 255, 255];
   for (let step = 0; step <= 20; step++) {
     const t = step / 20;
-    const mixed = c.map((v, i) => v + (target[i] - v) * t) as unknown as Rgb;
-    if (contrast(mixed, s) >= 4.5) return hex(mixed);
+    const candidate = hex(c.map((v, i) => v + (target[i] - v) * t) as unknown as Rgb);
+    if (s.every((surface) => contrast(rgb(candidate), surface) >= 4.5)) return candidate;
   }
   return hex(target);
 }
@@ -107,8 +112,14 @@ function projectFaviconPng(color: string, inverted: boolean, size: number): stri
   const [tile, mark] = faviconColors(color, inverted);
   ctx.scale(size / 512, size / 512);
   ctx.fillStyle = tile;
+  // arcTo, not roundRect, which older Safari lacks.
   ctx.beginPath();
-  ctx.roundRect(0, 0, 512, 512, 112);
+  ctx.moveTo(112, 0);
+  ctx.arcTo(512, 0, 512, 512, 112);
+  ctx.arcTo(512, 512, 0, 512, 112);
+  ctx.arcTo(0, 512, 0, 0, 112);
+  ctx.arcTo(0, 0, 512, 0, 112);
+  ctx.closePath();
   ctx.fill();
   ctx.fillStyle = mark;
   ctx.fill(new Path2D(FAVICON_MARK_PATH));
@@ -126,6 +137,8 @@ let appliedColor: string | null = null;
 let appliedAttention = false;
 let blinkTimer: ReturnType<typeof setInterval> | null = null;
 let blinkInverted = false;
+let lastBlinkAt = 0;
+let motionQuery: MediaQueryList | null = null;
 const faviconHrefs = new Map<string, string | null>();
 
 /** Points every favicon link at the project-colored mark, or back at the default
@@ -136,22 +149,42 @@ export function applyProjectFavicon(color: string | null, attention = false): vo
   if (appliedColor !== color) faviconHrefs.clear();
   appliedColor = color;
   appliedAttention = attention;
+  restartBlink();
+  paintFavicon();
+}
+
+function restartBlink(): void {
   if (blinkTimer !== null) {
     clearInterval(blinkTimer);
     blinkTimer = null;
   }
-  blinkInverted = attention;
-  if (attention && !prefersReducedMotion()) {
-    blinkTimer = setInterval(() => {
-      blinkInverted = !blinkInverted;
-      paintFavicon();
-    }, FAVICON_BLINK_MS);
+  blinkInverted = appliedAttention;
+  if (appliedAttention && !prefersReducedMotion()) {
+    lastBlinkAt = Date.now();
+    blinkTimer = setInterval(blinkTick, FAVICON_BLINK_MS);
   }
+}
+
+// Chrome runs timers in a long-hidden tab about once a minute. A late tick shows
+// the attention frame instead of toggling, so a throttled tab holds that frame
+// rather than showing the plain mark for a minute at a time.
+function blinkTick(): void {
+  const now = Date.now();
+  const late = now - lastBlinkAt > 2 * FAVICON_BLINK_MS;
+  lastBlinkAt = now;
+  blinkInverted = late ? true : !blinkInverted;
   paintFavicon();
 }
 
 function prefersReducedMotion(): boolean {
-  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (motionQuery === null && typeof matchMedia === "function") {
+    motionQuery = matchMedia("(prefers-reduced-motion: reduce)");
+    motionQuery.addEventListener("change", () => {
+      restartBlink();
+      paintFavicon();
+    });
+  }
+  return motionQuery?.matches ?? false;
 }
 
 function paintFavicon(): void {
@@ -175,26 +208,38 @@ function paintFavicon(): void {
 }
 
 /** Sets the project color on the app root, where CSS turns it into the accent for
- *  both themes and the app bar fill, or removes it. surfaces are the light and dark
- *  theme surfaces the accent must stay legible against. */
+ *  both themes and the app bar fill, or removes it. document.body is stamped too:
+ *  controls mounted straight onto it — the phone keybar, its paste sheet — never
+ *  inherit from the app root. surfaces are the light and dark theme surfaces the
+ *  accent must stay legible against. */
 export function applyProjectColor(
   root: HTMLElement,
   color: string | null,
-  surfaces: () => { light: string; dark: string },
+  surfaces: () => { light: readonly string[]; dark: readonly string[] },
 ): void {
+  const els = new Set([root, document.body]);
   if (color === null) {
-    if (root.dataset.projectColor === undefined) return;
-    delete root.dataset.projectColor;
-    for (const name of PROJECT_VARS) root.style.removeProperty(name);
+    for (const el of els) {
+      if (el.dataset.projectColor === undefined) continue;
+      delete el.dataset.projectColor;
+      for (const name of PROJECT_VARS) el.style.removeProperty(name);
+    }
     return;
   }
-  if (root.dataset.projectColor === color) return;
   const { light, dark } = surfaces();
-  root.dataset.projectColor = color;
-  root.style.setProperty("--af-project-color", color);
-  root.style.setProperty("--af-project-ink", markInk(color));
-  root.style.setProperty("--af-project-accent-light", HEX.test(light) ? projectAccent(color, light) : color);
-  root.style.setProperty("--af-project-accent-dark", HEX.test(dark) ? projectAccent(color, dark) : color);
+  for (const el of els) {
+    if (el.dataset.projectColor === color) continue;
+    el.dataset.projectColor = color;
+    el.style.setProperty("--af-project-color", color);
+    el.style.setProperty("--af-project-ink", markInk(color));
+    el.style.setProperty("--af-project-accent-light", accentOn(color, light));
+    el.style.setProperty("--af-project-accent-dark", accentOn(color, dark));
+  }
+}
+
+function accentOn(color: string, surfaces: readonly string[]): string {
+  const [first, ...rest] = surfaces.filter((s) => HEX.test(s));
+  return first === undefined ? color : projectAccent(color, first, ...rest);
 }
 
 const PROJECT_VARS = ["--af-project-color", "--af-project-ink", "--af-project-accent-light", "--af-project-accent-dark"];
@@ -212,6 +257,7 @@ export function projectColorRow(current: string | null, label: string, onPick: (
     swatch.setAttribute("aria-label", `Color ${label} ${color}`);
     swatch.setAttribute("title", color);
     swatch.setAttribute("aria-pressed", current === color ? "true" : "false");
+    swatch.dataset.projectFocus = `color:${color}`;
     swatch.addEventListener("click", pick(color));
     return swatch;
   });
@@ -223,6 +269,7 @@ export function projectColorRow(current: string | null, label: string, onPick: (
   const custom = h("button", { type: "button", class: "af-project-swatch af-project-swatch-custom" }, "+");
   custom.setAttribute("aria-label", `Custom color for ${label}`);
   custom.setAttribute("title", "Custom color");
+  custom.dataset.projectFocus = "color:custom";
   custom.addEventListener("click", (e) => {
     e.stopPropagation();
     try {
@@ -234,6 +281,7 @@ export function projectColorRow(current: string | null, label: string, onPick: (
   const clear = h("button", { type: "button", class: "af-ghost af-project-color-clear" }, "Default");
   clear.setAttribute("aria-label", `Default color for ${label}`);
   clear.disabled = current === null;
+  clear.dataset.projectFocus = "color:clear";
   clear.addEventListener("click", pick(""));
   const row = h(
     "div",

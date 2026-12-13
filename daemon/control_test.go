@@ -249,9 +249,9 @@ func TestManagerCreateSessionAtomicWithRefresh(t *testing.T) {
 
 	var fromInstanceDataCalls atomic.Int32
 	prev := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		fromInstanceDataCalls.Add(1)
-		return prev(d)
+		return prev(d, rc)
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
 
@@ -412,7 +412,7 @@ func TestValidateTitleAvailableLockedRejectsWhitespace(t *testing.T) {
 
 	for _, title := range []string{"", " ", "   ", "\t", "\n  \t"} {
 		manager.mu.Lock()
-		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, false, nil, false)
+		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, nil, false)
 		manager.mu.Unlock()
 		if err == nil {
 			t.Fatalf("expected whitespace-only title %q to be rejected", title)
@@ -436,7 +436,7 @@ func TestValidateTitleAvailableLockedRejectsControlCharacters(t *testing.T) {
 
 	for _, title := range []string{"alpha\nbeta", "alpha\rbeta", "alpha\tbeta", "alpha\x1bbeta"} {
 		manager.mu.Lock()
-		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, false, nil, false)
+		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, nil, false)
 		manager.mu.Unlock()
 		if err == nil {
 			t.Fatalf("expected title containing controls %q to be rejected", title)

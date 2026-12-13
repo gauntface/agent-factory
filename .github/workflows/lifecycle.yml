@@ -58,7 +58,8 @@ jobs:
   # keeps the gate itself from silently becoming a rubber stamp.
   selftest:
     name: Lifecycle harness selftest
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 until #6281 (26.04 compatibility) lands.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
@@ -73,13 +74,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS leg: add `macos-latest` here once the macos-latest runner job
-        # lands (the ci-macos-runner work). Two helpers in
+        # macOS leg: add `macos-15` here once the arm64 runner job lands (the
+        # ci-macos-runner work). Two helpers in
         # scripts/lifecycle-lib.sh are Linux-only and must grow a Darwin branch
         # first — lc_daemon_version reads /proc/<pid>/exe, and lc_unit_main_pid
         # asks systemctl. On macOS the same scenario must cover the launchd
         # path, which is where the real user's bugs live.
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -93,6 +94,7 @@ jobs:
       # Routed through scripts/ci-apt-install.sh so a third-party source in the
       # runner image cannot fail this step by failing the update (#3774).
       - name: Install harness dependencies
+        timeout-minutes: 25
         run: scripts/ci-apt-install.sh tmux jq curl
 
       - name: Enable the systemd user manager
@@ -148,14 +150,30 @@ jobs:
         # place it runs, so require its positive proof records independently
         # for both upgrade modes. Merely checking for no explicit assertion-4
         # SKIP is vacuous when one mode stops before supervision.
+        #
+        # One named exception (#6983): a mode that skipped specifically because
+        # the GitHub release lookup was unavailable could never reach
+        # supervision — the upgrade never ran. That is an availability event,
+        # not a product signal, so the verdict warns instead of failing. A mode
+        # missing proof for ANY OTHER reason still fails, and the error names
+        # what is missing.
         if: ${{ always() && github.event.inputs.inject == '' }}
         run: |
           . scripts/lifecycle-lib.sh
-          if ! lc_log_proves_supervision "$RUNNER_TEMP/lifecycle.log"; then
-            echo "::error::missing per-mode positive proof for assertion #4 (unit stays the supervisor) on the native leg. A Scenario B mode may have stopped before supervision or the systemd checks may not have completed."
+          rc=0
+          lc_emit_supervision_verdict "$RUNNER_TEMP/lifecycle.log" || rc=$?
+          case "$rc" in
+          0)
+            echo "all assertion #4 supervision checks passed for both upgrade modes on this leg."
+            ;;
+          2)
+            echo "supervision coverage acknowledged as release-lookup-unavailable; see the ::warning:: above."
+            ;;
+          *)
+            echo "::error::missing per-mode positive proof for assertion #4 (unit stays the supervisor) on the native leg."
             exit 1
-          fi
-          echo "all assertion #4 supervision checks passed for both upgrade modes on this leg."
+            ;;
+          esac
 
       - name: Upload the run log
         if: always()
@@ -170,7 +188,7 @@ jobs:
   # here so the container path itself cannot rot unnoticed.
   container:
     name: Lifecycle (container)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -84,10 +85,12 @@ func newBareManagerForSweep() *Manager {
 
 // --- sweepStartupOrphanContainers: the startup-side decision ---
 
-// TestSweepStartupOrphanContainers_RunsWhenSkippedReposEmpty is the no-regression
-// baseline: with no skipped repos the daemon's session view is complete, so the
-// destructive pass runs immediately exactly as it did before the fix.
-func TestSweepStartupOrphanContainers_RunsWhenSkippedReposEmpty(t *testing.T) {
+// TestSweepStartupOrphanContainers_ArmsWithoutRunningWhenSkippedReposEmpty pins
+// #5815: with a complete session view the startup step must NOT run the Docker
+// pass itself — doing so made daemon readiness wait on `docker info`/`docker ps`
+// (30s each against a hung engine). It arms the sweep, which then runs after
+// readiness on the deferred path with the same protected-slug set.
+func TestSweepStartupOrphanContainers_ArmsWithoutRunningWhenSkippedReposEmpty(t *testing.T) {
 	stubConfigDirForReap(t, "/test/home")
 	rec := stubSweepOrphanContainers(t)
 
@@ -96,14 +99,47 @@ func TestSweepStartupOrphanContainers_RunsWhenSkippedReposEmpty(t *testing.T) {
 
 	sweepStartupOrphanContainers(m)
 
-	assert.Equal(t, 1, rec.count(), "the sweep must run when no repo is skipped")
+	assert.Equal(t, 0, rec.count(), "the startup step must not run the Docker pass before readiness")
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepArmed, "the deferral flag must NOT be armed")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the sweep must be armed to run after readiness")
 
+	runDeferredOrphanSweepIfReady(m)
+
+	assert.Equal(t, 1, rec.count(), "the armed sweep runs once the deferred path is reached")
 	call, ok := rec.lastCall()
 	require.True(t, ok)
 	assert.True(t, call.slugs[session.Slugify("live one")], "the protected set must include the live session's slug")
+}
+
+// TestSweepStartupOrphanContainers_NeverBlocksOnADockerEngine is the regression
+// for #5815: a Docker pass that never returns (an unavailable engine) must not
+// hold the startup step, because readiness waits on that step.
+func TestSweepStartupOrphanContainers_NeverBlocksOnADockerEngine(t *testing.T) {
+	stubConfigDirForReap(t, "/test/home")
+	release := make(chan struct{})
+	prev := sweepOrphanContainers
+	sweepOrphanContainers = func(string, map[string]bool) session.OrphanSweepResult {
+		<-release
+		return session.OrphanSweepResult{}
+	}
+	t.Cleanup(func() {
+		close(release)
+		sweepOrphanContainers = prev
+	})
+
+	m := newBareManagerForSweep()
+	done := make(chan struct{})
+	go func() {
+		sweepStartupOrphanContainers(m)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the startup orphan-sweep step blocked on the Docker pass; daemon readiness would wait on Docker (#5815)")
+	}
 }
 
 // TestSweepStartupOrphanContainers_DefersWhenSkippedReposNonEmpty is the core
@@ -124,8 +160,9 @@ func TestSweepStartupOrphanContainers_DefersWhenSkippedReposNonEmpty(t *testing.
 
 	assert.Equal(t, 0, rec.count(), "the sweep must NOT run when a repo is skipped — its live containers cannot be distinguished from genuine orphans")
 	m.mu.Lock()
-	assert.True(t, m.deferredOrphanSweepArmed, "the deferral flag must be armed so the poll loop retries")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the deferral flag must be armed so the poll loop retries")
 }
 
 // TestSweepStartupOrphanContainers_DefersForMultipleSkippedRepos verifies the
@@ -145,8 +182,9 @@ func TestSweepStartupOrphanContainers_DefersForMultipleSkippedRepos(t *testing.T
 
 	assert.Equal(t, 0, rec.count(), "the sweep must defer for any non-empty skip set")
 	m.mu.Lock()
-	assert.True(t, m.deferredOrphanSweepArmed)
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.True(t, sweepArmed)
 }
 
 // TestSweepStartupOrphanContainers_DoesNotArmWhenHomeUnresolvable preserves the
@@ -168,8 +206,9 @@ func TestSweepStartupOrphanContainers_DoesNotArmWhenHomeUnresolvable(t *testing.
 
 	assert.Equal(t, 0, rec.count())
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepArmed, "an unresolvable home is not an incomplete-view deferral; the flag must stay clear")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.False(t, sweepArmed, "an unresolvable home is not an incomplete-view deferral; the flag must stay clear")
 }
 
 // --- runDeferredOrphanSweepIfReady: the poll-side recovery ---
@@ -188,8 +227,9 @@ func TestRunDeferredOrphanSweep_NoOpWhenNotArmed(t *testing.T) {
 
 	assert.Equal(t, 0, rec.count(), "no deferral armed → no sweep")
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepArmed)
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.False(t, sweepArmed)
 }
 
 // TestRunDeferredOrphanSweep_StaysDeferredWhenSkipSetStillNonEmpty: the deferral
@@ -208,8 +248,9 @@ func TestRunDeferredOrphanSweep_StaysDeferredWhenSkipSetStillNonEmpty(t *testing
 
 	assert.Equal(t, 0, rec.count(), "skip set still non-empty → sweep stays deferred")
 	m.mu.Lock()
-	assert.True(t, m.deferredOrphanSweepArmed, "the flag must stay armed for the next poll")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the flag must stay armed for the next poll")
 }
 
 // TestRunDeferredOrphanSweep_RunsWhenArmedAndSkipSetDrained: the deferral was
@@ -229,8 +270,9 @@ func TestRunDeferredOrphanSweep_RunsWhenArmedAndSkipSetDrained(t *testing.T) {
 
 	assert.Equal(t, 1, rec.count(), "skip set drained → the deferred sweep runs")
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepArmed, "the flag is cleared so the sweep runs exactly once")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.False(t, sweepArmed, "the flag is cleared so the sweep runs exactly once")
 
 	call, ok := rec.lastCall()
 	require.True(t, ok)
@@ -294,8 +336,9 @@ func TestSweepStartup_SkippedRepoLiveContainerIsSpared_EndToEnd(t *testing.T) {
 	assert.Equal(t, 0, rec.count(),
 		"the sweep must NOT have run: a skipped repo's live containers cannot be distinguished from genuine orphans")
 	m.mu.Lock()
-	assert.True(t, m.deferredOrphanSweepArmed, "the deferral flag is armed for the poll loop")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the deferral flag is armed for the poll loop")
 }
 
 // TestDeferredSweep_RunsAfterRepair_EndToEnd exercises the self-healing half:
@@ -330,11 +373,14 @@ func TestDeferredSweep_RunsAfterRepair_EndToEnd(t *testing.T) {
 	require.NoError(t, config.SaveRepoInstances("corrupt-r", repairedJSON))
 
 	m.mu.Lock()
-	require.NoError(t, m.refreshLocked(), "a polling refresh of a repaired repo must not error")
-	require.Empty(t, m.skippedRepos, "the repaired repo drops out of the skip set")
-	require.NotNil(t, m.instances[daemonInstanceKey("corrupt-r", "repaired")],
-		"the repaired session re-materializes in m.instances")
+	refreshErr := m.refreshLocked()
+	skipped := m.skippedRepos
+	repaired := m.instances[daemonInstanceKey("corrupt-r", "repaired")]
 	m.mu.Unlock()
+	require.NoError(t, refreshErr, "a polling refresh of a repaired repo must not error")
+	require.Empty(t, skipped, "the repaired repo drops out of the skip set")
+	require.NotNil(t, repaired,
+		"the repaired session re-materializes in m.instances")
 
 	// The deferred-sweep check now runs the destructive pass — with a complete
 	// view. The repaired session's slug is in the protected set, so its container
@@ -348,8 +394,9 @@ func TestDeferredSweep_RunsAfterRepair_EndToEnd(t *testing.T) {
 	assert.True(t, call.slugs[session.Slugify("ok")], "the healthy session's slug is still protected")
 
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepArmed, "the deferral flag is cleared after the sweep runs")
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	assert.False(t, sweepArmed, "the deferral flag is cleared after the sweep runs")
 }
 
 // TestDeferredSweep_StaysDeferredAcrossPollsWhileStillCorrupted_EndToEnd pins
@@ -374,34 +421,41 @@ func TestDeferredSweep_StaysDeferredAcrossPollsWhileStillCorrupted_EndToEnd(t *t
 	sweepStartupOrphanContainers(m)
 	require.Equal(t, 0, rec.count(), "startup sweep defers")
 	m.mu.Lock()
-	require.True(t, m.deferredOrphanSweepArmed)
+	sweepArmed := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	require.True(t, sweepArmed)
 
 	// First poll: file still corrupted → skip set stays non-empty → sweep stays deferred.
 	m.mu.Lock()
-	require.NoError(t, m.refreshLocked())
-	require.Equal(t, []string{"corrupt-r"}, skippedRepoIDs(m.skippedRepos),
-		"a still-corrupted repo stays in the skip set")
+	refreshErr := m.refreshLocked()
+	skipped := skippedRepoIDs(m.skippedRepos)
 	m.mu.Unlock()
+	require.NoError(t, refreshErr)
+	require.Equal(t, []string{"corrupt-r"}, skipped,
+		"a still-corrupted repo stays in the skip set")
 	runDeferredOrphanSweepIfReady(m)
 	require.Equal(t, 0, rec.count(), "still-corrupted → sweep stays deferred")
 	m.mu.Lock()
-	require.True(t, m.deferredOrphanSweepArmed, "flag stays armed across the poll")
+	sweepArmed2 := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	require.True(t, sweepArmed2, "flag stays armed across the poll")
 
 	// Second poll: repair the file → skip set drains → deferred sweep runs.
 	repairedJSON, err := json.Marshal([]session.InstanceData{{Title: "repaired"}})
 	require.NoError(t, err)
 	require.NoError(t, config.SaveRepoInstances("corrupt-r", repairedJSON))
 	m.mu.Lock()
-	require.NoError(t, m.refreshLocked())
-	require.Empty(t, m.skippedRepos, "repair drains the skip set")
+	refreshErr2 := m.refreshLocked()
+	skipped2 := m.skippedRepos
 	m.mu.Unlock()
+	require.NoError(t, refreshErr2)
+	require.Empty(t, skipped2, "repair drains the skip set")
 	runDeferredOrphanSweepIfReady(m)
 	require.Equal(t, 1, rec.count(), "repair → deferred sweep runs")
 	m.mu.Lock()
-	require.False(t, m.deferredOrphanSweepArmed, "flag cleared after the sweep")
+	sweepArmed3 := m.deferredOrphanSweepArmed
 	m.mu.Unlock()
+	require.False(t, sweepArmed3, "flag cleared after the sweep")
 }
 
 // assertErr is a tiny sentinel error for stubs that need a non-nil error.
@@ -459,8 +513,9 @@ func TestLaunchDeferredOrphanSweep_RunsOnWorkerWithoutBlockingLauncher(t *testin
 
 	// The worker is in flight and holding createSweepMu.
 	m.mu.Lock()
-	assert.True(t, m.deferredOrphanSweepInFlight, "the in-flight flag is set while the worker runs")
+	sweepInFlight := m.deferredOrphanSweepInFlight
 	m.mu.Unlock()
+	assert.True(t, sweepInFlight, "the in-flight flag is set while the worker runs")
 
 	close(release)
 
@@ -468,8 +523,9 @@ func TestLaunchDeferredOrphanSweep_RunsOnWorkerWithoutBlockingLauncher(t *testin
 	// rather than polling the in-flight flag.
 	wg.Wait()
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepInFlight, "the in-flight flag must clear once the worker exits")
+	sweepInFlight2 := m.deferredOrphanSweepInFlight
 	m.mu.Unlock()
+	assert.False(t, sweepInFlight2, "the in-flight flag must clear once the worker exits")
 
 	assert.Equal(t, 1, rec.count(), "the deferred sweep ran exactly once on the worker")
 }
@@ -502,8 +558,9 @@ func TestLaunchDeferredOrphanSweep_DoesNotLaunchSecondWorkerWhileOneInFlight(t *
 	close(release)
 	wg.Wait()
 	m.mu.Lock()
-	require.False(t, m.deferredOrphanSweepInFlight, "the in-flight flag clears after the worker exits")
+	sweepInFlight := m.deferredOrphanSweepInFlight
 	m.mu.Unlock()
+	require.False(t, sweepInFlight, "the in-flight flag clears after the worker exits")
 
 	// After the worker exits the flag is cleared, but the deferral flag was
 	// consumed (armed cleared at commit), so a subsequent launch is still a no-op.
@@ -577,8 +634,9 @@ func TestLaunchDeferredOrphanSweep_WorkerIsJoinedByShutdownWaitGroup(t *testing.
 	}
 
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepInFlight, "the in-flight flag cleared after the worker joined")
+	sweepInFlight := m.deferredOrphanSweepInFlight
 	m.mu.Unlock()
+	assert.False(t, sweepInFlight, "the in-flight flag cleared after the worker joined")
 }
 
 // TestLaunchDeferredOrphanSweep_WorkerSkipsSweepWhenShutdownAlreadyRequested
@@ -605,6 +663,428 @@ func TestLaunchDeferredOrphanSweep_WorkerSkipsSweepWhenShutdownAlreadyRequested(
 	wg.Wait()
 	assert.Equal(t, 0, rec.count(), "the sweep must not run when shutdown was requested before it began")
 	m.mu.Lock()
-	assert.False(t, m.deferredOrphanSweepInFlight, "the in-flight flag cleared without running the sweep")
+	sweepInFlight := m.deferredOrphanSweepInFlight
 	m.mu.Unlock()
+	assert.False(t, sweepInFlight, "the in-flight flag cleared without running the sweep")
+}
+
+// --- Startup parses-but-unloadable rows: the destructive-sweep hole (#4998) ---
+
+// TestSweepStartupOrphanContainers_DefersWhenSkippedReposIncludeRowsFailedToLoad
+// pins the decision loop: the deferral gate fires for a rows-failed-to-load
+// skip entry, not only the corrupted/unreadable reasons. A parses-but-
+// unloadable repo contributes the same zero rows to the protected-slug set as a
+// corrupted one, so the gate must treat it identically — the fix widens the
+// startup skip set to carry this reason.
+func TestSweepStartupOrphanContainers_DefersWhenSkippedReposIncludeRowsFailedToLoad(t *testing.T) {
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	m := newBareManagerForSweep()
+	m.skippedRepos = []SkippedRepo{{RepoID: "unloadable-r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 2}}
+	m.instances[daemonInstanceKey("healthy", "alive")] = &session.Instance{Title: "alive"}
+
+	sweepStartupOrphanContainers(m)
+
+	assert.Equal(t, 0, rec.count(), "the sweep must NOT run when a rows-failed repo is skipped — its live containers cannot be distinguished from genuine orphans")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the deferral flag must be armed so the poll loop retries")
+}
+
+// TestRunDeferredOrphanSweep_StaysDeferredWhenRowsFailedSkipSetStillNonEmpty
+// mirrors TestRunDeferredOrphanSweep_StaysDeferredWhenSkipSetStillNonEmpty for
+// the rows-failed reason: a deferral armed for an unloadable repo whose rows
+// keep failing stays deferred across polls (the sweep never runs with an
+// incomplete protected set).
+func TestRunDeferredOrphanSweep_StaysDeferredWhenRowsFailedSkipSetStillNonEmpty(t *testing.T) {
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	m := newBareManagerForSweep()
+	m.skippedRepos = []SkippedRepo{{RepoID: "unloadable-r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}}
+	m.deferredOrphanSweepArmed = true
+
+	runDeferredOrphanSweepIfReady(m)
+
+	assert.Equal(t, 0, rec.count(), "a rows-failed skip set still non-empty keeps the sweep deferred")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the flag stays armed for the next poll")
+}
+
+// TestSweepStartup_ParsesButUnloadableRepoDefersSweep_EndToEnd is the headline
+// repro for the destructive-sweep hole: a repo whose instances.json PARSES but
+// whose row fails to materialize (a docker-backed row with a corrupted
+// backend_type discriminator, a worktree that is gone, etc.) contributes zero
+// rows to m.instances — yet pre-fix contributed zero entries to the startup
+// skip set too, because retractRereadOnUnloadableRows seeded the set only on the
+// polling path. The startup sweep then saw an empty skip set, ran the
+// destructive docker pass with an incomplete protected-slug set, and
+// force-removed the repo's still-running container. Post-fix the startup skip
+// set carries the rows-failed-to-load entry, so sweepStartupOrphanContainers
+// defers exactly as it does for a corrupted/unreadable file, sparing the live
+// container until the poll loop re-materializes the row.
+func TestSweepStartup_ParsesButUnloadableRepoDefersSweep_EndToEnd(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	// A healthy repo (its row loads) and a repo whose single row fails to
+	// materialize. The failing row carries a stable ID so it bypasses the
+	// legacy-ID block and reaches fromInstanceDataForRefresh directly (the
+	// production drop path the bug report names).
+	validJSON, err := json.Marshal([]session.InstanceData{{Title: "ok", ID: "id-ok"}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("valid-r", validJSON))
+	unloadableJSON, err := json.Marshal([]session.InstanceData{{Title: "stuck", ID: "id-stuck"}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("stuck-r", unloadableJSON))
+	failingFromInstanceForRefreshFor(t, "stuck")
+
+	m, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err, "NewManager must start despite a parses-but-unloadable repo")
+
+	// The startup skip set carries the unloadable repo with the rows-failed
+	// reason and count — the signal the pre-fix gate was missing.
+	require.Equal(t, []SkippedRepo{{RepoID: "stuck-r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+		m.skippedRepos, "startup must seed the skip set with the parses-but-unloadable repo")
+	require.NotNil(t, m.instances[daemonInstanceKey("valid-r", "ok")], "the healthy repo loads normally")
+	require.Nil(t, m.instances[daemonInstanceKey("stuck-r", "stuck")],
+		"the unloadable row contributes zero rows to m.instances — its container's slug is absent from the protected set")
+
+	// The startup sweep defers: it does NOT force-remove the unloadable repo's
+	// still-running container.
+	sweepStartupOrphanContainers(m)
+	assert.Equal(t, 0, rec.count(),
+		"the sweep must NOT run: a parses-but-unloadable repo's live containers cannot be distinguished from genuine orphans")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the deferral flag is armed for the poll loop")
+}
+
+// TestSweepStartup_PartialRowFailureAtStartupDefersSweep_EndToEnd pins the
+// 1-of-N case the bug report's "partial loss is the same lie as a total one"
+// rationale extends to the sweep: a repo whose instances.json parses, one row
+// loads and one fails, still leaves the failing row's container's slug absent
+// from the protected set, so the sweep must defer for the partial loss too.
+func TestSweepStartup_PartialRowFailureAtStartupDefersSweep_EndToEnd(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	partialJSON, err := json.Marshal([]session.InstanceData{
+		{Title: "loads", ID: "id-loads"},
+		{Title: "stuck", ID: "id-stuck"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("partial-r", partialJSON))
+	failingFromInstanceForRefreshFor(t, "stuck")
+
+	m, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	require.Equal(t, []SkippedRepo{{RepoID: "partial-r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+		m.skippedRepos, "a partial loss seeds the startup skip set (1 of N=2 unloadable)")
+	require.NotNil(t, m.instances[daemonInstanceKey("partial-r", "loads")],
+		"the loadable row still materializes")
+	require.Nil(t, m.instances[daemonInstanceKey("partial-r", "stuck")],
+		"the unloadable row is dropped — its container's slug is absent from the protected set")
+
+	sweepStartupOrphanContainers(m)
+	assert.Equal(t, 0, rec.count(),
+		"the sweep must defer for a partial loss too: the failing row's container cannot be distinguished from a genuine orphan")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	assert.True(t, sweepArmed)
+}
+
+// TestDeferredSweep_RunsAfterUnloadableRowsRepair_EndToEnd exercises the
+// self-healing half for the parses-but-unloadable class: after the startup
+// sweep defers, re-materializing the unloadable row (the worktree is restored,
+// the corrupted backend_type is repaired, etc.) via a polling refresh drains
+// the skip set, so the next deferred-sweep check runs the destructive pass —
+// now with the previously-unloadable session's slug in the protected set, so
+// its container is spared while genuine orphans are reaped.
+func TestDeferredSweep_RunsAfterUnloadableRowsRepair_EndToEnd(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	validJSON, err := json.Marshal([]session.InstanceData{{Title: "ok", ID: "id-ok"}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("valid-r", validJSON))
+	unloadableJSON, err := json.Marshal([]session.InstanceData{{Title: "stuck", ID: "id-stuck"}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("stuck-r", unloadableJSON))
+	failingFromInstanceForRefreshFor(t, "stuck")
+
+	m, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	// Startup sweep defers (skip set non-empty on the rows-failed reason).
+	sweepStartupOrphanContainers(m)
+	require.Equal(t, 0, rec.count(), "startup sweep defers for the parses-but-unloadable repo")
+
+	// Restore the materializer so stuck-r's row loads again, and run a polling
+	// refresh: the row re-materializes and the repo drops out of the skip set.
+	stubFromInstanceForRefresh(t)
+	m.mu.Lock()
+	refreshErr := m.refreshLocked()
+	skipped := m.skippedRepos
+	stuck := m.instances[daemonInstanceKey("stuck-r", "stuck")]
+	m.mu.Unlock()
+	require.NoError(t, refreshErr, "a polling refresh that re-materializes the row must not error")
+	require.Empty(t, skipped, "the repaired repo drops out of the skip set")
+	require.NotNil(t, stuck,
+		"the previously-unloadable session re-materializes in m.instances")
+
+	// The deferred-sweep check now runs the destructive pass with a complete
+	// protected set: the re-materialized session's slug is protected.
+	runDeferredOrphanSweepIfReady(m)
+	assert.Equal(t, 1, rec.count(), "the deferred sweep runs once the skip set drains")
+
+	call, ok := rec.lastCall()
+	require.True(t, ok)
+	assert.True(t, call.slugs[session.Slugify("stuck")], "the repaired session's slug is now protected")
+	assert.True(t, call.slugs[session.Slugify("ok")], "the healthy session's slug is still protected")
+
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	assert.False(t, sweepArmed, "the deferral flag is cleared after the sweep runs")
+}
+
+// TestDeferredSweep_StaysDeferredAcrossPollsWhileRowsStillUnloadable_EndToEnd
+// pins the self-healing bound for the parses-but-unloadable class: while the
+// row keeps failing poll after poll, the skip set stays non-empty and the
+// deferred sweep keeps deferring (the sweep never runs with an incomplete
+// protected set). The first poll that re-materializes the row drains the set
+// and the deferred sweep runs.
+func TestDeferredSweep_StaysDeferredAcrossPollsWhileRowsStillUnloadable_EndToEnd(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	validJSON, err := json.Marshal([]session.InstanceData{{Title: "ok", ID: "id-ok"}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("valid-r", validJSON))
+	unloadableJSON, err := json.Marshal([]session.InstanceData{{Title: "stuck", ID: "id-stuck"}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("stuck-r", unloadableJSON))
+	failingFromInstanceForRefreshFor(t, "stuck")
+
+	m, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	sweepStartupOrphanContainers(m)
+	require.Equal(t, 0, rec.count(), "startup sweep defers")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	require.True(t, sweepArmed)
+
+	// First poll: the row still fails -> skip set stays non-empty -> sweep stays deferred.
+	m.mu.Lock()
+	refreshErr := m.refreshLocked()
+	skipped := skippedRepoIDs(m.skippedRepos)
+	m.mu.Unlock()
+	require.NoError(t, refreshErr)
+	require.Equal(t, []string{"stuck-r"}, skipped,
+		"a still-unloadable repo stays in the skip set")
+	runDeferredOrphanSweepIfReady(m)
+	require.Equal(t, 0, rec.count(), "still-unloadable -> sweep stays deferred")
+	m.mu.Lock()
+	sweepArmed2 := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	require.True(t, sweepArmed2, "flag stays armed across the poll")
+
+	// Second poll: restore the materializer -> row re-materializes -> skip set drains -> deferred sweep runs.
+	stubFromInstanceForRefresh(t)
+	m.mu.Lock()
+	refreshErr2 := m.refreshLocked()
+	skipped2 := m.skippedRepos
+	m.mu.Unlock()
+	require.NoError(t, refreshErr2)
+	require.Empty(t, skipped2, "repair drains the skip set")
+	runDeferredOrphanSweepIfReady(m)
+	require.Equal(t, 1, rec.count(), "repair -> deferred sweep runs")
+	m.mu.Lock()
+	sweepArmed3 := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	require.False(t, sweepArmed3, "flag cleared after the sweep")
+}
+
+// TestDeferredSweep_PartialRowFailureDrainsAfterRepair_EndToEnd is the
+// regression test for the partial-loss shape the bug report's self-healing half
+// must cover: a repo whose instances.json parses with N=2 rows where one row
+// loads at startup and the other fails. The loadable row is re-hydrated from
+// the prior in-memory map on every later poll without incrementing
+// `materialized`, so a repair that re-materializes only the previously-failed
+// row must STILL reach `materialized == len(data)` for the skip set to drain —
+// otherwise the skip entry seeded at startup is retained forever and the
+// deferred orphan sweep never runs again for the daemon's lifetime. Pre-fix,
+// the re-hydrated row was not counted, so `materialized` stayed below
+// `len(data)` even after repair and the repo was stuck skipped forever.
+func TestDeferredSweep_PartialRowFailureDrainsAfterRepair_EndToEnd(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	// A two-row repo: "loads" materializes at startup, "stuck" fails. Both
+	// carry stable IDs so they reach fromInstanceDataForRefresh directly.
+	partialJSON, err := json.Marshal([]session.InstanceData{
+		{Title: "loads", ID: "id-loads"},
+		{Title: "stuck", ID: "id-stuck"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("partial-r", partialJSON))
+	failingFromInstanceForRefreshFor(t, "stuck")
+
+	m, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	// Startup: one row loads, one fails -> partial loss seeds the skip set.
+	m.mu.Lock()
+	skipped := m.skippedRepos
+	loadsInst := m.instances[daemonInstanceKey("partial-r", "loads")]
+	stuckInst := m.instances[daemonInstanceKey("partial-r", "stuck")]
+	m.mu.Unlock()
+	require.Equal(t, []SkippedRepo{{RepoID: "partial-r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+		skipped, "a 1-of-2 partial loss seeds the startup skip set")
+	require.NotNil(t, loadsInst,
+		"the loadable row materializes at startup")
+	require.Nil(t, stuckInst,
+		"the unloadable row does not")
+
+	// The startup sweep defers: the failing row's container's slug is absent
+	// from the protected set.
+	sweepStartupOrphanContainers(m)
+	require.Equal(t, 0, rec.count(), "the sweep must defer for a partial loss")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	require.True(t, sweepArmed, "the deferral flag is armed")
+
+	// A first poll where the row is still unloadable: the loadable row is
+	// re-hydrated from the prior in-memory map (without incrementing
+	// materialized) and the failing row still fails, so the skip set stays.
+	m.mu.Lock()
+	refreshErr := m.refreshLocked()
+	skippedIDs := skippedRepoIDs(m.skippedRepos)
+	m.mu.Unlock()
+	require.NoError(t, refreshErr)
+	require.Equal(t, []string{"partial-r"}, skippedIDs,
+		"a still-unloadable partial repo stays skipped")
+	runDeferredOrphanSweepIfReady(m)
+	require.Equal(t, 0, rec.count(), "still-unloadable -> sweep stays deferred")
+	m.mu.Lock()
+	sweepArmed2 := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	require.True(t, sweepArmed2, "flag stays armed")
+
+	// Repair: restore the materializer so "stuck" loads again. The loadable
+	// row "loads" is re-hydrated from the prior in-memory map and the
+	// previously-failing "stuck" re-materializes fresh. With the fix, BOTH
+	// count toward `materialized`, so the repo reaches `materialized ==
+	// len(data)`, stays in reread, and the skip set drains. Pre-fix, only the
+	// freshly re-materialized "stuck" was counted, leaving `materialized` at
+	// 1 < 2, so the repo was stuck skipped forever.
+	stubFromInstanceForRefresh(t)
+	m.mu.Lock()
+	refreshErr2 := m.refreshLocked()
+	skipped2 := m.skippedRepos
+	loadsInst2 := m.instances[daemonInstanceKey("partial-r", "loads")]
+	stuckInst2 := m.instances[daemonInstanceKey("partial-r", "stuck")]
+	m.mu.Unlock()
+	require.NoError(t, refreshErr2, "a polling refresh that re-materializes both rows must not error")
+	require.Empty(t, skipped2, "a fully-repaired partial repo drains the skip set")
+	require.NotNil(t, loadsInst2,
+		"the loadable row is still present")
+	require.NotNil(t, stuckInst2,
+		"the previously-unloadable row re-materializes")
+
+	// The deferred sweep now runs with both rows' slugs in the protected set.
+	runDeferredOrphanSweepIfReady(m)
+	require.Equal(t, 1, rec.count(), "the deferred sweep runs once the partial repo's skip set drains")
+
+	call, ok := rec.lastCall()
+	require.True(t, ok)
+	assert.True(t, call.slugs[session.Slugify("loads")], "the loadable row's slug is protected")
+	assert.True(t, call.slugs[session.Slugify("stuck")], "the repaired row's slug is protected")
+
+	m.mu.Lock()
+	sweepArmed3 := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	require.False(t, sweepArmed3, "the deferral flag is cleared after the sweep runs")
+
+	// The wire surface stops refusing now that the skip set has drained: the
+	// Snapshot RPC returns the full row set with no SkippedRepos, so list/get/
+	// whoami no longer reject the partial list (they would have while the
+	// rows-failed skip entry persisted).
+	cs := &controlServer{manager: m}
+	var resp SnapshotResponse
+	require.NoError(t, cs.Snapshot(SnapshotRequest{RepoID: "partial-r"}, &resp))
+	require.ElementsMatch(t, []string{"loads", "stuck"}, snapshotFilterTitles(resp.Instances),
+		"after repair both rows are served and nothing is skipped")
+	require.Empty(t, resp.SkippedRepos, "the wire refusal clears once the partial repo's skip set drains")
+}
+
+// TestSweepStartup_LegacyIDPersistenceFailureSeedsSkipSetAndDefers exercises
+// the earlier drop path the rows-failed gate must also cover: a legacy row
+// (empty ID) whose persistLegacyInstanceID cannot write — a read-only state file
+// or a full disk at startup — is omitted from next without going through
+// fromInstanceDataForRefresh, so the failedRows counter the deferral gate reads
+// was never incremented. Pre-fix, the row contributed zero to materialized AND
+// zero to failedRows, so the skip set was empty and the destructive sweep ran
+// with the row's slug absent from the protected set. Post-fix, the dropped row
+// counts as a failed row, so the skip set is seeded and the sweep defers.
+func TestSweepStartup_LegacyIDPersistenceFailureSeedsSkipSetAndDefers(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	silenceWarnings(t)
+	stubConfigDirForReap(t, "/test/home")
+	rec := stubSweepOrphanContainers(t)
+
+	// A legacy row (empty ID, non-transient) whose stable ID cannot be persisted.
+	legacyJSON, err := json.Marshal([]session.InstanceData{{
+		Title: "legacy-editor", Status: session.Archived, Liveness: session.LiveArchived,
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances("legacy-r", legacyJSON))
+
+	prevPersist := persistLegacyInstanceID
+	persistLegacyInstanceID = func(string, session.InstanceData) error {
+		return fmt.Errorf("forced stable ID persistence failure")
+	}
+	t.Cleanup(func() { persistLegacyInstanceID = prevPersist })
+	stubFromInstanceForRefresh(t)
+
+	m, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	// The skip set is seeded with the rows-failed reason: the row's slug is
+	// absent from the protected set, so the sweep must defer.
+	require.Equal(t, []SkippedRepo{{RepoID: "legacy-r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+		m.skippedRepos, "a legacy row whose ID could not be persisted seeds the skip set")
+	require.Nil(t, m.instances[daemonInstanceKey("legacy-r", "legacy-editor")],
+		"the legacy row is not materialized")
+
+	sweepStartupOrphanContainers(m)
+	assert.Equal(t, 0, rec.count(),
+		"the sweep must defer: the legacy row's container cannot be distinguished from a genuine orphan")
+	m.mu.Lock()
+	sweepArmed := m.deferredOrphanSweepArmed
+	m.mu.Unlock()
+	assert.True(t, sweepArmed, "the deferral flag is armed")
 }

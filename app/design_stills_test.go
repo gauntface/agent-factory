@@ -57,7 +57,7 @@ func TestDesignDriverScenes(t *testing.T) {
 							rows = append(rows, e)
 						}
 					}
-					h.configPane.SetEntries(rows, "Local daemon · /home/operator/.agent-factory/config.toml")
+					h.configPane.SetEntries(rows, "Local daemon · /home/operator/.agent-factory/config.toml", nil)
 					h.configPane.SetFocus(true)
 				case "sessions-dense":
 					createdAt := designStillsNow(t)
@@ -87,7 +87,7 @@ func TestDesignDriverScenes(t *testing.T) {
 					}
 				case "config", "config-edit":
 					h.state = stateConfigEditor
-					h.configPane.SetEntries([]config.ConfigEntry{{Key: "default_program", Type: "string", Value: "claude", Purpose: "Agent for new sessions", Tier: 1, TierName: "Essentials", Settable: true, Enum: []string{"claude", "codex"}}}, "Local daemon · /home/operator/.agent-factory/config.toml")
+					h.configPane.SetEntries([]config.ConfigEntry{{Key: "default_program", Type: "string", Value: "claude", Purpose: "Agent for new sessions", Tier: 1, TierName: "Essentials", Settable: true, Enum: []string{"claude", "codex"}}}, "Local daemon · /home/operator/.agent-factory/config.toml", nil)
 					h.configPane.SetFocus(true)
 					if scene == "config-edit" {
 						h.configPane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
@@ -96,6 +96,12 @@ func TestDesignDriverScenes(t *testing.T) {
 					h.state = stateConfigEditor
 					h.configPane.SetAccounts(nil, []string{"claude"}, nil)
 					h.configPane.SetFocus(true)
+					// The register row is no longer the first selectable row —
+					// the Hosts section sits ahead of Accounts. Land on it by
+					// its footer verb rather than a fixed offset.
+					for i := 0; i < 30 && !strings.Contains(h.configPane.String(), "↵ register"); i++ {
+						h.configPane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+					}
 					h.configPane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
 					h.configPane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("work")})
 				case "accounts":
@@ -146,7 +152,7 @@ func TestDesignDriverScenes(t *testing.T) {
 					h.state = stateTasks
 					pane := h.automations.TaskPane()
 					pane.EnterCreateMode(h.repoRoot)
-					count := map[string]int{"task-trigger": 1, "task-program": 7, "task-schedule-type": 2}[scene]
+					count := map[string]int{"task-trigger": 1, "task-program": 9, "task-schedule-type": 2}[scene]
 					for n := 0; n < count; n++ {
 						pane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyTab})
 					}
@@ -178,7 +184,7 @@ func TestDesignDriverScenes(t *testing.T) {
 					}
 				case "confirmation-external", "confirmation-reused":
 					impact := &session.WorktreeCleanupImpact{RemoveWorktree: scene == "confirmation-reused"}
-					h.confirmAction(killConfirmMessage(inst.Title, "", false, impact), nil)
+					h.confirmAction(killConfirmMessage(inst.Title, "", impact), nil)
 				case "interactive-help":
 					h.showHelpScreen(helpTypeInteractive{}, nil)
 				case "sandbox-restore":
@@ -190,13 +196,13 @@ func TestDesignDriverScenes(t *testing.T) {
 					pane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyTab})
 					pane.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRight})
 				case "confirmation":
-					h.confirmAction(killConfirmMessage(inst.Title, "", false, &session.WorktreeCleanupImpact{RemoveWorktree: true, DeleteBranch: true}), nil)
+					h.confirmAction(killConfirmMessage(inst.Title, "", &session.WorktreeCleanupImpact{RemoveWorktree: true, DeleteBranch: true}), nil)
 				case "confirmation-scroll":
 					// A destructive confirm whose risk text overflows the window:
 					// the body pages, the footer counts what is hidden in each
 					// direction, and the prompt stays pinned (#5171).
 					var warnings []string
-					warnings = append(warnings, "[!] Delete project 'atlas'?")
+					warnings = append(warnings, `[!] Delete project "atlas"?`)
 					for i := 1; i <= 16; i++ {
 						warnings = append(warnings, fmt.Sprintf("Warning %02d — could not verify workspace state before deletion; data may be lost.", i))
 					}

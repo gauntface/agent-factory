@@ -134,6 +134,7 @@ func TestLifecycleActionIsSharedAcrossInstanceAndProjection(t *testing.T) {
 		live   Liveness
 		op     InFlightOp
 		killed bool
+		title  string
 		want   LifecycleAction
 	}{
 		{name: "ready archives", id: "ready-id", live: LiveReady, want: LifecycleActionArchive},
@@ -148,7 +149,7 @@ func TestLifecycleActionIsSharedAcrossInstanceAndProjection(t *testing.T) {
 		{name: "id-less has no lifecycle action", live: LiveReady, want: LifecycleActionNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inst := &Instance{ID: tc.id, liveness: tc.live, inFlightOp: tc.op, userKilled: tc.killed}
+			inst := &Instance{ID: tc.id, Title: tc.title, liveness: tc.live, inFlightOp: tc.op, userKilled: tc.killed}
 			require.Equal(t, tc.want, inst.LifecycleAction(), "TUI domain decision")
 			require.Equal(t, tc.want, inst.ToInstanceData().LifecycleAction, "web projection decision")
 		})
@@ -169,29 +170,6 @@ func TestLifecycleActionIsProjectionOnly(t *testing.T) {
 		"instances.json must not persist a UI capability derived from live state")
 	assert.NotContains(t, string(raw), "can_kill",
 		"instances.json must not persist a UI capability derived from live state")
-}
-
-// TestIsRootIsSharedAcrossInstanceAndProjection pins #2513's cross-surface
-// contract: the reserved-root decision the web consumes (InstanceData.IsRoot) is
-// exactly the daemon's own session.IsReservedTitle, so the browser never
-// re-derives the reserved-title rule (and cannot drift from its case-insensitive,
-// trimmed spelling). It is projection-only — scrubbed before disk like CanKill.
-func TestIsRootIsSharedAcrossInstanceAndProjection(t *testing.T) {
-	for _, title := range []string{"root", "Root", "  root  ", "worker", ""} {
-		data := (&Instance{ID: "id", Title: title, liveness: LiveReady}).ToInstanceData()
-		require.Equal(t, IsReservedTitle(title), data.IsRoot,
-			"projected IsRoot must equal session.IsReservedTitle for %q", title)
-	}
-
-	rootData := (&Instance{ID: "root-id", Title: "root", liveness: LiveReady}).ToInstanceData()
-	require.True(t, rootData.IsRoot)
-
-	stored := rootData.ForStorage()
-	require.False(t, stored.IsRoot, "IsRoot is derived live, never persisted")
-	raw, err := json.Marshal(stored)
-	require.NoError(t, err)
-	assert.NotContains(t, string(raw), "is_root",
-		"instances.json must not persist a UI decision derived from the live title")
 }
 
 func TestKillAddressabilityIsSharedAcrossInstanceAndProjection(t *testing.T) {

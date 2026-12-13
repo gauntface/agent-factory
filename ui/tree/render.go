@@ -5,215 +5,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 
-	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui/layout"
-	"github.com/sachiniyer/agent-factory/ui/theme"
 )
-
-const readyIcon = "● "
-
-// blankIcon fills the status cell for a working/busy row, which shows no status
-// glyph (#1766: only a waiting/Ready session gets the green dot). Its two cells
-// match the width every status glyph occupies (glyph + trailing pad space) so a
-// dot-less row keeps the title/branch columns aligned with its neighbors.
-const blankIcon = "  "
-
-// Theme is the subset of the TUI palette the tree renderer needs. It is
-// supplied by ui.ApplyTheme so this subpackage does not import ui.
-type Theme struct {
-	Foreground          lipgloss.TerminalColor
-	ForegroundStrong    lipgloss.TerminalColor
-	ForegroundMuted     lipgloss.TerminalColor
-	ForegroundDim       lipgloss.TerminalColor
-	SelectionBackground lipgloss.TerminalColor
-	SelectionForeground lipgloss.TerminalColor
-	Ready               lipgloss.TerminalColor
-	Lost                lipgloss.TerminalColor
-	Dead                lipgloss.TerminalColor
-	ArchiveWarning      lipgloss.TerminalColor
-}
-
-// deadIcon is hollow (not the filled readyIcon) so a dead session differs from
-// a healthy Ready one by shape as well as color — the distinction survives low
-// contrast and color-blindness (#935).
-const deadIcon = "○ "
-
-// lostIcon marks a session whose tmux vanished with no kill on record (#1108)
-// — recovery-eligible, unlike a corpse. Hollow like deadIcon (it cannot be
-// attached right now, #935) but dotted + amber so "lost, coming back" reads
-// differently from "dead" by shape as well as color.
-const lostIcon = "◌ "
-
-// archivedIcon marks an archived session (#1028): a filed-away box glyph, muted.
-// Deliberately distinct in shape from the running/ready/lost dots so an archived
-// row reads as "put away, restartable" rather than any live/vanished state.
-const archivedIcon = "▧ "
-
-// limitIcon marks a session blocked at a usage-limit wall (#1146): a filled
-// diamond, distinct in shape from every dot/box glyph so "blocked on limit"
-// never reads as a live Running/Ready session — the honest surface the whole
-// feature exists for. Paired with the [limit] title prefix so it survives low
-// contrast and color-blindness, the same discipline as the dead/lost dots.
-// (Refines the provisional ◒ slot Phase 1e stubbed for #1204.)
-const limitIcon = "◆ "
-
-// expandedArrow/collapsedArrow mark an instance row whose tab children are
-// shown/hidden; nonExpandableArrow keeps transient rows (never expandable, see
-// Expandable) aligned with their siblings.
-const (
-	expandedArrow      = "▾"
-	collapsedArrow     = "▸"
-	nonExpandableArrow = " "
-)
-
-var readyStyle = lipgloss.NewStyle()
-
-// deadStyle paints the status dot of a session whose backing tmux/remote
-// session has vanished (#935). A muted gray — the same recede treatment used
-// for a deleting row — keeps a corpse from reading as a healthy green session.
-var deadStyle = lipgloss.NewStyle()
-
-// lostStyle paints the status dot of a Lost session (#1108): amber, not the
-// corpse gray — the session is expected to come back, but must not read as a
-// healthy green either.
-var lostStyle = lipgloss.NewStyle()
-
-// archivedStyle paints an archived session's dot + dims its title (#1028): the
-// same muted gray as a deleting/dead recede, so a filed-away session never reads
-// as live. Reused for the title/desc foreground below.
-var archivedStyle = lipgloss.NewStyle()
-
-// limitStyle paints the status glyph of a usage-limit-blocked session (#1146): a
-// warning red-orange, distinct from the ready-green, lost-amber, and dead/
-// archived gray so the blocked state is unmistakable at a glance.
-var limitStyle = lipgloss.NewStyle()
-
-// limitBadgePrefix returns the sidebar title prefix for a usage-limit-blocked
-// session (#1146): "[limit] resets <t> " when a reset time is known, else a bare
-// "[limit] ". Kept a helper (not inlined) so the tab pane / search overlay could
-// reuse the exact same wording if they later surface it.
-func limitBadgePrefix(i *session.Instance, now time.Time) string {
-	resetAt, ok := i.LimitResetAt()
-	if !ok {
-		return "[limit] "
-	}
-	return fmt.Sprintf("[limit] resets %s ", formatLimitReset(resetAt, now))
-}
-
-// formatLimitReset renders a usage-limit reset time for the sidebar badge in the
-// viewer's local zone: a bare hour like "3pm" on the hour, "3:04pm" otherwise,
-// prefixed with the month/day ("Jul 6 3pm") when the reset is not today so a
-// weekly-limit reset days out is unambiguous. now is passed in for testability.
-func formatLimitReset(reset, now time.Time) string {
-	reset = reset.Local()
-	now = now.Local()
-	clock := strings.ToLower(reset.Format("3:04pm"))
-	if reset.Minute() == 0 {
-		clock = strings.ToLower(reset.Format("3pm"))
-	}
-	if reset.Year() == now.Year() && reset.YearDay() == now.YearDay() {
-		return clock
-	}
-	return reset.Format("Jan 2") + " " + clock
-}
-
-// InstanceTitleColor is the foreground of an unselected instance title — the
-// adaptive near-black (light) / near-white (dark) that reads as primary text
-// in the tree. It is exported as the single source of truth so surfaces
-// stacked below the tree — the automations rail (#1126) — can paint their own
-// titles in the exact same color and the two lists can never drift apart, the
-// same single-definition discipline AccentColor uses for the accent.
-var InstanceTitleColor lipgloss.TerminalColor
-
-var titleStyle = lipgloss.NewStyle()
-
-var listDescStyle = lipgloss.NewStyle()
-
-var selectedTitleStyle = lipgloss.NewStyle()
-
-var selectedDescStyle = lipgloss.NewStyle()
-
-// tabRowStyle renders tab child rows in the same primary foreground as the
-// Agent/active tab label (#1456). Selection still supplies the row highlight.
-var tabRowStyle = lipgloss.NewStyle()
-
-// tabRowActiveStyle keeps tab rows in the same foreground; the " · open"
-// marker carries the active cue.
-var tabRowActiveStyle = lipgloss.NewStyle()
-
-// tabRowSelectedStyle highlights the tab row under the tree cursor with the
-// same background the selected instance row uses.
-var tabRowSelectedStyle = lipgloss.NewStyle()
-
-// deletingTitleColor dims a mid-deletion row — title and branch line —
-// to the description gray so it visually recedes while its teardown runs in
-// the background (#844, #853).
-var deletingTitleColor lipgloss.TerminalColor
-
-// placeholderTitleColor renders the autocreate-name shadow text (#2470) in the
-// muted foreground so it reads as a suggestion, not a real name — the same
-// treatment the task/prompt forms give their placeholders.
-var placeholderTitleColor lipgloss.TerminalColor
-
-// archiveWarningColor makes an incomplete archive visible independently of its
-// ordinary liveness glyph. The warning prose itself remains the daemon's bounded
-// projection and includes the retained source location.
-var archiveWarningColor lipgloss.TerminalColor
-
-func init() {
-	t := theme.Colors()
-	ApplyTheme(Theme{
-		Foreground:          t["ink"],
-		ForegroundStrong:    t["ink"],
-		ForegroundMuted:     t["ink-muted"],
-		ForegroundDim:       t["ink-muted"],
-		SelectionBackground: t["surface-raised"],
-		SelectionForeground: t["ink"],
-		Ready:               t["ready"],
-		Lost:                t["lost"],
-		Dead:                t["dead"],
-		ArchiveWarning:      t["dead"],
-	})
-}
-
-// ApplyTheme rebuilds package-level tree styles after the TUI palette changes.
-func ApplyTheme(t Theme) {
-	readyStyle = lipgloss.NewStyle().Foreground(t.Ready)
-	deadStyle = lipgloss.NewStyle().Foreground(t.Dead)
-	lostStyle = lipgloss.NewStyle().Foreground(t.Lost)
-	archivedStyle = lipgloss.NewStyle().Foreground(theme.Colors()["archived"])
-	limitStyle = lipgloss.NewStyle().Foreground(theme.Colors()["limit-reached"])
-
-	InstanceTitleColor = t.Foreground
-	titleStyle = lipgloss.NewStyle().
-		Padding(1, 1, 0, 1).
-		Foreground(InstanceTitleColor)
-	listDescStyle = lipgloss.NewStyle().
-		Padding(0, 1, 1, 1).
-		Foreground(t.ForegroundMuted)
-	selectedTitleStyle = lipgloss.NewStyle().
-		Padding(1, 1, 0, 1).
-		Background(t.SelectionBackground).
-		Foreground(t.SelectionForeground)
-	selectedDescStyle = lipgloss.NewStyle().
-		Padding(0, 1, 1, 1).
-		Background(t.SelectionBackground).
-		Foreground(t.SelectionForeground)
-	tabRowStyle = lipgloss.NewStyle().
-		Foreground(InstanceTitleColor)
-	tabRowActiveStyle = lipgloss.NewStyle().
-		Foreground(InstanceTitleColor)
-	tabRowSelectedStyle = lipgloss.NewStyle().
-		Background(t.SelectionBackground).
-		Foreground(t.SelectionForeground)
-	deletingTitleColor = t.ForegroundMuted
-	placeholderTitleColor = t.ForegroundMuted
-	archiveWarningColor = t.ArchiveWarning
-}
 
 // InstanceRenderer renders the tree's rows: session.Instance rows (absorbed
 // from ui/list.go) and their tab child rows.
@@ -231,6 +27,16 @@ type InstanceRenderer struct {
 	// caller (and every existing test) renders exactly as before.
 	namingInstance  *session.Instance
 	namePlaceholder string
+
+	// namingTitleRejected asks whether the row being rendered is the create
+	// form's row with its refused title still armed for replace-on-type
+	// (#8026): while armed the title line renders in the theme's selection
+	// mark, so the retained text reads as "type to replace", not ordinary
+	// input. The caller wires it, so a render off the event loop reads the
+	// form's armed flag through whatever guard that flag lives behind — the
+	// same pull the tab pane's isNaming check makes. nil means "no form can
+	// be armed": every other render (and every pre-wiring test) is unchanged.
+	namingTitleRejected func(*session.Instance) bool
 
 	// now supplies wall time for limit-reset and idle-age labels. Production uses
 	// time.Now; deterministic app-model stills replace it through SetNowForTest.
@@ -259,6 +65,14 @@ func (r *InstanceRenderer) SetWidth(width int) {
 func (r *InstanceRenderer) SetNamePlaceholder(inst *session.Instance, text string) {
 	r.namingInstance = inst
 	r.namePlaceholder = text
+}
+
+// SetNamingTitleRejectedCheck wires the predicate that asks, per row at paint
+// time, whether it is the create form's row with its refused title still armed
+// for replace-on-type (#8026) — the mark that makes the retained text read as
+// "type to replace". nil clears it.
+func (r *InstanceRenderer) SetNamingTitleRejectedCheck(f func(*session.Instance) bool) {
+	r.namingTitleRejected = f
 }
 
 // branchIcon is the real terminal branch glyph ⎇ (U+2387), matching the web
@@ -315,6 +129,10 @@ func retainedArchiveLocation(warning string) string {
 // title stays aligned with its siblings.
 func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, hasMultipleRepos bool, expanded bool) string {
 	archiveWarning := i.ArchiveWarning()
+	callbackWarning := i.CallbackUnavailable()
+	agentConfigSkipped := i.AgentConfigSkipped()
+	setupHookFailed := i.SetupHookFailed()
+	accountRefresh := i.AccountRefresh()
 	arrow := nonExpandableArrow
 	if Expandable(i) {
 		if expanded {
@@ -333,6 +151,22 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		titleS = titleStyle
 		descS = listDescStyle
 	}
+	// A create-form row still holding its refused title marks it for
+	// replace-on-type (#8026): the naming row is always the rail's selected
+	// row, so bold on top of the selected treatment is what distinguishes
+	// "retype replaces this" from an ordinary selected title. The armed flag
+	// is pulled through the wired predicate so a render off the event loop
+	// reads it under the flag's own guard.
+	if r.namingTitleRejected != nil && r.namingTitleRejected(i) {
+		titleS = titleS.Bold(true)
+	}
+
+	// The detail block's bottom padding spaces the branch (or warning) line
+	// off the tab children below it; a collapsed row renders no children, so
+	// the pad would dangle as an orphaned blank row (#6612).
+	if !expanded {
+		descS = descS.PaddingBottom(0)
+	}
 
 	// Unexpanded, unselected sessions start with one row. The selected group
 	// retains its branch and operation details; failures remain visible below.
@@ -349,8 +183,38 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// dot; every working/busy state renders blankIcon so the columns stay aligned.
 	liveness := i.GetLiveness()
 	op := i.GetInFlightOp()
+	// The agent's attention request (#5461). The guard mirrors the web's
+	// hasAttention (web/src/status.ts): the request paints only where the row
+	// reads as live — Ready or working, a busy-masked in-flight op included — so
+	// a stale projection cannot put it over a dead/lost/archived/limit glyph.
+	// The daemon clears the request on those states; this covers a projection
+	// that has not caught up.
+	att := i.Attention()
+	// A committed kill's own state stands in for the liveness it outdates (#8381).
+	// An op on the row is newer still, so it draws as any op does.
+	killPending := i.KillPendingSnapshot()
+	showKill := killPending != nil && op == session.OpNone
+	showAttention := att != nil && !showKill &&
+		(op != session.OpNone ||
+			liveness == session.LiveReady ||
+			liveness == session.LiveRunning ||
+			liveness == session.LivenessUnset)
+	attentionText := ""
+	if showAttention {
+		attentionText = "needs attention"
+		if reason := strings.TrimSpace(att.Reason); reason != "" {
+			attentionText += ": " + reason
+		}
+	}
 	var join string
 	switch {
+	case showKill && liveness != session.LiveArchived:
+		join = deadStyle.Render(deadIcon)
+	case showAttention:
+		// The ask outranks every status glyph the way the web's attention dot
+		// replaces the status dot — a Ready row's green returns when the request
+		// clears, and the reason rides the detail line below.
+		join = needsYouMark(AttentionIcon)
 	case op != session.OpNone:
 		// The op axis is checked FIRST and DELIBERATELY masks the liveness glyph:
 		// an in-flight create/restore is a loading state (nothing, not a spinner —
@@ -407,7 +271,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// record" (#1108) is readable without decoding the amber dot; the title
 	// keeps full contrast — unlike deleting/dead treatments, the session is
 	// expected back.
-	if liveness == session.LiveLost {
+	if liveness == session.LiveLost && !showKill {
 		titleText = "[lost] " + titleText
 	}
 	if op == session.OpKilling || op == session.OpArchiving {
@@ -429,6 +293,8 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// "[archived]..." (#1225). The state is already conveyed three other ways on
 	// the same row — the ▧ glyph, the dimming below, and the "▼ Archived (n)"
 	// section header — so the name stays full-width like a live row's.
+	// A row waiting on your answer keeps full contrast: it is put away, but it
+	// is yours to act on.
 	if liveness == session.LiveArchived && !selected {
 		titleS = titleS.Foreground(InstanceTitleColor)
 		descS = descS.Foreground(deletingTitleColor)
@@ -437,23 +303,36 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// reset time when known ("[limit] resets 3pm"), so the sidebar says WHY the
 	// session is stalled and roughly when it frees up — retry now with c. The title
 	// keeps full contrast (like [lost]): the session is blocked, not gone.
-	if liveness == session.LiveLimitReached {
+	if liveness == session.LiveLimitReached && !showKill {
 		titleText = limitBadgePrefix(i, r.now()) + titleText
-	}
-	// A re-created root that did not come back on its prior conversation (#2629)
-	// is orthogonal to liveness too — the row is Ready and looks exactly like one
-	// that resumed cleanly, which is the whole bug. The note says which, until the
-	// user opens the pane and the daemon clears it. The wording comes from the
-	// shared session vocabulary, so the TUI and the web rail cannot render two
-	// different words for one fact.
-	if note := i.RootRecreateContext().Note(); note != "" {
-		titleText = "[" + note + "] " + titleText
 	}
 	// An incomplete archive stays exceptional after automatic Lost recovery.
 	// Unlike an operation toast, this prefix and the retained-source line below
 	// are derived on every render from the live snapshot, so they cannot expire.
 	if archiveWarning != "" {
 		titleText = "[archive incomplete] " + titleText
+	}
+	// An unreachable row (#5571 W1.3) keeps full contrast like [lost]: the
+	// session is expected back, and the marker — deliberately STATIC text, not
+	// an animated indicator — says only that af's view of it is unverified.
+	// It sits just inside [model changed]: the outage explains why every other
+	// prefix on the row may be stale.
+	if i.UnreachableSnapshot() != nil && !showKill {
+		titleText = "[unreachable] " + titleText
+	}
+	// A paused row (#5571 W11) reads the same way — static text, full contrast:
+	// the sandbox is deliberately suspended, not gone, and the marker says so.
+	// "resuming" wins while the wake is in flight so the row says which way the
+	// state is moving rather than where it was.
+	if p := i.PausedSnapshot(); p != nil && !showKill {
+		if i.IsResuming() {
+			titleText = "[resuming] " + titleText
+		} else {
+			titleText = "[paused] " + titleText
+		}
+	}
+	if showKill {
+		titleText = "[kill pending] " + titleText
 	}
 	// A verified post-safety-dialog model change is orthogonal to liveness: the
 	// session can keep working and otherwise look healthy. Add it LAST so it is
@@ -514,16 +393,28 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// instance-creation tea.Cmd goroutine.
 	branch := i.GetBranch()
 	hasBranch := branch != ""
-	if i.Started() && hasMultipleRepos {
-		repoName, err := i.RepoName()
-		if err != nil {
-			log.ErrorLog.Printf("could not get repo name in instance renderer: %v", err)
-		} else if hasBranch {
+	// An unstarted local row has no repo yet; an off-box snapshot row never
+	// starts on this side but does carry its project (W8.8). An unknown repo
+	// just leaves the row unlabelled — it is not an error worth logging on
+	// every render.
+	offBox := i.Capabilities().Workspace != session.WorkspaceLocalWorktree
+	if (i.Started() || offBox) && hasMultipleRepos {
+		if repoName, err := i.RepoName(); err == nil && hasBranch {
 			branch += fmt.Sprintf(" (%s)", repoName)
-		} else {
+		} else if err == nil {
 			// No branch to attach the context to; the repo name still
 			// disambiguates, but the row must not pick up the branch glyph.
 			branch = fmt.Sprintf("(%s)", repoName)
+		}
+	}
+
+	// An off-box row names where it runs (#5571 W6.4); a local row says nothing
+	// extra. The place trails the branch so the branch keeps its leading slot.
+	if place := i.Placement().Short(); place != "" {
+		if branch != "" {
+			branch += " · " + place
+		} else {
+			branch = place
 		}
 	}
 
@@ -543,7 +434,50 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	description := branch
 	restoreFailed := false
 	restoreWaiting := false
-	if reason, restoreFailure, restoreWait, churnAt := i.IdleReasonDetailSnapshot(); reason != session.IdleReasonNone {
+	unreachableRow := false
+	pausedRow := false
+	if p := i.PausedSnapshot(); p != nil {
+		// The pause detail leads like the outage detail does (#5571 W11): it
+		// explains why nothing on this row is moving — the sandbox is
+		// suspended, and every other fact may be as of the pause. "resuming"
+		// names the in-flight wake; both render unselected because the state
+		// is the row's whole story while it lasts.
+		var detail string
+		if i.IsResuming() {
+			detail = "resuming paused sandbox"
+		} else {
+			detail = fmt.Sprintf("paused %s", formatPaneChurnAge(p.Since, r.now())+" ago")
+			if p.Reason != "" {
+				detail += idleDetailSeparator + p.Reason
+			}
+		}
+		if branch != "" {
+			description = detail + " · " + branch
+		} else {
+			description = detail
+		}
+		pausedRow = true
+	}
+	if u := i.UnreachableSnapshot(); !pausedRow && u != nil {
+		// The outage detail outranks branch and idle detail alike: it explains
+		// why every other fact on the row may be stale, so it leads like a
+		// restore outcome does and the branch trails it (#5571 W1.3).
+		detail := fmt.Sprintf("unreachable %s · %s", formatPaneChurnAge(u.Since, r.now())+" ago", u.Error)
+		if attentionText != "" {
+			// The request may itself be part of the stale view — the outage
+			// leads — but it is still what the daemon reports, so the reason
+			// stays on the line rather than hiding until the row re-probes.
+			detail += idleDetailSeparator + attentionText
+		}
+		if branch != "" {
+			description = detail + " · " + branch
+		} else {
+			description = detail
+		}
+		unreachableRow = true
+		descS = descS.Foreground(archiveWarningColor)
+	}
+	if reason, restoreFailure, restoreWait, churnAt := i.IdleReasonDetailSnapshot(); !unreachableRow && !pausedRow && reason != session.IdleReasonNone {
 		detail := idleReasonDetail(reason, churnAt, r.now())
 		if reason == session.IdleReasonRestoreGaveUp && restoreFailure != nil {
 			detail = restoreFailure.Detail()
@@ -575,13 +509,34 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 			description = fitIdleDetail(branch, detail, remainingWidth)
 		}
 	}
+	// The agent's ask (#5461) is the row's actionable fact, so it leads the
+	// detail the way the outage and restore-outcome details do and the branch
+	// trails. It outranks the ordinary idle detail — the way the web's
+	// attention bucket tops operatorKind — but yields to the staleness and
+	// restore reports above, which explain the row itself.
+	if attentionText != "" && !unreachableRow && !pausedRow && !restoreFailed && !restoreWaiting {
+		if branch != "" {
+			description = attentionText + idleDetailSeparator + branch
+		} else {
+			description = attentionText
+		}
+		descS = descS.Foreground(attentionColor)
+	}
+	if showKill {
+		// Nothing else on the line outlives the kill, so its state replaces it.
+		description, branchMarker = killPendingDetail(killPending, r.now()), ""
+		remainingWidth = r.width - prefixWidth - 1
+		if killPending.Persistent() {
+			descS = descS.Foreground(archiveWarningColor)
+		}
+	}
 	// Don't show the branch if there's no space for it; otherwise fit it into
 	// remainingWidth. runewidth.Truncate reserves the "…" tail (1 cell) inside
 	// remainingWidth itself, so we must NOT subtract for the tail here. The old
 	// code subtracted 3 to reserve the ASCII "..." tail — now that the tail is
 	// a single cell, that over-reserved 2 cells and mis-truncated at narrow
 	// widths (#1772 review).
-	if !selected && !expanded && archiveWarning == "" && !restoreFailed && !restoreWaiting {
+	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow && !pausedRow && !showKill {
 		description = ""
 	}
 	branchWidth := runewidth.StringWidth(description)
@@ -601,7 +556,39 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	branchLine := fmt.Sprintf("%s %s%s%s", strings.Repeat(" ", prefixWidth), branchMarker, description, spaces)
 
 	lines := []string{title}
-	if archiveWarning == "" {
+	var warningTexts []string
+	if archiveWarning != "" {
+		if location := retainedArchiveLocation(archiveWarning); location != "" {
+			// Put the recovery location before the prose-heavy warning. A typical
+			// sidebar cannot fit the full bounded report on one line, but it must
+			// still show where the complete bytes remain.
+			warningTexts = append(warningTexts, location)
+		}
+		warningTexts = append(warningTexts, archiveWarning)
+	}
+	if callbackWarning != "" {
+		// The cross-surface phrase, verbatim — the picker's JSON, the web banner
+		// and this row all name it identically so the user greps one string and
+		// finds every place af said it (#5571 W3.1).
+		warningTexts = append(warningTexts, session.CallbackUnavailablePrefix+callbackWarning)
+	}
+	if len(agentConfigSkipped) > 0 {
+		// Same cross-surface contract as the callback notice (#6337): the row
+		// names every declared config file af could not place, with the reason.
+		warningTexts = append(warningTexts, session.AgentConfigSkippedPrefix+strings.Join(agentConfigSkipped, "; "))
+	}
+	if setupHookFailed != "" {
+		// Same cross-surface contract again (#6667): the row names the failed
+		// setup_commands entry and the retained output log.
+		warningTexts = append(warningTexts, session.SetupHookFailedPrefix+setupHookFailed)
+	}
+	if accountRefresh != "" {
+		// Same contract (#8340): the broker's verdict on the session's synced
+		// account — "af account refresh failed: …", "af account login
+		// required: …" — before the off-box copy's access token runs out.
+		warningTexts = append(warningTexts, session.AccountRefreshPrefix+accountRefresh)
+	}
+	if len(warningTexts) == 0 {
 		if description != "" {
 			lines = append(lines, descS.Render(branchLine))
 		}
@@ -610,13 +597,6 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		// notice is part of the same row block rather than separated by whitespace.
 		if description != "" {
 			lines = append(lines, descS.PaddingBottom(0).Render(branchLine))
-		}
-		warningTexts := []string{archiveWarning}
-		if location := retainedArchiveLocation(archiveWarning); location != "" {
-			// Put the recovery location before the prose-heavy warning. A typical
-			// sidebar cannot fit the full bounded report on one line, but it must
-			// still show where the complete bytes remain.
-			warningTexts = append([]string{location}, warningTexts...)
 		}
 		for index, warningText := range warningTexts {
 			glyph := "  "
@@ -695,38 +675,40 @@ func idleReasonDetail(reason session.IdleReason, churnAt, now time.Time) string 
 }
 
 func formatPaneChurnAge(churnAt, now time.Time) string {
-	age := now.Sub(churnAt)
-	if age < time.Minute {
-		return "<1m"
-	}
-	if age < time.Hour {
-		return fmt.Sprintf("%dm", int(age/time.Minute))
-	}
-	if age < 24*time.Hour {
-		return fmt.Sprintf("%dh", int(age/time.Hour))
-	}
-	return fmt.Sprintf("%dd", int(age/(24*time.Hour)))
+	return session.CompactAge(now.Sub(churnAt))
 }
 
 // activeTabMarker names the tab shown in the pane even when the rail cursor
 // previews another tab. Reserve it before truncating the label.
 const activeTabMarker = " · open"
 
+// deadTabMarker names a SHELL tab whose exit is stamped (#7944) — proven
+// absence of its tmux session, stamped by the daemon's async probe pass. It
+// replaces activeTabMarker — a dead tab open in a pane still reads dead,
+// because its session is gone and " · open" on it would repeat exactly the
+// live-looking lie the bug reported. Reserve it before truncating the label,
+// same as the live marker.
+const deadTabMarker = " · dead"
+
 // RenderTab renders one tab child row of an expanded instance: an indented
 // ├/└ connector, the 1-based slot number (matching the 1-9 jump keys), the
 // tab's label, and the activeTabMarker on the tab the content pane is
-// showing. selected highlights the row under the tree cursor.
+// showing — or the deadTabMarker on a tab whose exit is recorded, whether or
+// not a pane shows it. selected highlights the row under the tree cursor.
 //
 // When the row overflows, the LABEL is what gets truncated: the marker is
 // reserved so an active tab always reads as active. See the truncation comment
 // below.
-func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selected, active bool) string {
+func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selected, active, dead bool) string {
 	connector := "├"
 	if isLast {
 		connector = "└"
 	}
 	marker := ""
-	if active {
+	switch {
+	case dead:
+		marker = deadTabMarker
+	case active:
 		marker = activeTabMarker
 	}
 	prefix := fmt.Sprintf("%s%s %d ",

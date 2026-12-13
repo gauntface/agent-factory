@@ -327,8 +327,12 @@ func TestCleanupClaimedRepoGone_RemovesRetainedArchiveTreesBeforePrimary(t *test
 	if err != nil {
 		t.Fatalf("inspect retained archive tree: %v", err)
 	}
+	pin, err := inspectRelocationPathPin(retained)
+	if err != nil {
+		t.Fatalf("pin retained archive tree: %v", err)
+	}
 	gw.RestoreArchiveReport(ArchiveReport{RetainedTrees: []ArchiveRetainedTree{
-		newArchiveRetainedTree(retained, identity, []ArchiveSkippedEntry{
+		newArchiveRetainedTree(retained, identity, pin, []ArchiveSkippedEntry{
 			newArchiveSkippedEntry("private-work.txt", ArchiveSkipPermissionDenied),
 		}),
 	}})
@@ -498,6 +502,100 @@ func TestCleanupClaimedRepoGone_RestartDoesNotTreatAbsentPathAsCompletedDelete(t
 	_, recovery, retained := gw.RelocationSnapshot()
 	if !retained || recovery.State != RelocationRecoveryCleanupReady {
 		t.Fatalf("absent pathname was misread as completed deletion; retained=%v recovery=%+v", retained, recovery)
+	}
+}
+
+// TestValidateRelocationCleanupAdmission_AbsentPathDischargesCleanupReadyNoAlternate
+// pins the fix for the repo-gone cleanup_ready strand: when the single
+// authorized directory is conclusively absent (no alternate candidate), the
+// admission must discharge the durable record instead of downgrading it to an
+// in-memory claim_stale that no caller ever persists. Before the fix every
+// consumer wrapped the same ENOENT in ErrRelocateStateUnknown and refused
+// forever, leaving the row permanently undeletable (#5102).
+func TestValidateRelocationCleanupAdmission_AbsentPathDischargesCleanupReadyNoAlternate(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	gw.PreserveRelocationClaim(claim)
+	recovery, retained := gw.GetRelocationRecovery()
+	if !retained || recovery.State != RelocationRecoveryCleanupReady {
+		t.Fatalf("setup must install a durable cleanup_ready record; retained=%v recovery=%+v", retained, recovery)
+	}
+	if err := os.RemoveAll(worktree); err != nil {
+		t.Fatalf("remove the authorized archive outside af: %v", err)
+	}
+	if err := gw.ValidateRelocationCleanupAdmission(); err != nil {
+		t.Fatalf("a cleanup_ready record over a conclusively absent archive (no alternate) must discharge: %v", err)
+	}
+	if _, retained := gw.GetRelocationRecovery(); retained {
+		t.Fatal("the discharge must clear the durable cleanup_ready record, not just downgrade it in memory")
+	}
+	// A subsequent claim behaves as record-free: a plain ENOENT (not the
+	// ErrRelocateStateUnknown that used to strand every consumer) that restore
+	// routes to its rebuild-from-branch rescue.
+	_, claimErr := gw.ClaimRelocationSource()
+	if !errors.Is(claimErr, os.ErrNotExist) || errors.Is(claimErr, ErrRelocateStateUnknown) {
+		t.Fatalf("after discharge the absent archive must give a record-free plain ENOENT, got: %v", claimErr)
+	}
+}
+
+// TestValidateRelocationCleanupAdmission_AbsentPathRetainsCleanupReadyWithAlternate
+// pins the scope of the fix: a cleanup_ready record that carries an alternate
+// candidate is NOT discharged when the primary is conclusively absent. The
+// alternate may still identify the archived directory, and ordinary claim
+// resolution must arbitrate the two candidates rather than have this gate drop
+// the alternate durably.
+func TestValidateRelocationCleanupAdmission_AbsentPathRetainsCleanupReadyWithAlternate(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	if err := os.RemoveAll(worktree); err != nil {
+		t.Fatalf("remove the authorized archive outside af: %v", err)
+	}
+	// Reload a cleanup_ready record carrying an alternate candidate — the shape
+	// a two-candidate stalled move leaves after PrepareRelocationClaimForCleanup.
+	altGW, err := NewGitWorktreeFromStorage(
+		gw.GetRepoPath(), worktree, "repo-gone", "af/repo-gone", "", false, true,
+	)
+	if err != nil {
+		t.Fatalf("rebuild worktree handle with an alternate: %v", err)
+	}
+	if err := altGW.RestoreRelocationRecovery(RelocationRecovery{
+		State:             RelocationRecoveryCleanupReady,
+		IdentityKnown:     true,
+		Device:            claim.identity.device,
+		Inode:             claim.identity.inode,
+		FileType:          claim.identity.fileType,
+		CleanupGeneration: claim.cleanupGeneration,
+		AlternatePath:     worktree + "-alternate",
+	}); err != nil {
+		t.Fatalf("restore cleanup_ready record with an alternate: %v", err)
+	}
+	if err := altGW.ValidateRelocationCleanupAdmission(); !errors.Is(err, ErrRelocateStateUnknown) {
+		t.Fatalf("a cleanup_ready record with an alternate must NOT discharge on a primary ENOENT: %v", err)
+	}
+	recovery, retained := altGW.GetRelocationRecovery()
+	if !retained {
+		t.Fatal("the alternate candidate must remain for claim arbitration")
+	}
+	if recovery.AlternatePath == "" {
+		t.Fatal("the admission must not erase the alternate candidate")
+	}
+}
+
+// TestValidateRelocationCleanupAdmission_NonENOENTPathFailureRetainsAuthorization
+// pins the other half of the discharge guard: a path probe that fails for a
+// non-ENOENT reason (a timeout or an unreadable mount) is unknown rather than
+// absent, so the cleanup_ready record must stay retryable — the admission must
+// not discharge on evidence that is not conclusive absence.
+func TestValidateRelocationCleanupAdmission_NonENOENTPathFailureRetainsAuthorization(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	gw.PreserveRelocationClaim(claim)
+	restoreIdentity := SetRelocationIdentityErrorForTest(worktree, context.DeadlineExceeded)
+	t.Cleanup(restoreIdentity)
+
+	if err := gw.ValidateRelocationCleanupAdmission(); !errors.Is(err, ErrRelocateStateUnknown) {
+		t.Fatalf("a non-ENOENT path probe failure must keep the cleanup_ready record retryable: %v", err)
+	}
+	recovery, retained := gw.GetRelocationRecovery()
+	if !retained || recovery.State != RelocationRecoveryCleanupReady {
+		t.Fatalf("a timeout must not discharge or downgrade the cleanup_ready authorization; retained=%v recovery=%+v", retained, recovery)
 	}
 }
 
@@ -869,5 +967,115 @@ func TestCleanupClaimedRepoGone_DoesNotReapThroughReplaceablePath(t *testing.T) 
 	_, _ = gw.CleanupClaimedRepoGone(claim)
 	if reapedReplacement {
 		t.Fatal("repo-gone cleanup reaped processes through a pathname after its claimed directory was replaced")
+	}
+}
+
+// TestCleanupClaimedRepoGone_FinalizingBranchHasDeadline pins the fix for the
+// finalizing branch of cleanupClaimedRepoGone: removeFinalizingRepoGoneRoot
+// issues raw unbounded syscalls (open/fstatat/fgetxattr/getdents/renameat2/
+// unlinkat) plus a synchronous durable checkpoint write, and a stalled
+// NFS/FUSE mount blocks each one indefinitely. The finalizing branch must run
+// inside the same deadline-bound worker contract as the descriptor walk below,
+// so the kill goroutine returns at the deadline and leaves a late-result channel
+// for ghost cleanup to reconcile — instead of holding killsInFlight and the
+// per-session op lock forever (#1917 wedge shape).
+func TestCleanupClaimedRepoGone_FinalizingBranchHasDeadline(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	if err := os.Remove(filepath.Join(worktree, "work.txt")); err != nil {
+		t.Fatalf("empty root before finalization checkpoint: %v", err)
+	}
+	finalizing, err := NewGitWorktreeFromStorage(
+		gw.GetRepoPath(), worktree, "repo-gone", "af/repo-gone", "", false, true,
+	)
+	if err != nil {
+		t.Fatalf("restore finalizing worktree: %v", err)
+	}
+	if err := finalizing.RestoreRelocationRecovery(RelocationRecovery{
+		State: RelocationRecoveryCleanupFinalizing, IdentityKnown: true,
+		Device: claim.identity.device, Inode: claim.identity.inode, FileType: claim.identity.fileType,
+		CleanupGeneration: claim.cleanupGeneration,
+	}); err != nil {
+		t.Fatalf("restore finalizing recovery: %v", err)
+	}
+	if err := finalizing.ValidateRelocationCleanupAdmission(); err != nil {
+		t.Fatalf("durable finalization should admit: %v", err)
+	}
+	finalizingClaim, err := finalizing.ClaimRelocationSource()
+	if err != nil {
+		t.Fatalf("claim finalization retry: %v", err)
+	}
+
+	previousDeadline := repoGoneCleanupDeadline
+	previousBeforeClaim := removeTreeBeforeEntryClaim
+	// Buffered: an unbuffered send that nobody receives would hang the test to
+	// the package timeout instead of failing it (#7997 review).
+	fire := make(chan time.Time, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	repoGoneCleanupDeadline = func() (<-chan time.Time, func()) { return fire, func() {} }
+	removeTreeBeforeEntryClaim = func(directory *os.File, path string) error {
+		if path == filepath.Dir(worktree) {
+			close(started)
+			<-release
+			return nil
+		}
+		return previousBeforeClaim(directory, path)
+	}
+	t.Cleanup(func() {
+		repoGoneCleanupDeadline = previousDeadline
+		removeTreeBeforeEntryClaim = previousBeforeClaim
+	})
+
+	type result struct {
+		state CleanupState
+		err   error
+		late  <-chan error
+	}
+	done := make(chan result, 1)
+	go func() {
+		state, err, late := finalizing.CleanupClaimedRepoGoneWithLateResult(finalizingClaim)
+		done <- result{state: state, err: err, late: late}
+	}()
+	awaitOrDump(t, started, "the finalizing worker to park inside the stalled seam")
+
+	fire <- time.Now()
+	var observed result
+	select {
+	case observed = <-done:
+	case <-time.After(deadlineObservationBudget):
+		close(release)
+		t.Fatalf("finalizing cleanup did not return at its deadline")
+	}
+	if observed.state != CleanupStateUnknown || !errors.Is(observed.err, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("finalizing cleanup did not return at its deadline: state=%v err=%v", observed.state, observed.err)
+	}
+	if observed.late == nil {
+		close(release)
+		t.Fatal("finalizing cleanup deadline must hand back its late result for reconciliation")
+	}
+	recovery, retained := finalizing.GetRelocationRecovery()
+	// A deadline on a finalizing claim leaves cleanup_finalizing, never a
+	// demoted cleanup_stalled: the root's later absence must still settle.
+	if !retained || recovery.State != RelocationRecoveryCleanupFinalizing || !recovery.IdentityKnown {
+		close(release)
+		t.Fatalf("deadline must retain the identity-qualified finalizing claim; retained=%v recovery=%+v", retained, recovery)
+	}
+
+	close(release)
+	// The deadline released ownership before the worker reached the checkpoint,
+	// so the late result is the checkpoint refusal — the durable finalizing
+	// record remains the retry handle.
+	var lateErr error
+	select {
+	case lateErr = <-observed.late:
+	case <-time.After(deadlineObservationBudget):
+		t.Fatal("the abandoned finalizing worker never reported its late result")
+	}
+	if lateErr == nil {
+		t.Fatal("late finalizing cleanup should report the checkpoint refusal after the deadline released ownership")
+	}
+	if recovery, retained := finalizing.GetRelocationRecovery(); !retained || recovery.State != RelocationRecoveryCleanupFinalizing {
+		t.Fatalf("late finalizing failure dropped the durable finalizing record; retained=%v recovery=%+v", retained, recovery)
 	}
 }

@@ -55,6 +55,12 @@ type daemonCalls struct {
 // list/get fall back to the disk the tests seed; read-path tests override it.
 func stubDaemon(t *testing.T) *daemonCalls {
 	t.Helper()
+	// See useTempConfig: an af-pane test run carries a resolvable caller.
+	t.Setenv("TMUX", "")
+	// The stubs intercept the LOCAL control-socket indirections only; a remote
+	// target bypasses them, so an ambient AF_DAEMON_URL would silently change
+	// the route under test.
+	localTarget(t)
 	calls := &daemonCalls{}
 
 	origAdd := daemonAddTask
@@ -64,7 +70,7 @@ func stubDaemon(t *testing.T) *daemonCalls {
 	origTrigger := daemonTriggerTask
 	origList := daemonListTasksNoSpawn
 
-	daemonAddTask = func(tk task.Task, _ task.Actor) error {
+	daemonAddTask = func(tk task.Task, _ task.Actor, _ string) error {
 		if calls.addErr != nil {
 			return calls.addErr
 		}
@@ -103,7 +109,7 @@ func stubDaemon(t *testing.T) *daemonCalls {
 		calls.lastExpect = expect
 		return calls.restartErr
 	}
-	daemonTriggerTask = func(id string, expect task.ProjectExpectation) error {
+	daemonTriggerTask = func(id string, expect task.ProjectExpectation, _ task.Actor) error {
 		calls.triggered = append(calls.triggered, id)
 		calls.lastExpect = expect
 		return calls.runErr
@@ -123,10 +129,18 @@ func stubDaemon(t *testing.T) *daemonCalls {
 }
 
 // useTempConfig redirects AGENT_FACTORY_HOME to a temp dir so task
-// persistence is isolated per-test.
+// persistence is isolated per-test. TMUX is cleared too: a test run inside
+// an af pane would otherwise carry the caller's pane identity, and the
+// session claim `tasks add` now sends (#8235 PR 3) resolves it — or refuses
+// — against the test's empty daemon home.
 func useTempConfig(t *testing.T) {
 	t.Helper()
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	t.Setenv("TMUX", "")
+	// The temp home isolates the saved target; the flag/env spellings need an
+	// explicit pin or an ambient AF_DAEMON_URL turns the local-socket tests
+	// into remote dials.
+	localTarget(t)
 }
 
 // resetUpdateFlags clears the package-level update flag variables so
@@ -293,7 +307,7 @@ func TestTasksAdd_CommittedReloadFailureIsNotRetryable(t *testing.T) {
 	stubDaemon(t)
 	repo := setupAddRepo(t)
 
-	daemonAddTask = func(tk task.Task, _ task.Actor) error {
+	daemonAddTask = func(tk task.Task, _ task.Actor, _ string) error {
 		require.NoError(t, task.AddTask(tk))
 		return committedTaskMutationTestError{}
 	}
@@ -709,6 +723,24 @@ func TestTasksTrigger_RunsThroughDaemon(t *testing.T) {
 	err := tasksRunCmd.RunE(tasksRunCmd, []string{"t6abcd"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t6abcd"}, calls.triggered)
+}
+
+// TestTasksTrigger_DuringADaemonStopSaysToRetryAfterItRestarts: a trigger that
+// reaches a daemon in the middle of its stop is refused with a clear reason,
+// and the CLI prints it as the user's next step, not an opaque abort (#7440).
+// The stub returns the text net/rpc delivers for the daemon's refusal.
+func TestTasksTrigger_DuringADaemonStopSaysToRetryAfterItRestarts(t *testing.T) {
+	useTempConfig(t)
+	calls := stubDaemon(t)
+	calls.runErr = errors.New("agent-factory daemon is shutting down; retry after it restarts")
+	seedTask(t, task.Task{ID: "t7440ab", Name: "n", Prompt: "p", CronExpr: "0 9 * * *", Enabled: true})
+
+	var err error
+	stderr := captureStderr(t, func() { err = tasksRunCmd.RunE(tasksRunCmd, []string{"t7440ab"}) })
+
+	require.Error(t, err)
+	require.True(t, daemon.IsDaemonStoppingErr(err), "the stopping daemon's refusal must reach the caller as such: %v", err)
+	assert.Contains(t, stderr, "failed to trigger task: agent-factory daemon is shutting down; retry after it restarts")
 }
 
 func TestTasksTrigger_RejectsInvalidTaskID(t *testing.T) {

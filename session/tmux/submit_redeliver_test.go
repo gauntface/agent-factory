@@ -53,7 +53,11 @@ type redeliverPaneModel struct {
 }
 
 func (m *redeliverPaneModel) pane() string {
-	frame := "╭─ composer ─╮\n│ > " + m.composer + " │\n╰────────────╯"
+	// The box's top edge must be an untitled ╭───╮ — a titled box is a tool
+	// or dialog box, never the composer frame the "│ > " prompt proof keys
+	// on (composerBoxTopRow), and the #8216 redelivery gate requires the
+	// anchor provably at the block's first row.
+	frame := "╭────────────╮\n│ > " + m.composer + " │\n╰────────────╯"
 	if m.backdrop != "" {
 		return m.backdrop + "\n" + frame
 	}
@@ -94,10 +98,25 @@ func (m *redeliverPaneModel) exec() cmd_test.MockCmdExec {
 				if m.boundaryPane != "" {
 					frame = m.boundaryPane
 				}
+				// Enter is absorbed for a strand render (#1982: the
+				// composer keeps its content). A paste that rendered whole
+				// — its completion tail is in the composer — submits: the
+				// draft leaves the composer after the boundary frame
+				// captures it. capturePaneAndCursorState inside the #4200
+				// remedy then sees the composer cleared.
+				if probe := newDeliveryProbe(m.lastLoaded); probe.completion != "" &&
+					strings.Contains(normalizeDelivery(m.composer), probe.completion) {
+					m.composer = ""
+				}
 				return []byte(deliveryBoundarySentinel + "\n" + frame), nil
 			}
 			if m.captureFails {
 				return nil, exec.ErrNotFound
+			}
+			if hasArg(c.Args, "display-message") && hasArg(c.Args, "capture-pane") {
+				// capturePaneAndCursorState (the #4200 grace read): a
+				// cursor-state line over the pane so the snapshot succeeds.
+				return []byte("0 0 0\n" + m.pane()), nil
 			}
 			return []byte(m.pane()), nil
 		},

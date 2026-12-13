@@ -248,8 +248,8 @@ type spec struct {
 var specs = []spec{
 	{name: KeyUp, configKey: "up", keys: []string{"up", "k"}, desc: "up", dispatch: true},
 	{name: KeyDown, configKey: "down", keys: []string{"down", "j"}, desc: "down", dispatch: true},
-	{name: KeyShiftUp, configKey: "scroll_up", keys: []string{"ctrl+u"}, desc: "preview scroll", dispatch: true},
-	{name: KeyShiftDown, configKey: "scroll_down", keys: []string{"ctrl+d"}, desc: "preview scroll", dispatch: true},
+	{name: KeyShiftUp, configKey: "scroll_up", keys: []string{"ctrl+u"}, desc: "scroll pane", dispatch: true},
+	{name: KeyShiftDown, configKey: "scroll_down", keys: []string{"ctrl+d"}, desc: "scroll pane", dispatch: true},
 	{name: KeyEnter, keys: []string{"enter"}, desc: "interact", dispatch: true},
 	// "o" was an Enter alias until #1089 PR 2 split the verbs: Enter enters
 	// the pane (interactive), o keeps the old full-screen attach.
@@ -305,7 +305,12 @@ var specs = []spec{
 	{name: KeyDeleteProject, keys: []string{"D"}, desc: "delete project"},
 	{name: KeyRebindProject, keys: []string{"b"}, desc: "rebind project"},
 	{name: KeyOpenPane, configKey: "open_pane", keys: []string{"s"}, desc: "open pane", dispatch: true},
-	{name: KeySplitPane, configKey: "split_pane", keys: []string{"S"}, desc: "split pane", dispatch: true},
+	// "keep preview", not "split pane": `s` above is the split — it opens the
+	// selected tab as a new vertical-split pane — while `S` commits the live
+	// preview as a pane beside its owner (handle_panes.go). The help overlay
+	// names the same verb ("Keep the preview as a pane"); two names for one
+	// key reads as two features (#7812).
+	{name: KeySplitPane, configKey: "split_pane", keys: []string{"S"}, desc: "keep preview", dispatch: true},
 	{name: KeyHidePane, configKey: "hide_pane", keys: []string{"x"}, desc: "hide pane", dispatch: true},
 	{name: KeyPanePrev, configKey: "pane_prev", keys: []string{"left"}, desc: "prev pane", contextual: true},
 	{name: KeyPaneNext, configKey: "pane_next", keys: []string{"right"}, desc: "next pane", contextual: true},
@@ -493,6 +498,31 @@ func RebindableActions() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// IsRebindableAction reports whether name is one of the [keys] table's
+// rebindable action names (the same set RebindableActions returns), as a
+// membership check for the config loader. discardDeadShiftRuneOverrides must
+// tell a real action from a typo before dropping the action's dead bindings:
+// an unknown action whose every binding is a dead shift+<rune> spec has to
+// stay visible so keys.ValidateOverrides can still reject it, instead of being
+// silently hidden behind the dead-key warning.
+func IsRebindableAction(name string) bool {
+	// The legal empty quoted action name ("" = "shift+a" under [keys]) is not a
+	// rebindable action — fixed specs carry configKey == "" — so without this
+	// guard the empty name would match the first fixed binding and read as
+	// "known", letting discardDeadShiftRuneOverrides delete its only binding and
+	// hide the malformed entry from keys.ValidateOverrides. RebindableActions
+	// skips empty configKeys for the same reason; mirror that filter here.
+	if name == "" {
+		return false
+	}
+	for _, sp := range specs {
+		if sp.configKey == name {
+			return true
+		}
+	}
+	return false
 }
 
 // keyClaim is one action's claim on a key string while buildMaps resolves the
@@ -706,9 +736,14 @@ func normalizeOverrides(overrides map[string][]string, byConfigKey map[string]sp
 		if _, ok := byConfigKey[action]; !ok {
 			return nil, fmt.Errorf("keys: unknown action %q (rebindable actions: %s)", action, strings.Join(RebindableActions(), ", "))
 		}
-		if len(keyList) == 0 {
-			return nil, fmt.Errorf("keys: action %q has no keys; give it a key string or a list of key strings", action)
-		}
+		// An empty key list for a KNOWN action is the explicit "disable this
+		// action" state: buildMaps treats it as overridden with no keys, so the
+		// action's defaults are suppressed and it dispatches on nothing. The
+		// loader's dead-shift-rune warn-and-skip uses it to preserve the
+		// disabled state of an action whose every binding was a dead
+		// shift+<rune> spec, instead of silently restoring its defaults on
+		// upgrade. An empty list for an UNKNOWN action never reaches this
+		// point — the byConfigKey check above rejects it first.
 		normalizedList := make([]string, 0, len(keyList))
 		for _, k := range keyList {
 			normalizedKey, ok := normalizeKeySpec(k)
@@ -793,6 +828,15 @@ func normalizeKeySpec(s string) (string, bool) {
 			if !namedKeys[rest] && utf8.RuneCountInString(rest) != 1 {
 				return "", false
 			}
+			// Bubble Tea's Key has no Shift field: for rune input (KeyRunes) it
+			// writes the rune verbatim, so Shift+A is emitted as "A", never
+			// "shift+a". Only dedicated KeyShift*/KeyCtrlShift* named KeyTypes
+			// spell "shift+", and those are already gated by the named-key guard
+			// above. Reject shift on a plain rune so the binding is not installed
+			// under a spelling Bubble Tea cannot emit (#4040).
+			if shift && !namedKeys[rest] {
+				return "", false
+			}
 			var b strings.Builder
 			if alt {
 				b.WriteString("alt+")
@@ -808,6 +852,67 @@ func normalizeKeySpec(s string) (string, bool) {
 		}
 		if rest == "" {
 			return "", false
+		}
+	}
+}
+
+// IsDeadShiftRuneSpec reports whether s is a shift+-bearing plain-rune key spec
+// that normalizeKeySpec rejects because Bubble Tea can never emit it: the Key
+// struct has no Shift field, so for rune input (KeyRunes) it writes the rune
+// verbatim — Shift+A is emitted as "A", never "shift+a" — and only the
+// dedicated KeyShift*/KeyCtrlShift* named KeyTypes spell "shift+". The load
+// path warns and skips these (#4599, "warn now, reject later") so a config
+// that already contains one upgrades without refusing to start over a binding
+// that was already inert; the write path (`af config set keys`, via
+// ValidateOverrides) still rejects a NEW one. The predicate mirrors
+// normalizeKeySpec's guard order so it returns true only for the exact case
+// the shift guard catches, not for the unrelated rejections around it (an
+// unsupported named-key combo like shift+space, a malformed spec like "qq", or
+// a reachable spec like "ctrl+a" or "shift+up").
+func IsDeadShiftRuneSpec(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\n") {
+		return false
+	}
+	rest := s
+	var ctrl, alt, shift bool
+	for {
+		switch {
+		case strings.HasPrefix(rest, "ctrl+"):
+			if ctrl {
+				return false
+			}
+			ctrl = true
+			rest = rest[len("ctrl+"):]
+		case strings.HasPrefix(rest, "alt+"):
+			if alt {
+				return false
+			}
+			alt = true
+			rest = rest[len("alt+"):]
+		case strings.HasPrefix(rest, "shift+"):
+			if shift {
+				return false
+			}
+			shift = true
+			rest = rest[len("shift+"):]
+		default:
+			if namedKeys[rest] && !namedKeyModifiersSupported(rest, ctrl, shift) {
+				return false
+			}
+			if rest == "space" {
+				if ctrl {
+					rest = "@"
+				} else {
+					rest = " "
+				}
+			}
+			if !namedKeys[rest] && utf8.RuneCountInString(rest) != 1 {
+				return false
+			}
+			return shift && !namedKeys[rest]
+		}
+		if rest == "" {
+			return false
 		}
 	}
 }

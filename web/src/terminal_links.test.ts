@@ -27,7 +27,7 @@ test("an http or https link opens in a new tab, detached from af", () => {
 // xterm itself drops non-http(s) OSC 8 links before they become clickable
 // (allowNonHttpProtocols is unset), so this pins our second guard behind it.
 test("a non-http link opens nothing", () => {
-  assert.deepEqual(clicks(["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "not a url", ""]), []);
+  assert.deepEqual(clicks(["javascript:alert(1)", " javascript:alert(1)", "JaVaScRiPt:alert(1)", "file:///etc/passwd", "data:text/html,x", "vbscript:x", "blob:https://a.test/x", "https://", "//evil.test/", "not a url", ""]), []);
 });
 
 test("hover shows the link's real URL and leave clears it", () => {

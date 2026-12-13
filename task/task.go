@@ -3,6 +3,7 @@ package task
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -90,7 +91,13 @@ type Task struct {
 	OnComplete string `json:"on_complete,omitempty"`
 	// BudgetGated makes a scheduled fire skip unless Claude plan use is under
 	// the budget_limit config key for the 5-hour window and the week.
-	BudgetGated bool   `json:"budget_gated,omitempty"`
+	BudgetGated bool `json:"budget_gated,omitempty"`
+	// Host names a listed host (the operator's global `hosts` table) the sessions
+	// this task creates are placed on, over ssh (#5571 W6.3). Empty keeps the
+	// historical behavior: the repo's backend / default_host decide. It is a
+	// NAME, never an address, and a write that names a host the list does not
+	// carry is refused (validateTaskHost). Additive: no tasks schema bump.
+	Host        string `json:"host,omitempty"`
 	ProjectPath string `json:"project_path"`
 	// RepoID is the owning project's repo ID, resolved ONCE at bind time and
 	// retained. It is derived, never patchable — AddTask sets it and UpdateTask
@@ -110,17 +117,64 @@ type Task struct {
 	// migration on purpose: the backfill would have to shell out to git for
 	// every task inside the tasks.json load path, and rows pick the field up as
 	// they are next written anyway.
-	RepoID        string     `json:"repo_id,omitempty"`
+	RepoID string `json:"repo_id,omitempty"`
+	// SandboxOwner is the id of the sandbox session whose credential created this
+	// task (#5571 W3.5). It is durable provenance the DAEMON writes: AddTaskChecked
+	// clears any client-supplied value and stamps its sandboxOwner parameter, which
+	// the daemon fills from the authenticated credential (#7048). Every delivery
+	// re-checks against it: the target must still be an existing off-box session
+	// in the owner's project, and the delivery never auto-creates. Empty for every
+	// operator-created task. UpdateTask is refused to a sandbox credential, so it
+	// cannot be edited away by the agent it constrains.
+	SandboxOwner string `json:"sandbox_owner,omitempty"`
+	// AddedBy is the stable session id of the af session that added this task
+	// (#8235 PR 3), empty when the operator (or a binary that predates the
+	// field) added it. Daemon-stamped provenance like SandboxOwner:
+	// resetStoreOwnedFields clears any client-supplied value and AddTaskChecked
+	// re-stamps the id its addedBy parameter carries — the caller's resolved
+	// session claim, never the client's own bytes. A task-spawned session hangs
+	// its parent_id from this record, so the tree's task-created sessions sit
+	// under the session that asked for the task.
+	AddedBy       string     `json:"added_by,omitempty"`
 	Program       string     `json:"program"`
 	Enabled       bool       `json:"enabled"`
 	CreatedAt     time.Time  `json:"created_at"`
 	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
 	LastRunStatus string     `json:"last_run_status,omitempty"`
+	// LastRunTarget is the session title the last-run delivery targeted (#6590):
+	// the identity a restarted daemon re-arms an unproven send's
+	// re-verification — sent-unverified or sent-unconfirmed (#6819) — against.
+	// The task's own TargetSession is config and may have been retargeted since
+	// the verdict was stamped — only the delivery's recorded target can name
+	// the session the send actually went to.
+	// Daemon-owned, never patchable, stamped with a verdict timestamp; a create
+	// clears any client-supplied value (resetStoreOwnedFields, #7059).
+	LastRunTarget string `json:"last_run_target,omitempty"`
+	// LastRunID / LastRunStartedAt identify the run LastRunStatus describes
+	// (see RunKey, RecordRunStatus): daemon-owned, never patchable, and absent on
+	// rows written before they existed — a row without a key accepts any writer.
+	LastRunID        string     `json:"last_run_id,omitempty"`
+	LastRunStartedAt *time.Time `json:"last_run_started_at,omitempty"`
+	// LastFailedRunAt / LastFailedRunStatus are the most recent run that failed
+	// (#8342): the instant and the "errored: …" status it recorded. Unlike
+	// LastRunAt/LastRunStatus they are not overwritten by a later run — only by
+	// a newer failure — so a lost fire stays visible in `af tasks get`/`list`
+	// after the next tick reports "started". Daemon-owned, never patchable, and
+	// cleared on create (resetStoreOwnedFields).
+	LastFailedRunAt     *time.Time `json:"last_failed_run_at,omitempty"`
+	LastFailedRunStatus string     `json:"last_failed_run_status,omitempty"`
 	// DroppedEvents is the cumulative count of watch-source events discarded by
 	// the per-minute delivery cap. It is daemon-owned history, not a task
 	// definition field: create clears a client-supplied value and updates cannot
 	// patch it. Queue overflow/expiry has separate semantics and is not included.
 	DroppedEvents int `json:"dropped_events,omitempty"`
+	// TargetLostRefusals counts the CONSECUTIVE deliveries refused because the
+	// target session was Lost or Dead (#8150). Daemon-owned like DroppedEvents:
+	// create clears a client-supplied value, updates cannot patch it — a
+	// retarget resets it — and a delivery that reaches the target clears it via
+	// ClearTargetLostRefusals. At TargetLostRefusalThreshold the daemon stamps
+	// last_run_status "target-lost" and paces retries at TargetLostBackoff.
+	TargetLostRefusals int `json:"target_lost_refusals,omitempty"`
 	// Audit is the bounded trail of mutations to this task — the one field here
 	// that is a HISTORY rather than a current value, and the only way to answer
 	// "did someone turn this off?" (#3623). Written by the store inside the same
@@ -334,9 +388,15 @@ func RenderWatchPrompt(prompt, line string) string {
 // calls AddTaskChecked with the surface the request came from; this wrapper
 // exists for callers that genuinely have no surface to name.
 func AddTask(t Task) error {
-	_, err := AddTaskChecked(t, ActorUnknown, nil)
+	_, err := AddTaskChecked(t, ActorUnknown, nil, "", "")
 	return err
 }
+
+// ErrTaskIDExists is returned when an add names the ID of a task already in the
+// store. The store refuses it atomically, under the tasks-file lock: an append
+// that shadowed an existing row would let a second record re-arm, replace or
+// impersonate the first (#5571 W3.5, Codex P1 on #5823).
+var ErrTaskIDExists = errors.New("a task with this id already exists")
 
 // AddTaskChecked is AddTask with a final pre-commit validator. The validator
 // runs after RepoID derivation and trigger validation, under the tasks-file
@@ -348,19 +408,41 @@ func AddTask(t Task) error {
 //
 // actor names the surface the create came from; it is recorded as this task's
 // first audit entry (#3623).
-func AddTaskChecked(t Task, actor Actor, validate func(Task) error) (Task, error) {
+//
+// sandboxOwner is the id of the sandbox session whose credential created this
+// task (#5571 W3.5), or empty for an operator-created task. resetStoreOwnedFields
+// clears any client-supplied value on the embedded Task; this parameter re-stamps
+// the daemon's own value from the credential after the reset, so a client cannot
+// forge which credential a task's deliveries are held to. The daemon's addTask
+// passes the owner from the authenticated context; direct callers pass empty.
+//
+// addedBy is the stable id of the session that asked for this task — the
+// daemon's resolution of the caller's session claim (#8235 PR 3), or empty
+// for an operator add. Same trust shape as sandboxOwner: re-stamped after the
+// reset, so a client cannot forge whose session a task-spawned session
+// parents under.
+func AddTaskChecked(t Task, actor Actor, validate func(Task) error, sandboxOwner, addedBy string) (Task, error) {
 	if err := ValidateTaskID(t.ID); err != nil {
 		return Task{}, err
 	}
 	// Everything the STORE owns is reset here, as a class rather than one field
 	// at a time — see resetStoreOwnedFields.
 	t.resetStoreOwnedFields(nowFn())
+	// Re-stamp sandbox provenance after the reset cleared any client-supplied
+	// value. The daemon stamps the owner from the credential; an empty value is
+	// an operator-created task.
+	t.SandboxOwner = sandboxOwner
+	t.AddedBy = addedBy
 	// Canonicalize before validating so validation judges exactly what will be
 	// stored — a whitespace-only target session must not validate as "no target
 	// session" and then behave as one at delivery time (#1892).
 	t.canonicalizeTargetSession()
 	t.canonicalizeOnComplete()
+	t.Host = strings.TrimSpace(t.Host)
 	if err := t.ValidateTrigger(); err != nil {
+		return Task{}, err
+	}
+	if err := validateTaskHost(t.Host); err != nil {
 		return Task{}, err
 	}
 	// Empty Program means "fall back to the configured default_program at
@@ -387,6 +469,11 @@ func AddTaskChecked(t Task, actor Actor, validate func(Task) error) (Task, error
 		tasks, err := loadTasksLocked(path)
 		if err != nil {
 			return err
+		}
+		for i := range tasks {
+			if tasks[i].ID == t.ID {
+				return fmt.Errorf("%w: %q", ErrTaskIDExists, t.ID)
+			}
 		}
 		if validate != nil {
 			if err := validate(t); err != nil {
@@ -438,6 +525,16 @@ func repoIDForPath(projectPath string) string {
 // operation, that the task is still bound to the project the caller authorized
 // it against — see ProjectExpectation.
 func RemoveTask(id string, expect ProjectExpectation) error {
+	return RemoveTaskChecked(id, expect, nil)
+}
+
+// RemoveTaskChecked is RemoveTask with an admission predicate evaluated against
+// the record loaded UNDER the tasks-file lock, immediately before the delete. A
+// scoped caller (a sandbox credential bounded to one project) authorizes the
+// task there, not on a record it read earlier: a rebind or an update that lands
+// between a read and the delete can then never carry the removal across its
+// boundary (#5889). A non-nil admit error aborts with nothing changed.
+func RemoveTaskChecked(id string, expect ProjectExpectation, admit func(Task) error) error {
 	if err := ValidateTaskID(id); err != nil {
 		return err
 	}
@@ -458,8 +555,14 @@ func RemoveTask(id string, expect ProjectExpectation) error {
 		found := false
 		for _, t := range tasks {
 			if t.ID == id {
-				// Verify against the record just loaded under the lock, not one
-				// the caller carried in — that freshness is the whole point.
+				// Admission and verification run against the record just loaded
+				// under the lock, not one the caller carried in — that freshness
+				// is the whole point.
+				if admit != nil {
+					if err := admit(t); err != nil {
+						return err
+					}
+				}
 				if err := expect.Verify(t); err != nil {
 					return err
 				}
@@ -470,7 +573,7 @@ func RemoveTask(id string, expect ProjectExpectation) error {
 		}
 
 		if !found {
-			return fmt.Errorf("task with id %q not found", id)
+			return &NotFoundError{ID: id}
 		}
 
 		return saveTasks(filtered)
@@ -495,7 +598,7 @@ func DeleteAllTasks() error {
 		// Unlinks the PATH, including when it is a symlink — unchanged by #3672,
 		// which moved the write side to follow. The asymmetry is deliberate and
 		// mild here: a wipe that removed the target instead would leave the link
-		// dangling and the next `af task add` refusing it, and one that removed
+		// dangling and the next `af tasks add` refusing it, and one that removed
 		// both would delete a file in the user's dotfiles. Unlinking the link
 		// loses no data (the target keeps its content, and af stops reading it),
 		// so the conservative answer stands until #3672 says otherwise.
@@ -521,7 +624,7 @@ func GetTask(id string) (*Task, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("task with id %q not found", id)
+	return nil, &NotFoundError{ID: id}
 }
 
 // randReader is the entropy source for GenerateID. It is a package variable so
@@ -599,17 +702,54 @@ func loadTasksForScope(scope *repoScope) ([]Task, error) {
 // the store that this very call retired (#3684 review). Callers that only need
 // the error discard it.
 func UpdateTaskStatus(taskID string, lastRunAt *time.Time, lastRunStatus string) (Task, error) {
+	updated, _, err := UpdateTaskStatusIf(taskID, lastRunAt, lastRunStatus, nil)
+	return updated, err
+}
+
+// UpdateTaskStatusForTarget is UpdateTaskStatus that also stamps the session
+// title the delivery targeted as LastRunTarget (#6590). The verdict's
+// re-verification must be re-armed against the session the send actually went
+// to, and the task's own TargetSession is config that a retarget may have moved
+// since — so the delivery records its target with the verdict. The stamp
+// applies only with a verdict timestamp: a nil lastRunAt status-only write
+// preserves whatever target the verdict write recorded, matching the
+// LastRunAt preservation rule.
+func UpdateTaskStatusForTarget(taskID string, lastRunAt *time.Time, lastRunStatus, target string) (Task, error) {
+	updated, _, err := updateTaskStatusLocked(taskID, lastRunAt, lastRunStatus, nil, func(t *Task) {
+		if lastRunAt != nil {
+			t.LastRunTarget = target
+		}
+	})
+	return updated, err
+}
+
+// UpdateTaskStatusIf is UpdateTaskStatus with a compare-and-set: guard sees the
+// task row as committed on disk, under the same file lock the write takes, and
+// the write happens only when it returns true (nil guard = always write). It is
+// how a status writer keyed to ONE run (#5645) refuses to overwrite another
+// run's outcome — the decision and the write cannot be separated by a
+// concurrent writer. applied reports whether the row was written; when it was
+// not, the returned Task is the unmodified row.
+func UpdateTaskStatusIf(taskID string, lastRunAt *time.Time, lastRunStatus string, guard func(Task) bool) (Task, bool, error) {
+	return updateTaskStatusLocked(taskID, lastRunAt, lastRunStatus, guard, nil)
+}
+
+// updateTaskStatusLocked is the single store write behind every last-run status
+// change: guard decides, mutate (optional) adds fields beside the status, and
+// both run under the task-file lock against the row as committed.
+func updateTaskStatusLocked(taskID string, lastRunAt *time.Time, lastRunStatus string, guard func(Task) bool, mutate func(*Task)) (Task, bool, error) {
 	if err := ValidateTaskID(taskID); err != nil {
-		return Task{}, err
+		return Task{}, false, err
 	}
 	path, err := getTasksPathFn()
 	if err != nil {
-		return Task{}, err
+		return Task{}, false, err
 	}
 	if err := ensureTasksSchemaMigrated(path); err != nil {
-		return Task{}, err
+		return Task{}, false, err
 	}
 	var updated Task
+	applied := false
 	lockErr := config.WithFileLock(path, func() error {
 		tasks, err := loadTasksLocked(path)
 		if err != nil {
@@ -620,6 +760,11 @@ func UpdateTaskStatus(taskID string, lastRunAt *time.Time, lastRunStatus string)
 		row := -1
 		for i := range tasks {
 			if tasks[i].ID == taskID {
+				if guard != nil && !guard(tasks[i]) {
+					updated = tasks[i]
+					return nil
+				}
+				applied = true
 				// nil means "preserve the on-disk LastRunAt": a status-only
 				// update must not clobber a newer event-delivery timestamp that
 				// a concurrent writer committed while this caller held a stale
@@ -628,6 +773,12 @@ func UpdateTaskStatus(taskID string, lastRunAt *time.Time, lastRunStatus string)
 					tasks[i].LastRunAt = lastRunAt
 				}
 				tasks[i].LastRunStatus = lastRunStatus
+				if mutate != nil {
+					mutate(&tasks[i])
+				}
+				// A failed run outcome is also kept as the task's last
+				// failed run, which later runs do not overwrite (#8342).
+				noteFailedRun(&tasks[i], lastRunAt, lastRunStatus)
 				row = i
 				found = true
 				break
@@ -635,7 +786,10 @@ func UpdateTaskStatus(taskID string, lastRunAt *time.Time, lastRunStatus string)
 		}
 
 		if !found {
-			return fmt.Errorf("task with id %q not found", taskID)
+			return &NotFoundError{ID: taskID}
+		}
+		if !applied {
+			return nil
 		}
 
 		generation, err := writeTasks(tasks)
@@ -646,22 +800,16 @@ func UpdateTaskStatus(taskID string, lastRunAt *time.Time, lastRunStatus string)
 		return nil
 	})
 	if lockErr != nil {
-		return Task{}, lockErr
+		return Task{}, false, lockErr
 	}
-	return updated, nil
+	return updated, applied, nil
 }
 
-// capApplies reports whether this task's shape can carry a concurrency cap: it
-// bounds sessions a watch task spawns per event, so it is meaningful only for a
-// watch task that creates them (#1892). Cron fires already coalesce on RunTask's
-// lock, and target-session deliveries already serialize into one session.
-//
-// The TargetSession test goes through CanonicalTargetSession, the same function
-// deliverTaskPrompt's runtime "create a session per event" condition uses — the
-// two must agree on what an empty target session is, or a cap could validate
-// against one condition and be bypassed at delivery by the other.
+// capApplies reports whether this task's shape can carry a concurrency cap. It
+// is the record-shaped call into CapApplies, the one predicate every surface
+// asks (#4180): the store's ground truth for the trigger is IsWatch.
 func (t Task) capApplies() bool {
-	return t.IsWatch() && CanonicalTargetSession(t.TargetSession) == ""
+	return CapApplies(t.IsWatch(), t.TargetSession)
 }
 
 // clearInapplicableCap drops a stale positive cap from a task whose shape can no

@@ -193,7 +193,7 @@ type Config struct {
 	SchemaVersion int `json:"schema_version" toml:"schema_version"`
 	// DefaultProgram is the default agent program name. Must be one of
 	// tmux.SupportedPrograms (e.g. "claude", "codex", "aider", "gemini", "amp",
-	// "opencode").
+	// "opencode", "devin").
 	DefaultProgram string `json:"default_program" toml:"default_program"`
 	// ProgramOverrides maps an agent name (key) to the full command string
 	// (value) used when invoking that agent under tmux. Keys must be in
@@ -233,6 +233,26 @@ type Config struct {
 	// daemon's environment. Values are looked up only when a session starts and
 	// are never written to config, argv, or logs.
 	SessionEnvPassthrough []string `json:"session_env_passthrough,omitempty" toml:"session_env_passthrough,omitempty"`
+	// SandboxAgentConfig is the operator's chosen agent personalization to place in
+	// a sandbox session's account scope on a LISTED host (#5571 W7.7): entries of
+	// the form "<agent>:<file>" from a closed set (settings.json, CLAUDE.md,
+	// .claude.json, config.toml, AGENTS.md). Global-only, like sandbox.ssh: a
+	// repository must never choose what af copies off the daemon box or where.
+	SandboxAgentConfig []string `json:"sandbox_agent_config,omitempty" toml:"sandbox_agent_config,omitempty"`
+	// RemoteEnv is the operator-owned injection set for off-box sessions
+	// (#8236): exact environment variable names the daemon resolves at
+	// provisioning time — from its own process environment first, then the
+	// operator env file — and delivers to the session's remote side through
+	// channels that never put a value in argv, logs, errors, or API rows
+	// (an ssh-fed 0600 file in the session dir, docker's bare `-e NAME`
+	// client-env lookup, or launch_cmd's environment).
+	//
+	// Global-only like SessionEnvPassthrough, and for the sharper reason:
+	// these names ARE credential requests. A repository must never name them —
+	// a checked-in [remote_env] table or [hosts.x] entry is a load error.
+	// Values are never written to config; the table holds names and a file
+	// path only.
+	RemoteEnv RemoteEnvConfig `json:"remote_env,omitempty" toml:"remote_env,omitempty"`
 	// DockerMountAgentCredentials, when true, lets a docker-backend session
 	// bind-mount the daemon user's on-disk credential file for THAT session's
 	// agent (only) read-only into the container, so a containerised agent can
@@ -255,6 +275,13 @@ type Config struct {
 	// Default strict, so an existing backend=ssh user sees no change; accept-new
 	// writes learned keys to an af-owned store, never the user's ~/.ssh/known_hosts.
 	SSHHostKeyVerification string `json:"ssh_host_key_verification" toml:"ssh_host_key_verification"`
+	// Hosts is the operator-owned named host list (#5571 W6.1): name → ssh
+	// destination. Global-only — af executes against these and sends credentials
+	// to them, so no repo layer can set or extend it. See HostConfig.
+	Hosts map[string]HostConfig `json:"hosts,omitempty" toml:"hosts,omitempty"`
+	// DefaultHost names the Hosts entry used when a session does not pick one.
+	// Empty means no default. Global-only, like Hosts.
+	DefaultHost string `json:"default_host,omitempty" toml:"default_host,omitempty"`
 	// SandboxSSH is the free-form `ssh …` command the `sandbox` backend runs to
 	// reach the sandbox host — any invocation that already works for the operator
 	// (jump hosts, ProxyCommand, custom ports/flags/keys; #2476). It is
@@ -268,6 +295,32 @@ type Config struct {
 	// operator's ssh_config / known_hosts / ProxyCommand are the authority (unlike
 	// the x/crypto `ssh` backend, which af enforces via ssh_host_key_verification).
 	SandboxSSH string `json:"sandbox_ssh,omitempty" toml:"sandbox_ssh,omitempty"`
+	// SandboxBinary is a daemon-local path to an `af` binary the sandbox/ssh
+	// backends stream to the remote host instead of the daemon's own binary or
+	// a release download — the override for air-gapped hosts and hosts whose
+	// platform has no published artifact (#5571 W2.2). The file must be a
+	// static build for the host's platform; af still runs it on the host and
+	// requires its `version` to equal the daemon's before launch. Global-only,
+	// like sandbox.ssh: the daemon reads the path and streams the file, so a
+	// repo-settable value would let a cloned repository exfiltrate an arbitrary
+	// local path or install an arbitrary binary on every sandbox host.
+	SandboxBinary string `json:"sandbox_binary,omitempty" toml:"sandbox_binary,omitempty"`
+	// SandboxPushCredentials opts the free-form sandbox.ssh target into push
+	// credentials (#5571 W7.8), the counterpart of a listed host's
+	// push_credentials: a sandbox session can `git push` its origin and run `gh`
+	// as the operator, with the daemon box's own GitHub login fetched over the
+	// session's scoped af callback and never stored on the host. Off by default.
+	// Global-only, like sandbox.ssh: only the operator decides that a target af
+	// cannot list may receive their GitHub authority.
+	SandboxPushCredentials bool `json:"sandbox_push_credentials,omitempty" toml:"sandbox_push_credentials,omitempty"`
+	// MoveCmd is the operator-written script af runs on the daemon box when it
+	// moves a live local session to a sandbox (`af sessions move`, W7.9): JSON spec
+	// on stdin, AF_SSH / AF_SSH_DEST / AF_SSH_FULL in the environment. It is
+	// deliberately global-only: af EXECUTES it with the session's environment and
+	// the operator's credentials in reach, so a repository must never choose it —
+	// a checked-in value is a load error, not a warning. The user writes the
+	// script; the repo only ever has a session worth moving.
+	MoveCmd string `json:"move_cmd,omitempty" toml:"move_cmd,omitempty"`
 	// AutoUpdate controls the startup self-update check. It defaults to true:
 	// af checks the configured release channel on launch and applies newer
 	// releases automatically. Set false to opt out on this machine.
@@ -303,6 +356,12 @@ type Config struct {
 	OnArchiveCommand string `json:"on_archive_command,omitempty" toml:"on_archive_command,omitempty"`
 	// WorktreeRoot controls where new worktrees are created.
 	WorktreeRoot string `json:"worktree_root" toml:"worktree_root"`
+	// ProjectsRoot is the directory on the DAEMON's host under which
+	// `af projects add <git-url>` clones repositories (W9.10). Empty means
+	// <AF home>/projects. Global-only: the daemon creates directories and runs
+	// git there for a possibly-remote caller, so a cloned repository must never
+	// choose where.
+	ProjectsRoot string `json:"projects_root,omitempty" toml:"projects_root,omitempty"`
 	// DetachKeys is the key combination used to detach from an attached session (e.g. "ctrl-w", "ctrl-q").
 	DetachKeys string `json:"detach_keys" toml:"detach_keys"`
 	// UpdateChannel selects which release channel auto-update and
@@ -325,23 +384,21 @@ type Config struct {
 	UpgradeClearUnverifiableArtifacts bool `json:"upgrade_clear_unverifiable_artifacts" toml:"upgrade_clear_unverifiable_artifacts"`
 	// Appearance is global-only; a cloned repository cannot choose TUI colours.
 	Appearance string `json:"-" toml:"appearance"`
-	// RootAgents opts specific repositories into an always-ensured "root"
-	// session (#1106): for each entry the daemon creates a reserved session
-	// titled "root" in-place at the repo root (the `af sessions create
-	// --here` shape — no worktree or branch is created, and killing it never
-	// touches the working tree) and re-creates it if its tmux vanishes.
-	// Keys are repository paths (a leading ~ is expanded); values configure
-	// the agent profile. Deliberately GLOBAL-ONLY and default-empty: an
-	// in-repo config must never be able to opt a machine into an always-on
-	// agent just by being cloned.
+	// Web holds the browser client's display preferences (#5500): today the
+	// xterm font size per device class, so the web terminal's +/- controls can
+	// persist a different size for the phone breakpoint and for desktop. Global-
+	// only for the same reason as Appearance — a cloned repository must not
+	// choose the operator's display settings.
+	Web WebConfig `json:"web,omitempty" toml:"web,omitempty"`
+	// RootAgents held the removed always-ensured root agent's per-repo opt-ins
+	// (#1106, removed in #8247). The field remains so a config that still
+	// declares the map keeps loading; nothing reads it. `af config migrate`
+	// drops the key.
 	RootAgents map[string]RootAgentConfig `json:"root_agents,omitempty" toml:"root_agents,omitempty"`
-	// RootAgent is the canonical singleton root-agent profile (#2216 Phase 6),
-	// the successor to the path-keyed RootAgents map. As a GLOBAL default it
-	// applies to registered projects only (never by scanning disk for repos);
-	// the built-in Enabled=false keeps root agents opt-in. A per-project personal
-	// override (ProjectConfig.RootAgent) and the legacy RootAgents entries layer
-	// with it in config.ResolveRootAgent. Its structured value is accepted as
-	// compact JSON by `af config set root_agent`.
+	// RootAgent held the removed singleton root-agent profile (#2216 Phase 6,
+	// removed in #8247). The field remains so a config that still declares
+	// [root_agent] keeps loading; nothing reads it. `af config migrate` drops
+	// the table.
 	RootAgent RootAgent `json:"root_agent,omitempty" toml:"root_agent,omitempty"`
 	// LimitPatterns optionally overrides, per agent, the built-in usage-limit
 	// banner-detection regex (#1146) so drifting vendor banners can be patched
@@ -352,6 +409,8 @@ type Config struct {
 	// week, under which a budget-gated task runs a scheduled fire. 0 holds every
 	// budget-gated task.
 	BudgetLimit int `json:"budget_limit" toml:"budget_limit"`
+	// The removed Backlog feature's [backlog] table (#6662) is not a field: it
+	// is a removed key, ignored on load with the one-time notice in removed.go.
 	// LimitAutoResume opts a machine into the daemon's usage-limit auto-resume
 	// scheduler (#1146 PR3): when true, the daemon re-prompts a session parked at
 	// a usage-limit wall on its own once the limit window has elapsed (its parsed
@@ -401,6 +460,25 @@ type Config struct {
 	// reset time WAS parsed (that schedules against the reset time + grace).
 	// Global-only, like limit_auto_resume. See LimitRetryIntervalDuration.
 	LimitRetryInterval string `json:"limit_retry_interval" toml:"limit_retry_interval"`
+	// AccountHandoff is the [account_handoff] table for the automatic
+	// account-handoff engine (#6776): mode, thresholds, and safety rails. The
+	// shadow engine consumes it — mode = "shadow" opts in, and its ~45-second
+	// passes read every leaf except probe_ttl (still staged: no live usage
+	// probe exists yet). An absent table resolves to the compiled defaults
+	// (mode "off"), which is exactly the pre-engine behaviour. Global +
+	// personal-project only, TOML-only (the frozen config.json reader predates
+	// it), like the TOML-only [keys] table: a repo can never opt a clone's
+	// machine into spending different accounts.
+	AccountHandoff AccountHandoffConfig `json:"-" toml:"account_handoff,omitempty"`
+	// HookCredentials is the [hook_credentials] table (#5571): the opt-in that
+	// lets a session provisioned by remote_hooks provision_cmd borrow
+	// credentials it could not otherwise hold: `agent` carries the session's
+	// registered account — W7.3's synced scope on the host provision_cmd
+	// returns — and `push` lends the daemon's GitHub push credentials to the
+	// provision-time clone and the live session's git push/gh alike. Global +
+	// personal-project only, TOML-only, like [account_handoff]: a repo can
+	// never opt a clone's machine into borrowing the operator's credentials.
+	HookCredentials HookCredentialsConfig `json:"-" toml:"hook_credentials,omitempty"`
 	// VSCodeServerBinary overrides the binary a VS Code tab (--kind vscode) is
 	// served by. Empty (the default) DETECTS one on PATH: code-server first, then
 	// openvscode-server. af never bundles or installs either — when neither is
@@ -425,10 +503,13 @@ type Config struct {
 	// DISABLES the web server entirely (no TCP listener, pure-unix daemon). A
 	// routable value like "0.0.0.0:8443" or a LAN/Tailscale IP exposes it to the
 	// network (opt-in). Pair it with require_token=true unless you trust the
-	// network: a non-loopback bind with the token off serves the control plane
-	// unauthenticated, which the daemon ALLOWS and warns about once at startup
-	// (ListenerExposureNotice). #2090 made that combination a startup refusal;
-	// #2168 Phase 0 reversed it — the choice is the operator's, not af's.
+	// network: a non-loopback bind with the token off is REFUSED — the daemon
+	// starts anyway and keeps serving its unix sockets, but the TCP listener
+	// stays unbound (#5137, ListenerBindRefusal) — unless the operator also sets
+	// allow_unauthenticated_network = true to accept the risk explicitly.
+	// #2090 made that combination a fatal startup refusal and crash-looped the
+	// autostart unit; #2168 Phase 0 made it warn-and-serve; #5137 lands between
+	// them: the LISTENER is refused, never the daemon.
 	// The listener is plain HTTP — af terminates no TLS of
 	// its own; put a routable listener behind a reverse proxy (nginx/caddy) or a
 	// private network (Tailscale/VPN) if you need transport encryption. See
@@ -443,6 +524,17 @@ type Config struct {
 	// client's only Phase-3 dependency). Non-browser clients (TUI/CLI, curl)
 	// are unaffected. Global-only, like listen_addr.
 	CORSAllowedOrigins []string `json:"cors_allowed_origins,omitempty" toml:"cors_allowed_origins,omitempty"`
+	// AllowedHosts names the extra hosts the daemon's browser-facing listeners
+	// answer for, beyond this machine's own names (localhost, loopback IPs, the
+	// listener's own address). Every other Host is refused before routing, which
+	// is what stops a DNS-rebinding page from reaching the tokenless loopback API.
+	// An entry is a bare DNS name or IP literal, matched on any port — e.g.
+	// ["box.tailnet.ts.net"] for `tailscale serve`, which forwards the browser's
+	// Host unchanged. Canonicalized at load (lowercase, no trailing dot); an entry
+	// that is not a host is dropped with a warning. Read per request, so a change
+	// applies with no rebind. Global-only, like listen_addr. See
+	// config/allowed_hosts.go and docs/remote-http-auth.md.
+	AllowedHosts []string `json:"allowed_hosts,omitempty" toml:"allowed_hosts,omitempty"`
 	// RequireToken controls whether the daemon's HTTP TCP listener enforces the
 	// bearer token for NON-loopback (network) peers. It defaults to FALSE: the
 	// token is OFF and auth is strictly OPT-IN — set require_token = true to turn
@@ -453,11 +545,10 @@ type Config struct {
 	//
 	// The default is safe only because listen_addr is loopback-only
 	// (127.0.0.1:8443): nothing off-box can reach a listener the tokenless posture
-	// applies to. Pairing this default with a NON-loopback listen_addr serves an
-	// unauthenticated control plane to everyone who can route to it. That is
-	// ALLOWED and warned about once at daemon start (ListenerExposureNotice) —
-	// #2090 made it a refusal, #2168 Phase 0 reversed that by owner decision — so
-	// a network bind SHOULD set require_token = true, and af will not do it for you.
+	// applies to. Pairing this default with a NON-loopback listen_addr is
+	// REFUSED: the TCP listener stays unbound while the daemon and its unix
+	// sockets keep working (#5137, ListenerBindRefusal), unless the operator sets
+	// allow_unauthenticated_network = true to accept the exposure explicitly.
 	// Note that require_loopback_token cannot substitute: it is inert while this
 	// key is false, because tokenDisabled short-circuits the gate. The listener is
 	// plain HTTP (no TLS) regardless — this key is only about the token, and the
@@ -490,6 +581,27 @@ type Config struct {
 	// Global-only (daemon network surface), like require_token — a cloned repo must
 	// never be able to flip it. See docs/remote-http-auth.md.
 	RequireLoopbackToken bool `json:"require_loopback_token" toml:"require_loopback_token"`
+	// AllowUnauthenticatedNetwork is the explicit opt-in that releases the
+	// #5137 listener refusal: set it true to let a NON-loopback listen_addr
+	// bind while require_token is false — serving the full control API,
+	// DeliverPrompt included, to anyone who can route to the address with no
+	// authentication and no TLS. It defaults to FALSE, so a non-loopback
+	// tokenless bind is refused out of the box: the daemon starts and the unix
+	// control socket still works, but the TCP listener stays unbound until one
+	// of the three named fixes lands — require_token = true, a loopback
+	// listen_addr, or this key.
+	//
+	// It is deliberately a posture key, not a bind address: it changes nothing
+	// on a loopback or tokened listener, and it is read LIVE like the other
+	// auth-posture keys, so a saved flip takes effect on the running daemon's
+	// next reconcile without a restart. A hand-edit that withdraws it under a
+	// serving tokenless network listener retires that listener at the next
+	// ApplyConfig — the refusal is posture, not a startup check.
+	//
+	// Global-only, like the rest of the network surface: a cloned repo must
+	// never be able to open an unauthenticated network port. See
+	// docs/remote-http-auth.md.
+	AllowUnauthenticatedNetwork bool `json:"allow_unauthenticated_network" toml:"allow_unauthenticated_network"`
 	// PreviewListenAddr binds a SECOND plain-HTTP TCP listener — the dedicated
 	// web-tab PREVIEW origin (#1856). It exists so previews can eventually be
 	// served CROSS-ORIGIN to the SPA (listen_addr): a framed dev server on a
@@ -521,6 +633,14 @@ type Config struct {
 	// Global-only (daemon network surface), like listen_addr: a cloned repo must
 	// never be able to open a network port. See docs/configuration.md.
 	PreviewListenAddr string `json:"preview_listen_addr,omitempty" toml:"preview_listen_addr,omitempty"`
+	// EditorOriginPorts is the pool of loopback ports (W5.2) the daemon allocates
+	// per-session editor origins from, e.g. "9100-9119" or "9100,9105-9107". Each
+	// session with a VS Code editor gets one port, persisted across restarts, and an
+	// operator exposes the same ports behind the front door (`tailscale serve
+	// --https=<port> 127.0.0.1:<port>`) so a remote viewer's editor storage is
+	// partitioned per session. Empty ⇒ off. Global-only, like listen_addr: a cloned
+	// repo must never open a port.
+	EditorOriginPorts string `json:"editor_origin_ports,omitempty" toml:"editor_origin_ports,omitempty"`
 	// DebugPprof serves the daemon's opt-in runtime profiling endpoint (#3651) at
 	// GET /v1/debug/pprof/{profile} — the stdlib net/http/pprof surface (heap,
 	// goroutine, allocs, profile, block, mutex, trace). It exists to answer the
@@ -581,14 +701,21 @@ func (c *Config) KeymapOverrides() map[string][]string {
 	return c.keyOverrides
 }
 
-// RootAgentConfig is the per-repo agent profile for an always-ensured root
-// session (#1106).
+// RootAgentConfig is the per-repo agent profile of the removed always-ensured
+// root agent (#1106, removed in #8247). The type remains only so a config file
+// that still carries a [root_agents] entry keeps loading; nothing reads it.
 type RootAgentConfig struct {
-	// Program is the command the root session runs. Unlike default_program
-	// it may be a full command string; a bare agent enum name (e.g.
-	// "claude") still resolves through program_overrides like any session
-	// program. Empty selects the default root profile: the repo's resolved
-	// "claude" command with --dangerously-skip-permissions ensured.
+	// Program is the command the root session ran. Inert since #8247.
+	Program string `json:"program,omitempty" toml:"program,omitempty"`
+}
+
+// RootAgent is the singleton root-agent profile of the removed [root_agent]
+// table (#2216 Phase 6, removed in #8247). The type remains only so a global or
+// personal-project config that still declares the table keeps loading; nothing
+// reads it. Enabled deliberately lacks omitempty — it always had, so an old
+// file's `enabled = false` round-trips exactly.
+type RootAgent struct {
+	Enabled bool   `json:"enabled" toml:"enabled"`
 	Program string `json:"program,omitempty" toml:"program,omitempty"`
 }
 
@@ -670,6 +797,21 @@ func DefaultConfig() *Config {
 	return cfg
 }
 
+// builtInAutoDetectedProgramAgents is the stable set of agent names the
+// built-in provenance layer of ProgramOverrides can ever contribute via
+// DefaultConfig, independent of whether the live claude probe succeeds in
+// the current process. The whole-map program_overrides writer seeds
+// tombstones for these agents so a removal performed while the probe is
+// transiently unavailable (claude unresolvable by the probe and absent from
+// the invoking process's PATH) stays pinned — DefaultConfig().ProgramOverrides
+// is only populated when GetClaudeCommand() succeeds, so iterating it alone
+// would seed nothing and let the loader resurrect the auto-detected command
+// on a later load where detection succeeds. Today the built-in layer
+// contributes exactly one agent, tmux.ProgramClaude.
+func builtInAutoDetectedProgramAgents() []string {
+	return []string{tmux.ProgramClaude}
+}
+
 // staticDefaultConfig returns the compiled-in default configuration without the
 // machine-dependent claude probe. DefaultConfig layers that probe's
 // auto-detected ProgramOverrides on top of this baseline. Callers that only
@@ -707,5 +849,11 @@ func staticDefaultConfig() *Config {
 			return fmt.Sprintf("%s/", strings.ToLower(user.Username))
 		}(),
 		DetachKeys: defaultDetachKeys,
+		Web: WebConfig{
+			TerminalFontSizePhone:   defaultWebTerminalFontSizePhone,
+			TerminalFontSizeDesktop: defaultWebTerminalFontSizeDesktop,
+		},
+		AccountHandoff:  defaultAccountHandoffConfig(),
+		HookCredentials: defaultHookCredentialsConfig(),
 	}
 }

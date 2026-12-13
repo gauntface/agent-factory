@@ -355,3 +355,51 @@ func TestReconcileSnapshot_IdentityUsesStableID(t *testing.T) {
 // enumeration/import path (list_cmd, SetRemoteImporterForTest,
 // ListRemoteHookInstanceData, importRemoteHookSessions, RemoteMeta) was deleted
 // in the provision-and-expose migration. // #1592 Phase 4 PR7
+
+// #5803: the daemon publishes a pending create before its worktree exists.
+// That empty path is an expected transient and must not warn; the same empty
+// path on a record with no create in flight is a real fault and still does.
+func TestAddInstanceFromSnapshot_EmptyWorktreePath(t *testing.T) {
+	pending := session.InstanceData{
+		ID: session.NewInstanceID(), Title: "hello", Path: "/repo", Program: "claude",
+		Status: session.Loading, Liveness: session.LiveReady, InFlightOp: session.OpCreating,
+		Worktree: session.GitWorktreeData{RepoPath: "/repo"},
+	}
+	require.True(t, snapshotAwaitingWorktree(pending))
+
+	h := newTestHome(t)
+	require.False(t, h.addInstanceFromSnapshot(pending), "deferred, not added")
+	require.Nil(t, h.store.GetInstanceByTitle("hello"))
+
+	for _, live := range []session.Liveness{session.LiveReady, session.LiveRunning} {
+		fault := pending
+		fault.InFlightOp = session.OpNone
+		fault.Liveness = live
+		require.False(t, snapshotAwaitingWorktree(fault), "liveness %v with no create in flight is a fault", live)
+	}
+
+	withPath := pending
+	withPath.Worktree.WorktreePath = "/repo/wt"
+	require.False(t, snapshotAwaitingWorktree(withPath))
+}
+
+// An already-open row follows how its kill is going (#8381): only a rebuild used
+// to pick the daemon's account of it up.
+func TestSnapshotReconcilesPendingKill(t *testing.T) {
+	h := newTestHome(t)
+	inst := instanceWithFakeBackend(t, "stuck")
+	data := inst.ToInstanceData()
+	data.UserKilled = true
+	data.KillPending = &session.KillPendingData{
+		State: session.KillPendingFailing, Failures: 7, LastCause: "timed out", Remedy: "run `af x`",
+	}
+
+	require.True(t, h.updateInstanceFromSnapshot(inst, data))
+	require.Equal(t, data.KillPending, inst.KillPendingSnapshot())
+	require.False(t, h.updateInstanceFromSnapshot(inst, data), "an unchanged kill is not a repaint")
+	require.ErrorContains(t, interactiveGuard(inst), "pending deletion — run `af x`")
+
+	data.KillPending = &session.KillPendingData{State: session.KillPendingFailing, Failures: 8}
+	require.True(t, h.updateInstanceFromSnapshot(inst, data))
+	require.Equal(t, 8, inst.KillPendingSnapshot().Failures)
+}

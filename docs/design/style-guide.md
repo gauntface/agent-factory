@@ -76,10 +76,10 @@ Keyboard: navigation</pre></section>
 </div>
 
 <h3>Terminal chrome</h3>
-<p>Use surface with ink title, heading type and border for an unfocused frame. Keyboard ownership adds the accent outline and the word Keyboard, never ready green. Use space-2 chrome insets; terminal content gets no decorative padding. Preserve agent ANSI output and ctrl&#43;] exit.</p>
+<p>Use surface with ink title, heading type and border for an unfocused frame. Keyboard ownership adds the accent outline, never ready green. The TUI title also adds · keyboard; the web adds no label. Use space-2 chrome insets; terminal content gets no decorative padding. Preserve agent ANSI output and ctrl&#43;] exit.</p>
 
 <div class="sg-pair">
-<section class="sg-theme" data-af-theme="light"><h4>Web · Light</h4><div class="sg-focus"><strong>tidy-tests · Agent · Keyboard</strong><pre>$ ./test.sh
+<section class="sg-theme" data-af-theme="light"><h4>Web · Light</h4><div class="sg-focus"><strong>tidy-tests · Agent</strong><pre>$ ./test.sh
 2 tests passed</pre><span>ctrl+] · Return to sessions</span></div></section>
 <figure><a href="../../assets/web/agent-tab.png"><img loading="lazy" src="../../assets/web/agent-tab.png" alt="Current web agent-tab screen in light theme"></a><figcaption>Rules applied · Real web screen · agent-tab · light</figcaption></figure>
 </div>
@@ -92,7 +92,7 @@ Keyboard: navigation</pre></section>
 </div>
 
 <div class="sg-pair">
-<section class="sg-theme" data-af-theme="dark"><h4>Web · Dark</h4><div class="sg-focus"><strong>tidy-tests · Agent · Keyboard</strong><pre>$ ./test.sh
+<section class="sg-theme" data-af-theme="dark"><h4>Web · Dark</h4><div class="sg-focus"><strong>tidy-tests · Agent</strong><pre>$ ./test.sh
 2 tests passed</pre><span>ctrl+] · Return to sessions</span></div></section>
 <figure><a href="../../assets/web/agent-tab-dark.png"><img loading="lazy" src="../../assets/web/agent-tab-dark.png" alt="Current web agent-tab screen in dark theme"></a><figcaption>Rules applied · Real web screen · agent-tab · dark</figcaption></figure>
 </div>
@@ -333,22 +333,29 @@ Connecting…</pre></section>
 
 At widths up to 768px, a selected terminal is the screen. Keep this composition
 active while the drawer overlays it, without moving or resizing the terminal.
-Use one 48px top row: drawer toggle, truncating session title, static Keyboard
-ownership label and one … disclosure. Preserve the full title in title and aria
-text. The disclosure holds project choices, Sessions · Tasks · Config, install,
-Light · Dark · System, Disconnect, pane actions and the session tab switcher.
-Project choices and new-tab types are inline inside it, without nested disclosures.
+Use one 48px top row: drawer toggle, truncating session title, the Terminal and
+VS Code new-tab buttons and one … disclosure. The focused pane's accent outline
+shows keyboard ownership; the row carries no separate label for it. Preserve the
+full title in title and aria text. The disclosure holds project choices,
+Sessions · Tasks · Config, install, pane actions and the session tab switcher.
+Project choices are inline inside it, without nested disclosures.
 For a split session, show the focused pane and keep Hide pane in the menu; restore
 the split when returning to desktop.
 Escape closes the disclosure and returns focus to its trigger. The drawer, Tasks,
 Config and nonterminal content retain their existing phone layouts.
 
 While a terminal owns the keyboard, show one 44px keybar above the soft keyboard,
-following the visual viewport and safe-area insets. Ctrl, Alt, Esc, Tab, ^C and
-Arrows share the row. Arrows replaces it with More keys and ← ↑ ↓ →; More keys restores the
-primary row. At 360px, six targets fit with 4px gaps and 8px horizontal insets.
-Hide the bar when ownership leaves the terminal or the viewport exceeds 768px.
-Refit the terminal so its last row remains above the bar.
+following the visual viewport and safe-area insets. Ctrl, Alt, Esc, Tab, ^C,
+Paste and Arrows share the row. Arrows replaces it with More keys, ← ↑ ↓ →, and
+the A−/A+ terminal text size pair — display controls that send no input; More keys restores the
+primary row. At 360px, seven targets fit with 4px gaps and 8px horizontal insets;
+below 348px the bar keeps 44px targets by giving up spacing — 1px gaps, 2px
+insets and caption-size labels (the one exception to the body-type button
+rule), with More shown for More keys — so the row still fits a 320px phone.
+Under 320px (pinch-zoomed) the target is capped at the row's fair share so the
+row still fits rather than clipping Arrows. The 44px height never changes.
+Hide the bar when ownership leaves the terminal or the viewport exceeds
+768px. Refit the terminal so its last row remains above the bar.
 
 With the soft keyboard closed, the terminal element must occupy at least 85% of
 the visual viewport at 360, 390 and 430px. Browser assertions enforce this in both
@@ -357,8 +364,10 @@ column one; the screen must stay inside the host with no horizontal scroll.
 Keep all targets at least 44px, truncate instead of wrapping, use existing
 tokens and static glyphs, and do not animate.
 
-Ctrl and Alt apply once to the next key, including the bar’s own keys. IME
-composition is sent unchanged and leaves the modifier armed.
+Ctrl and Alt apply once to the next key, including the bar’s own keys. Paste is
+exempt: a paste sends the clipboard verbatim and leaves any armed modifier
+armed, because a paste is not a keystroke. IME composition is sent unchanged
+and leaves the modifier armed.
 Double tap within 350ms to lock; tap again to release. An armed modifier has the
 selected-row surface, bold ink and accent edge. A locked modifier also has an
 accent outline and static ▸ marker. Buttons retain terminal focus on pointerdown;
@@ -372,11 +381,11 @@ The examples above are the specification; this compact reference is for implemen
 not a palette picker. Every value below comes from `design/tokens.json`. Adding a role
 or step fails validation: revise a component rule before enlarging this contract.
 
-<details><summary>Exact internal values · 23 tokens</summary>
+<details><summary>Exact internal values · 27 tokens</summary>
 <table><thead><tr><th>Colour role</th><th>Light</th><th>Dark</th><th>Required use</th></tr></thead><tbody>
 <tr><td>accent</td><td>#2d6271</td><td>#2296f3</td><td>Primary button fill, selected marker, active-tab underline and keyboard-focus outline; never liveness</td></tr>
 <tr><td>archived</td><td>#4c566a</td><td>#d8dee9</td><td>Archived glyph and label only; retained history</td></tr>
-<tr><td>attention</td><td>#b88700</td><td>#f5c400</td><td>Needs-attention glyph only: the agent asked for the user</td></tr>
+<tr><td>attention</td><td>#856200</td><td>#f5c400</td><td>Needs-attention glyph only: the agent asked for the user</td></tr>
 <tr><td>border</td><td>#657084</td><td>#3d3d3d</td><td>Unfocused control and pane outlines only; never a rule around every content row</td></tr>
 <tr><td>callout-decision</td><td>#2c6440</td><td>#a8d8b4</td><td>Proposal docs decision callout border and label only: a settled choice</td></tr>
 <tr><td>callout-question</td><td>#8a4600</td><td>#f2b880</td><td>Proposal docs question callout border and label only: the agent waits for an answer</td></tr>
@@ -416,8 +425,10 @@ and remain lower-contrast than ink on both planes. A matching liveness colour ne
 a per-theme `sharesMuted` rationale in the source; running and archived share it
 intentionally in light only.
 Fonts, 400/600 weight, 1.5 web line height, 44px touch height and a 2px focus ring are
-fixed component rules, not more tokens. Indicators never animate. User-caused web
-disclosures may take at most 120ms; reduced motion and all TUI changes are immediate.
+fixed component rules, not more tokens. Animated indicators are allowed when each
+carries state, never as decoration; under reduced motion each falls back to a static
+glyph. User-caused web disclosures may take at most 120ms; reduced motion and all TUI
+changes are immediate.
 
 ## Capture coverage
 

@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { getConfig, setConfigValue } from "./api.js";
-import { type ConfigStatus, canCommit, controlKind, createKeyedQueue, saveNotice, shouldCloseSavedField } from "./config.js";
+import { explainConfig, getConfig, setConfigValue } from "./api.js";
+import {
+  type ConfigStatus,
+  canCommit,
+  controlKind,
+  createKeyedQueue,
+  explainValueText,
+  saveNotice,
+  shouldCloseSavedField,
+} from "./config.js";
 import type { ConfigEntry, ConfigSetResponse } from "./types.js";
 
 // These are the web client's config-editor contracts. They are pure logic +
@@ -171,6 +179,37 @@ test("saveNotice tolerates an older daemon that sends no address", () => {
   assert.doesNotMatch(notice, /undefined/);
 });
 
+test("saveNotice surfaces a write-only warning the daemon applied silently (default_accounts)", () => {
+  // #5266: for an applied-live write the only warning is per-write — it lands on
+  // resp.result.warnings while resp.warnings stays empty. The TUI falls back to
+  // the result channel (ui/config_target.go); the web form must too, or the one
+  // place that tells the operator the account is unregistered disappears.
+  const warning =
+    'no claude account named "missing" is registered on this machine, so a session using this default will be refused rather than started. Register it with `af accounts add claude missing` and log in';
+  const notice = saveNotice(
+    setResp({
+      result: { key: "default_accounts.claude", value: "missing", path: "/tmp/config.toml", requires_restart: false, warnings: [warning] },
+      // warnings absent: the apply channel is silent for an applied
+      // default_accounts write
+    }),
+  );
+  assert.equal(notice, `Applied — the running daemon is using the new value now. · ${warning}`);
+});
+
+test("saveNotice prefers the apply-time warnings when both channels speak", () => {
+  // The fallback is not a union: a daemon-running edit can carry differently
+  // worded versions of the same notice on both channels, and the TUI shows
+  // exactly the apply-time one. The surfaces must agree.
+  const notice = saveNotice(
+    setResp({
+      result: { key: "network.listen_addr", value: "0.0.0.0:8443", path: "/tmp/config.toml", requires_restart: false, warnings: ["write-time phrasing"] },
+      warnings: ["apply-time phrasing"],
+    }),
+  );
+  assert.doesNotMatch(notice, /write-time phrasing/);
+  assert.match(notice, /apply-time phrasing/);
+});
+
 test("setConfigValue surfaces the validator's own message on a rejected value", async () => {
   // The daemon returns the validator's error verbatim; a 500 is how this API
   // reports a handler error (daemon/httpserver.go). The browser must not rewrite
@@ -196,6 +235,119 @@ test("setConfigValue sends no Authorization header for the tokenless credential"
   });
   await setConfigValue("auto_update", "true", "");
   assert.equal(cap.auth, undefined);
+});
+
+// --- ExplainConfig (#4803): the daemon's provenance, not a browser recompute ---
+
+test("explainConfig posts only the key — the daemon owns resolution", async () => {
+  const cap = stubFetch({
+    explanation: {
+      key: "default_program",
+      value: "codex",
+      default: "claude",
+      merge: "replace",
+      precedence: ["global"],
+      winner: { layer: "global", path: "/home/u/.agent-factory/config.toml", key_path: "default_program" },
+      candidates: [
+        { layer: "built-in", present: true, allowed: true, value: "claude", result: "shadowed", reason: "overridden by higher-precedence global" },
+        { layer: "global", path: "/home/u/.agent-factory/config.toml", key_path: "default_program", present: true, allowed: true, value: "codex", result: "winner", reason: "highest-precedence present allowed source" },
+      ],
+    },
+    scope: "global",
+    running_value_checked: false,
+  });
+  const resp = await explainConfig("default_program", "tok");
+
+  assert.equal(cap.url, "/v1/ExplainConfig");
+  assert.deepEqual(cap.body, { key: "default_program" }, "no repo_path without a project: the global explain");
+  assert.equal(cap.auth, "Bearer tok");
+  assert.equal(resp.explanation.candidates.length, 2);
+  assert.equal(resp.explanation.candidates[1].result, "winner");
+  assert.equal(resp.running_value_checked, false, "the trace describes on-disk sources");
+});
+
+test("explainConfig surfaces the daemon's own refusal on an unknown key", async () => {
+  // The answer a user who typed a retired or misspelled key needs is the
+  // resolver's, not the browser's — show it verbatim rather than substituting
+  // a generic "not found".
+  stubFetch(null, { ok: false, status: 500, error: "unknown config key \"no.such.key\"" });
+
+  await assert.rejects(
+    () => explainConfig("no.such.key", "tok"),
+    (err: Error) => {
+      assert.match(err.message, /unknown config key/);
+      return true;
+    },
+  );
+});
+
+test("explainValueText spells values the way the CLI's explanation does", () => {
+  // The web half of one renderer: config.FormatExplainValueForKey prints an
+  // explicitly configured empty string as `""` (a bare blank would read as
+  // absent), scalars bare, composites as compact JSON — and a string list
+  // under a comma-list key in the comma-joined form `af config set` accepts.
+  assert.equal(explainValueText("default_program", "codex"), "codex");
+  assert.equal(explainValueText("default_program", ""), '""');
+  assert.equal(explainValueText("default_program", true), "true");
+  assert.equal(explainValueText("default_program", 42), "42");
+  assert.equal(explainValueText("default_program", null), "null");
+  assert.equal(
+    explainValueText("default_program", { claude: "/usr/bin/claude" }),
+    '{"claude":"/usr/bin/claude"}',
+  );
+  // A composite under a key that is not comma-list stays compact JSON.
+  assert.equal(explainValueText("default_program", ["a", "b"]), '["a","b"]');
+});
+
+test("explainValueText comma-joins the comma-list keys like the CLI and TUI (#6950)", () => {
+  // Every comma-list key renders a string list in the comma-joined form
+  // `af config set <key> a,b` round-trips, matching
+  // config.FormatExplainValueForKey — the web trace shows exactly what the
+  // CLI and TUI show for the same key.
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["https://a.example", "https://b.example"]),
+    "https://a.example,https://b.example",
+  );
+  assert.equal(
+    explainValueText("network.allowed_hosts", ["alpha.internal", "beta.internal"]),
+    "alpha.internal,beta.internal",
+  );
+  assert.equal(
+    explainValueText("limit_account_candidates", ["codex", "claude"]),
+    "codex,claude",
+  );
+  assert.equal(
+    explainValueText("account_handoff.exclude_sessions", ["maint", "scratch"]),
+    "maint,scratch",
+  );
+  // An explicitly empty list renders `""`, the same absent-vs-empty signal
+  // the CLI prints.
+  assert.equal(explainValueText("network.cors_allowed_origins", []), '""');
+});
+
+test("explainValueText keeps the JSON spelling when a comma-join would lose information", () => {
+  // FormatExplainValueForKey falls back to JSON for an element that would not
+  // survive a set->explain->set round trip: one carrying a comma, a control
+  // character, edge whitespace, or an empty entry, and for a list holding a
+  // non-string. The web renderer mirrors those guards so the trace is honest
+  // about what the file actually holds.
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["a,b", "c"]),
+    '["a,b","c"]',
+  );
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["a\x1bb", "c"]),
+    '["a\\u001bb","c"]',
+  );
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", [" a", "b"]),
+    '[" a","b"]',
+  );
+  assert.equal(explainValueText("network.cors_allowed_origins", ["a", ""]), '["a",""]');
+  assert.equal(
+    explainValueText("network.cors_allowed_origins", ["a", 1]),
+    '["a",1]',
+  );
 });
 
 // The web half of the anti-drift guarantee.
@@ -355,4 +507,34 @@ test("a save for another key never closes the field being edited", () => {
   );
   assert.equal(shouldCloseSavedField(okStatus("auto_update"), null, true), false);
   assert.equal(shouldCloseSavedField(null, "network.listen_addr", true), false);
+});
+
+// --- project-scoped reads (#7009) ---------------------------------------------
+
+test("getConfig names the selected project only when there is one", async () => {
+  const cap = stubFetch({ entries: [entry()], path: "/p", project_root: "/srv/app" });
+  const resp = await getConfig("tok", "/srv/app");
+  assert.deepEqual(cap.body, { repo_path: "/srv/app" });
+  assert.equal(resp.project_root, "/srv/app", "the daemon's echo of the project it resolved is passed through");
+  assert.equal(resp.project_error, "");
+
+  const global = stubFetch({ entries: [entry()], path: "/p" });
+  const plain = await getConfig("tok", "");
+  assert.deepEqual(global.body, {}, "no project selected keeps today's empty request");
+  assert.equal(plain.project_root, "", "an older daemon's missing field reads as empty, never undefined");
+});
+
+test("getConfig passes the daemon's project error through", async () => {
+  stubFetch({ entries: [entry()], path: "/p", project_error: "not a git repository: /srv/gone" });
+  const resp = await getConfig("tok", "/srv/gone");
+  assert.equal(resp.project_error, "not a git repository: /srv/gone");
+  assert.equal(resp.project_root, "");
+});
+
+test("explainConfig names the project only when one was honored", async () => {
+  const cap = stubFetch({ explanation: { key: "k", value: "v", merge: "replace", precedence: [], candidates: [] }, scope: "project", running_value_checked: false });
+  await explainConfig("default_program", "tok", "/srv/app");
+  assert.deepEqual(cap.body, { key: "default_program", repo_path: "/srv/app" });
+  await explainConfig("default_program", "tok");
+  assert.deepEqual(cap.body, { key: "default_program" });
 });

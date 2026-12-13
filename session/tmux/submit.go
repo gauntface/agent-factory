@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	xansi "github.com/charmbracelet/x/ansi"
 
@@ -37,6 +36,15 @@ var (
 	// mid-render (#1982), so a millisecond-scale retry re-enters the very render
 	// that just stranded the first paste. A package var so tests can tighten it.
 	redeliverAfterAbsentDelay = 5 * time.Second
+	// strandedSubmitGrace is how long the submit path waits after Enter before
+	// checking whether the draft is still staged in the composer — the #4200
+	// case, where a composer still rendering the paste absorbs Enter and the
+	// prompt sits unsubmitted. Long enough for a healthy submit to clear the
+	// composer on a busy render; short enough that a create barely notices it.
+	strandedSubmitGrace = 800 * time.Millisecond
+	// strandedSubmitSettle is the shorter wait after the one remedy Enter,
+	// before deciding whether that keystroke submitted the staged draft.
+	strandedSubmitSettle = 350 * time.Millisecond
 )
 
 // minDistinctiveFragment is the shortest payload fragment treated as
@@ -46,10 +54,7 @@ var (
 // length the delivery check additionally requires the completion to be seen in
 // TWO consecutive captures, so a one-frame coincidence cannot confirm delivery
 // early and let Enter race the paste after all.
-const (
-	minDistinctiveFragment   = 8
-	deliveryBoundarySentinel = "__af_delivery_enter_sent_v1__"
-)
+const minDistinctiveFragment = 8
 
 // deliveryOutcome keeps two different kinds of uncertainty separate. "The pane
 // did not show the prompt" is an observed absence only when the terminal capture
@@ -90,7 +95,9 @@ type deliveryObservation struct {
 // disjoint prefix whose appearance proves the pane DID render this payload and
 // can therefore support a terminal negative when completion is still absent.
 // payload is the whole normalized text and baselineText the normalized baseline
-// frame; only the positional newest-render check reads them (#4884). Baselines
+// frame; the positional newest-render check reads them (#4884), and the #4200
+// staged-draft remedy reads baselineText to bind its evidence to this paste.
+// Baselines
 // prefer the capture after the pre-submit clear (and conservatively
 // fall back to the pre-clear frame if that capture fails), so old prompt text
 // in scrollback cannot be mistaken for evidence from this paste. If neither
@@ -104,6 +111,13 @@ type deliveryProbe struct {
 	renderWitnessBaseline int
 	payload               string
 	baselineText          string
+	// pasteRunes and pasteLines are this payload's own size in the units the
+	// collapsed-paste chips declare ("[Pasted Content N chars]", "[Pasted text
+	// #k +N lines]"). The #4200 remedy's chip binding uses them to exclude a
+	// chip drawn by a concurrent user paste: a chip whose declared size is not
+	// this payload's cannot be ours (#4530 review).
+	pasteRunes int
+	pasteLines int
 }
 
 // pasteBufferSeq makes each bracketed-paste buffer name unique per call so two
@@ -163,7 +177,19 @@ func pasteBufferName(processToken, sanitizedName string, seq uint64) string {
 // this path reports only when absence held through the post-Enter boundary
 // frame; an observed-absent attempt whose boundary frame cannot prove absence
 // is reported as sent-unverified instead (#4884).
-func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *absenceProof, error) {
+//
+// redelivery marks the one automatic retry (#3293): it additionally requires
+// THIS attempt's own pre-paste clear to leave a provably empty composer
+// (composerProvenEmpty) before the paste — the clear is the entire reason an
+// automatic retry is safe by construction, and on a composer it cannot clear
+// the second paste would land behind whatever draft or strand survived and
+// fuse the prompt with it (#8216). A frame that cannot prove emptiness —
+// leftover text, a composer that cannot be located, a failed post-clear
+// capture — withholds the paste: the delivery reports sent-unverified and the
+// first attempt's staged evidence is kept rather than doubled over. The first
+// attempt is unaffected: its pre-paste clear stays unconditional best-effort,
+// and a failed clear must never block a paste the user just asked for.
+func (t *TmuxSession) sendKeysPasteBuffer(text string, redelivery bool) (PromptDeliveryStatus, *absenceProof, error) {
 	// A per-call unique buffer name: two concurrent deliveries to the same
 	// session must not share a buffer, or one call's load-buffer could overwrite
 	// the other's content between its load and paste and corrupt the submit. The
@@ -220,7 +246,7 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		if loadTimedOut {
 			return PromptCouldNotConfirm, nil, fmt.Errorf("%w: load-buffer after %s", ErrTmuxTimeout, tmuxCommandTimeout)
 		}
-		return PromptCouldNotConfirm, nil, fmt.Errorf("error loading paste buffer: %w", err)
+		return PromptCouldNotConfirm, nil, t.submitCommandError("load-buffer", "error loading paste buffer", err)
 	}
 
 	// Clear any draft stranded in the composer BEFORE this paste (#2070/#1982
@@ -286,12 +312,46 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		probe = probe.withBaseline(before)
 	}
 
+	// The redelivery pastes only into a composer THIS attempt's pre-paste
+	// clear left provably empty (#8216): that clear is the entire reason an
+	// automatic retry is safe by construction, and on a composer it cannot
+	// clear — a vim-NORMAL composer resting where C-u is inert, a modal
+	// picker — the second paste would land behind the surviving draft and
+	// strand, fusing the prompt with them. The post-clear frame captured
+	// above is what must carry the proof; a capture that failed, a composer
+	// that cannot be located, and any leftover text all withhold the paste,
+	// and the delivery reports sent-unverified while the first attempt's
+	// staged evidence stays in place. This can only ever remove a
+	// redelivery — the pre-clear fallback baseline keeps its conservative
+	// role below, never authorizing a retry the composer did not clear.
+	if redelivery {
+		empty, why := false, "the post-clear pane could not be captured"
+		if afterOK {
+			empty, why = composerProvenEmpty(after)
+		}
+		if !empty {
+			// The buffer loaded above is server-scoped, so free it exactly
+			// as the paste-failure path does.
+			delCtx, delCancel := tmuxTimeoutContext()
+			derr := t.runTmuxBounded(delCtx, "delete-buffer", "-b", buf)
+			delCancel()
+			if derr != nil {
+				log.ErrorLog.Printf("failed to delete paste buffer %q after the withheld redelivery: %v", buf, derr)
+			}
+			log.WarningLog.Printf("submit: withholding redelivery to session %q and reporting sent-unverified: its own pre-paste clear did not leave a provably empty composer — %s — so a second paste could fuse the prompt with uncleared text (#8216)",
+				t.sanitizedName, why)
+			return PromptSentUnverified, nil, nil
+		}
+		log.WarningLog.Printf("submit: redelivering prompt to session %q once after %s; delivery was observed absent through the submit boundary, the stranded render stood still through the wait, and the pre-paste clear makes redelivery safe (#3293)",
+			t.sanitizedName, redeliverAfterAbsentDelay)
+	}
+
 	// `-d` deletes the buffer after pasting, `-p` brackets it (see the doc
 	// comment: prompts are pasted DATA, never keystrokes), and `=` forces an
 	// exact session match so input never reaches a prefix-matched sibling
 	// session (#1006).
 	pasteCtx, pasteCancel := tmuxTimeoutContext()
-	pasteErr := t.runTmuxBounded(pasteCtx, "paste-buffer", "-d", "-p", "-b", buf, "-t", exactTarget(t.sanitizedName))
+	pasteErr := t.runTmuxBounded(pasteCtx, "paste-buffer", "-d", "-p", "-b", buf, "-t", ExactTarget(t.sanitizedName))
 	pasteTimedOut := pasteCtx.Err() != nil
 	pasteCancel()
 	if pasteErr != nil {
@@ -310,7 +370,7 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		if pasteTimedOut {
 			return PromptCouldNotConfirm, nil, fmt.Errorf("%w: paste-buffer after %s", ErrTmuxTimeout, tmuxCommandTimeout)
 		}
-		return PromptCouldNotConfirm, nil, fmt.Errorf("error pasting buffer: %w", pasteErr)
+		return PromptCouldNotConfirm, nil, t.submitCommandError("paste-buffer", "error pasting buffer", pasteErr)
 	}
 	// Remember only a payload tmux actually accepted. Reusing the delivery
 	// probe's exact completion suffix keeps one source of truth for what tmux was
@@ -339,7 +399,7 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 	// to service pane output, so the captured frame includes delivery-driven
 	// composer state but cannot swallow a response that completes before the next
 	// daemon poll.
-	boundary, boundaryOK, err := t.sendEnterAndCaptureBoundary()
+	boundary, boundaryGrid, boundaryOK, err := t.sendEnterAndCaptureBoundary()
 	if err != nil {
 		return PromptCouldNotConfirm, nil, err
 	}
@@ -347,6 +407,84 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		t.seedDeliveryBaseline(boundary)
 	} else {
 		t.deferDeliveryBaseline()
+	}
+
+	// Enter is fire-and-forget: a composer still rendering the paste can absorb
+	// it as a literal newline, leaving the whole prompt staged but unsubmitted
+	// while the observation above already reads landed (#4200). The remedy looks
+	// once more after a short grace and sends ONE more Enter — never a re-paste —
+	// only when that Enter provably submits the same draft our first Enter was
+	// sent to submit; remedyStrandedSubmit states the property.
+	var boundaryText string
+	var bound stagedEvidence
+	if boundaryOK {
+		boundaryText = normalizeDelivery(xansi.Strip(boundary))
+		bound = probe.boundEvidence(boundaryText, boundaryGrid)
+	}
+	// Stash this attempt's bound evidence for the daemon's staged-draft
+	// recheck (#7545). A send that reports sent-unverified may have left its
+	// draft staged in an idle composer, and only evidence bound to THIS send
+	// may later flag it — never a text match on arbitrary composer contents.
+	// Stored on every attempt: a redelivery's own binding replaces it, and a
+	// send that bound nothing records that too, so the recheck never matches
+	// evidence against the wrong delivery.
+	{
+		ev := &stagedDraftEvidence{chip: bound.chipText}
+		if bound.tail || bound.chip {
+			// Echo baselines for the later recheck (#7547 independent
+			// review): identical text already visible ABOVE the boundary's
+			// composer predates this send, so only a count that GROWS past
+			// it proves the send itself echoed — the recheck demotes a
+			// composer match to Submitted or Unreadable otherwise. The
+			// frame is scrollback-inclusive (`capture-pane -S`), matching
+			// the recheck's own reach — a visible-only baseline would
+			// under-count pre-existing echoes deep in history and the
+			// later count could never honestly grow past it. A glyph-less
+			// boundary counts its whole frame; the anchor is the recheck's
+			// own set — stagedLastComposerAnchor also knows the Ultra » —
+			// never the submit path's narrower set, which would count the
+			// composer's own copy as a pre-existing echo and demote every
+			// Ultra staged read to Unreadable. The mark records the
+			// transcript's tail — the boundary's line — so the recheck can
+			// prove its scrollback reach actually got back to it. A failed
+			// history capture falls back to the visible boundary frame:
+			// the baselines under-count against scrollback, which can only
+			// ever RESOLVE a watch early, never raise one — and the mark
+			// stays empty, leaving the recheck's history-start rule as the
+			// only completeness proof.
+			hist, ok := t.capturePaneForDeliveryHistory()
+			if !ok {
+				hist = boundaryGrid
+			}
+			brows := paneGridRows(xansi.Strip(hist))
+			banchor := stagedLastComposerAnchor(brows)
+			bupperRows := brows
+			if banchor >= 0 {
+				bupperRows = brows[:banchor]
+			}
+			bupper := normalizeDelivery(strings.Join(bupperRows, ""))
+			if ok {
+				ev.boundaryMark = stagedBoundaryMark(bupper)
+			}
+			if bound.tail {
+				ev.tail = probe.completion
+				ev.tailWhole = probe.completion == probe.payload
+				ev.tailEcho = strings.Count(bupper, probe.completion)
+			}
+			if bound.chip {
+				ev.chipEcho = strings.Count(bupper, bound.chipText)
+			}
+		}
+		t.stagedDraft.Store(ev)
+	}
+	// Observed-absent is excluded only when the boundary cannot bind the
+	// completed draft: the absent frame is pre-Enter evidence, and the boundary
+	// is the pane as of the submit — if the remainder drained into the gap, the
+	// bound draft the remedy reads IS the whole prompt, not the partial the
+	// stale classification describes (#4530 review). A still-partial boundary
+	// binds nothing and keeps the #3293 redelivery path.
+	if observation.outcome != deliveryObservedAbsent || bound.any() {
+		observation = t.remedyStrandedSubmit(probe, observation, bound, boundaryGrid, boundaryOK)
 	}
 
 	var proof *absenceProof
@@ -410,10 +548,15 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		// caller that re-sends on not-delivered would otherwise re-open the same
 		// double submit one layer up.
 		if boundaryOK && probe.baselineCaptured {
-			boundaryText := normalizeDelivery(xansi.Strip(boundary))
 			proof = probe.absenceAt(boundaryText)
-			if proof != nil && strings.Count(boundaryText, probe.completion) >
-				strings.Count(normalizeDelivery(observation.pane), probe.completion) {
+			// bound evidence is the same veto generalized: the absent frame is
+			// pre-Enter, so anything this delivery visibly introduced by the
+			// Enter boundary — including a chip, which carries no literal tail —
+			// means the prompt was whole at the submit and must never authorize
+			// a redelivery (#4530 review).
+			if proof != nil && (bound.any() ||
+				strings.Count(boundaryText, probe.completion) >
+					strings.Count(normalizeDelivery(observation.pane), probe.completion)) {
 				proof = nil
 			}
 		}
@@ -424,58 +567,6 @@ func (t *TmuxSession) sendKeysPasteBuffer(text string) (PromptDeliveryStatus, *a
 		}
 	}
 	return observation.outcome.promptDeliveryStatus(), proof, nil
-}
-
-// sendEnterAndCaptureBoundary submits whatever is pending and captures the pane
-// in the same tmux command queue. display-message emits a sentinel between the
-// two commands: if capture-pane fails after Enter was accepted, partial stdout
-// still proves the send succeeded and we preserve the existing best-effort
-// delivery contract without inventing a send failure. Only a complete capture
-// can seed the status monitor.
-//
-// Bounded by tmuxCommandTimeout (#2099): it is the last step of a submit the
-// daemon drives while holding the per-session op lock, so an unbounded stall
-// here leaves the session unpromptable rather than merely dropping one Enter.
-func (t *TmuxSession) sendEnterAndCaptureBoundary() (string, bool, error) {
-	ctx, cancel := tmuxTimeoutContext()
-	defer cancel()
-	target := exactTarget(t.sanitizedName)
-	out, err := t.outputTmuxBounded(ctx,
-		"send-keys", "-t", target, "Enter", ";",
-		"display-message", "-p", deliveryBoundarySentinel, ";",
-		"capture-pane", "-p", "-e", "-J", "-t", target,
-	)
-	boundary, enterSent := deliveryBoundaryOutput(out)
-	if err != nil && !enterSent {
-		if ctx.Err() != nil {
-			return "", false, fmt.Errorf("%w: send-keys Enter after %s", ErrTmuxTimeout, tmuxCommandTimeout)
-		}
-		return "", false, err
-	}
-	if !enterSent {
-		// A successful command queue proves both commands completed. Keeping this
-		// fallback also lets executor-level tests return only capture-pane output;
-		// the sentinel is load-bearing only on the partial-output error path.
-		return string(out), true, nil
-	}
-	if err != nil {
-		log.WarningLog.Printf("submit: Enter reached session %q, but its delivery-boundary capture failed; the next successful pane capture will establish the baseline: %v",
-			t.sanitizedName, err)
-		return "", false, nil
-	}
-	return boundary, true, nil
-}
-
-func deliveryBoundaryOutput(out []byte) (string, bool) {
-	s := string(out)
-	if s == deliveryBoundarySentinel {
-		return "", true
-	}
-	prefix := deliveryBoundarySentinel + "\n"
-	if !strings.HasPrefix(s, prefix) {
-		return "", false
-	}
-	return strings.TrimPrefix(s, prefix), true
 }
 
 // clearComposerDraft best-effort removes any text stranded in the pane's
@@ -530,7 +621,7 @@ func (t *TmuxSession) clearComposerDraft() {
 	// send-keys discards output, so runTmuxBounded (which normalizes
 	// exec.ErrWaitDelay to success) is the right runner — the stdin-streaming
 	// caveat that makes load-buffer use its own helper does not apply here.
-	if err := t.runTmuxBounded(ctx, "send-keys", "-t", exactTarget(t.sanitizedName), "C-u"); err != nil {
+	if err := t.runTmuxBounded(ctx, "send-keys", "-t", ExactTarget(t.sanitizedName), "C-u"); err != nil {
 		if ctx.Err() != nil {
 			log.ErrorLog.Printf("submit: clearing composer for session %q timed out after %s (continuing to deliver)",
 				t.sanitizedName, tmuxCommandTimeout)
@@ -646,26 +737,6 @@ func distinctivePreviousPasteTail(tail string) bool {
 	return len([]rune(tail)) >= minDistinctiveFragment && hasLetterOrNumber(tail)
 }
 
-func paneRowAt(pane string, row int) (string, bool) {
-	if row < 0 {
-		return "", false
-	}
-	// capture-pane terminates its grid with one newline. Remove that terminator,
-	// not every trailing newline: an actually blank bottom row must retain its
-	// index so tmux's 0-based cursor_y still names the same row.
-	rows := strings.Split(strings.TrimSuffix(pane, "\n"), "\n")
-	if row >= len(rows) {
-		return "", false
-	}
-	return rows[row], true
-}
-
-func hasLetterOrNumber(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool {
-		return unicode.IsLetter(r) || unicode.IsNumber(r)
-	}) >= 0
-}
-
 // newDeliveryProbe derives two disjoint, payload-specific witnesses. The suffix
 // confirms the WHOLE paste landed before submitting: a racing Enter drops the
 // tail, so the tail is exactly what must be visible. A disjoint prefix can prove
@@ -687,7 +758,8 @@ func newDeliveryProbe(text string) deliveryProbe {
 	// capture — a fully drained paste would read as absent, and with #3293
 	// that misread would authorize a redelivery of an instruction whose Enter
 	// may already have submitted it.
-	n := []rune(normalizeDelivery(xansi.Strip(text)))
+	stripped := xansi.Strip(text)
+	n := []rune(normalizeDelivery(stripped))
 	const (
 		completionRunes = 32
 		witnessRunes    = 24
@@ -707,7 +779,12 @@ func newDeliveryProbe(text string) deliveryProbe {
 		}
 	}
 
-	probe := deliveryProbe{completion: string(n[len(n)-completionLen:]), payload: string(n)}
+	probe := deliveryProbe{
+		completion: string(n[len(n)-completionLen:]),
+		payload:    string(n),
+		pasteRunes: len([]rune(stripped)),
+		pasteLines: strings.Count(stripped, "\n") + 1,
+	}
 	if availablePrefix >= minDistinctiveFragment {
 		if availablePrefix > witnessRunes {
 			availablePrefix = witnessRunes
@@ -731,21 +808,6 @@ func (p deliveryProbe) withBaseline(content string) deliveryProbe {
 		p.renderWitnessBaseline = strings.Count(normalized, p.renderWitness)
 	}
 	return p
-}
-
-// normalizeDelivery strips whitespace and box-drawing / block-element glyphs so
-// a prompt wrapped inside a composer box reads back as one contiguous run,
-// independent of the pane's width or the agent's framing.
-func normalizeDelivery(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if unicode.IsSpace(r) || (r >= 0x2500 && r <= 0x259F) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 // capturePaneForDelivery returns the pane's visible content, or "" if capture
@@ -796,7 +858,26 @@ func (t *TmuxSession) capturePaneForDeliveryWithin(budget time.Duration) (string
 // capturePaneForDeliveryContext is the shared body: one bounded capture-pane,
 // with any failure (including a tripped deadline) reported as "could not look".
 func (t *TmuxSession) capturePaneForDeliveryContext(ctx context.Context) (string, bool) {
-	out, err := t.outputTmuxBounded(ctx, "capture-pane", "-p", "-t", exactTarget(t.sanitizedName))
+	out, err := t.outputTmuxBounded(ctx, "capture-pane", "-p", "-t", ExactTarget(t.sanitizedName))
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+// capturePaneForDeliveryHistory is the staged-draft watch's capture
+// (#7545): the visible grid PLUS up to stagedDraftHistoryBound scrollback
+// rows. A staged verdict may stand on an absent echo only when everything
+// printed since the boundary is in view — a -p read alone treats a
+// scrolled-off echo as no echo, and a user's identical composer copy then
+// flags an instruction that already ran (Codex #7547, fourth round). The
+// bound keeps the read finite on deep-history panes.
+func (t *TmuxSession) capturePaneForDeliveryHistory() (string, bool) {
+	ctx, cancel := tmuxTimeoutContext()
+	defer cancel()
+	out, err := t.outputTmuxBounded(ctx, "capture-pane", "-p",
+		"-S", fmt.Sprintf("-%d", stagedDraftHistoryBound),
+		"-t", ExactTarget(t.sanitizedName))
 	if err != nil {
 		return "", false
 	}
@@ -894,25 +975,4 @@ func (t *TmuxSession) waitForPasteDelivered(probe deliveryProbe) deliveryObserva
 		}
 		pasteDeliverySleep(pasteDeliveryPollInterval)
 	}
-}
-
-// oneLineTail condenses pane content to a short, single-line excerpt for a log
-// line: the last few non-blank rows, whitespace collapsed, row breaks marked
-// with ⏎, and truncated. Shared by the terminal delivery observation and
-// noteClearedComposerContent so both diagnostics use the same escaping policy.
-func oneLineTail(content string) string {
-	lines := strings.Split(strings.TrimRight(content, "\n \t"), "\n")
-	keep := lines
-	if len(keep) > 3 {
-		keep = keep[len(keep)-3:]
-	}
-	joined := strings.Join(keep, " ⏎ ")
-	joined = strings.Join(strings.Fields(joined), " ")
-	if len([]rune(joined)) > 200 {
-		joined = string([]rune(joined)[:200]) + "…"
-	}
-	if joined == "" {
-		return "<pane empty>"
-	}
-	return joined
 }

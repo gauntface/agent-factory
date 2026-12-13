@@ -55,14 +55,14 @@ func handoffAgentChoices(current, recorded string, resolvedAgents map[string]str
 // goes first and the reassurance goes last.
 //
 // When the outgoing agent is unknown it drops the "from" clause entirely rather
-// than interpolating an empty string. "Hand 'alpha' from  to codex?" renders a
+// than interpolating an empty string. "Hand "alpha" from  to codex?" renders a
 // double space and reads as a rendering bug — on the one dialog that has to be
 // trusted before a running agent is replaced.
 func handoffConfirmMessage(title, from, target string) string {
 	if from == "" {
-		return fmt.Sprintf("Hand '%s' to %s?", title, target)
+		return fmt.Sprintf("Hand %q to %s?", title, target)
 	}
-	return fmt.Sprintf("Hand '%s' from %s to %s?", title, from, target)
+	return fmt.Sprintf("Hand %q from %s to %s?", title, from, target)
 }
 
 // handoffFreshStartDetail is the consent elaboration for every handoff the
@@ -122,8 +122,21 @@ func handoffConfirmDetail(account, target, current, recorded string, resolvedAge
 // interaction and reads as a bug.
 func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 	selected := m.sidebar.GetSelectedInstance()
-	if selected == nil || selected.IsCreating() {
-		return m, nil
+	if selected == nil {
+		return m, m.noRowTargetNotice()
+	}
+	if selected.IsCreating() {
+		return m, m.handleNotice(inFlightOpNotice(selected))
+	}
+	// IsTearingDown BEFORE ValidateRuntimeAction: a teardown-in-progress row
+	// (OpKilling/OpArchiving, possibly pre-reconcile with userKilled=false) would
+	// otherwise fall through to the generic busy-error path in
+	// ValidateRuntimeAction and render a misleading "busy (3); try again in a
+	// moment" instead of the stable "is being deleted" message every sibling
+	// verb returns. The gate hides the keybind; this still answers a key
+	// pressed anyway.
+	if selected.IsTearingDown() {
+		return m, m.handleNotice(fmt.Errorf("session '%s' is being deleted", selected.Title))
 	}
 	if err := selected.ValidateRuntimeAction(session.RuntimeActionHandoff); err != nil {
 		return m, m.handleNotice(err)

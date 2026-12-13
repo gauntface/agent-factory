@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // MaxTrustPromptAttempts and trustPromptRetryDelay are THE trust-prompt
@@ -54,6 +55,24 @@ func SetTrustPromptTimingForTest(retryDelay time.Duration) func() {
 	}
 }
 
+// SetWaitForReadyTimingForTest compresses the readiness wait's timing — its
+// overall timeout and, when non-zero, its poll interval — so a test outside this
+// package can exercise a readiness burn without sleeping through the full 60s
+// budget. Returns a restore func, matching SetTrustPromptTimingForTest. A
+// regression that re-admitted a row into a readiness burn would then burn this
+// short budget rather than a minute, keeping the assertion that proves the burn
+// never started fast. Test-only.
+func SetWaitForReadyTimingForTest(timeout, poll time.Duration) func() {
+	oldTimeout, oldPoll := waitForReadyTimeout, waitForReadyPollInterval
+	waitForReadyTimeout = timeout
+	if poll > 0 {
+		waitForReadyPollInterval = poll
+	}
+	return func() {
+		waitForReadyTimeout, waitForReadyPollInterval = oldTimeout, oldPoll
+	}
+}
+
 // TrustPromptTarget is a ReadinessTarget that can also dismiss its own first-run
 // trust dialog — the narrow contract DismissTrustPrompt drives, implemented both
 // by a full session.Instance and by the daemon's bare tmux config agent.
@@ -75,12 +94,28 @@ type TrustPromptTarget interface {
 // is followed by a fresh readiness wait before the next check; the loop ends
 // when the pane shows no dialog. A nil ctx is treated as context.Background().
 func DismissTrustPrompt(ctx context.Context, target TrustPromptTarget) error {
+	return dismissTrustPrompt(ctx, target, true)
+}
+
+// dismissTrustPrompt is DismissTrustPrompt for a launch that may have nothing
+// to deliver. With delivering false, a hold on a screen only the user answers
+// (TrustPromptHoldKindReporter, tmux.DialogHoldAwaitsUser) ends the loop
+// without error: no prompt will be typed, so the screen stays for the user,
+// and spending the budget on it would only fail a create whose pane was fine
+// to hand over — codex's hooks review on a repository with project hooks
+// (#8341). With delivering true it holds and spends the budget as before.
+func dismissTrustPrompt(ctx context.Context, target TrustPromptTarget, delivering bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for attempts := 0; target.CheckAndHandleTrustPrompt(); attempts++ {
+		if !delivering {
+			if reporter, ok := target.(TrustPromptHoldKindReporter); ok && tmux.DialogHoldAwaitsUser(reporter.TrustPromptHoldKind()) {
+				return nil
+			}
+		}
 		if attempts+1 >= MaxTrustPromptAttempts {
-			return fmt.Errorf("trust prompt did not dismiss after %d attempts", MaxTrustPromptAttempts)
+			return trustPromptBudgetError(target)
 		}
 		// Honor cancellation while backing off between trust-prompt retries so an
 		// abandoned create doesn't sit here sleeping and re-waiting.
@@ -96,6 +131,40 @@ func DismissTrustPrompt(ctx context.Context, target TrustPromptTarget) error {
 	return nil
 }
 
+// TrustPromptHoldReporter is a TrustPromptTarget that can say what its trust
+// gate is holding: a dialog it will not answer, on a pane unchanged past the
+// gate's settle time (#7635). The empty string means no settled hold.
+type TrustPromptHoldReporter interface {
+	// TrustPromptHold names the held dialog and the pane size, for example "a
+	// folder-trust dialog it can't read (pane 60×12)".
+	TrustPromptHold() string
+}
+
+// TrustPromptHoldKindReporter is a TrustPromptTarget that can say what kind of
+// screen its gate held on its last check, settled or not, "" for none.
+type TrustPromptHoldKindReporter interface {
+	TrustPromptHoldKind() tmux.DialogHoldKind
+}
+
+// trustPromptBudgetError is the error for a spent dismissal budget. When the
+// target's gate reports a settled hold, the error names it. The caller tears
+// the pane down on this error, so the advice is to retry in a wider pane, or
+// for a screen no width clears, the way to start without it — never to answer
+// the dialog, which is gone by the time this is read.
+func trustPromptBudgetError(target TrustPromptTarget) error {
+	if reporter, ok := target.(TrustPromptHoldReporter); ok {
+		if held := reporter.TrustPromptHold(); held != "" {
+			var kind tmux.DialogHoldKind
+			if kinds, ok := target.(TrustPromptHoldKindReporter); ok {
+				kind = kinds.TrustPromptHoldKind()
+			}
+			return fmt.Errorf("trust prompt did not dismiss after %d attempts: af was waiting on %s — %s",
+				MaxTrustPromptAttempts, held, tmux.DialogHoldCreateRemedy(kind))
+		}
+	}
+	return fmt.Errorf("trust prompt did not dismiss after %d attempts", MaxTrustPromptAttempts)
+}
+
 // instanceTrustTarget adapts a full session.Instance to TrustPromptTarget,
 // reusing the readiness adapter so the trust loop polls the same way
 // WaitForReady does.
@@ -103,6 +172,17 @@ type instanceTrustTarget struct{ instanceReadinessTarget }
 
 func (t instanceTrustTarget) CheckAndHandleTrustPrompt() bool {
 	return t.inst.CheckAndHandleTrustPrompt()
+}
+
+func (t instanceTrustTarget) TrustPromptHold() string {
+	if hold := t.inst.DialogHold(); hold != nil {
+		return hold.Subject()
+	}
+	return ""
+}
+
+func (t instanceTrustTarget) TrustPromptHoldKind() tmux.DialogHoldKind {
+	return t.inst.HeldDialogKind()
 }
 
 // StartAndSendPromptWithConversationCapture is the canonical way to start an
@@ -161,7 +241,10 @@ func StartAndSendPromptWithConversationCapture(
 // pane-poll instead of spinning to the timeout (see WaitForReady). A nil ctx is
 // treated as context.Background().
 func WaitForReadyAndSendPrompt(ctx context.Context, instance *session.Instance, prompt string) error {
-	_, err := WaitForReadyAndSendPromptWithStatus(ctx, instance, prompt)
+	// The launch path always waits against a pane it just spawned: a
+	// lookalike limit banner there is the fresh runtime's own wall, never
+	// the residue of a wall a prior runtime recorded (#6972).
+	_, err := WaitForReadyAndSendPromptWithStatus(ctx, instance, prompt, true)
 	return err
 }
 
@@ -173,8 +256,9 @@ func WaitForReadyAndSendPromptWithStatus(
 	ctx context.Context,
 	instance *session.Instance,
 	prompt string,
+	freshRuntime bool,
 ) (session.PromptDeliveryStatus, error) {
-	return WaitForReadyAndSubmitPrompt(ctx, instance, prompt, nil)
+	return WaitForReadyAndSubmitPrompt(ctx, instance, prompt, nil, freshRuntime)
 }
 
 // WaitForReadyAndSubmitPrompt is WaitForReadyAndSendPromptWithStatus with a
@@ -188,11 +272,17 @@ func WaitForReadyAndSendPromptWithStatus(
 // If beforeSubmit fails, nothing is sent: the result is PromptNotDelivered with
 // beforeSubmit's own error, wrapped by neither ErrAgentReadiness nor
 // ErrPromptDelivery. A nil beforeSubmit, or an empty prompt, skips it.
+//
+// freshRuntime is the caller's knowledge that the wait is running against a
+// pane it just launched: a just-launched pane can never prove limit residue,
+// so a lookalike banner there stays a wall rather than being sent past
+// (#6972).
 func WaitForReadyAndSubmitPrompt(
 	ctx context.Context,
 	instance *session.Instance,
 	prompt string,
 	beforeSubmit func() error,
+	freshRuntime bool,
 ) (session.PromptDeliveryStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -214,11 +304,11 @@ func WaitForReadyAndSubmitPrompt(
 		return session.PromptDelivered, nil
 	}
 
-	if err := WaitForReady(ctx, instance); err != nil {
+	if err := waitForReadyOn(ctx, instanceReadinessTarget{inst: instance}, wallReadinessClock, freshRuntime); err != nil {
 		return session.PromptCouldNotConfirm, fmt.Errorf("%w: %w", ErrAgentReadiness, err)
 	}
 
-	if err := DismissTrustPrompt(ctx, instanceTrustTarget{instanceReadinessTarget{inst: instance}}); err != nil {
+	if err := dismissTrustPrompt(ctx, instanceTrustTarget{instanceReadinessTarget{inst: instance}}, prompt != ""); err != nil {
 		return session.PromptCouldNotConfirm, fmt.Errorf("%w: %w", ErrAgentReadiness, err)
 	}
 
@@ -227,12 +317,16 @@ func WaitForReadyAndSubmitPrompt(
 	}
 
 	if prompt != "" {
-		status, err := instance.SendPromptWithEvidence(prompt, time.Now)
+		var attemptedAt time.Time
+		status, err := instance.SendPromptWithEvidence(prompt, func() time.Time {
+			attemptedAt = time.Now()
+			return attemptedAt
+		})
 		if err != nil {
 			return status, fmt.Errorf("%w: %w", ErrPromptDelivery, err)
 		}
 		// The agent's own mid-turn chrome serves two verdicts here (#4429,
-		// #5219): for sent-unverified it is the one positive delivery proof
+		// #5219): for an unproven send it is the one positive delivery proof
 		// left, and for delivered on a TASK RUN it is the run's turn boundary
 		// when the scoped indicator can appear before the daemon's first poll
 		// — a daemon watcher's first sight of it already present can never be
@@ -243,12 +337,23 @@ func WaitForReadyAndSubmitPrompt(
 		// so chrome in this window is this submission's work starting. A miss
 		// claims nothing; signatureless agents have no chrome to find, so
 		// they skip the watch as well.
+		//
+		// Unproven covers could-not-confirm as well as sent-unverified (#8318).
+		// A remote runtime reports its in-sandbox observation over the wire, and
+		// a send whose pane observation was unavailable there still starts the
+		// agent's turn: the turn chrome is the same proof whichever of the two
+		// the observation fell short with, exactly as the task re-verification
+		// already treats them (#6819). The promotion is also written onto the
+		// session's own record, bound to this send's attempt instant, because
+		// that record — not this return value — is what `af sessions create`
+		// warns from and `whoami` reports.
+		unproven := status == session.PromptSentUnverified || status == session.PromptCouldNotConfirm
 		if turnSignaturedAgent(instance.ResolvedAgent()) &&
-			(status == session.PromptSentUnverified ||
-				(status == session.PromptDelivered && instance.TaskRunActive())) &&
+			(unproven || (status == session.PromptDelivered && instance.RunGateActive())) &&
 			submittedTurnVisible(ctx, instanceReadinessTarget{inst: instance}) {
 			instance.RecordTaskRunTurn(time.Now())
-			if status == session.PromptSentUnverified {
+			if unproven {
+				instance.PromoteRecordedPromptDelivered(attemptedAt)
 				return session.PromptDelivered, nil
 			}
 		}

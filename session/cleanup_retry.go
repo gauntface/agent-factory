@@ -33,9 +33,14 @@ const cleanupRetryEscalationThreshold = 6
 //     ends must recover without a daemon restart.
 //   - A failure that CANNOT heal by retrying — a cleanup handle that is
 //     structurally unusable, such as a pre-#2704 SSH tombstone whose host-key
-//     posture was never recorded — is RETIRED. Repeating identical inputs cannot
-//     produce a different answer, so the record stops being retried and is
-//     surfaced once for the operator to act on.
+//     posture was never recorded, or an occupant at the recorded worktree path
+//     that is not provably this session's (#8265) — is RETIRED. Repeating
+//     identical inputs cannot produce a different answer, so the record stops
+//     being retried and is surfaced once for the operator to act on.
+//
+// Each distinct refusal is reported once, then counted on the row instead of
+// logged (#8265, #8381): a fleet of stuck kills used to emit the same warning on
+// every attempt, which is where a daemon restart's 1,662-line storm came from.
 //
 // The zero value is ready to use. State is in-memory on purpose: a daemon restart
 // re-attempts a retired record once, which is the right behavior when an operator
@@ -46,6 +51,8 @@ type CleanupRetry struct {
 	escalated           bool
 	retired             bool
 	retirementReported  bool
+	// reported dedupes the per-attempt warning: one report per distinct cause.
+	reported causeLog
 }
 
 // Due reports whether another attempt is allowed now. A retired entry never is.
@@ -60,16 +67,30 @@ func (r *CleanupRetry) Due(now time.Time) bool {
 // given up on. It stays true until the entry is dropped (daemon restart).
 func (r *CleanupRetry) Retired() bool { return r.retired }
 
+// Restart makes the next attempt due now and starts the cadence over, for a
+// caller that just changed what the attempts were failing on. What was already
+// reported stays reported: the same failure after it is not news.
+func (r *CleanupRetry) Restart() {
+	*r = CleanupRetry{escalated: r.escalated, reported: r.reported}
+}
+
 // Failures is the consecutive-failure count, for reporting.
 func (r *CleanupRetry) Failures() int { return r.consecutiveFailures }
 
-// RecordFailure books one failed attempt and schedules the next. It reports
-// whether this failure earns an operator-visible escalation — true exactly once
-// per streak, either when the cause becomes unusable (retire) or when the
-// failure count crosses the threshold.
-func (r *CleanupRetry) RecordFailure(now time.Time, err error) bool {
+// RecordFailure books one failed attempt and schedules the next. It returns:
+//
+//   - escalate: this failure earns an operator-visible escalation — true
+//     exactly once per streak, either when the cause is marked needs-operator
+//     (retire) or when the failure count crosses the threshold.
+//   - report: this cause is being seen for the first time — the caller should
+//     log it. A cause already reported returns false, so one that never heals
+//     does not reprint its warning on every attempt (#8265, #8381).
+func (r *CleanupRetry) RecordFailure(now time.Time, err error) (escalate, report bool) {
+	if r.retired {
+		return false, false
+	}
 	r.consecutiveFailures++
-	if CleanupHandleUnusable(err) {
+	if KillCleanupNeedsOperator(err) {
 		// Nothing about a later attempt differs, so there is no cadence to settle
 		// into — this one is done.
 		r.retired = true
@@ -77,18 +98,18 @@ func (r *CleanupRetry) RecordFailure(now time.Time, err error) bool {
 		// say opposite things. "retrying every 5m" told the operator af was still
 		// working on it; this says it has stopped and needs them.
 		if r.retirementReported {
-			return false
+			return false, false
 		}
 		r.retirementReported = true
 		r.escalated = true
-		return true
+		return true, true
 	}
 	r.nextAttempt = now.Add(cleanupRetryBackoff(r.consecutiveFailures))
-	if r.consecutiveFailures < cleanupRetryEscalationThreshold || r.escalated {
-		return false
+	if r.consecutiveFailures >= cleanupRetryEscalationThreshold && !r.escalated {
+		escalate = true
+		r.escalated = true
 	}
-	r.escalated = true
-	return true
+	return escalate, r.reported.first(err.Error())
 }
 
 // cleanupRetryBackoff doubles the base per consecutive failure and settles at the

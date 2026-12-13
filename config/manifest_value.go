@@ -72,37 +72,17 @@ func CurrentValue(cfg *Config, key string) (string, bool) {
 		}
 		return editorValue(reflect.ValueOf(visible)), true
 	}
-	// root_agent is the only STRUCTURED global manifest key backed by a struct
-	// rather than a map or slice. editorValue's struct branch marshals the field
-	// value directly, and RootAgent.Enabled deliberately carries no omitempty
-	// (an explicit enabled = false must survive a full serialization), so an
-	// ABSENT [root_agent] table would render indistinguishably from an explicit
-	// {"enabled":false} — unlike every sibling structured key, whose map/slice
-	// branches honestly render {} / [] when empty.
-	//
-	// Render field-wise from the on-disk shape — the same form the writer's
-	// rootAgentConfigJSON uses (pointer fields with omitempty): an absent table
-	// renders {}, and only the fields actually present on disk appear, so an
-	// explicit enabled = false still renders {"enabled":false}. This needs a
-	// loaded source shape; a config with no source (DefaultConfig and in-memory
-	// stand-ins) has no on-disk presence to consult, so it falls through to the
-	// structural render below.
-	if key == "root_agent" && cfg.source.shape != nil {
-		shape, _ := cfg.source.topLevel("root_agent")
+	// account_handoff gets the same presence-aware render for a different
+	// reason: its compiled table is all-defaults, so an absent table would
+	// otherwise render the whole default block as though the user wrote it.
+	// The on-disk shape keeps {} honest and a sparse table sparse.
+	if key == "account_handoff" && cfg.source.shape != nil {
+		shape, _ := cfg.source.topLevel("account_handoff")
 		table, present := shape.(map[string]any)
 		if !present {
 			return "{}", true
 		}
-		var value rootAgentConfigJSON
-		if _, p := table["enabled"]; p {
-			enabled := field.FieldByName("Enabled").Bool()
-			value.Enabled = &enabled
-		}
-		if _, p := table["program"]; p {
-			program := field.FieldByName("Program").String()
-			value.Program = &program
-		}
-		return editorValue(reflect.ValueOf(value)), true
+		return editorValue(accountHandoffSparseCurrentValue(field, table)), true
 	}
 	// The comma-list form is per-key opt-in (isCommaListKey), never inferred from
 	// the []string type: a future list whose elements can contain a comma keeps the
@@ -171,10 +151,21 @@ type ConfigEntry struct {
 	// It no longer answers WHEN the change takes effect: #2480 made that per-key and
 	// honest (config.EffectClass / EffectNotice in effect.go), because the answer is
 	// not uniform — a running daemon applies most keys in place,
-	// root_agents and branch_prefix wait for the next daemon start, and client-only
+	// branch_prefix waits for the next daemon start, and client-only
 	// keys such as update_channel are picked up by af's own next launch. The old
 	// per-key boolean could not express those outcomes; the notice does.
 	RequiresRestart bool `json:"requires_restart"`
+	// Scope is set only on a project read (EditorEntriesForRepo) and only for a
+	// row a non-global layer supplies; empty means Value is the global value. It
+	// is an OPEN set — see the Scope* constants — so a client must read an
+	// unknown value as "the effective value comes from a non-global layer"
+	// rather than reject it, or the next layer af adds breaks every client.
+	Scope string `json:"scope,omitempty"`
+	// GlobalValue is the global file's value in editor form, present iff Scope
+	// is set. It is what an edit writes and therefore the edit field's baseline:
+	// the editors write the global file, and while an override stands Value is
+	// not what a save would change.
+	GlobalValue string `json:"global_value,omitempty"`
 }
 
 // ManifestWithValues returns the global Manifest() view zipped with cfg's live
@@ -210,8 +201,8 @@ func ManifestWithValues(cfg *Config) []ConfigEntry {
 // The one sentence a save surface shows after a write is no longer a single
 // constant: #2480 made it PER-KEY (config.EffectNotice / KeyEffectClass in
 // effect.go), because the honest answer differs by key — a running daemon applies
-// some in place (the network listener keys among them since #2480 PR2), root_agents
-// and branch_prefix wait for the next daemon start, and client-only keys such as
+// some in place (the network listener keys among them since #2480 PR2), branch_prefix
+// waits for the next daemon start, and client-only keys such as
 // update_channel and appearance are picked up by af's own next launch. It
 // deliberately never tells the user to run a command (#2479).
 

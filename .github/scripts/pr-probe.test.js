@@ -64,11 +64,13 @@ test("a normal PR reports exactly the check names it reported before probe mode"
     [
       "Lint",
       "Test",
+      "Test (Ubuntu 26.04, report-only)",
       "Registry-free image build",
       "Test (systemd, ${{ matrix.os }})",
       "Web",
       "Web and performance scope",
       "Web selftest",
+      "TUI driver selftest",
       "Performance and visual baselines",
       "Build",
     ],
@@ -106,7 +108,9 @@ test("no job reports a probe row under a name a PR run uses", () => {
     if (/needs\./.test(job.if || "")) {
       // These skip on ordinary PRs, where GitHub shows an unevaluated name raw,
       // so they must keep a plain one. No gate reads them.
-      assert.doesNotMatch(job.name, /\$\{\{/, `${id} skips on ordinary PRs, so its name must be plain`);
+      // A skipped matrix job never expands, so test-systemd's raw
+      // `Test (systemd, ${{ matrix.os }})` is its plain name there.
+      if (!/\$\{\{ matrix\./.test(job.name)) assert.doesNotMatch(job.name, /\$\{\{/, `${id} skips on ordinary PRs, so its name must be plain`);
       assert.ok(!["Build", "Lint"].includes(job.name), `${id} must not carry a required check's name`);
       continue;
     }
@@ -147,7 +151,7 @@ test("a probe has its own concurrency group", () => {
   // Every other event keeps the pr-… group it always had.
   assert.match(
     PR_YML,
-    /^concurrency:\n(?: {2}#.*\n)* {2}group: \$\{\{ inputs\.probe && 'probe-' \|\| 'pr-' \}\}\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n {2}cancel-in-progress: true$/m,
+    /^concurrency:\n(?: {2}#.*\n)* {2}group: \$\{\{ inputs\.probe && 'probe-' \|\| 'pr-' \}\}\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}$/m,
   );
 });
 
@@ -158,7 +162,7 @@ test("a dispatch without inputs is still the full run", () => {
 /** A step's run command within pr.yml's test job, dedented. */
 function stepRun(stepName) {
   const lines = PR_YML.split("\n");
-  // Scoped to the test job: test-macos has a step named "Run tests" too.
+  // Scoped to the test job: another job may name a step "Run tests" too.
   const job = lines.indexOf("  test:");
   assert.notEqual(job, -1, "no test job");
   const at = lines.findIndex((line, i) => i > job && line === `      - name: ${stepName}`);

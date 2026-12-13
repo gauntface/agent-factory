@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,6 +103,63 @@ func TestHandleStateNewMultiLinePasteKeepsTitleSingleLine(t *testing.T) {
 
 	assert.Equal(t, "alphabeta", instance.Title,
 		"a single pasted KeyRunes payload must not retain layout-breaking control characters")
+}
+
+// TestHandleStateNewChunkedPasteClampsTitle is #5481: a paste longer than the
+// 32-cell cap can arrive as SEVERAL KeyRunes messages (the terminal splits the
+// payload), so refusing each overflowing message still committed the chunks
+// that fit — the field ended at a silent prefix, the "cannot" notice claimed
+// refusal, and Enter created a session with a truncated name nobody saw
+// coming. The input path now clamps to the cap and says the rest was dropped,
+// so the field always holds exactly what a create will use.
+func TestHandleStateNewChunkedPasteClampsTitle(t *testing.T) {
+	h := &home{
+		ctx:       context.Background(),
+		state:     stateNew,
+		appConfig: config.DefaultConfig(),
+		errBox:    ui.NewErrBox(),
+	}
+	h.errBox.SetSize(120, 1)
+	instance, err := session.NewInstance(session.InstanceOptions{
+		Path: t.TempDir(), Program: "claude",
+	})
+	require.NoError(t, err)
+	h.namingInstance = instance
+
+	// The same 40-character paste, delivered in two KeyRunes messages.
+	paste := "a-very-long-session-title-that-is-too-long"
+	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune(paste[:20])})
+	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune(paste[20:])})
+
+	assert.Equal(t, 32, runewidth.StringWidth(instance.Title),
+		"the field must hold the clamped title, not a silently extended one")
+	assert.Equal(t, paste[:32], instance.Title)
+	require.Contains(t, h.errBox.String(), "extra input was dropped",
+		"the notice must say truncation happened, not claim a refusal")
+}
+
+// TestHandleStateNewEnterRefusesOverlongTitle is the submit-time half of
+// #5481: whatever way the field came to hold an overlong title — a restored
+// failed-create draft predating the clamp — Enter must refuse and create
+// nothing rather than shipping a name the cap forbids.
+func TestHandleStateNewEnterRefusesOverlongTitle(t *testing.T) {
+	h := newTestHome(t)
+	h.state = stateNew
+	h.errBox.SetSize(120, 1)
+
+	naming, err := session.NewInstance(session.InstanceOptions{
+		Title:   "a-very-long-session-title-that-is-too-long",
+		Path:    t.TempDir(),
+		Program: "claude",
+	})
+	require.NoError(t, err)
+	h.namingInstance = naming
+
+	_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyEnter})
+
+	assert.Equal(t, stateNew, h.state, "naming flow must stay open for an overlong title")
+	require.NotNil(t, h.namingInstance, "the overlong title must not be submitted")
+	assert.Contains(t, h.errBox.String(), "title cannot be longer than 32 characters")
 }
 
 func TestHandleMenuHighlightingDoesNotInterceptNamingText(t *testing.T) {
@@ -214,14 +272,25 @@ func TestStartNewInstanceSelectsNamingInstanceAfterSortedInsert(t *testing.T) {
 }
 
 // TestCancelNamingRemovesZombieAfterSelectionDrift is the regression guard for
-// issue #717. While the user is naming a new instance, a background sidebar
-// mutation can remove a *preceding* instance, which rebuilds the sidebar's
-// visibleItems and drifts the selection off the naming row onto a section
-// header. The old cancel handlers called selection-based
-// sidebar.Kill(), which silently no-ops on a header — leaving the naming
-// instance behind as a "Loading" zombie. The fix kills by the captured
-// namingInstance pointer instead. Both cancel paths (Escape and ctrl+c) must
-// remove the zombie regardless of where the selection drifted.
+// issue #717. While the user is naming a new instance, the sidebar selection
+// can sit on a row that is not the naming row — in #717 a background sync
+// removed a *preceding* instance and the rebuilt visibleItems drifted the
+// selection off the naming row onto a section header. The old cancel handlers
+// called selection-based sidebar.Kill(), which silently no-ops on a header —
+// leaving the naming instance behind as a "Loading" zombie. The fix kills by
+// the captured namingInstance pointer instead. Both cancel paths (Escape and
+// ctrl+c) must remove the zombie regardless of where the selection sits.
+//
+// Post-#7551 the removal-above drift #717 rode is closed: followCursorRow
+// (ui/sidebar_follow.go) re-pins the cursor to its own row whenever that row
+// still exists, and during stateNew nothing else can move the selection off
+// the naming row — tree clicks are swallowed (handle_mouse.go's stateNew
+// branch only routes status-hint clicks), the search overlay cannot open
+// (keys route to handleNamingFormKey), the snapshot reconcile re-asserts the
+// captured selection — the naming row itself — and instanceStartedMsg
+// explicitly declines to re-select. So the displacement is now driven by
+// putting the selection on another row directly; the removal still runs so
+// the cancel is exercised under concurrent mutation.
 func TestCancelNamingRemovesZombieAfterSelectionDrift(t *testing.T) {
 	cases := []struct {
 		name string
@@ -255,20 +324,23 @@ func TestCancelNamingRemovesZombieAfterSelectionDrift(t *testing.T) {
 			h.sidebar.SetSelectedInstance(h.store.NumInstances() - 1)
 			h.namingInstance = naming
 
-			// A trailing instance gives the drift somewhere to land now that
-			// the rail has no trailing Tasks/Hooks headers (#1024 PR 4).
+			// A trailing instance gives the displaced selection somewhere to
+			// sit now that the rail has no trailing Tasks/Hooks headers
+			// (#1024 PR 4).
 			trailing := newLoadingInstance(t, "trailing")
 			trailing.SetStatusForTest(session.Running)
 			h.store.AddInstance(trailing)
 
 			// A background mutation removes `preceding` (a daemon-owned row the
-			// snapshot no longer lists). RemoveInstanceByTitle rebuilds
-			// visibleItems without adjusting selectedIdx, drifting the selection
-			// off the naming row — here onto the trailing instance, which a
-			// selection-based cancel would wrongly target.
+			// snapshot no longer lists). Post-#7551 the cursor follows the
+			// naming row instead of drifting onto `trailing` — the exact #717
+			// mechanism, now closed — so displace the selection directly.
 			h.store.RemoveInstanceByTitle("preceding")
+			require.Same(t, naming, h.sidebar.GetSelectedInstance(),
+				"post-#7551 the cursor must follow the naming row across the removal, not drift")
+			h.sidebar.SetSelectedInstance(h.store.NumInstances() - 1)
 			require.NotSame(t, naming, h.sidebar.GetSelectedInstance(),
-				"precondition: selection must have drifted off the naming row")
+				"precondition: selection sits on another row")
 
 			_, _ = h.handleStateNew(tc.key)
 
@@ -278,7 +350,7 @@ func TestCancelNamingRemovesZombieAfterSelectionDrift(t *testing.T) {
 				"the naming instance must be removed on cancel, not left as a Loading zombie; remaining titles: %v",
 				collectTitles(h.store.GetInstances()))
 			assert.Equal(t, "trailing", h.store.GetInstances()[0].Title,
-				"cancel must kill the captured naming instance, never the drifted selection")
+				"cancel must kill the captured naming instance, never the displaced selection")
 		})
 	}
 }
@@ -676,14 +748,14 @@ func TestCancelNamingClearsPlaceholder(t *testing.T) {
 func TestHandleStateNewTitleSeverity(t *testing.T) {
 	t.Run("default snapshot fetchers preserve existing rows", func(t *testing.T) {
 		h := newTestHome(t)
-		previousHTTP := withDaemonHTTP
-		withDaemonHTTP = func(func(*apiclient.Client) error) error {
+		previousHTTP := withDaemonHTTPCtx
+		withDaemonHTTPCtx = func(context.Context, func(*apiclient.Client) error) error {
 			t.Error("newTestHome snapshot poll reached the daemon launcher")
 			return errTestFetcherUnstubbed
 		}
-		t.Cleanup(func() { withDaemonHTTP = previousHTTP })
+		t.Cleanup(func() { withDaemonHTTPCtx = previousHTTP })
 
-		rows, err := allReposSnapshotFetcher()
+		rows, _, err := allReposSnapshotFetcher(context.Background())
 		require.ErrorIs(t, err, errTestFetcherUnstubbed)
 		require.Nil(t, rows)
 		instance := newSnapshotTestInstance(t, "retained")
@@ -703,7 +775,7 @@ func TestHandleStateNewTitleSeverity(t *testing.T) {
 		require.Same(t, instance, findSidebarInstance(h, "retained"))
 	})
 
-	t.Run("validation refusal is a notice", func(t *testing.T) {
+	t.Run("validation notice is a notice", func(t *testing.T) {
 		h := newTestHome(t)
 		h.state = stateNew
 		h.errBox.SetSize(160, 1)
@@ -719,10 +791,13 @@ func TestHandleStateNewTitleSeverity(t *testing.T) {
 
 		_, _ = h.handleStateNew(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 
-		require.Contains(t, info.String(), "title cannot be longer than 32 characters",
-			"the reason the keystroke was refused stays visible at INFO")
+		// The keystroke is dropped, not refused (#5481): the title already fills
+		// the cap, so the field keeps holding exactly what a create would use.
+		require.Equal(t, strings.Repeat("x", 32), naming.Title)
+		require.Contains(t, info.String(), "extra input was dropped",
+			"the reason the keystroke changed nothing stays visible at INFO")
 		require.Empty(t, errorLogs.String(),
-			"a designed input refusal must not be indistinguishable from an operation failure")
+			"a designed input clamp must not be indistinguishable from an operation failure")
 	})
 
 	t.Run("started placeholder is an error", func(t *testing.T) {

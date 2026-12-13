@@ -42,29 +42,22 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 			// and the TUI renders it from Snapshot instead of computing its own.
 			manager.RefreshStatuses()
 
-			// Always-ensure the root agent for repos opted in via root_agents
-			// (#1106). Runs after RefreshStatuses so a root whose tmux died is
-			// marked Dead and its heal STARTED in the same tick; the loop body
-			// runs once before the first ticker wait, so the first ensure
-			// happens right after the restore. root_agents is read from the
-			// daemon's startup config; changing it takes effect on the next
-			// daemon restart.
-			//
-			// This pass never blocks on a (re-)create. It used to, priced here
-			// as "briefly, for a rare backoff-throttled event" — true of a
-			// healthy filesystem, and with no upper bound on a stalled one,
-			// since a create's first act is an unbounded `git rev-parse` on the
-			// configured repo. One unreachable checkout therefore stopped every
-			// pass below this line for every session on the box. Since #3721 the
-			// create runs on its own goroutine and this pass only launches it.
-			manager.EnsureRootAgents()
+			// Retry the durable project repo_id backfill writes the startup
+			// pass owed (#3530): runs on the shared ensure-cadence backoff and
+			// touches no filesystem when nothing is owed.
+			manager.healProjectIdentities()
 
-			// Best-effort restore of Lost sessions (#1108): the general form
-			// of the root self-heal, for every session whose tmux vanished
-			// with no kill on record. Runs after RefreshStatuses (which marks
-			// them Lost) and after EnsureRootAgents (which owns the reserved
-			// root title). Backoff-throttled per session, like root-ensure.
+			// Best-effort restore of Lost sessions (#1108): every session whose
+			// tmux vanished with no kill on record. Runs after RefreshStatuses
+			// (which marks them Lost). Backoff-throttled per session.
 			manager.RestoreLostSessions()
+
+			// Arm a conversation capture for any live Codex row that has none —
+			// the daemon restarted into it, or it predates capture (#6769).
+			// Runs after RestoreLostSessions so a row the pass just re-spawned
+			// is seen on its real liveness, and admission itself is cheap: the
+			// armed loop, not this pass, owns the per-attempt store walk.
+			manager.ArmConversationCaptures()
 
 			// Retry any SETTLEMENT write that did not land — the writes that record
 			// the outcome of an irreversible step (#2781, #2883). A no-op unless a
@@ -108,13 +101,29 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 
 			manager.ResumeLimitedSessions()
 
+			// Usage-reading proofs for stored walls are folded into durable
+			// retractions by a DEDICATED goroutine
+			// (startAccountLimitReconcileLoop), never here: the durable scan
+			// and per-account rollout reads it owns are megabytes of work and
+			// must never suspend this 1 Hz loop (#6776 1d, #6802 review).
+
 			// Report proposal docs that changed on disk to open Docs tabs. A stat
 			// of each watched doc; it commits nothing.
 			manager.ScanProposals()
 
-			// Send proposal edits to idle agents (proposal push). A delivery runs
-			// on its own goroutine, so it never holds this loop.
-			manager.pushProposals()
+			// Deliver owed proposal rules contracts to sessions whose panes
+			// can take them. A delivery runs on its own goroutine, so it never
+			// holds this loop.
+			manager.deliverOwedProposalBriefs()
+
+			// The disk-pressure watch (#6979): statfs the filesystems backing
+			// the AF home and each session's worktree parent, gated to at most
+			// once a minute — never per operation — and edge-logging one
+			// WARNING when a filesystem crosses under the warn watermark and
+			// one INFO when it recovers. Runs on the poll cadence so the loop
+			// body executes it before the first tick, and each statfs is
+			// bounded so a stalled mount cannot stall the passes below.
+			manager.checkDiskPressure()
 
 			// Handle stop before ticker.
 			select {

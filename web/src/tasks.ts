@@ -28,21 +28,29 @@ import { asForm, field, modalChrome, type ModalHandle, projectLabel } from "./mo
 import { icon, type IconName } from "./icon.js";
 import { PROGRAM_REPO_DEFAULT, type ProgramCatalog, type ProgramChoice, programChoices } from "./programs.js";
 import { SCHEDULE_TYPE_OPTIONS, type Schedule, type ScheduleType, cron as scheduleCron, describe as scheduleDescribe, parseCron, previewIsRedundant } from "./schedule.js";
+import type { HostOption } from "./backends.js";
 import type { OnCompleteOption, TaskData } from "./types.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 
 /** The add-task form's inputs (a subset of task.Task the browser fills; the daemon
- *  re-validates). Exactly one of cron / watchCmd is meaningful, per `trigger`. */
+ *  re-validates). Exactly one of cron / watchCmd is meaningful, per `trigger`;
+ *  "none" — offered only by the edit form — submits both empty so a triggerless
+ *  task stays triggerless instead of gaining the picker's default cron (#8128). */
 export interface AddTaskInput {
   name: string;
   projectPath: string;
-  trigger: "cron" | "watch";
+  trigger: "cron" | "watch" | "none";
   cron: string;
   watchCmd: string;
   prompt: string;
   targetSession: string;
   onComplete?: string;
   budgetGated?: boolean;
+  /** The watch-task concurrency cap, already parsed to the stored int: 0 for
+   *  unlimited, and 0 when the submitted shape cannot carry one (#4180). */
+  maxConcurrentRuns?: number;
+  /** A listed host name, or "" for the repo's backend (#5571 W6.3). */
+  host?: string;
   program: string;
 }
 
@@ -77,7 +85,10 @@ function genTaskId(): string {
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-/** Builds a task.Task from the add-form input: a fresh id + created_at, exactly one
+/** (An unpicked host is "" — Go's omitempty zero — which the daemon stores as no
+ *  host at all.)
+ *
+ *  Builds a task.Task from the add-form input: a fresh id + created_at, exactly one
  *  trigger set per `trigger`, and enabled=true (a new task is armed). The daemon
  *  re-validates the trigger/prompt/program contract (task.AddTask). */
 export function buildTask(input: AddTaskInput): TaskData {
@@ -90,6 +101,11 @@ export function buildTask(input: AddTaskInput): TaskData {
     target_session: input.targetSession,
     on_complete: input.targetSession.trim() ? "" : input.onComplete ?? "",
     budget_gated: input.trigger === "cron" && !!input.budgetGated,
+    max_concurrent_runs:
+      // Same shape gate as on_complete above: a cap the task cannot carry is
+      // stored as 0 (unlimited), never a value ValidateTrigger refuses (#4180).
+      capUnavailableReason(input.trigger, input.targetSession) === null ? input.maxConcurrentRuns ?? 0 : 0,
+    host: (input.host ?? "").trim(),
     project_path: input.projectPath,
     program: input.program,
     enabled: true,
@@ -105,6 +121,51 @@ export function onCompleteUnavailableReason(targetSession: string): string | nul
 /** Watch tasks fire on events, so the budget gate on scheduled fires cannot apply. */
 export function budgetGateUnavailableReason(trigger: string): string | null {
   return trigger === "watch" ? "Applies to scheduled tasks only." : null;
+}
+
+/** THE one predicate for "can this task shape carry a concurrency cap" on the
+ *  web (#4180) — the browser twin of task.CapUnavailableReason, pinned to it by
+ *  the shared vectors in task/testdata/cap_vectors.json (the same
+ *  shared-source-of-truth contract as the schedule module). The cap bounds the
+ *  sessions a watch task spawns per event: cron fires already coalesce, and
+ *  deliveries into a named session already serialize, so those shapes show the
+ *  reason in place of the input rather than offering a value ValidateTrigger
+ *  would refuse. Reason order is part of the contract: a shape failing both
+ *  rules reports the trigger. The "none" arm is web-side only — the shared
+ *  vectors cover the is_watch shapes the Go twin can express (#8128). */
+export function capUnavailableReason(trigger: "cron" | "watch" | "none", targetSession: string): string | null {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
+  if (trigger !== "watch") {
+    return "Cron fires already coalesce.";
+  }
+  if (targetSession.trim() !== "") {
+    return "Deliveries into one session already serialize.";
+  }
+  return null;
+}
+
+/** The browser twin of task.ParseCapInput: empty means 0 (unlimited — the
+ *  stored default), and anything else must be a non-negative integer within the
+ *  ceiling both surfaces share (task.MaxCapValue = Number.MAX_SAFE_INTEGER —
+ *  above it the two sides could not represent the same digits identically).
+ *  Pinned by task/testdata/cap_vectors.json. Returns null for a refusal. */
+export function parseCapInput(raw: string): number | null {
+  const v = raw.trim();
+  if (v === "") {
+    return 0;
+  }
+  if (!/^[+-]?\d+$/.test(v)) {
+    return null;
+  }
+  const n = Number(v);
+  if (n < 0 || !Number.isSafeInteger(n)) {
+    return null;
+  }
+  // Go's strconv.Atoi("-0") is +0 while Number("-0") is -0 — same digits, two
+  // zeroes, and the vectors say the shared answer is the positive one.
+  return n === 0 ? 0 : n;
 }
 
 /** The task's trigger as a one-line summary, mirroring the TUI's row detail
@@ -126,13 +187,15 @@ function canTrigger(t: TaskData): boolean {
   return t.enabled && !!t.cron_expr && t.cron_expr.trim() !== "" && !(t.watch_cmd && t.watch_cmd.trim() !== "");
 }
 
-/** The last-run line, or a dim placeholder before the first run. */
-function lastRunSummary(t: TaskData): string {
+/** The last-run line, or a dim placeholder before the first run. The time reads
+ *  like the next-run line beside it ("5m ago", or a local date once a day old),
+ *  never the daemon's raw RFC 3339 string with its nanoseconds. */
+export function lastRunSummary(t: TaskData, now: Date = new Date()): string {
   if (!t.last_run_at) {
     return "never run";
   }
   const status = t.last_run_status ? ` (${t.last_run_status})` : "";
-  return `last run ${t.last_run_at}${status}`;
+  return `last run ${formatTime(t.last_run_at, now)}${status}`;
 }
 
 /**
@@ -270,9 +333,51 @@ export function taskArmingSummary(t: TaskData, now: Date = new Date()): string {
   return "";
 }
 
+type FocusLike = Pick<HTMLElement, "getAttribute" | "textContent"> & { parentElement: { className: string } | null };
+
+/** Identifies a row control across a rebuild. The desktop icons and the phone menu
+ *  repeat the same labels, so the surface (parent group) is part of the key. */
+export function controlKey(el: FocusLike): { name: string; surface: string } {
+  return { name: el.getAttribute("aria-label") || el.textContent || "", surface: el.parentElement?.className ?? "" };
+}
+
+export function sameControlKey(a: { name: string; surface: string }, b: { name: string; surface: string }): boolean {
+  return a.name === b.name && a.surface === b.surface;
+}
+
+export interface TaskVerb {
+  label: string;
+  glyph: IconName;
+  run: () => void;
+  /** Why the verb is unavailable; set means render it disabled. */
+  blocked?: string;
+}
+
+/** The row verbs both the desktop icons and the phone menu render, in order. */
+export function taskVerbs(t: TaskData, actions: Pick<TaskActions, "edit" | "trigger" | "remove">): TaskVerb[] {
+  const triggerBlocked = canTrigger(t)
+    ? undefined
+    : !t.enabled
+      ? "Enable the task to trigger it"
+      : "Only scheduled tasks can be triggered";
+  return [
+    { label: "Edit", glyph: "pencil", run: () => actions.edit(t) },
+    { label: "Trigger", glyph: "play", run: () => actions.trigger(t), blocked: triggerBlocked },
+    { label: "Remove", glyph: "trash", run: () => actions.remove(t) },
+  ];
+}
+
+/** The slice of a switch button the pending state paints, so the rule is testable without a DOM. */
+export interface SwitchEl {
+  title: string;
+  classList: { toggle(name: string, on: boolean): unknown };
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+}
+
 // aria-disabled, not disabled: a disabled button drops keyboard focus, and the
 // rebuild after the refetch restores focus only from the active element.
-function paintSwitch(el: HTMLButtonElement, on: boolean, busy: boolean): void {
+export function paintSwitch(el: SwitchEl, on: boolean, busy: boolean): void {
   el.classList.toggle("af-task-switch-on", on);
   el.setAttribute("aria-checked", on ? "true" : "false");
   el.title = on ? "Enabled · click to disable" : "Disabled · click to enable";
@@ -283,6 +388,91 @@ function paintSwitch(el: HTMLButtonElement, on: boolean, busy: boolean): void {
     el.removeAttribute("aria-busy");
     el.removeAttribute("aria-disabled");
   }
+}
+
+/** One in-flight (or applied-but-unreconciled) switch flip: the value it is moving to. */
+export interface PendingFlip { value: boolean; settled: boolean; timer: unknown }
+
+/** The timer seam of the backstop: window timers in the pane, a fake in tests. */
+export interface Backstop {
+  ms: number;
+  set(fn: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+  /** Called when no list reconciled the flip in time; the flip is already released. */
+  expire(id: string): void;
+}
+
+/**
+ * Runs one switch flip: shows the requested value and busy at once and ignores a
+ * second click while it is in flight. A failed or refused request puts back the LATEST
+ * known value (`latest`: a list may have changed the task while the request was in
+ * flight, and the rebuilt click handler toggles from that one). An applied one stays busy, showing the new value, until the list refetch has
+ * reconciled it (releaseSettled): the click handler toggles from the task it was
+ * rendered with, so the switch accepts a click only when what it displays and what
+ * the handler will toggle from are the same reconciled value.
+ */
+export function flipSwitch(
+  pending: Map<string, PendingFlip>,
+  t: Pick<TaskData, "id" | "enabled">,
+  toggle: () => Promise<boolean>,
+  paint: (on: boolean, busy: boolean) => void,
+  latest: () => boolean,
+  backstop?: Backstop,
+): void {
+  if (pending.has(t.id)) return;
+  const next = !t.enabled;
+  const flip: PendingFlip = { value: next, settled: false, timer: null };
+  pending.set(t.id, flip);
+  paint(next, true);
+  void toggle().then((applied) => applied, () => false).then((applied) => {
+    if (applied) {
+      flip.settled = true;
+      // The backstop belongs to THIS flip: it fires only while this exact flip is
+      // still the pending one, and releaseSettled cancels it on reconcile.
+      if (backstop) {
+        flip.timer = backstop.set(() => {
+          flip.timer = null;
+          if (pending.get(t.id) !== flip) return;
+          pending.delete(t.id);
+          backstop.expire(t.id);
+        }, backstop.ms);
+      }
+      return;
+    }
+    pending.delete(t.id);
+    paint(latest(), false);
+  });
+}
+
+/** Drops the applied flips a newly arrived task list reflects: the list carries the
+ *  value the next render and the next click handler are both built from. A flip whose
+ *  task still shows the old value (a list fetched before the update landed) stays
+ *  pending; the backstop is its way out. A task the list no longer holds has nothing
+ *  left to reconcile. */
+export function releaseSettled(
+  pending: Map<string, PendingFlip>,
+  tasks: readonly Pick<TaskData, "id" | "enabled">[],
+  backstop?: Pick<Backstop, "clear">,
+): void {
+  const enabled = new Map(tasks.map((t) => [t.id, t.enabled]));
+  for (const [id, flip] of pending) {
+    if (!flip.settled) continue;
+    if (enabled.has(id) && enabled.get(id) !== flip.value) continue;
+    if (flip.timer !== null) backstop?.clear(flip.timer);
+    flip.timer = null;
+    pending.delete(id);
+  }
+}
+
+/** Only a NEW list reconciles a flip: a project switch re-renders the same array, which
+ *  carries no news about an update still being refetched. */
+export function reconcileOnUpdate(
+  pending: Map<string, PendingFlip>,
+  previous: readonly Pick<TaskData, "id" | "enabled">[] | null,
+  tasks: readonly Pick<TaskData, "id" | "enabled">[],
+  backstop?: Pick<Backstop, "clear">,
+): void {
+  if (previous !== tasks) releaseSettled(pending, tasks, backstop);
 }
 
 /**
@@ -301,7 +491,7 @@ export class TasksPane {
   private lastToken: string | null = null;
   // Task id -> the value an in-flight toggle is moving to. Rebuilds re-apply it so
   // a refetch mid-request cannot hand back an enabled switch for the same task.
-  private readonly pending = new Map<string, boolean>();
+  private readonly pending = new Map<string, PendingFlip>();
 
   constructor(private readonly actions: TaskActions) {
     this.el = h("section", { class: "af-tasks" });
@@ -316,6 +506,7 @@ export class TasksPane {
       return;
     }
     this.lastError = error;
+    reconcileOnUpdate(this.pending, this.lastTasks, tasks, { clear: (h) => window.clearTimeout(h as number) });
     const token = listToken([selectedProject]);
     const previous = this.lastToken;
     this.lastToken = token;
@@ -325,7 +516,7 @@ export class TasksPane {
       .map((menu) => menu.el.closest<HTMLElement>("[data-task-id]")?.dataset.taskId));
     const active = document.activeElement as HTMLElement | null;
     const focusedId = active?.closest<HTMLElement>("[data-task-id]")?.dataset.taskId;
-    const focusedName = active?.getAttribute("aria-label") || active?.textContent;
+    const focused = active ? controlKey(active) : null;
     for (const menu of this.menus) menu.dispose();
     this.menus = [];
     const scoped = selectedProject ? tasks.filter((t) => t.project_path === selectedProject) : [];
@@ -333,31 +524,34 @@ export class TasksPane {
     for (const menu of this.menus) {
       if (openIds.has(menu.el.closest<HTMLElement>("[data-task-id]")?.dataset.taskId)) menu.open();
     }
-    if (focusedId && focusedName) {
+    if (focusedId && focused?.name) {
       const row = this.el.querySelector(`[data-task-id="${CSS.escape(focusedId)}"]`);
       const control = [...(row?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
-        .find((button) => (button.getAttribute("aria-label") || button.textContent) === focusedName);
+        .find((button) => sameControlKey(controlKey(button), focused));
       control?.focus({ preventScroll: true });
     }
   }
 
-  private flip(t: TaskData): void {
-    if (this.pending.has(t.id)) return;
-    const next = !t.enabled;
-    this.pending.set(t.id, next);
-    this.paintRowSwitch(t.id, next, true);
-    void this.actions.toggle(t).then(
-      (applied) => (applied ? next : t.enabled),
-      () => t.enabled,
-    ).then((on) => {
-      this.pending.delete(t.id);
-      this.paintRowSwitch(t.id, on, false);
-    });
+  /** If no list ever arrives to reconcile an applied flip, fall back to the last one. */
+  private backstop(paint: (id: string, on: boolean, busy: boolean) => void): Backstop {
+    return {
+      ms: 5000,
+      set: (fn, ms) => window.setTimeout(fn, ms),
+      clear: (handle) => window.clearTimeout(handle as number),
+      expire: (id) => {
+        const known = this.lastTasks?.find((x) => x.id === id);
+        if (known) paint(id, known.enabled, false);
+      },
+    };
   }
 
-  private paintRowSwitch(id: string, on: boolean, busy: boolean): void {
-    const el = this.el.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
-    if (el) paintSwitch(el, on, busy);
+  private flip(t: TaskData): void {
+    const paint = (id: string, on: boolean, busy: boolean): void => {
+      const el = this.el.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
+      if (el) paintSwitch(el, on, busy);
+    };
+    flipSwitch(this.pending, t, () => this.actions.toggle(t), (on, busy) => paint(t.id, on, busy),
+      () => this.lastTasks?.find((x) => x.id === t.id)?.enabled ?? t.enabled, this.backstop(paint));
   }
 
   private render(tasks: TaskData[]): void {
@@ -453,41 +647,36 @@ export class TasksPane {
     toggle.setAttribute("aria-checked", t.enabled ? "true" : "false");
     toggle.setAttribute("aria-label", `Enabled: ${t.name}`);
     toggle.title = t.enabled ? "Enabled · click to disable" : "Disabled · click to enable";
-    const pending = this.pending.get(t.id);
-    if (pending !== undefined) {
-      paintSwitch(toggle, pending, true);
+    const inFlight = this.pending.get(t.id);
+    if (inFlight !== undefined) {
+      paintSwitch(toggle, inFlight.value, true);
     }
     toggle.addEventListener("click", () => this.flip(t));
 
-    const verbs: { label: string; glyph: IconName; run: () => void }[] = [
-      { label: "Edit", glyph: "pencil", run: () => this.actions.edit(t) },
-    ];
-    if (canTrigger(t)) {
-      verbs.push({ label: "Trigger", glyph: "play", run: () => this.actions.trigger(t) });
-    }
-    verbs.push({ label: "Remove", glyph: "trash", run: () => this.actions.remove(t) });
+    const verbs = taskVerbs(t, this.actions);
 
-    const iconBtns = verbs.map(({ label, glyph, run }) => {
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: label }, icon(glyph));
+    const iconBtns = verbs.map(({ label, glyph, run, blocked }) => {
+      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: blocked ?? label }, icon(glyph));
       btn.setAttribute("aria-label", label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     });
-    if (!canTrigger(t)) {
-      // Kept as a disabled slot so the icon columns line up across rows.
-      const why = !t.enabled ? "Enable the task to trigger it" : "Only scheduled tasks can be triggered";
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: why }, icon("play"));
-      btn.setAttribute("aria-label", "Trigger");
-      btn.disabled = true;
-      iconBtns.splice(1, 0, btn);
-    }
 
     // Phones show the same verbs as a menu; CSS picks one of the two sets.
     const menu = actionsDisclosure(`Actions for ${t.name}`);
     this.menus.push(menu);
-    menu.panel.append(...verbs.map(({ label, glyph, run }) => {
+    menu.panel.append(...verbs.map(({ label, glyph, run, blocked }) => {
       const btn = h("button", { type: "button", class: "af-ghost af-task-action" }, icon(glyph), label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+        btn.title = blocked;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     }));
     menu.panel.addEventListener("click", () => menu.close(true), { capture: true });
@@ -893,6 +1082,9 @@ function taskFormModal(opts: {
    *  project change: the program a repo defaults to is a per-repo fact. */
   loadPrograms: (repoPath: string) => Promise<ProgramCatalog>;
   loadOnComplete: () => Promise<OnCompleteOption[]>;
+  /** Fetches the listed hosts for a project (ListBackends.hosts). Re-run on every
+   *  project change: availability is a per-repo fact (#5571 W6.3). */
+  loadHosts: (repoPath: string) => Promise<HostOption[]>;
   onSubmit: (input: AddTaskInput) => void;
   onCancel: () => void;
 }): ModalHandle {
@@ -933,6 +1125,14 @@ function taskFormModal(opts: {
   triggerSelect.setAttribute("aria-label", "Trigger type");
   triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
   triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
+  if (opts.seed) {
+    // Only an EDIT may leave a task triggerless: a created task is armed
+    // (enabled=true), and an enabled task must carry exactly one trigger
+    // (task.ValidateTrigger). "none" is the draft state a disabled task can
+    // hold — and the state a triggerless seed must open on, not the picker's
+    // reset default (#8128).
+    triggerSelect.append(h("option", { value: "none" }, "No trigger"));
+  }
 
   // The friendly schedule picker replaces the raw-cron text field (#2057). It still
   // yields a cron expression — the stored/wire format is unchanged — and keeps the
@@ -944,15 +1144,24 @@ function taskFormModal(opts: {
   const watchField = field("Watch command", watchInput);
   watchField.hidden = true;
 
+  // A "none" selection carries no value input — the same explanatory-row
+  // pattern the inapplicable cap and On done rows use.
+  const noTriggerReason = h("p", { class: "af-muted" });
+  noTriggerReason.textContent = "The task saves with no trigger.";
+  const noTriggerField = fieldGroup("Trigger", noTriggerReason);
+  noTriggerField.hidden = true;
+
   // Show only the field(s) for the selected trigger; the other is hidden (its value
   // is ignored on submit, and the daemon rejects a task with both set).
   const syncTriggerFields = (): void => {
     const isWatch = triggerSelect.value === "watch";
+    const isNone = triggerSelect.value === "none";
     for (const row of picker.rows) {
-      row.hidden = isWatch;
+      row.hidden = isWatch || isNone;
     }
     watchField.hidden = !isWatch;
-    if (!isWatch) {
+    noTriggerField.hidden = !isNone;
+    if (!isWatch && !isNone) {
       // Re-assert the picker's own per-type row visibility, which the blanket
       // unhide above just cleared.
       picker.refresh();
@@ -985,6 +1194,44 @@ function taskFormModal(opts: {
     onCompleteReason.textContent = reason ?? "";
   };
   targetInput.addEventListener("input", syncOnComplete);
+
+  const budgetSwitch = h("input", { type: "checkbox", checked: opts.seed?.budget_gated === true });
+  budgetSwitch.setAttribute("role", "switch");
+  const budgetHint = h("span", { class: "af-modal-hint af-budget-hint", id: "af-task-budget-hint" },
+    "Skips a scheduled run while Claude plan use is at or over budget_limit · other agents skip every run.");
+  budgetSwitch.setAttribute("aria-describedby", budgetHint.id);
+  const budgetField = fieldGroup("Budget", h("label", { class: "af-check-row" }, budgetSwitch, "Run only within the budget"));
+  budgetField.append(budgetHint);
+  const budgetReason = h("p", { class: "af-muted" });
+  const budgetReasonField = fieldGroup("Budget", budgetReason);
+  const syncBudget = (): void => {
+    const reason = budgetGateUnavailableReason(triggerSelect.value);
+    budgetField.hidden = reason !== null;
+    budgetReasonField.hidden = reason === null;
+    budgetReason.textContent = reason ?? "";
+  };
+  triggerSelect.addEventListener("change", syncBudget);
+
+  // The watch-task concurrency cap (#4180): a plain text input like the target
+  // field, shown only while the shape can carry one (capUnavailableReason, the
+  // pinned twin of task.CapUnavailableReason). The reason row takes its place
+  // otherwise — the same inapplicable-row pattern as On done.
+  const capInput = h("input", { type: "text", inputMode: "numeric", class: "af-input", placeholder: "0 · unlimited", autocomplete: "off" });
+  capInput.setAttribute("aria-label", "Max concurrent runs");
+  const capField = field("Max concurrent runs", capInput);
+  const capReason = h("p", { class: "af-muted" });
+  const capReasonField = fieldGroup("Max concurrent runs", capReason);
+  const syncCap = (): void => {
+    const reason = capUnavailableReason(
+      triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron",
+      targetInput.value,
+    );
+    capField.hidden = reason !== null;
+    capReasonField.hidden = reason === null;
+    capReason.textContent = reason ?? "";
+  };
+  targetInput.addEventListener("input", syncCap);
+  triggerSelect.addEventListener("change", syncCap);
   let onCompleteOptions: OnCompleteOption[] = [];
   const renderOnCompleteHint = (): void => {
     onCompleteHint.textContent = onCompleteOptions.find(option => option.value === onCompleteSelect.value)?.hint ?? "";
@@ -1008,22 +1255,63 @@ function taskFormModal(opts: {
     onCompleteHint.textContent = "Choices unavailable · current value kept.";
   });
 
-  const budgetSwitch = h("input", { type: "checkbox", checked: opts.seed?.budget_gated === true });
-  budgetSwitch.setAttribute("role", "switch");
-  const budgetHint = h("span", { class: "af-modal-hint af-budget-hint", id: "af-task-budget-hint" },
-    "Skips a scheduled run while Claude plan use is at or over budget_limit · other agents skip every run.");
-  budgetSwitch.setAttribute("aria-describedby", budgetHint.id);
-  const budgetField = fieldGroup("Budget", h("label", { class: "af-check-row" }, budgetSwitch, "Run only within the budget"));
-  budgetField.append(budgetHint);
-  const budgetReason = h("p", { class: "af-muted" });
-  const budgetReasonField = fieldGroup("Budget", budgetReason);
-  const syncBudget = (): void => {
-    const reason = budgetGateUnavailableReason(triggerSelect.value);
-    budgetField.hidden = reason !== null;
-    budgetReasonField.hidden = reason === null;
-    budgetReason.textContent = reason ?? "";
+  // The host field (#5571 W6.3): the listed hosts the daemon reports for this
+  // project, never a list here. "Repo backend" (empty) is the default and sends no
+  // host; an unusable host is shown with the daemon's reason and cannot be chosen.
+  // A seeded host the catalog no longer lists is carried through as a choice so an
+  // unrelated edit never silently clears it.
+  const hostSelect = h("select", { class: "af-input" });
+  hostSelect.setAttribute("aria-label", "Host");
+  const hostHint = h("span", { class: "af-modal-hint", id: "af-task-host-hint" });
+  hostSelect.setAttribute("aria-describedby", hostHint.id);
+  const keepHost = opts.seed?.host ?? "";
+  let hostOptions: HostOption[] = [];
+  // The seed only decides the selection until the user touches the field: after
+  // that the current value wins even when it is "" (Repo backend), so clearing a
+  // task's host is not undone by the next render (#5967).
+  let hostTouched = false;
+  const renderHosts = (): void => {
+    const previous = hostSelection(hostTouched, hostSelect.value, keepHost);
+    hostSelect.replaceChildren(h("option", { value: "" }, "Repo backend"));
+    for (const o of hostOptions) {
+      const opt = h("option", { value: o.name }, o.status === "available" ? o.name : `${o.name} — unavailable`);
+      if (o.status !== "available") opt.disabled = true;
+      hostSelect.append(opt);
+    }
+    if (keepHost !== "" && !hostOptions.some((o) => o.name === keepHost)) {
+      hostSelect.append(h("option", { value: keepHost }, keepHost));
+    }
+    hostSelect.value = previous;
+    if (hostSelect.value !== previous) hostSelect.value = "";
+    const chosen = hostOptions.find((o) => o.name === hostSelect.value);
+    hostHint.textContent = chosen && chosen.status !== "available" ? (chosen.reason ?? "") : "";
   };
-  triggerSelect.addEventListener("change", syncBudget);
+  const hostField = field("Host", hostSelect);
+  hostField.append(hostHint);
+  renderHosts();
+  hostSelect.addEventListener("change", () => {
+    hostTouched = true;
+    renderHosts();
+  });
+  let hostSeq = 0;
+  const loadHostsFor = (repoPath: string): void => {
+    const seq = ++hostSeq;
+    void opts
+      .loadHosts(repoPath)
+      .then((hosts) => {
+        if (seq !== hostSeq) return;
+        hostOptions = hosts;
+        renderHosts();
+      })
+      .catch(() => {
+        if (seq !== hostSeq) return;
+        // An unreachable catalog costs the user the choice, never the task.
+        hostOptions = [];
+        renderHosts();
+        hostHint.textContent = "Hosts unavailable · current value kept.";
+      });
+  };
+  projectSelect.addEventListener("change", () => loadHostsFor(projectSelect.value));
 
   // The program field (#1970). Its options come from the daemon, never from a list
   // here, so an agent added server-side shows up with no change to the web.
@@ -1073,13 +1361,15 @@ function taskFormModal(opts: {
   projectSelect.addEventListener("change", () => loadProgramsFor(projectSelect.value));
 
   // Seed every field from the existing task (edit mode). The trigger picker follows
-  // whichever of watch_cmd / cron_expr the task carries, and its field visibility is
-  // synced to match.
+  // whichever of watch_cmd / cron_expr the task carries — a task with neither is a
+  // triggerless draft and opens on "none", not on a daily-9:00 cron (#8128) — and
+  // its field visibility is synced to match.
   if (opts.seed) {
     const s = opts.seed;
     nameInput.value = s.name ?? "";
     const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : "cron";
+    const isCron = !!(s.cron_expr && s.cron_expr.trim() !== "");
+    triggerSelect.value = isWatch ? "watch" : isCron ? "cron" : "none";
     // The picker re-opens as the preset the stored cron maps to, or as Custom
     // holding the original expression verbatim (#2057).
     picker.seed(s.cron_expr ?? "");
@@ -1087,14 +1377,20 @@ function taskFormModal(opts: {
     syncTriggerFields();
     promptArea.value = s.prompt ?? "";
     targetInput.value = s.target_session ?? "";
+    // 0/absent stores as unlimited and seeds an empty field — the same
+    // empty-means-default convention the target field uses — so only a positive
+    // cap is shown as a value.
+    capInput.value = s.max_concurrent_runs ? String(s.max_concurrent_runs) : "";
     programSelect.value = s.program ?? "";
   }
 
   // Kicked off after the seed so the catalog's re-render preserves the seeded
   // program as the current selection rather than clobbering it with the default.
   loadProgramsFor(projectSelect.value);
+  loadHostsFor(projectSelect.value);
   syncOnComplete();
   syncBudget();
+  syncCap();
 
   body.append(
     field("Name", nameInput),
@@ -1102,23 +1398,35 @@ function taskFormModal(opts: {
     field("Trigger", triggerSelect),
     ...picker.rows,
     watchField,
+    noTriggerField,
     field("Prompt", promptArea),
     field("Target session", targetInput),
     onCompleteField,
     onCompleteReasonField,
-    field("Program", programSelect),
     budgetField,
     budgetReasonField,
+    capField,
+    capReasonField,
+    hostField,
+    field("Program", programSelect),
   );
 
   const card = handle.el.firstElementChild as HTMLElement;
   asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : "cron";
+    const trigger = triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron";
     const name = nameInput.value.trim();
     const watchCmd = watchInput.value.trim();
     const prompt = promptArea.value.trim();
     if (name === "" || projectSelect.value === "") {
       handle.setError("Enter a name and choose a project.");
+      return;
+    }
+    // Only a disabled task may save without a trigger (task.ValidateTrigger
+    // requires exactly one once enabled), so an enabled seed pointed at "none"
+    // is refused here rather than by the daemon. Create mode never offers the
+    // option, but a stale value is refused the same way.
+    if (trigger === "none" && (opts.seed === undefined || opts.seed.enabled)) {
+      handle.setError("An enabled task needs a trigger — pick cron or watch, or disable the task first.");
       return;
     }
     // The picker always yields a well-formed expression for a preset; validate()
@@ -1138,6 +1446,20 @@ function taskFormModal(opts: {
       handle.setError("Enter a watch command.");
       return;
     }
+    // The cap field is shown only while the shape can carry one, so an
+    // inapplicable submission stores 0 (unlimited) — agreeing with what the
+    // daemon's merge would do anyway (task.clearInapplicableCap) — and an
+    // applicable one is parsed by the same rule the TUI uses (parseCapInput,
+    // pinned by the shared vectors in task/testdata/cap_vectors.json).
+    let maxConcurrentRuns = 0;
+    if (capUnavailableReason(trigger, targetInput.value) === null) {
+      const parsed = parseCapInput(capInput.value);
+      if (parsed === null) {
+        handle.setError("Max concurrent runs must be a non-negative integer.");
+        return;
+      }
+      maxConcurrentRuns = parsed;
+    }
     handle.setError(null);
     opts.onSubmit({
       name,
@@ -1149,6 +1471,8 @@ function taskFormModal(opts: {
       targetSession: targetInput.value.trim(),
       onComplete: onCompleteSelect.value,
       budgetGated: budgetSwitch.checked,
+      maxConcurrentRuns,
+      host: hostSelect.value,
       program: programSelect.value,
     });
   });
@@ -1167,6 +1491,7 @@ export function addTaskModal(
     onCancel: () => void;
     loadPrograms: (repoPath: string) => Promise<ProgramCatalog>;
     loadOnComplete: () => Promise<OnCompleteOption[]>;
+    loadHosts: (repoPath: string) => Promise<HostOption[]>;
   },
 ): ModalHandle {
   return taskFormModal({
@@ -1176,6 +1501,7 @@ export function addTaskModal(
     defaultProject,
     loadPrograms: callbacks.loadPrograms,
     loadOnComplete: callbacks.loadOnComplete,
+    loadHosts: callbacks.loadHosts,
     onSubmit: callbacks.onSubmit,
     onCancel: callbacks.onCancel,
   });
@@ -1192,6 +1518,7 @@ export function editTaskModal(
     onCancel: () => void;
     loadPrograms: (repoPath: string) => Promise<ProgramCatalog>;
     loadOnComplete: () => Promise<OnCompleteOption[]>;
+    loadHosts: (repoPath: string) => Promise<HostOption[]>;
   },
 ): ModalHandle {
   return taskFormModal({
@@ -1202,7 +1529,15 @@ export function editTaskModal(
     seed: task,
     loadPrograms: callbacks.loadPrograms,
     loadOnComplete: callbacks.loadOnComplete,
+    loadHosts: callbacks.loadHosts,
     onSubmit: callbacks.onSubmit,
     onCancel: callbacks.onCancel,
   });
+}
+
+/** Which host a re-rendered task form selects (#5967). The seed decides only until
+ *  the user touches the field; after that the current value wins even when it is
+ *  "" (Repo backend), so an explicit clear is never replaced by the seeded host. */
+export function hostSelection(touched: boolean, current: string, seed: string): string {
+  return touched ? current : seed;
 }

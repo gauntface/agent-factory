@@ -11,6 +11,9 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af`](#af) — Agent Factory - Manage multiple AI agents like Claude Code, Aider, Codex, Gemini, and Amp.
 - [`af accounts`](#af-accounts) — Manage per-session agent credential directories
 - [`af accounts add`](#af-accounts-add) — Register a credential directory for an agent account
+- [`af accounts handoff`](#af-accounts-handoff) — Inspect and reset the automatic account-handoff rails
+- [`af accounts handoff reset`](#af-accounts-handoff-reset) — Clear one named automatic handoff record
+- [`af accounts handoff status`](#af-accounts-handoff-status) — Show the automatic account-handoff rails state
 - [`af accounts list`](#af-accounts-list) — List registered agent accounts
 - [`af accounts login`](#af-accounts-login) — Log in to an agent account by running the agent's own login flow
 - [`af agent-server`](#af-agent-server) — Run a headless single-workspace backend (not the web UI — that is 'af daemon')
@@ -36,7 +39,21 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af daemon uninstall`](#af-daemon-uninstall) — Remove the daemon autostart unit
 - [`af debug`](#af-debug) — Print debug information like config paths
 - [`af doctor`](#af-doctor) — Diagnose setup, daemon health, and leaked session resources
+- [`af hosts`](#af-hosts) — Add, list, check and remove sandbox hosts
+- [`af hosts add`](#af-hosts-add) — Save a host and check that it can run a session
+- [`af hosts check`](#af-hosts-check) — Probe a host (or every saved host) for what a session needs
+- [`af hosts list`](#af-hosts-list) — Show the saved hosts
+- [`af hosts remove`](#af-hosts-remove) — Drop a host from the list
+- [`af hosts reset-trust`](#af-hosts-reset-trust) — Clear a host's push-credential taint after recreating or wiping its users
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
+- [`af mail`](#af-mail) — Send and read durable per-project mail between agents
+- [`af mail blocked`](#af-mail-blocked) — Report this session as blocked to its dispatcher
+- [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail done`](#af-mail-done) — Report this session as done to its dispatcher
+- [`af mail failed`](#af-mail-failed) — Report this session as failed to its dispatcher
+- [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
+- [`af mail show`](#af-mail-show) — Print one mail message by id
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af projects add`](#af-projects-add) — Add a project: register a repo by path with a stable local identity
 - [`af projects color`](#af-projects-color) — Set the display color of a registered project
@@ -52,9 +69,7 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af proposal detach`](#af-proposal-detach) — Remove this session's proposal attachment and cursor
 - [`af proposal list`](#af-proposal-list) — List the project's proposals, newest edit first
 - [`af proposal path`](#af-proposal-path) — Print the absolute folder path of a proposal
-- [`af proposal push-mode`](#af-proposal-push-mode) — Set whether the Proposal tab sends the user's edits to this session by itself
 - [`af proposal remove-doc`](#af-proposal-remove-doc) — Remove a doc from a proposal; it stays in the proposal's history
-- [`af proposal send`](#af-proposal-send) — Send the user's unsent edits to this session now
 - [`af proposal start`](#af-proposal-start) — Create a proposal from templates, attach this session, and print the rules
 - [`af proposal write`](#af-proposal-write) — Replace a doc with stdin and commit it
 - [`af quota`](#af-quota) — Show usage-limit status for each agent CLI
@@ -70,20 +85,26 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af sessions kill`](#af-sessions-kill) — Permanently delete a session and af-owned resources
 - [`af sessions list`](#af-sessions-list) — List sessions in the current project
 - [`af sessions preview`](#af-sessions-preview) — Preview a session's terminal content
+- [`af sessions prune`](#af-sessions-prune) — List (or with --apply, delete) old archived worktrees
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
-- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions set-conversation`](#af-sessions-set-conversation) — Record a session's provider conversation id
+- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tab-delete`](#af-sessions-tab-delete) — Delete a single tab from a session
 - [`af sessions tab-rename`](#af-sessions-tab-rename) — Rename a tab of a session
 - [`af sessions tab-reorder`](#af-sessions-tab-reorder) — Move a tab within a session's tab order
 - [`af sessions tabs`](#af-sessions-tabs) — Manage a session's tabs (create/delete/rename/reorder)
-- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tabs delete`](#af-sessions-tabs-delete) — Delete a single tab from a session
 - [`af sessions tabs rename`](#af-sessions-tabs-rename) — Rename a tab of a session
 - [`af sessions tabs reorder`](#af-sessions-tabs-reorder) — Move a tab within a session's tab order
 - [`af sessions watch`](#af-sessions-watch) — Wait for idle, or a fleet stop-state change or disappearance
 - [`af sessions whoami`](#af-sessions-whoami) — Identify the current Agent Factory session
+- [`af target`](#af-target) — Point this client at a remote daemon once
+- [`af target clear`](#af-target-clear) — Forget the saved target
+- [`af target set`](#af-target-set) — Save a remote daemon target
+- [`af target show`](#af-target-show) — Show which daemon this invocation targets, and why
 - [`af tasks`](#af-tasks) — Manage tasks
 - [`af tasks add`](#af-tasks-add) — Add a new task bound to the current project
 - [`af tasks get`](#af-tasks-get) — Get a task in the current project by ID or name
@@ -127,12 +148,15 @@ af [flags]
 - [`af daemon`](#af-daemon) — Manage the background daemon: serves the web UI and schedules tasks
 - [`af debug`](#af-debug) — Print debug information like config paths
 - [`af doctor`](#af-doctor) — Diagnose setup, daemon health, and leaked session resources
+- [`af hosts`](#af-hosts) — Add, list, check and remove sandbox hosts
 - [`af keys`](#af-keys) — Show the effective TUI key bindings (defaults plus [keys] rebinds)
+- [`af mail`](#af-mail) — Send and read durable per-project mail between agents
 - [`af projects`](#af-projects) — Manage projects and durable registrations
 - [`af proposal`](#af-proposal) — Write proposals together with agents
 - [`af quota`](#af-quota) — Show usage-limit status for each agent CLI
 - [`af reset`](#af-reset) — Factory-reset Agent Factory: remove AF sessions, tasks, project registrations, worktrees, and state (keeps repos and config)
 - [`af sessions`](#af-sessions) — Manage sessions
+- [`af target`](#af-target) — Point this client at a remote daemon once
 - [`af tasks`](#af-tasks) — Manage tasks
 - [`af token`](#af-token) — Manage the daemon's bearer token for the direct-TCP API
 - [`af upgrade`](#af-upgrade) — Upgrade agent-factory to the latest release on the configured channel
@@ -142,7 +166,7 @@ af [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `-p`, `--program` | `string` | Program to run in new sessions (one of: claude, codex, aider, gemini, amp, opencode, devin) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 | `-v`, `--version` |  | version for af |
@@ -154,9 +178,11 @@ Manage per-session agent credential directories
 Prepare the credential directories a session can later be scoped to.
 
 An account is one of an agent's logged-in identities, held as a directory the
-agent CLI treats as its home. af never reads, stores, or forwards the credential
-itself — it decides which directory a session sees, and the agent's own login
-flow puts the material there.
+agent CLI treats as its home. af never logs in for you: the agent's own login
+flow puts the credential there, and af decides which directory a session sees.
+af touches the credential itself in two cases only, both described below: it
+copies an account into a session's own directory on a listed host, and the
+daemon refreshes a claude or codex account while such a session carries it.
 
 add creates that directory and prints its path · login runs the agent's own login
 flow against it · list shows what is registered.
@@ -196,15 +222,35 @@ real: an ambient ANTHROPIC_API_KEY or OPENAI_API_KEY outranks the config
 directory, so without it a session would authenticate as whoever that key belongs
 to while every visible signal reported the selected account.
 
-Account-scoped sessions require the local or docker backend, and tmux 3.2 or newer. af
-refuses rather than falling back, because a fallback would run on the ambient
-account while reporting the one you asked for.
+Account-scoped sessions need tmux 3.2 or newer and run on the local backend, the docker backend, or an ssh
+session placed on a host in the global host list (--host <name>). On a listed host
+af syncs the session's account — its credential files, plus any files the
+operator lists in `sandbox_agent_config` — into that session's own directory on
+the host, never the remote user's global agent config, keeps it in step with
+the registry, and removes it when the session is killed or archived. A default
+account (default_accounts) is applied the same way; on a target that is not a listed
+host it is not applied, and the session runs on the host's own credentials. An
+explicit --account on such a target is refused, naming the remedy. af refuses rather
+than falling back, because a fallback would run on the ambient account while
+reporting the one you asked for. Sessions on one host share its ssh user, so they can
+read each other's synced credentials.
 
-ssh, sandbox and hook refuse by design, not because the work is pending. docker
-bind-MOUNTS the directory, so account writes land in your real account. An account is a writable agent home, so the agent writes refreshed authentication back into it. For ssh, sandbox and hook, af cannot establish that those writes come back, so a rotated token can be lost. If your provider rotates refresh tokens, losing it also invalidates the copy on this machine — so a feature meant to NARROW where an identity is used could break it.
+claude and codex replace their refresh token on every refresh and revoke the
+login when a used one comes back, so two copies that can refresh log each other
+out. While a claude or codex account backs a session on a listed host (or a hook
+sandbox opted in with hook_credentials.agent), that host gets a copy with no
+refresh token, and the daemon refreshes the account 30 minutes before its access
+token expires, with the agent's own token request. af accounts list shows when
+that needs attention (refresh failed, login required). When the last such
+session ends, the daemon stops refreshing it and local sessions refresh it
+themselves again.
+
+sandbox and hook targets cannot be listed, so they refuse an explicit account. docker
+bind-MOUNTS the directory, so account writes land in your real account. An account is a writable agent home, so the agent writes refreshed authentication back into it. For sandbox and hook, af cannot establish that those writes come back, so a rotated token can be lost. If your provider rotates refresh tokens, losing it also invalidates the copy on this machine — so a feature meant to NARROW where an identity is used could break it.
 
 By default af never switches accounts on its own. With limit_auto_resume enabled,
-an explicit limit_account_candidates list may opt an unpinned local session into
+an explicit limit_account_candidates list may opt an unpinned local or eligible
+listed-host SSH/sandbox session into
 switching after a usage limit. af skips registered candidates with a current
 limit observation, says which identity changed in the session, and waits normally
 when none is usable. Docker account-scoped creates remain supported, but
@@ -219,6 +265,7 @@ af accounts
 **Subcommands**
 
 - [`af accounts add`](#af-accounts-add) — Register a credential directory for an agent account
+- [`af accounts handoff`](#af-accounts-handoff) — Inspect and reset the automatic account-handoff rails
 - [`af accounts list`](#af-accounts-list) — List registered agent accounts
 - [`af accounts login`](#af-accounts-login) — Log in to an agent account by running the agent's own login flow
 
@@ -226,7 +273,7 @@ af accounts
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af accounts add
@@ -256,7 +303,102 @@ af accounts add <agent> <name> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af accounts handoff
+
+Inspect and reset the automatic account-handoff rails
+
+Inspect and reset the durable rails the automatic account handoff keeps.
+
+status shows the resolved mode, whether the daemon's engine is observing, the
+recorded halt, refusal backoffs, and the recent-move ledger the switch-loop
+rail and move credits count. reset clears the ONE record you name — halt,
+backoff, or moves — and nothing else, so clearing a halt can never silently
+take the loop history or a held report with it.
+
+The rails live in the daemon host's af home; both verbs go through the daemon
+API. With --daemon-url (or AF_DAEMON_URL) they act on the targeted daemon.
+
+```
+af accounts handoff
+```
+
+**Subcommands**
+
+- [`af accounts handoff reset`](#af-accounts-handoff-reset) — Clear one named automatic handoff record
+- [`af accounts handoff status`](#af-accounts-handoff-status) — Show the automatic account-handoff rails state
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af accounts handoff reset
+
+Clear one named automatic handoff record
+
+Clear one durable rail record, and only the one named:
+
+  af accounts handoff reset halt                    clear the recorded mover halt
+  af accounts handoff reset backoff [--session K]   clear refusal backoffs
+  af accounts handoff reset moves   [--session K]   clear recent-move entries
+
+--session scopes backoff and moves to one stable session key (see
+`af accounts handoff status`); halt is mover-level and takes none.
+A reset that matches nothing reports so — it is not an error. The change lands
+through the daemon, on the daemon the command targets.
+
+```
+af accounts handoff reset <halt|backoff|moves> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Output the {data,error} JSON envelope |
+| `--session` | `string` | Scope backoff/moves to one stable session key |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af accounts handoff status
+
+Show the automatic account-handoff rails state
+
+Show the durable rails the automatic account handoff keeps:
+
+the resolved account_handoff.mode (absent table ≡ off ≡ no machinery), whether
+the daemon's engine is observing, the recorded mover halt, refusal backoffs,
+and the recent-move ledger — the records the switch-loop rail (max_moves inside
+max_moves_window) and the anti-pile-on move credits count.
+
+The records are keyed by stable session identity, never by title; a live
+session's title is attached only as a label.
+
+```
+af accounts handoff status [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Output the {data,error} JSON envelope |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af accounts list
@@ -265,6 +407,12 @@ List registered agent accounts
 
 List the registered accounts, for one agent or for every agent that
 supports account scoping.
+
+For a claude or codex account the daemon refreshes (it backs a session on a
+listed host or a hook sandbox), a last column says when the refresh needs
+attention: "refresh failed: …", "login required: …" or "refresh unsupported: …".
+--json carries the verdict under "refresh", healthy ones included, with its
+times.
 
 An agent absent from this list is one whose credential relocation af has not
 verified, not one that is merely unconfigured — af reports unsupported rather
@@ -284,7 +432,7 @@ af accounts list [agent] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af accounts login
@@ -302,8 +450,8 @@ file, by checking that it exists, never by reading it.
   af accounts login codex work
   af accounts login claude personal
 
-af never reads, stores, or forwards the credential. It sets one variable and runs
-the agent's own flow:
+The login itself never reads, stores, or forwards the credential. It sets one
+variable and runs the agent's own flow:
 
   claude → claude auth login · codex → codex login --device-auth · gemini → gemini
 
@@ -355,7 +503,7 @@ af accounts login <agent> <name> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af agent-server
@@ -395,18 +543,24 @@ af agent-server [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
+| `--adopt-worktree` | `string` | Bind this existing linked worktree instead of creating one (set by the provisioning daemon when it reattaches an archived workspace) |
+| `--branch` | `string` | Exact git branch for the workspace's worktree (default: derived from branch_prefix and the title) |
 | `--listen` | `string` | HTTP TCP bind address (host:port); :0 lets the kernel pick a free port (default `127.0.0.1:0`) |
+| `--no-tmux-config` |  | Run every tmux invocation with -f /dev/null so the image's /etc/tmux.conf or a ~/.tmux.conf cannot pick programs or write session environment between af's env pins and the agent's exec |
+| `--policy-file` | `string` | Operator policy file written by the provisioning daemon; when set, this server reads no config from the host's af home |
 | `--program` | `string` | Agent program to run (default: the configured default_program) |
 | `--program-resolved` |  | Treat --program as an already-resolved runtime command |
 | `--repo` | `string` | Repository path the workspace runs against (default: current directory) |
+| `--seed-worktree` | `string` | Bind this pre-seeded checkout as the workspace instead of adding a worktree (set by the provisioning daemon when provision_cmd returned workspace_seed) |
 | `--session-env` | `stringSlice` | Additional exact environment variable name an agent may inherit (repeatable) |
+| `--session-env-empty` | `stringSlice` | Environment variable name the pane's exec shim re-asserts defined immediately before the agent execs — defined-and-empty, or a resolved platform trust path for SSL_CERT_FILE/SSL_CERT_DIR (#7889) (repeatable; set by the provisioning daemon's credential-mount env pins) |
 | `--title` | `string` | Session title for the workspace (required) |
 
 **Global flags**
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af api
@@ -438,7 +592,7 @@ af api [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af bug-report
@@ -502,7 +656,7 @@ af bug-report [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af completion
@@ -527,7 +681,7 @@ af completion
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af completion bash
@@ -569,7 +723,7 @@ af completion bash
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af completion fish
@@ -602,7 +756,7 @@ af completion fish [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af completion powershell
@@ -632,7 +786,7 @@ af completion powershell [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af completion zsh
@@ -676,7 +830,7 @@ af completion zsh [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config
@@ -717,7 +871,7 @@ af config
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config get
@@ -728,8 +882,21 @@ Print the effective value of one config key (e.g. default_program,
 auto_update, update_channel). By default the current repository's legacy,
 checked-in, and personal layers participate; outside git, the command falls back
 to global defaults. Run "af config list" to see every key. Scalar values print
-bare; composite values (program_overrides, root_agents, limit_patterns, keys)
-print as JSON.
+bare; comma-list leaves (network.cors_allowed_origins, network.allowed_hosts,
+limit_account_candidates, account_handoff.exclude_sessions) print comma-joined
+in the form "af config set" accepts back; other composite values
+(program_overrides, limit_patterns, keys) print as JSON. A comma-list
+leaf whose value the comma form cannot represent without loss — an element
+containing a comma, surrounding whitespace, or a control character, or an element
+the per-key leaf validator rejects (e.g. account_handoff.exclude_sessions titles
+containing brackets or quotes) — prints JSON instead. The restore path depends
+on the key:
+account_handoff.exclude_sessions has a whole-table setter ('af config set
+account_handoff {"exclude_sessions":["..."]}'); the other comma-list leaves
+(network.cors_allowed_origins, network.allowed_hosts, limit_account_candidates)
+have no whole-table setter, so a value their leaf setter rejects must be
+corrected by editing config.toml directly — there is no 'af config set' form
+that restores it.
 
 Use --repo <repository-path> to inspect another project. The path is a selector
 only; this command does not register a project or write identity state.
@@ -755,7 +922,7 @@ af config get <key> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config list
@@ -790,7 +957,7 @@ af config list [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config migrate
@@ -827,16 +994,24 @@ converted to config.toml on the way in, exactly as any af start would convert it
 
 Running it twice is safe: the second run finds nothing to migrate.
 
-Two things it will not do:
+It also deletes the config keys of REMOVED features. Today that is the root
+agent's root_agents and [root_agent] tables (#8247): nothing reads them any
+more, so the migration excises the whole table in whatever spelling it was
+written and reports the removal alongside the moves. The same removal runs
+across every reachable personal per-project config — a [root_agent] table
+there is stripped too, and a personal file left holding nothing else is
+deleted (its backup kept beside it), since the personal loader's own rule is
+that an emptied file does not stay behind. A personal file that is a symlink
+is never followed for deletion: the link itself is removed and the file it
+pointed at is left byte-identical — af stops reading it, so any keys it still
+holds are inert — with the backup kept beside the link inside the project
+registry.
+
+One thing it will not do:
 
   A key written in BOTH spellings with different values is refused, naming the
   key. af has a documented winner at load time — the grouped value — but no
   migration should make that tie-break permanent on your behalf.
-
-  root_agents is reported and left exactly where it is. Its successor is a
-  registered project's personal [root_agent], so migrating it would mean
-  registering projects for you: durable state outside this file. The keys that
-  can move still move.
 
 Local-only: it rewrites the file on the machine it runs on, so
 --daemon-url/AF_DAEMON_URL is refused rather than ignored. Run it on the daemon
@@ -856,7 +1031,7 @@ af config migrate [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config set
@@ -872,27 +1047,37 @@ written, so set can never leave a config that fails to load.
 
 Settable keys:
   default_program            agent enum (claude, codex, aider, gemini, amp, opencode, devin)
+  appearance                 light | dark | system  (TUI appearance; applies on next TUI launch)
   program_overrides          compact JSON object of agent-to-command entries
   program_overrides.<agent>  full command string for an agent
+  default_accounts           compact JSON object of agent-to-account entries
+  default_accounts.<agent>   registered account name a new session for that agent runs as
   session_env_passthrough    compact JSON array of exact environment variable names
-  root_agents                compact JSON object keyed by repository path
-  root_agent                 compact JSON object with enabled and optional program
-  root_agent.enabled         true | false
-  root_agent.program         full command string for the singleton root agent
+  sandbox_agent_config       compact JSON array of agent:file entries (claude:settings.json, claude:CLAUDE.md, claude:.claude.json, codex:config.toml, codex:AGENTS.md) placed in a sandbox session's account scope
   keys                       compact JSON object of TUI action-to-key rebinds
+  web                        compact JSON object of browser-terminal display preferences
+  web.terminal_font_size_phone   number in [4, 32] — xterm font size at the phone breakpoint (default 6.5)
+  web.terminal_font_size_desktop number in [4, 32] — xterm font size at desktop width (default 13)
   auto_update                true | false
   network.listen_addr        host:port serving the web UI + API, or "" to turn the web server off.
-                             warning: a non-loopback address (0.0.0.0, a LAN/Tailscale IP) puts af's
-                             full control plane on the network, and network.require_token defaults to false —
-                             set network.require_token = true in the same breath, or anyone who can reach the
-                             address controls this machine. af serves plain HTTP, so front a routable
-                             listener with a TLS-terminating proxy or a private network.
+                             warning: a non-loopback address (0.0.0.0, a LAN/Tailscale IP) with
+                             network.require_token off is refused by default — the daemon still starts and
+                             the unix socket still works, but the TCP listener stays unbound until
+                             network.require_token = true, a loopback address, or
+                             network.allow_unauthenticated_network = true lands. af serves plain HTTP, so
+                             front a routable listener with a TLS-terminating proxy or a private network.
   network.require_token      true | false  (default false: the web UI needs no token; set true to require one from network peers)
   network.require_loopback_token  true | false  (default false: also require the token from same-machine browsers; only has an effect with network.require_token = true)
+  network.allow_unauthenticated_network  true | false  (default false: explicit opt-in that lets a non-loopback
+                             listen_addr bind with the token off — the full control API, DeliverPrompt included,
+                             is then served unauthenticated to anyone who can reach the address)
   network.preview_listen_addr  host:port for a separate per-tab web-tab preview origin (and, on a loopback
                              fixed port, a per-session VS Code editor origin), or "" to disable (default "").
                              Kept apart from network.listen_addr on purpose: it serves previews/editors only, never
                              the control API. Same address grammar as network.listen_addr.
+  network.editor_origin_ports  port pool for per-session VS Code editor origins, e.g. "9100-9119" or "9100,9105-9107", or ""
+                             to disable (default ""). Each session's editor gets one loopback port, kept across restarts;
+                             expose the same ports behind your front door (tailscale serve --https=<port>). Next daemon start.
   daemon_poll_interval       Go duration (e.g. 1500ms or 30m), or legacy positive integer (ms)
   watcher_events_per_minute  positive integer (per-task watch delivery cap; default 10; next daemon start)
   budget_limit               integer 0-100 (plan percent under which budget-gated tasks run; default 50)
@@ -904,25 +1089,53 @@ Settable keys:
   log_max_backups            non-negative integer
   branch_prefix              string
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
+  move_cmd                   script run on the daemon host when moving a live session to a
+                             sandbox, or "" for none (global-only)
   worktree_root              subdirectory | sibling
+  projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)
   update_channel             stable | preview
+  upgrade_clear_unverifiable_artifacts  true | false  (let an upgrade set aside a staged binary
+                             whose owning agent-factory home af cannot read; default false)
   vscode_server_binary       path to the binary a VS Code tab runs, or "" to detect one on PATH
   limit_auto_resume          true | false
   limit_account_candidates   comma-separated registered account names, or "" to disable account switching
   limit_retry_interval       Go duration (e.g. 30m), or "" to never retry
   limit_patterns             compact JSON object of agent-to-regex entries
   limit_patterns.<agent>     usage-limit banner regex for an agent
+  account_handoff            compact JSON object of automatic account-handoff settings (shadow mode active; mode = "live" is rejected)
+  account_handoff.<leaf>     one leaf: mode, include_pinned, target_order, confirm_wall, wall_percent, move_idle_at_percent,
+                             prefer_below_percent, probe_ttl, default_login, require_carry, exclude_sessions, max_moves,
+                             max_moves_window, refused_backoff, on_failure, report_to
+  account_handoff.exclude_sessions  comma-separated session titles to exclude from automatic handoff, or "" to clear —
+                             the whole list is replaced; elements cannot contain commas, brackets, or quotes (use the
+                             whole-table JSON form for titles containing those characters)
   global_agent_skills        true | false
+  hook_credentials           compact JSON object of credential opt-ins for remote_hooks provision_cmd sandboxes
+  hook_credentials.agent     true | false  (let this project's provision_cmd hook sandboxes carry the session's
+                             registered account: synced in at provision, kept in step with the registry while the
+                             session lives, removed at teardown; claude and codex get an access-token-only copy)
+  hook_credentials.push      true | false  (let this project's provision_cmd hook sandboxes clone a private https origin,
+                             git push and run gh as you; fetched per use over the session's callback, never stored)
   docker.mount_agent_credentials  true | false  (let a docker session mount the operator's credential for that session's own agent, read-only)
   ssh.host_key_verification  strict | accept-new | insecure  (how the ssh backend verifies a remote host key; strict is the default)
   network.cors_allowed_origins  comma-separated browser origins (scheme://host[:port]) allowed to call the API cross-origin, or "" to allow none — the whole list is replaced
+  network.allowed_hosts      comma-separated extra host names (no scheme or port) the web UI and API answer to, e.g. the
+                             name tailscale serve forwards, or "" for none — the whole list is replaced. localhost,
+                             loopback IPs and the listener's own address always work; any other Host is refused.
   sandbox.ssh                the ssh command the sandbox backend runs to reach the sandbox host (global-only: af runs it on the daemon host)
+  sandbox.binary             daemon-local path to the af binary the sandbox/ssh backends stream to
+                             remote hosts, or "" to use the daemon's own binary or a release
+                             download (global-only)
+  sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
+  hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
+  default_host               name of the listed host used when a session does not pick one (global-only)
 
-Legacy CLI aliases listen_addr, preview_listen_addr, require_token,
-require_loopback_token, cors_allowed_origins, docker_mount_agent_credentials,
-ssh_host_key_verification, and sandbox_ssh remain accepted and edit the same
-canonical grouped values.
+Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
+require_token, require_loopback_token, allow_unauthenticated_network,
+cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
+ssh_host_key_verification, sandbox_ssh, and sandbox_binary
+remain accepted and edit the same canonical grouped values.
 
 Structured values must be shell-quoted so the JSON remains one argument. A write
 uses the same apply-on-save path as the TUI and web config panes (#2480). Most
@@ -933,7 +1146,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, root_agent, root_agent.enabled, root_agent.program, branch_prefix, on_archive_command, limit_account_candidates); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -945,9 +1158,9 @@ Examples:
   af config set auto_update false
   af config set appearance dark
   af config set session_env_passthrough '["HTTP_PROXY","NO_PROXY"]'
-  af config set root_agent.enabled true --project .
-  af config set root_agent.program "codex --profile work" --project .
   af config set keys '{"quit":"Q"}'
+  af config set web.terminal_font_size_phone 8
+  af config set web.terminal_font_size_desktop 14
   af config set program_overrides.claude "/usr/local/bin/claude --verbose"
   af config set default_program codex --project ~/work/myrepo
   af config set default_accounts.codex work --project ~/work/myrepo
@@ -976,7 +1189,7 @@ af config set <key> <value> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config unset
@@ -991,9 +1204,10 @@ still a present, winning override.
 With --project, unset targets a project's machine-local config (a prj_ id from
 'af projects list', or a path inside a registered repository). Without
 --project, it clears one migrated global setting — a network.* key
-(listen_addr, preview_listen_addr, require_token, require_loopback_token,
-cors_allowed_origins) or a backend key (docker.mount_agent_credentials,
-ssh.host_key_verification, sandbox.ssh). Their legacy flat CLI names are
+(listen_addr, preview_listen_addr, editor_origin_ports, require_token,
+require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
+allowed_hosts) or a backend key (docker.mount_agent_credentials,
+ssh.host_key_verification, sandbox.ssh, sandbox.binary). Their legacy flat CLI names are
 accepted aliases. Global unset removes both on-disk spellings together, so a
 conflicting legacy value cannot silently reappear. Every path edits only the
 target setting, preserves unknown keys and comments, and is a clean no-op when
@@ -1020,7 +1234,7 @@ af config unset <key> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af config validate
@@ -1054,7 +1268,7 @@ af config validate [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af daemon
@@ -1087,10 +1301,13 @@ per-workspace backend a daemon drives on a remote machine.
 Clients reach the daemon over a local Unix socket by default. To drive one from
 another machine, either ssh to that host and run 'af' there, or give network.listen_addr
 a routable address and point a client at it with the persistent --daemon-url and
---token flags. A routable listener is allowed with the token off, but af warns
-once at daemon start: with network.require_token = false anyone who can reach the
-address drives your agents, so set network.require_token = true unless you trust the
-network. That listener speaks plain HTTP either way, so put it behind a reverse
+--token flags. A routable listener with the token off is REFUSED: with
+network.require_token = false anyone who can reach the address drives your agents,
+so af declines to bind it unless you opt in with
+network.allow_unauthenticated_network = true. Set network.require_token = true
+instead unless you trust the network (turn it on BEFORE moving the address — the
+write guard refuses the tokenless-network posture). That listener speaks plain
+HTTP either way, so put it behind a reverse
 proxy or a private network (Tailscale/VPN) if you need TLS.
 Full guide: https://sachiniyer.github.io/agent-factory/remote-http-auth/
 
@@ -1116,7 +1333,7 @@ af daemon
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af daemon adopt
@@ -1150,7 +1367,7 @@ af daemon adopt [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af daemon install
@@ -1165,7 +1382,7 @@ af daemon install
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af daemon restart
@@ -1190,12 +1407,16 @@ af daemon restart [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af daemon status
 
 Report daemon liveness, config freshness, and supervision
+
+With --daemon-url (or AF_DAEMON_URL, or a saved target) this reads the TARGET's
+health route and reports whether it responds, its version, phase and boot
+identity — never this machine's sockets or autostart unit.
 
 Print a read-only snapshot of the background daemon: whether it is responding
 on the control socket, the control and HTTP socket paths (and whether their
@@ -1221,7 +1442,7 @@ af daemon status [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af daemon uninstall
@@ -1236,7 +1457,7 @@ af daemon uninstall
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af debug
@@ -1251,7 +1472,7 @@ af debug
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af doctor
@@ -1310,6 +1531,21 @@ accumulate silently on a machine running agent-factory:
     no session owns it — live, archived, mid-kill and awaiting-teardown
     sessions all count — and removes nothing at all when any part of that
     inventory cannot be read
+  - listed host readiness: one row per host in the global hosts list (ready,
+    blocked by a prerequisite problem, unknown, or unreachable) when the
+    daemon can complete the host check. Silent when no host is listed; a
+    daemon that is not answering emits one aggregate warning instead of
+    per-host rows and marks the check incomplete rather than a pass — the
+    daemon runs the probe, doctor does not dial the host. The probe is the
+    one thing a default run can write: under accept-new host-key
+    verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
@@ -1329,10 +1565,9 @@ exit code: 1 means unresolved actionable issues remain or a check did not finish
 looking. Advisory warnings alone do not fail the run.
 
 Rows can also carry INFO: a deliberate unknown — something visible but not
-comparable, like a root session the daemon adopted rather than launched, whose
-resolved runtime command therefore was never recorded. An INFO row is neither a
-problem nor an unfinished check; it appears in the report and in summary.info
-in --json output, and never contributes to the exit code.
+comparable. An INFO row is neither a problem nor an unfinished check; it
+appears in the report and in summary.info in --json output, and never
+contributes to the exit code.
 
 A check that stops early — for example, the temp-home sweep hits a candidate
 budget on a machine with a very large temp dir — now exits 1 even if it found
@@ -1351,7 +1586,8 @@ thousands on a busy machine. Use --verbose to show each item behind those
 summaries. A summary from a check that did not finish reads "at least N … a
 lower bound" in its own row, so its count is never mistaken for the total.
 
-Read-only by default. With --fix, applies the safe remediations — killing
+Read-only by default — apart from the listed-host probe, whose ssh can
+learn a host key under accept-new. With --fix, applies the safe remediations — killing
 orphans whose ancestry markers prove they came from a dead af session, removing
 stale temp homes, stopping daemons proven to be running a temp-dir binary,
 removing directories holding nothing but a dead daemon socket, and removing the
@@ -1379,7 +1615,188 @@ af doctor [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af hosts
+
+Add, list, check and remove sandbox hosts
+
+Manage the global host list that sandbox sessions run on.
+
+  af hosts add box1 ubuntu@box1.tailnet.ts.net   save the host, then check it
+  af hosts check [box1]                          probe git, tmux and gh on the host
+  af hosts list                                  show the saved hosts
+  af hosts remove box1                           drop the host from the list
+
+You own connectivity (a tailnet, a VPN, a key in your agent): af opens no tunnel
+and edits no ssh config. If the host cannot be reached or is missing a tool, the
+entry is still saved and the command says what to fix; rerun 'af hosts check'.
+
+```
+af hosts
+```
+
+**Subcommands**
+
+- [`af hosts add`](#af-hosts-add) — Save a host and check that it can run a session
+- [`af hosts check`](#af-hosts-check) — Probe a host (or every saved host) for what a session needs
+- [`af hosts list`](#af-hosts-list) — Show the saved hosts
+- [`af hosts remove`](#af-hosts-remove) — Drop a host from the list
+- [`af hosts reset-trust`](#af-hosts-reset-trust) — Clear a host's push-credential taint after recreating or wiping its users
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Print the result as a JSON envelope |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af hosts add
+
+Save a host and check that it can run a session
+
+Save <name> as a sandbox host and probe it.
+
+<ssh-destination> is [user@]host[:port] (an ssh:// URL works too), for example ubuntu@box1.tailnet.ts.net.
+The name is what 'af sessions create --host <name>' takes. The host is probed
+for git, tmux (3.2 or newer) and gh, and every missing tool is reported with
+its fix. The entry is kept either way; use --no-check to skip the probe.
+
+--push-credentials opts the host into push credentials in the same write, so it
+is never listed without them: a listed host that is not opted in is one a
+sandbox may create sessions on. Opt in only a fresh, dedicated machine that
+runs nothing but your own af sessions (see "Push credentials" in
+docs/backends.md).
+
+```
+af hosts add <name> <ssh-destination> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--default` |  | Make this the default host |
+| `--host-key-verification` | `string` | strict \| accept-new \| insecure (default: the global ssh.host_key_verification) |
+| `--identity-file` | `string` | Absolute path of the ssh key for this host |
+| `--no-check` |  | Save the host without probing it |
+| `--push-credentials` |  | Opt the host into push credentials in the same write (a dedicated machine only) |
+| `--workspace-root` | `string` | Absolute directory on the host under which each session's dir is created (default ~/.af-sessions) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Print the result as a JSON envelope |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af hosts check
+
+Probe a host (or every saved host) for what a session needs
+
+Ask the daemon to probe a saved host for git, tmux (3.2 or newer) and gh, and
+record the answer so the host pickers show it. With no name every saved host is
+probed. Exits non-zero when a host is not ready or could not be reached.
+
+```
+af hosts check [name]
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Print the result as a JSON envelope |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af hosts list
+
+Show the saved hosts
+
+```
+af hosts list
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Print the result as a JSON envelope |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af hosts remove
+
+Drop a host from the list
+
+Remove <name> from the saved hosts. Sessions already running on it keep
+running: each one carries its own connection settings, so a tunnel re-dial or a
+daemon restart does not need the entry; new sessions can no longer pick it, and
+a live session's account handoff or limit failover is refused until the entry
+is restored. A host that is the default is
+refused unless you pass --clear-default.
+
+```
+af hosts remove <name> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--clear-default` |  | Also clear default_host when it names this host |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Print the result as a JSON envelope |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af hosts reset-trust
+
+Clear a host's push-credential taint after recreating or wiping its users
+
+Clear the push-credential taint on <name>'s machine.
+
+A machine that has run code you didn't place (a session started from inside
+another session, a repository's own [ssh] target, a create that failed after
+its hooks ran) gives no push credentials, because a process that code left
+behind can outlive every session, and any login on the machine able to sudo can
+reach every other login's files. Run this only after you recreated or wiped the
+machine's users. It clears the taints known to be only on that machine (every
+address they recorded is one of its own), and prints the identities it reset.
+<name> is a listed host, or sandbox.ssh for the free-form target. --entry <id>
+clears one taint by the id `af hosts check` shows; --all clears every taint. See
+"Push credentials" in docs/backends.md.
+
+```
+af hosts reset-trust <name> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--all` |  | Clear every taint (only once every machine they could have reached is reset) |
+| `--entry` | `string` | Clear one taint by the id `af hosts check` shows |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Print the result as a JSON envelope |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af keys
@@ -1413,7 +1830,246 @@ af keys [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail
+
+Send and read durable per-project mail between agents
+
+The mailbox is how agents exchange messages without typing into each other's panes. Mail is stored durably per project; the daemon stamps the sender from the caller's identity — a session sends as its title, a terminal outside any af session as "human", and a sandbox's callback credential as the session it is bound to.
+
+Scope follows the shared project contract: --repo names a project, otherwise the current directory's project is used.
+
+```
+af mail
+```
+
+**Subcommands**
+
+- [`af mail blocked`](#af-mail-blocked) — Report this session as blocked to its dispatcher
+- [`af mail check`](#af-mail-check) — Read this address's unhandled mail and mark it handled
+- [`af mail done`](#af-mail-done) — Report this session as done to its dispatcher
+- [`af mail failed`](#af-mail-failed) — Report this session as failed to its dispatcher
+- [`af mail list`](#af-mail-list) — List this address's mail without marking it handled
+- [`af mail send`](#af-mail-send) — Store a mail message to a session, human or a group
+- [`af mail show`](#af-mail-show) — Print one mail message by id
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail blocked
+
+Report this session as blocked to its dispatcher
+
+Close this session's current dispatch and send "blocked" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail blocked [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail check
+
+Read this address's unhandled mail and mark it handled
+
+Return the caller's unhandled mail, oldest first, and mark each message handled. Inside an af session the caller is that session; outside one it is "human". --peek reads without marking. --wait holds the request until mail arrives or the duration ends, and returns [] on timeout — coordinators use it in place of polling.
+
+```
+af mail check [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--from` | `string` | Only mail sent by this address |
+| `--limit` | `int` | Return at most this many messages (default: all matching) (default `0`) |
+| `--peek` |  | Read without marking the messages handled |
+| `--type` | `stringSlice` | Only these message types, comma-separated |
+| `--wait` | `duration` | Hold the request until mail arrives or this duration ends (returns [] on timeout) (default `0s`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail done
+
+Report this session as done to its dispatcher
+
+Close this session's current dispatch and send "done" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail done [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail failed
+
+Report this session as failed to its dispatcher
+
+Close this session's current dispatch and send "failed" to its report_to — the address its dispatcher's notices and your report both reach.
+
+--summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
+
+Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+
+```
+af mail failed [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB); the done convention for code lanes is {"pr":<n>,"head":"<sha>","report":"<path>"} |
+| `--summary` | `string` | Report text sent with the finish |
+| `--summary-file` | `string` | Read the report text from a file; - reads stdin |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail list
+
+List this address's mail without marking it handled
+
+List the caller's own mail, oldest first, without marking anything handled — the read-only side for humans and debugging. Filters: --from, --unhandled, --since, --limit. --to names an address; it must be the caller's own — a caller reads only mail addressed to it.
+
+```
+af mail list [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--from` | `string` | Only mail sent by this address |
+| `--limit` | `int` | Return at most this many messages (default: all matching) (default `0`) |
+| `--since` | `duration` | Only mail created within this window (for example 1h or 30m) (default `0s`) |
+| `--to` | `string` | Address whose mail to list; must be the caller's own |
+| `--unhandled` |  | Only mail the recipient has not handled |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail send
+
+Store a mail message to a session, human or a group
+
+Store a mail message into the project's mailbox; "stored" is the whole delivery receipt — there is no delivered or read state to wait on.
+
+--to is a session title, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
+
+```
+af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--body` | `string` | Message body text |
+| `--body-file` | `string` | Read the message body from a file; - reads stdin |
+| `--payload` | `string` | Machine-readable `json` object (max 8 KiB) |
+| `--reply-to` | `string` | Message id this answers |
+| `--subject` | `string` | Subject line (single line) |
+| `--to` | `string` | Recipient: a session title, human, or a group (@idle, @program:<name>) (required) |
+| `--type` | `string` | Message type: "message" (default) or "status" |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af mail show
+
+Print one mail message by id
+
+Print one stored message. The caller must have sent it or be among its recipients — anything else is a named refusal, not an empty answer.
+
+```
+af mail show <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af projects
@@ -1442,7 +2098,7 @@ af projects
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af projects add
@@ -1467,10 +2123,21 @@ agent-factory/checkout-id-<home-id> marker under the Git common directory, so
 one AF home's reset cannot remove another home's identity. No working-tree file
 is created, and adding a project does NOT start an always-on agent for it.
 
+With --daemon-url (or AF_DAEMON_URL) the registration goes to that daemon and the
+path is a path ON ITS HOST, sent as typed: absolute or starting with ~, never
+relative.
+
+Instead of a path, give a git URL (https://host/owner/repo, ssh://host/owner/repo
+or git@host:owner/repo) and the DAEMON clones it on its own host, with its own
+credentials (ssh keys, credential helper), under its projects_root (default
+<af home>/projects), then registers it. The URL is validated by the daemon: file://,
+local paths, option-like values and URLs with an embedded password are refused.
+Re-adding the same URL returns the existing project.
+
 'register' is a deprecated alias for 'add'.
 
 ```
-af projects add <path>
+af projects add <path-or-git-url>
 ```
 
 **Aliases:** `register`
@@ -1479,7 +2146,7 @@ af projects add <path>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
@@ -1496,6 +2163,9 @@ The web client uses this color as its accent, fills the top bar with it, and
 paints the browser tab's favicon with it, so you can find the project's tab or
 window quickly.
 
+Against a remote daemon (--daemon-url) <project> is a prj_ id or an absolute
+checkout path on the daemon's host, resolved by that daemon's registry.
+
 ```
 af projects color <project> <color>
 ```
@@ -1504,7 +2174,7 @@ af projects color <project> <color>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
@@ -1516,14 +2186,13 @@ Delete a project for a git repository and remove its live sessions.
 
 Every regular worktree session is archived (its tmux is torn down and its
 worktree moved to the archive dir, but its branch and uncommitted changes are
-preserved). The always-on root agent (if any) is stopped and its root-agent
-opt-in removed. In-place sessions (the root agent, 'af sessions create --here')
-are torn down instead of archived — their cleanup never touches your working
-tree or branch.
+preserved). In-place sessions ('af sessions create --here') are torn down
+instead of archived — their cleanup never touches your working tree or
+branch.
 
 The durable project registration, if any, is removed so the project leaves the
 project list. Restoring an archived session makes its repository active again,
-but does not restore the durable registration or root-agent opt-in.
+but does not restore the durable registration.
 
 Your real git repository is never touched. To undo a mis-click, restore any
 archived session with 'af sessions restore <title>'.
@@ -1541,7 +2210,7 @@ af projects delete [repo]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
@@ -1550,6 +2219,7 @@ af projects delete [repo]
 List registered projects
 
 List durable machine-local project bindings.
+With --daemon-url this is the targeted daemon's registry, not this machine's.
 
 path_exists reports only whether the last-known path is present. It does not
 claim that a new checkout at a reused path has the registered identity.
@@ -1562,7 +2232,7 @@ af projects list
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
@@ -1580,6 +2250,9 @@ path or '~' is resolved against YOUR shell's working directory before the
 request is sent — the daemon, which owns the registry write, then resolves the
 checkout it lands on.
 
+Against a remote daemon (--daemon-url) the path is on the daemon's host and is
+sent as typed (absolute or ~/…).
+
 ```
 af projects rebind <project-id> <path>
 ```
@@ -1588,7 +2261,7 @@ af projects rebind <project-id> <path>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
@@ -1614,9 +2287,7 @@ af proposal
 - [`af proposal detach`](#af-proposal-detach) — Remove this session's proposal attachment and cursor
 - [`af proposal list`](#af-proposal-list) — List the project's proposals, newest edit first
 - [`af proposal path`](#af-proposal-path) — Print the absolute folder path of a proposal
-- [`af proposal push-mode`](#af-proposal-push-mode) — Set whether the Proposal tab sends the user's edits to this session by itself
 - [`af proposal remove-doc`](#af-proposal-remove-doc) — Remove a doc from a proposal; it stays in the proposal's history
-- [`af proposal send`](#af-proposal-send) — Send the user's unsent edits to this session now
 - [`af proposal start`](#af-proposal-start) — Create a proposal from templates, attach this session, and print the rules
 - [`af proposal write`](#af-proposal-write) — Replace a doc with stdin and commit it
 
@@ -1631,7 +2302,7 @@ af proposal
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af proposal add-doc
@@ -1652,7 +2323,7 @@ af proposal add-doc <slug> <name> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1677,7 +2348,7 @@ af proposal attach [<slug>] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1694,7 +2365,7 @@ af proposal cat <slug> <doc>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1719,7 +2390,7 @@ af proposal changes [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1744,7 +2415,7 @@ af proposal checkpoint [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1769,7 +2440,7 @@ af proposal detach [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1786,7 +2457,7 @@ af proposal list
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1805,32 +2476,7 @@ af proposal path <slug>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af proposal push-mode
-
-Set whether the Proposal tab sends the user's edits to this session by itself
-
-Set the push mode of this session's Proposal tab. In auto mode, af sends the user's edits to the agent as a prompt 10 s after the last save, when the agent is idle. In manual mode, af sends them only on "af proposal send" or the tab's Send now button. Prints the push status.
-
-```
-af proposal push-mode auto|manual [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--session` | `string` | Act for the session with this `title` instead of the calling session |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1853,32 +2499,7 @@ af proposal remove-doc <slug> <doc> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
-| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
-| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
-| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
-
-## af proposal send
-
-Send the user's unsent edits to this session now
-
-Send this session the edits to its proposal that it has not seen, as one prompt, the same as the Proposal tab's Send now button. When the agent is busy, af sends them when it is next idle. Prints the push status.
-
-```
-af proposal send [flags]
-```
-
-**Flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--session` | `string` | Act for the session with this `title` instead of the calling session |
-
-**Global flags**
-
-| Flag | Type | Description |
-|------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1904,7 +2525,7 @@ af proposal start <slug> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1929,7 +2550,7 @@ af proposal write <slug> <doc> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -1950,7 +2571,15 @@ Two different things, kept apart on purpose:
             wall, and the reset time recorded with it. Real signal even where the
             provider exposes nothing.
 
-Read-only: it reads local session records and starts nothing.
+With [account_handoff] mode enabled (or a state file its machinery left), a
+second section lists each registered account's recorded usage windows —
+evidence af read out of the account's own rollout files, still never a
+provider claim — and a mover: line reports the configured mode plus any halt
+the engine recorded.
+
+Read-only: it reads session records and starts nothing. With --daemon-url (or
+AF_DAEMON_URL) the report comes from the targeted daemon's host — the daemon
+serves the same records read, so the answer describes that machine, not yours.
 
 ```
 af quota
@@ -1960,7 +2589,7 @@ af quota
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af reset
@@ -1983,9 +2612,8 @@ or unit for a different AF home is never touched.
 
 KEEPS your real git repositories (working tree, .git, and your own branches),
 and KEEPS the daemon configuration (config.toml: network.listen_addr, defaults,
-root_agents, update_channel, and per-repo config). After the wipe the
-supervised daemon restarts with empty session/task state and the same config;
-root_agents in config re-register, which is intended.
+update_channel, and per-repo config). After the wipe the
+supervised daemon restarts with empty session/task state and the same config.
 
 This is IRREVERSIBLE. You will be asked to type WIPE to confirm. Pass --yes
 (or --force) to skip the prompt for scripted use; when stdin is not a terminal
@@ -2006,7 +2634,7 @@ af reset [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af sessions
@@ -2029,10 +2657,12 @@ af sessions
 - [`af sessions kill`](#af-sessions-kill) — Permanently delete a session and af-owned resources
 - [`af sessions list`](#af-sessions-list) — List sessions in the current project
 - [`af sessions preview`](#af-sessions-preview) — Preview a session's terminal content
+- [`af sessions prune`](#af-sessions-prune) — List (or with --apply, delete) old archived worktrees
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
-- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions set-conversation`](#af-sessions-set-conversation) — Record a session's provider conversation id
+- [`af sessions tab-create`](#af-sessions-tab-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tab-delete`](#af-sessions-tab-delete) — Delete a single tab from a session
 - [`af sessions tab-rename`](#af-sessions-tab-rename) — Rename a tab of a session
 - [`af sessions tab-reorder`](#af-sessions-tab-reorder) — Move a tab within a session's tab order
@@ -2051,7 +2681,7 @@ af sessions
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af sessions archive
@@ -2063,7 +2693,8 @@ and move its owned git worktree to the global archive directory
 (<AGENT_FACTORY_HOME>/archived/<repoID>/<title>/), preserving the branch and any
 uncommitted changes. The session is not deleted — it becomes a quiescent
 "archived" row that survives restarts and can be brought back later with
-'af sessions restore <title>'.
+'af sessions restore <title>'. Shell and process tabs are not restored —
+restore brings back the agent tab and any web or VS Code tabs.
 
 Archive is refused while any enabled task targets the session. The error names
 every blocking task; disable or retarget them, then archive again. Agent Factory
@@ -2075,9 +2706,21 @@ With --self, archive the current session (resolved via whoami) instead of a
 named one — use it from inside a session when your work is done. --self and a
 <title> argument are mutually exclusive.
 
-Sandboxes publish work before removal; restore recreates them from the published
-branch. In-place (--here) sessions cannot be archived because af does not own
-their worktree. Local archives print the relocated worktree path on success.
+An ssh or sandbox session publishes nothing by default: the agent stops and the
+workspace stays on its host, owned by the archived row, and the output names where
+(archived_workspace). Pass --push to push the branch to origin first; docker and
+hook sessions always push. Restoring a session archived without a push
+reattaches that workspace — the tree, index and ignored files come back exactly as
+archived and the agent resumes its conversation; nothing is cloned, pushed or
+re-hooked. A session run under a synced account starts a fresh conversation
+on that restore instead, since that account directory is removed on archive.
+If the host proves the workspace gone, restore re-provisions onto the
+recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
+their worktree.
+
+On success the output is the archived session's record — the same JSON
+'af sessions get <title>' prints (status_name/liveness_name read "archived") —
+plus archived_path, the relocated worktree's location for a local archive.
 
 ```
 af sessions archive [title] [flags]
@@ -2087,13 +2730,14 @@ af sessions archive [title] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
+| `--push` |  | Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push) |
 | `--self` |  | Archive the current session (resolved via whoami); use from inside a session when your work is done |
 
 **Global flags**
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2112,7 +2756,7 @@ af sessions attach <title>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2124,8 +2768,9 @@ Ask the user for attention, or clear the request
 Mark a session as needing the user. The web rail shows a blinking yellow
 dot on the row, and the reason in the row tooltip.
 
-Agents run this with --self when they need a decision or input they cannot
-get any other way, as the last step before they stop and wait.
+Agents run this with --self only when they are blocked on a decision or
+question that only the user can answer, as the last step before they stop.
+They do not run it when a task has simply finished.
 
 The request clears when the user submits a line in the agent pane, dismisses
 it from the session header in the web UI, or when the agent starts work again
@@ -2148,7 +2793,7 @@ af sessions attention [<title>] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2175,12 +2820,18 @@ preconditions against the project's config and answers one of three things:
 unchecked backend as available is a promise nobody verified.
 
 "default" is the backend a create with no --backend resolves to here. It is
-EMPTY when the project's 'backend' config key names something unrecognized —
-such a create fails rather than quietly running local, and "default_reason"
-names the offending value.
+EMPTY when the project's 'backend' config key names something unrecognized, or
+its effective configuration cannot be resolved — such a create fails rather
+than quietly running local, and "default_reason" names the cause.
 
 The reasons are the same text a create prints when it refuses, because both come
 from the same precondition checks.
+
+An available backend may also carry "callback_unavailable_reason": a create on
+it succeeds but the session gets no af callback, because the daemon cannot mint
+a credential while its dedicated sandbox callback endpoint is not running. It is
+advisory, not a precondition — the session still works, it just cannot call back
+into af.
 
 Example:
   af sessions backends
@@ -2194,7 +2845,7 @@ af sessions backends
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2228,16 +2879,19 @@ af sessions create [title] [flags]
 | `--account` | `string` | Credential account `name` to run the agent as (register it with af accounts add; defaults to this project's default_accounts entry for the agent, else the ambient identity) |
 | `--backend` | `string` | Runtime to run the session on (one of: local, docker, ssh, sandbox, hook; defaults to the repo's backend config, or local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run "af sessions backends" for which of these this project can actually use, and why not |
 | `--here` |  | Run in the repo's existing working tree at its current branch (no new worktree/branch; kill preserves both) |
+| `--host` | `string` | Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run "af sessions backends" to see each host and whether it is usable |
 | `--in-place` |  | Alias for --here |
 | `--name` | `string` | Session title (alternative to positional <title>) |
+| `--parent` | `title` | Parent session for the tree, by title in the same project — pass none to force a top-level session (defaults to the session this was created from, else none) |
 | `--program` | `string` | Program to run (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | Initial prompt to send |
+| `--report-to` | `string` | Mail address this session's completion traffic reports to (a session title in this project, or human; defaults to the parent, else human) |
 
 **Global flags**
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2252,7 +2906,10 @@ name can exist in several repos. The title resolves inside the repo given by
 
 With no repo context, a title held by exactly one session still resolves; one
 held by sessions in several projects is ambiguous and reports an error naming
-those projects instead of guessing between them.
+those projects instead of guessing between them. A title no project holds
+reports that no project holds it, with the ways to scope the lookup. A miss
+inside a project names that project, and whether --repo or the current
+directory chose it.
 
 ```
 af sessions get <title>
@@ -2262,7 +2919,7 @@ af sessions get <title>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2276,7 +2933,8 @@ Hand a session's work over to another agent or account without losing it.
 Use --account to choose a registered account. Omit --to to keep the same
 agent and stored prompt, or combine both flags to change agent and account.
 A manual handoff moves an explicit account pin; automatic rotation still
-respects it. Targets with current usage-limit evidence are refused.
+respects it. Targets with current usage-limit evidence are refused on a
+local session; an off-box account rotation does not re-check the ledger.
 
 An account belongs to one agent, so a scoped session that changes agents
 must name the incoming agent's account with --account — unless the target
@@ -2298,9 +2956,18 @@ agent process changes. A different agent starts a fresh conversation and is
 given a mission brief: the session's goal, and what is already on the branch.
 
 A same-agent account handoff (--account alone, or --to naming the current
-agent) keeps the conversation for claude and codex: af copies the transcript
-into the new account's home and resumes it. If that copy cannot be made, the
-new account starts a fresh conversation, and its brief says why.
+agent) keeps the conversation for claude and codex on a local worktree: af copies
+the transcript into the new account's home and resumes it. If that copy cannot be
+made, the new account starts a fresh conversation, and its brief says why. An
+off-box (listed-host sandbox) account swap cannot reach the previous account's
+transcript and always starts a fresh conversation with a notice saying why.
+
+The output's conversation object reports the same outcome to the caller:
+carried=true when the transcript was copied and resumed, or carried=false
+with carry_failure naming why the replacement starts fresh — a copy that
+could not be made, a sandbox store af cannot reach, or a different program
+that cannot read its predecessor's transcript. A completed handoff's ledger
+entry keeps the same answer under 'af sessions get'.
 
 This is the answer to an agent that has stopped and cannot continue — most often
 one blocked at its provider's usage limit, where the alternative is waiting for
@@ -2312,10 +2979,17 @@ handoff the incoming agent cannot read what its predecessor was thinking, only
 the working tree and the git history. The brief points it at both. Because of
 that, a handoff is recorded — the swap and the branch tip at the moment it
 happened — so a reviewer reading the resulting diff can tell which agent wrote
-which part.
+which part. An off-box account rotation is the exception: it updates the
+session's account and runtime metadata only, with no handoff record and no
+recorded branch tip.
 
-Local-worktree sessions only: swapping the agent inside a remote/docker/ssh
-sandbox is a different lifecycle and is not supported yet.
+Local-worktree sessions, ssh/sandbox sessions whose agent-server advertises
+agent-swap, and an already account-scoped listed-host ssh/sandbox session whose
+agent-server advertises account-swap (same-agent --account only, rotating its
+existing scope) can be handed off in place: the sandbox's agent-server swaps the
+agent in the same workspace and resolves the new agent's program on its own host.
+A cross-agent --to on an account-scoped sandbox session, and any handoff on
+docker or hook sessions, cannot be handed off yet.
 
 Examples:
   af sessions handoff fix-auth --account personal
@@ -2338,7 +3012,7 @@ af sessions handoff <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2356,9 +3030,29 @@ For normal "done with this session" cleanup, prefer:
 Deletion is permanent. Uncommitted or unmerged work in af-owned resources may
 be lost. Archive instead to keep the session restorable.
 --force is accepted but has no effect (kept for backward compatibility).
+--id targets a session by its stable id instead of <title>.
+
+--forget-record drops ONLY af's session record — the instance row, tombstone
+and kill-retry bookkeeping — and nothing on disk: no delete, no move, no
+'git worktree remove', no branch deletion, no registration change. It is the
+escape hatch for rows af cannot otherwise kill (a kill that refuses on
+worktree identity, the needs-operator state, lost or dead sessions): a live
+or cleanly killable session is refused, so the flag never becomes a lazy
+kill. Before dropping the record af probes every recorded tmux handle — a
+still-live session or a prune already in flight refuses the forget, since
+dropping the record would strand them. The workspace path, its occupant, the
+probed tmux handles and a left-in-place note are printed — inspect and remove
+by hand. For an off-box session (ssh, sandbox, docker,
+hook) the workspace lives on its runtime: the report names the host and the
+directory on it, never the daemon's local checkout.
+
+An ssh, sandbox or hook session whose kill is recorded but cannot finish is
+eligible too: use it after destroying the sandbox through its provider. af
+takes your word that it is gone, clears its own files for that session on this
+machine, and logs the remote state it could not verify.
 
 ```
-af sessions kill <title> [flags]
+af sessions kill [title] [flags]
 ```
 
 **Flags**
@@ -2366,12 +3060,14 @@ af sessions kill <title> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--force` |  | Deprecated no-op, accepted for compatibility: kill always destroys the session (use 'af sessions archive' to keep it restorable) |
+| `--forget-record` |  | Drop ONLY af's session record for a session af cannot otherwise kill — nothing on disk is deleted, moved or deregistered; the workspace is left in place to inspect and remove by hand |
+| `--id` | `string` | Target the session by its stable id instead of <title> |
 
 **Global flags**
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2382,7 +3078,7 @@ List sessions in the current project
 
 List sessions in the current project.
 
-Scope follows the shared project-context contract: --repo names a project, otherwise the current directory's project is used, and --all spans every project. Run from outside a git repository with no --repo, there is no project context and every project's sessions are listed. Lifecycle, age, and limit filters compose and are applied by the daemon before transfer. With no filter flags, the complete list and its existing order are unchanged.
+Scope follows the shared project-context contract: --repo names a project, otherwise the current directory's project is used, and --all spans every project. Run from outside a git repository with no --repo, there is no project context and every project's sessions are listed — one stderr line says so, so an empty list cannot be misread as an empty fleet. An empty list scoped by the current directory likewise prints one stderr line naming that project. Under --json neither line is printed. Lifecycle, age, and limit filters compose and are applied by the daemon before transfer. With no filter flags, the complete list and its existing order are unchanged.
 
 Every row names its own integers. liveness_name is the one --status matches, and it round-trips exactly; status_name only names the legacy status integer and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.
 
@@ -2397,14 +3093,14 @@ af sessions list [flags]
 | `--all` |  | List sessions across every project instead of only the current one |
 | `--limit` | `int` | Return at most N sessions after filtering (must be greater than 0 when set; omitted is unbounded) (default `0`) |
 | `--live` |  | Exclude archived sessions |
-| `--max-age` | `duration` | Only list sessions created within this duration (for example 24h) (default `0s`) |
+| `--max-age` | `duration` | Only list sessions created within this duration (for example 24h or 7d) (default `0s`) |
 | `--status` | `stringArray` | Filter by lifecycle status; repeat for more than one (running, ready, lost, dead, archived, limit-reached). Matches each row's liveness_name; status_name names the legacy status integer and is not a filter value |
 
 **Global flags**
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2457,7 +3153,74 @@ af sessions preview <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af sessions prune
+
+List (or with --apply, delete) old archived worktrees
+
+Report archived sessions older than --older-than, measured from each
+session's archive time.
+
+Without --apply this is a dry run: it lists each archived session a reclaim
+would remove (title, archive time, allocated bytes) plus a total, and the
+reasons every other session was skipped. af writes nothing — no deletion, no
+record update, no git mutation — so it is safe to run at any time.
+
+With --apply, af prints that plan, asks you to confirm it (or pass --yes; a
+non-interactive run requires it), and then deletes exactly the worktrees the
+plan listed — the SAME judgment as the dry run, re-made under each session's
+lock just before it deletes. The branch is always kept and the session row
+stays, marked pruned, naming the branch; restore refuses a pruned session and
+tells you where the work is. A refusal names the first offending paths so you
+can clean up and re-run. Nothing outside the archived worktree is touched:
+provider transcripts and other sessions' registrations are left alone.
+
+Only archived sessions are eligible; live, lost, dead or in-flight sessions,
+archives whose move is incomplete, and worktrees still holding uncommitted or
+ignored files are skipped with their reasons. A session whose origin
+repository is gone is refused too: the archived tree may be the work's last
+copy, so it is reported, not counted reclaimable.
+
+--forget-record marks the skips taken on IDENTITY grounds — the occupant at
+the recorded archive path is not provably the session's. On a dry run it only
+marks them ("forgettable": true). With --apply those rows' af records are
+dropped while their directories are left in place, and the run lists them
+under "forgotten" — the prune counterpart of 'af sessions kill
+--forget-record' (#8265).
+
+Bytes are ALLOCATED disk space, not apparent file size — sparse holes and
+hard links whose other end lives outside the tree are not counted. It is an
+upper bound on what a reclaim frees: extents shared with a copy-on-write
+reflink clone outside the tree are still counted, so on Btrfs/XFS the free
+space recovered can be less than the total.
+
+The listing reads the running daemon's in-flight claims and will not spawn
+one — a read must not write even a socket or a log. With no daemon up it
+refuses with guidance; pass --daemon-url or start af first.
+
+```
+af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--yes]] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--all` |  | Span every project instead of only the current/--repo one |
+| `--apply` |  | Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone) |
+| `--forget-record` |  | Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place |
+| `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
+| `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2477,14 +3240,21 @@ Fails if the session is not restorable, or if its origin repository is gone.
 The restored worktree path is printed on success.
 
 For a sandbox session (docker/ssh/hook) whose sandbox still ANSWERS but whose
-agent is gone, restore first pushes the sandbox's work to origin, because
-recovery re-clones from there and anything unpushed would be destroyed. If that
-push fails, or if af cannot tell whether the sandbox is gone or merely
-unreachable, the restore REFUSES and the session stays recoverable.
+agent is gone, restore relaunches the agent in place: the sandbox's
+agent-server stops the agent and starts it again in its existing workspace,
+so the branch, the tree and any uncommitted work are untouched, and nothing
+is pushed, reaped, re-cloned or re-provisioned. A sandbox whose agent-server
+does not advertise the relaunch feature on /v1/health (an older build, before
+the relaunch route existed) falls back to replacing the sandbox: that pushes
+its work to origin first, because recovery re-clones from there and anything
+unpushed would be destroyed. If that push fails, or if af cannot tell whether
+the sandbox is gone or merely unreachable, the restore REFUSES and the session
+stays recoverable.
 
---force-reap replaces the sandbox anyway, without the push. It discards whatever
-that sandbox has not pushed, so it is for a sandbox you know is expendable. It
-applies to this one session and this one command; there is no global equivalent.
+--force-reap replaces the sandbox anyway, skipping the relaunch and the push.
+It discards whatever that sandbox has not pushed, so it is for a sandbox you
+know is expendable. It applies to this one session and this one command; there
+is no global equivalent.
 
 ```
 af sessions restore <title> [flags]
@@ -2500,7 +3270,7 @@ af sessions restore <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2528,6 +3298,24 @@ The command fails when neither recovery obligation exists. Use 'af sessions
 list' to find sessions carrying the [limit] badge; the TUI and web expose
 Retry handoff and Mark delivered for an unconfirmed handoff.
 
+A startup-unknown agent handoff parked at its limit is not resent: the daemon
+queues the mission into the session's stored prompt for the next limit resume.
+That committed transfer exits 0 with a "note" field naming how the send
+happens — the scheduled retry when limit_auto_resume is on, or an explicit
+'c'/'retry-limit' when it is off (the default). The TUI offers the same verb
+as "Queue for limit resume" and the web as the Queue for limit resume button.
+
+The output's conversation object says whether the agent serving the session
+afterwards can read its previous conversation: carried=true when the retry
+resumed it (the committed account swap's carry, the recorded conversation id,
+or a worktree-scoped resume), or carried=false with carry_failure naming why
+it starts fresh — including a retry that had no recorded conversation id to
+resume and came up clean rather than guessing at the account's latest. For a
+sandbox session the answer is whatever the sandbox's own recovery reported:
+carried=true only when the in-place relaunch it performed resumed this
+session's own conversation, and carry_failure otherwise — a re-provision, a
+fresh start, or an older sandbox build that sent no report.
+
 Example:
   af sessions retry-limit fix-auth
   af sessions retry-limit fix-auth --delivered
@@ -2546,7 +3334,7 @@ af sessions retry-limit <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2564,15 +3352,22 @@ For one target, the JSON acknowledgement includes status: delivered,
 not-delivered, sent-unverified, or could-not-confirm. sent-unverified means tmux
 accepted the paste and Enter while a readable pane did not render exact content
 proof; could-not-confirm means the pane observer itself was unavailable. Neither
-status claims delivery, and the command adds no second confirmation wait.
+status claims delivery. A draft still staged in the composer shortly after Enter
+gets one more Enter only when it is exactly the single paste chip bound to this
+delivery and nothing in the composer changed; every other staged shape is
+reported sent-unverified. It is never re-pasted.
+
+If --create made the session but could not confirm its start, the command still
+exits 0: the JSON carries a warning, the status stays could-not-confirm, and
+stderr says the session was created. Do not retry; inspect it with
+'af sessions list'.
 
 With --all, broadcast a single prompt to every live session in scope:
 
     af sessions send-prompt --all "<prompt>"
 
 Broadcast scope defaults to the current repo (honoring --repo). Pass --all-repos
-to broadcast across every repo. The reserved root session is excluded unless
---include-root is given. Delivery is best-effort per session: unreachable (Lost,
+to broadcast across every repo. Delivery is best-effort per session: unreachable (Lost,
 Dead) and Archived sessions are skipped and reported, and one failure never
 aborts the rest. The command prints a JSON summary whose delivery observations
 are delivered / not-delivered / sent-unverified / could-not-confirm, alongside
@@ -2587,10 +3382,11 @@ af sessions send-prompt <title> <prompt> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--all` |  | Broadcast the prompt to every live session in scope (current repo by default; excludes the reserved root session) |
+| `--all` |  | Broadcast the prompt to every live session in scope (current repo by default) |
 | `--all-repos` |  | With --all, broadcast across every repo instead of only the current/--repo one |
-| `--create` |  | Auto-create the session if it doesn't exist |
-| `--include-root` |  | With --all, also deliver to the reserved root session (excluded by default) |
+| `--create` |  | Auto-create the session if it doesn't exist (run from inside another session, the new session is placed under it in the tree) |
+| `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged |
+| `--include-root` |  | Deprecated no-op, accepted for compatibility: every session is included |
 | `--program` | `string` | Program to run when creating a new session (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt') |
 
@@ -2598,14 +3394,67 @@ af sessions send-prompt <title> <prompt> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af sessions set-conversation
+
+Record a session's provider conversation id
+
+Record a provider conversation id on a session's Agent tab — the repair for
+a conversation af never captured, or captured stale before the store had a
+capture arm on it (#6769).
+
+The daemon refuses unless the session's own conversation store proves the id
+belongs to it: today that means a Codex rollout-…-<uuid>.jsonl whose
+session_meta launches in the session's working directory and is not a
+sub-agent thread. A remote session, a non-Codex agent, a malformed or absent
+rollout, and a session mid-operation all refuse with the reason.
+
+The running pane is not touched: the recorded id only matters the next time af
+builds a resume command (respawn, restore, handoff). The recorded id stands
+while the pane stays on the thread it was on when you set it, and it outranks
+the other threads already in the session's worktree.
+
+Once the pane moves to another thread, the id no longer names the thread you
+were last in. af records the thread the pane moved to (#7120); if it could not
+see the move, the next restore or handoff starts a fresh conversation rather
+than resume the id (#7122). A move is a new thread (/new, or the first prompt
+of a fresh Codex, which is on no thread until then) or an older thread the
+pane resumes. A pane af starts after you set the id, or one af finds behind
+the session's name that it did not start, was on no thread when you set it,
+so any thread it opens or writes to is a move, even the one the old pane was
+on; what the old pane wrote before af replaced it is judged as before
+(#7129). If af could not read which thread the pane was on as you set
+the id, the thread it is on the first time af can read it stands in for
+that: af follows only a move off it, and any other thread written to since
+you set the id then counts as a move. A restore keeps the id over that
+thread only if the thread already existed when you set the id. Until af has
+read the pane, an older thread it resumes does not count as a move. So set
+the id after a fresh pane's first prompt, not before. Re-running with the
+same id renews the repair as of now.
+
+Example:
+  af sessions set-conversation fix-auth 0195f8e2-7c3a-7b1d-9e4f-2a6c8d0b1e2f
+
+```
+af sessions set-conversation <title> <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af sessions tab-create
 
-Spawn a shell, process, web, or VS Code tab in a session
+Spawn a shell, process, web, VS Code, or docs tab in a session
 
 Create a new tab in an existing session.
 
@@ -2637,7 +3486,7 @@ preview works even when the web UI is viewed remotely (Tailscale/SSH); an extern
 URL is iframed directly (best-effort — many sites block embedding). The web tab
 renders as an iframe in the web UI and as a placeholder in the TUI.
 
-Docs tab (--kind docs --proposal <slug>): the web UI's editor for a proposal of
+Proposal tab (--kind docs --proposal <slug>): the web UI's editor for a proposal of
 the session's project (see af proposal). It has no process. The TUI shows a
 placeholder, because the editor is web only. af proposal start and attach create
 this tab for you.
@@ -2646,7 +3495,7 @@ The tab persists and reconnects across a daemon/af restart like every other
 tab — for a process tab "reconnect" means reattach-only, never re-running the
 command (see above).
 
---name sets a process, web, VS Code, or docs tab's name — the handle every other tab
+--name sets a process, web, VS Code, or Proposal tab's name — the handle every other tab
 verb addresses it by. A shell tab does not accept --name: its canonical name is
 "shell" (auto-suffixed on collision), while the TUI renders the
 presentation-only label "Terminal". Other names are sanitized before use:
@@ -2655,11 +3504,18 @@ the session (auto-suffixed -2, -3, …). So the name you pass is not always the
 name you get — the resolved tab name is printed on success, and that is the one
 the other tab verbs address.
 
-For remote sessions, only external HTTPS web tabs are admitted. That kind is
-metadata-only: it needs no PTY and spawns no process in the missing daemon-side
-worktree. Shell, process, and VS Code tabs still require local runtime/worktree
-resources, while loopback web targets still need a relay through the off-box
-agent and plain HTTP cannot be framed by an HTTPS Agent Factory UI.
+For remote sessions, web and VS Code tabs are admitted. A VS Code tab opens the
+editor running on the session's host, rooted at the workspace (code-server or
+openvscode-server must be installed there). A web tab is metadata-only: it needs
+no PTY and spawns no process. An external HTTPS URL is iframed
+directly, and a loopback target (including --port) is served from the session's
+own workspace through the agent-server's port relay, so it shows what listens on
+that port in the sandbox rather than on the daemon host. Plain-HTTP external URLs
+cannot be framed by an HTTPS Agent Factory UI. Shell and process tabs are
+admitted when the session's agent-server advertises "tab-api" (a current build
+does): they run on the session's host. An older agent-server without that
+advertisement keeps the refusal, because those kinds then need a daemon-side
+worktree the off-box session does not have.
 
 ```
 af sessions tab-create <title> [flags]
@@ -2680,7 +3536,7 @@ af sessions tab-create <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2701,8 +3557,10 @@ step rather than a dead end.
 
 The agent tab can't be deleted — use "af sessions kill" to tear down the whole
 session. Deleting a tab or session that doesn't exist is an error, not a silent
-success. On remote sessions, admitted metadata-only web tabs can be deleted;
-PTY-backed kinds are never admitted there.
+success. On remote sessions, metadata-only web tabs can be deleted, and so can shell and
+process tabs when the session's agent-server advertises "tab-api" (it closes
+them on the session's host); an older agent-server without that advertisement
+never admits those kinds.
 
 ```
 af sessions tab-delete <title> [flags]
@@ -2718,7 +3576,7 @@ af sessions tab-delete <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2730,11 +3588,11 @@ Rename a tab of a session
 Rename an existing tab — the fix for a name you have to live with all day,
 typically one an agent picked when it created the tab.
 
-Only web, process and VS Code tabs can be renamed: those are the tabs that
-display their name. The agent tab always shows "Agent" and shell tabs always show
-"Terminal" on every surface, so renaming one would change the handle you address
-it by without changing anything you can see — confusing rather than useful, so it
-is refused.
+Only web, process, VS Code and docs tabs can be renamed: those are the tabs
+that display their name. The agent tab always shows "Agent" and shell tabs always
+show "Terminal" on every surface, so renaming one would change the handle you
+address it by without changing anything you can see — confusing rather than
+useful, so it is refused.
 
 --new-name follows the same rules as tab-create's --name: characters outside
 [A-Za-z0-9_-] become "-", and the name is made unique within the session
@@ -2744,9 +3602,10 @@ success — that is what the tab is actually called, and what the other tab verb
 now address it by.
 
 The rename persists across a daemon/af restart and does not disturb the tab's
-running process. On remote sessions, admitted metadata-only web tabs can be
-renamed; PTY-backed kinds are never admitted there. Archived sessions still
-have to be restored first.
+running process. On remote sessions, metadata-only web tabs can be renamed, and so can process
+tabs when the session's agent-server advertises "tab-api"; an older
+agent-server without that advertisement never admits process tabs. Archived
+sessions still have to be restored first.
 
 ```
 af sessions tab-rename <title> [flags]
@@ -2763,7 +3622,7 @@ af sessions tab-rename <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2784,9 +3643,10 @@ can be moved in front of it. That is structural, not cosmetic — the agent tab 
 identified by its position throughout a session's lifecycle.
 
 The new order persists across a daemon/af restart and does not disturb any tab's
-running process. On remote sessions, admitted metadata-only web tabs can be
-reordered; PTY-backed kinds are never admitted there. Archived sessions still
-have to be restored first.
+running process. On remote sessions, metadata-only web tabs can be reordered, and so can shell
+and process tabs when the session's agent-server advertises "tab-api"; an older
+agent-server without that advertisement never admits those kinds. Archived
+sessions still have to be restored first.
 
 ```
 af sessions tab-reorder <title> [flags]
@@ -2803,7 +3663,7 @@ af sessions tab-reorder <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2825,7 +3685,7 @@ af sessions tabs
 
 **Subcommands**
 
-- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, or VS Code tab in a session
+- [`af sessions tabs create`](#af-sessions-tabs-create) — Spawn a shell, process, web, VS Code, or docs tab in a session
 - [`af sessions tabs delete`](#af-sessions-tabs-delete) — Delete a single tab from a session
 - [`af sessions tabs rename`](#af-sessions-tabs-rename) — Rename a tab of a session
 - [`af sessions tabs reorder`](#af-sessions-tabs-reorder) — Move a tab within a session's tab order
@@ -2834,14 +3694,14 @@ af sessions tabs
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af sessions tabs create
 
-Spawn a shell, process, web, or VS Code tab in a session
+Spawn a shell, process, web, VS Code, or docs tab in a session
 
 Alias for "sessions tab-create". See "af sessions tab-create --help" for details.
 
@@ -2864,7 +3724,7 @@ af sessions tabs create <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2889,7 +3749,7 @@ af sessions tabs delete <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2915,7 +3775,7 @@ af sessions tabs rename <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2941,7 +3801,7 @@ af sessions tabs reorder <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -2995,7 +3855,7 @@ af sessions watch [title] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3004,11 +3864,11 @@ af sessions watch [title] [flags]
 
 Identify the current Agent Factory session
 
-Returns the session info for the current tmux session by matching the tmux session name against stored sessions.
+Returns the session info for the current session. With a session-bound daemon credential (a sandbox credential, supplied as AF_DAEMON_TOKEN or --token), the daemon reports the session that credential is bound to — the narrowed projection a sandbox receives withholds the tmux name and the repository paths. An ordinary operator token (including the output of 'af token show') is bound to no session, so it resolves nothing by itself: whoami then falls back to the tmux path. Otherwise it matches the current tmux session name against stored sessions.
 
-Requires TMUX and TMUX_PANE. Queries that pane on the inherited tmux socket. When tmux supports session environment stamping (3.2+), AF_SESSION must match the pane; otherwise inherited markers are ignored. Missing context or a stamped identity mismatch is an error.
+The tmux path requires TMUX and TMUX_PANE. Queries that pane on the inherited tmux socket. When tmux supports session environment stamping (3.2+), AF_SESSION must match the pane; otherwise inherited markers are ignored. Missing context or a stamped identity mismatch is an error on that path.
 
-Identity is not scoped: you are the session you are, in whatever project it belongs to. --repo therefore acts as an assertion — it checks that the resolved session really is in that project, and errors if it is not.
+Identity is not scoped: you are the session you are, in whatever project it belongs to. --repo therefore acts as an assertion — it checks that the resolved session really is in that project, and errors if it is not. The assertion needs the session's recorded repository: a session-bound credential receives a projection without it, so there --repo is validated as a project but is not compared — a success does not verify the project.
 
 ```
 af sessions whoami
@@ -3018,9 +3878,101 @@ af sessions whoami
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af target
+
+Point this client at a remote daemon once
+
+Save, show or clear the remote daemon this machine's af talks to.
+
+A saved target is the lowest-precedence source: --daemon-url / --token win, then
+AF_DAEMON_URL / AF_DAEMON_TOKEN, then the saved target. It is stored in this
+machine's af home with 0600 permissions. The saved token is sent only to the
+saved URL, never to a host named by a flag or environment variable.
+
+Run 'af target show' to see which target an invocation will use and why.
+
+```
+af target
+```
+
+**Subcommands**
+
+- [`af target clear`](#af-target-clear) — Forget the saved target
+- [`af target set`](#af-target-set) — Save a remote daemon target
+- [`af target show`](#af-target-show) — Show which daemon this invocation targets, and why
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af target clear
+
+Forget the saved target
+
+```
+af target clear
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af target set
+
+Save a remote daemon target
+
+Save <url> (http://, ws://, https:// or wss://) as this client's target.
+
+Pass the bearer token on stdin with --token-stdin so it never appears in argv or
+shell history:
+
+    af token show | ssh box ...      # on the daemon host
+    printf '%s' "$TOKEN" | af target set https://box.tailnet.ts.net --token-stdin
+
+Without --token-stdin no token is saved (the daemon may be unauthenticated, or
+you can still pass --token / AF_DAEMON_TOKEN per invocation).
+
+```
+af target set <url> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--token-stdin` |  | Read the bearer token from stdin (first line) and save it with the target |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af target show
+
+Show which daemon this invocation targets, and why
+
+```
+af target show
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af tasks
@@ -3053,7 +4005,7 @@ af tasks
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af tasks add
@@ -3078,6 +4030,7 @@ af tasks add [flags]
 |------|------|-------------|
 | `--budget-gated` |  | Skip a scheduled run unless Claude plan use is under budget_limit ("af config set budget_limit 50", default 50%) for the 5-hour window and the week. --cron tasks with the claude program only |
 | `--cron` | `string` | Cron expression (exactly one of --cron / --watch-cmd) |
+| `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend. A name that is not in the list is refused |
 | `--max-concurrent-runs` | `int` | Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only) (default `0`) |
 | `--name` | `string` | Task name (required) |
 | `--on-complete` | `string` | What happens to the session a run spawns once it finishes: keep (default, leaves it in place), archive (restorable, but retains its whole worktree), or kill (reclaims the worktree and prunes the session's branch). Not for --target-session tasks, whose session is meant to be reused |
@@ -3090,7 +4043,7 @@ af tasks add [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3115,7 +4068,7 @@ af tasks get <id-or-name>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3146,7 +4099,7 @@ af tasks list [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3171,7 +4124,7 @@ af tasks remove <id-or-name>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3196,7 +4149,7 @@ af tasks restart <id-or-name>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3205,7 +4158,7 @@ af tasks restart <id-or-name>
 
 Show one task's schedule health and audit trail
 
-Show one task in the current project: its trigger, whether the running daemon has it armed, when it will next fire, whether it has missed scheduled runs, and the bounded audit trail of who created, updated, enabled, or disabled it.
+Show one task in the current project: its trigger, whether the running daemon has it armed, when it will next fire, whether it has missed scheduled runs, and the bounded audit trail of who created, updated, enabled, disabled, or manually triggered it.
 
 Overdue is derived, never stored: a cron task is overdue when it has gone more than one period (or five minutes, whichever is larger) past its most recent scheduled occurrence, measured from the latest of its last run, its last enable, and its creation — so a task paused and switched back on does not report the occurrences it missed while it was off. Watch tasks have no schedule and are never overdue — their arming state is the signal.
 
@@ -3227,7 +4180,7 @@ af tasks show <id-or-name>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3252,7 +4205,7 @@ af tasks trigger <id-or-name>
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3282,6 +4235,7 @@ af tasks update <id-or-name> [flags]
 | `--budget-gated` |  | Turn the budget gate on or off (--budget-gated=false turns it off) |
 | `--cron` | `string` | New cron expression (clears watch-cmd) |
 | `--enabled` | `string` | Enable or disable the task (true/false) |
+| `--host` | `string` | New host for the sessions this task creates (a name from your global `hosts` list); pass an empty value (--host "") to clear it |
 | `--max-concurrent-runs` | `int` | New in-flight session cap for this watch task; pass 0 to revert to unlimited (default `0`) |
 | `--name` | `string` | New task name |
 | `--on-complete` | `string` | New spawned-session lifecycle: keep, archive, or kill; pass keep to revert to leaving sessions in place |
@@ -3296,7 +4250,7 @@ af tasks update <id-or-name> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
 | `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
@@ -3329,7 +4283,7 @@ af token
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af token rotate
@@ -3356,7 +4310,7 @@ af token rotate [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af token show
@@ -3383,7 +4337,7 @@ af token show [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af upgrade
@@ -3435,7 +4389,7 @@ af upgrade [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af version
@@ -3450,6 +4404,6 @@ af version
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--daemon-url` | `string` | Target a REMOTE daemon at this http:// or ws:// URL instead of the local unix socket (env: AF_DAEMON_URL). The daemon is HTTP-only; terminate TLS at your own proxy if needed. |
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 

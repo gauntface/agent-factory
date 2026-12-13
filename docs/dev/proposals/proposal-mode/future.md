@@ -25,7 +25,9 @@ For example, one session for each step in `goals.md`.
 
 ## Remote and sandboxed agents
 
-Docker, ssh and sandbox sessions cannot read the host disk.
+Docker, ssh and sandbox sessions cannot read the host disk. For now, `start`
+and `attach` refuse these sessions, because the rules tell the agent to edit
+files at a host path.
 
 - `cat` and `write` already give them access through the CLI.
 - When the CLI moves to the daemon routes (step 2), `--daemon-url` works too.
@@ -46,11 +48,11 @@ doc, with author and time, and restore an old version as a new commit.
 
 Select text in the Docs tab, then choose **Ask agent** or **Expand**. This
 sends a prompt that quotes the selection and names the doc. It uses the same
-send path as push.
+prompt send path the rules briefing uses.
 
 ## Cross-references
 
-Links between docs (`[API](api.md#endpoints)`) work as plain markdown. Later,
+Links between docs (`[API](api.md#routes)`) work as plain markdown. Later,
 the Docs tab could follow them to the right sub-tab and heading.
 
 ## Things the current design does not try to support

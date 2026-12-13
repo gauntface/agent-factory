@@ -17,8 +17,8 @@ import (
 // says which variable points it at the account — and until now it only PRINTED
 // them for the operator to paste. This file is what lets af RUN that invocation.
 //
-// The design principle does not change and is what bounds everything here: af
-// never reads, stores, or forwards the credential. It sets one variable, hands
+// The design principle does not change and is what bounds everything here: the
+// login never reads, stores, or forwards the credential. It sets one variable, hands
 // the terminal to the agent's own flow, and afterwards asks the FILESYSTEM
 // whether the agent wrote its own artifact — by stat, never by open. Anything
 // that parses or persists a token belongs in the agent, not in af.
@@ -128,6 +128,8 @@ func LegacyLoginSessionName(agent, name string) string {
 //   - gemini: GEMINI_CLI_HOME is a HOME-like root — the bundle shadows homedir()
 //     and FileKeychain joins ".gemini" onto it (#3387) — so the credential stays
 //     one level down at <account>/.gemini/.
+//   - devin: XDG_DATA_HOME replaces ~/.local/share, so
+//     ~/.local/share/devin/credentials.toml becomes <account>/devin/credentials.toml.
 //
 // google_accounts.json is deliberately NOT here although the mount table lists
 // it: it records WHICH accounts the CLI knows, not that any of them is
@@ -139,6 +141,7 @@ var accountCredentialArtifacts = map[string][]string{
 		filepath.Join(".gemini", "oauth_creds.json"),
 		filepath.Join(".gemini", "gemini-credentials.json"),
 	},
+	"devin": {filepath.Join("devin", "credentials.toml")},
 }
 
 // AccountCredentialArtifacts returns the account-relative paths whose presence
@@ -174,6 +177,25 @@ func LoggedIn(home, agent, name string) (bool, error) {
 	// "logged in" from a directory outside the registry (#3057 review).
 	if err := refuseSymlinkedAncestor(home, dir); err != nil {
 		return false, err
+	}
+	// Same case-collision guard as Selected. A case-variant of a registered name
+	// resolves onto the registered directory on a case-insensitive filesystem,
+	// so without consulting the reservation LoggedIn would answer "logged in"
+	// about a name that was never registered — and report the variant account's
+	// credential state as though it belonged to a different identity. Every
+	// production caller passes a name that already went through Register or List,
+	// so this is defense-in-depth rather than a reachable gap, but the read
+	// path must honour the same uniform rule as the write path (#3057 review).
+	owner, err := reservedOwner(home, agent, name)
+	if err != nil {
+		return false, err
+	}
+	if owner != "" && owner != name {
+		return false, fmt.Errorf(
+			"account %q collides with existing account %q for %s: account names must differ by more than case, "+
+				"because macOS and Windows filesystems treat them as one directory and both accounts would share "+
+				"a single identity",
+			name, owner, agent)
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
@@ -279,8 +301,25 @@ func RegistrationNotices(agent, dir string) []string {
 				"credential, and an answer already in those files is left alone.",
 			filepath.Join(dir, ".gemini", geminiSettingsFile),
 			filepath.Join(dir, ".gemini", geminiTrustedFoldersFile)))
+	case "devin":
+		notices = append(notices, fmt.Sprintf(
+			"devin has no account variable of its own, so af points XDG_DATA_HOME at %s: this account keeps its "+
+				"credentials at %s and its own session history, and commands devin runs see that directory as "+
+				"their data home too (tools that keep data there, such as mise or uv, start empty). Settings and "+
+				"skills stay in your ~/.config/devin.",
+			dir, filepath.Join(dir, "devin", "credentials.toml")))
 	}
 	return notices
+}
+
+// CodexCredentialStore reads the account's cli_auth_credentials_store setting
+// from its config.toml: (value, found, error), exactly as codexCredentialStore
+// reports it. The credential broker (#8340) asks it before refreshing a codex
+// account, because a store other than "file" means codex does not keep the
+// login in auth.json, so a refresh written there would race the one codex
+// keeps elsewhere.
+func CodexCredentialStore(dir string) (string, bool, error) {
+	return codexCredentialStore(filepath.Join(dir, "config.toml"))
 }
 
 // codexCredentialStore reads ONE setting out of an account's codex config.

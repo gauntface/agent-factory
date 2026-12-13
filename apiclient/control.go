@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/internal/projectclone"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -43,26 +45,72 @@ func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.Instan
 // request and never answers strands the row in `Deleting` permanently. See
 // callCtx for why the local socket has no deadline of its own.
 func (c *Client) KillSession(ctx context.Context, req daemon.KillSessionRequest) error {
-	return c.callCtx(ctx, "KillSession", req, &daemon.KillSessionResponse{})
+	_, err := c.KillSessionKept(ctx, req)
+	return err
+}
+
+// KillSessionKept is KillSession that also returns the branch the kill left in
+// place in the repo (#6233).
+func (c *Client) KillSessionKept(ctx context.Context, req daemon.KillSessionRequest) (session.KeptBranch, error) {
+	var resp daemon.KillSessionResponse
+	err := c.callCtxMin(ctx, KillWakeBudget(), "KillSession", req, &resp)
+	return resp.KeptBranch, err
+}
+
+// KillSessionForget is the `kill --forget-record` call (#8265): it returns the
+// response's left-in-place report — the workspace the record drop did not
+// touch, its occupant, and the note — which a refused or pre-flag daemon
+// leaves nil.
+//
+// It is a DISTINCT route, not a flag on KillSession: the route's existence is
+// the capability check. A daemon that predates it answers 404 —
+// RouteNotServedError — which proves the escape hatch is unsupported where a
+// silently-ignored request field never could: such a daemon would have run
+// the REAL kill, the exact opposite of "nothing on disk" (#8286 Codex; the
+// same argument as RebindProjectGuarded, #4822). The refusal names the
+// upgrade remedy.
+func (c *Client) KillSessionForget(ctx context.Context, req daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
+	var resp daemon.ForgetSessionRecordResponse
+	err := c.callCtx(ctx, "ForgetSessionRecord", req, &resp)
+	if IsRouteNotServed(err) {
+		return nil, fmt.Errorf("this daemon does not support kill --forget-record (upgrade the daemon), so the request was not sent — the record was kept and nothing on disk was touched")
+	}
+	return resp.ForgetRecord, err
+}
+
+// WorkspaceFacts asks the daemon to measure an off-box session's workspace for
+// its kill confirmation (#5571 W8.2). It takes a ctx because the measurement
+// crosses to another host and the kill dialog waits on it.
+func (c *Client) WorkspaceFacts(ctx context.Context, req daemon.WorkspaceFactsRequest) (daemon.WorkspaceFactsResponse, error) {
+	var resp daemon.WorkspaceFactsResponse
+	err := c.callCtxMin(ctx, resumeAwareFloor(), "WorkspaceFacts", req, &resp)
+	return resp, err
 }
 
 // ArchiveSession asks the daemon to archive a session (#1028) and returns the
-// relocated worktree's new path.
-func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, error) {
+// relocated worktree's new path alongside where an off-box session's work lives
+// (the preserved directory on its host, or the pushed branch — #5571 W8.5) and
+// the committed post-archive row (#8260). The workspace and the row are the
+// authoritative values the daemon computed and returned; the CLI threads them
+// straight to its output instead of re-deriving them through a snapshot
+// read-back whose sandbox projection strips fields (#5804). A daemon that
+// predates the row field leaves it zero — the caller falls back to the
+// read-back.
+func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 	var resp daemon.ArchiveSessionResponse
-	err := c.call("ArchiveSession", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "ArchiveSession", req, &resp)
 	// call() classifies a committed outcome generically; this only keeps the
 	// payload, which a committed archive still needs to report where it landed.
 	if err != nil && !IsMutationCommitted(err) {
-		return "", err
+		return "", nil, session.InstanceData{}, err
 	}
-	return resp.ArchivedPath, err
+	return resp.ArchivedPath, resp.ArchivedWorkspace, resp.Instance, err
 }
 
 // RestoreSession asks the daemon to restore an archived, Lost, or Dead session.
 func (c *Client) RestoreSession(req daemon.RestoreSessionRequest) (string, error) {
 	var resp daemon.RestoreSessionResponse
-	err := c.call("RestoreSession", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "RestoreSession", req, &resp)
 	if err != nil && !IsMutationCommitted(err) {
 		return "", err
 	}
@@ -70,8 +118,8 @@ func (c *Client) RestoreSession(req daemon.RestoreSessionRequest) (string, error
 }
 
 // DeleteProject asks the daemon to delete a project (#1735): archive its live
-// sessions (restorable), tear down in-place ones, and drop its root_agents
-// opt-in. Returns the daemon's response (archived/killed counts).
+// sessions (restorable) and tear down in-place ones. Returns the daemon's
+// response (archived/killed counts).
 func (c *Client) DeleteProject(req daemon.DeleteProjectRequest) (daemon.DeleteProjectResponse, error) {
 	var resp daemon.DeleteProjectResponse
 	err := c.call("DeleteProject", req, &resp)
@@ -81,16 +129,66 @@ func (c *Client) DeleteProject(req daemon.DeleteProjectRequest) (daemon.DeletePr
 	return resp, err
 }
 
+// PruneSessions asks the daemon to enumerate reclaimable archived sessions —
+// strictly a read (#5136). This is the remote-daemon route for
+// `af sessions prune`: when --daemon-url/AF_DAEMON_URL names a remote, the
+// request must cross the wire — the local control socket would report the
+// WRONG host's archives.
+//
+// A request carrying ForgetRecord goes to a DISTINCT route: the route's
+// existence is the capability check (#8286 — the same argument as
+// KillSessionForget and RebindProjectGuarded). A pre-flag daemon answers 404
+// — RouteNotServedError — where it would otherwise have decoded the request
+// without forget_only: an apply bound only by forget_only would arrive with
+// only EMPTY and read as an UNRESTRICTED plan-and-apply. The refusal names
+// the upgrade remedy.
+func (c *Client) PruneSessions(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
+	var resp daemon.PruneSessionsResponse
+	route := "PruneSessions"
+	if req.ForgetRecord {
+		route = "PruneSessionsForgetRecord"
+	}
+	err := c.call(route, req, &resp)
+	if IsRouteNotServed(err) && req.ForgetRecord {
+		return daemon.PruneSessionsResponse{}, fmt.Errorf("this daemon does not support prune --forget-record (upgrade the daemon), so the request was not sent — nothing was deleted or forgotten")
+	}
+	if err != nil {
+		return daemon.PruneSessionsResponse{}, err
+	}
+	return resp, nil
+}
+
 // ResumeFromLimit asks the daemon to resume a usage-limit-blocked session
 // (#1146) — the action behind the TUI's `c` key and the web's Retry button.
-// The CLI reaches the same public handler over its gob control transport.
-func (c *Client) ResumeFromLimit(req daemon.ResumeFromLimitRequest) error {
+// The CLI reaches the same public handler over its gob control transport. The
+// response travels with the error so its conversation outcome (#6768) survives
+// the not-performed and committed paths.
+func (c *Client) ResumeFromLimit(req daemon.ResumeFromLimitRequest) (daemon.ResumeFromLimitResponse, error) {
 	var resp daemon.ResumeFromLimitResponse
 	if err := c.call("ResumeFromLimit", req, &resp); err != nil {
+		return resp, err
+	}
+	if !resp.OK {
+		return resp, fmt.Errorf("resume was not performed: %s", resp.Reason)
+	}
+	return resp, nil
+}
+
+// SetConversation asks the daemon to validate and record a provider
+// conversation id on a session's Agent tab (#6769) — the repair for a Codex
+// conversation af never captured or recorded stale. A pre-verb daemon refuses
+// loudly (route not served) rather than write an unvalidated id.
+func (c *Client) SetConversation(req daemon.SetConversationRequest) error {
+	var resp daemon.SetConversationResponse
+	err := c.call("SetConversation", req, &resp)
+	if IsRouteNotServed(err) {
+		return fmt.Errorf("this daemon does not support set-conversation (upgrade the daemon), so the session's recorded conversation was left untouched")
+	}
+	if err != nil {
 		return err
 	}
 	if !resp.OK {
-		return fmt.Errorf("resume was not performed: %s", resp.Reason)
+		return fmt.Errorf("the conversation was not recorded: %s", resp.Reason)
 	}
 	return nil
 }
@@ -101,19 +199,19 @@ func (c *Client) ResumeFromLimit(req daemon.ResumeFromLimitRequest) error {
 // supported way out of a startup-unknown wedge. It never resends: a daemon
 // predating the verb refuses loudly (route not served) rather than run a retry
 // against a mission that may already be executing.
-func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest) error {
+func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest) (daemon.ConfirmHandoffDeliveryResponse, error) {
 	var resp daemon.ConfirmHandoffDeliveryResponse
 	err := c.call("ConfirmHandoffDelivery", req, &resp)
 	if IsRouteNotServed(err) {
-		return fmt.Errorf("this daemon does not support confirming a handoff delivery (upgrade the daemon), so the pending mission was left untouched")
+		return resp, fmt.Errorf("this daemon does not support confirming a handoff delivery (upgrade the daemon), so the pending mission was left untouched")
 	}
 	if err != nil {
-		return err
+		return resp, err
 	}
 	if !resp.OK {
-		return fmt.Errorf("delivery was not confirmed: %s", resp.Reason)
+		return resp, fmt.Errorf("delivery was not confirmed: %s", resp.Reason)
 	}
-	return nil
+	return resp, nil
 }
 
 // HandoffSession asks the daemon to continue a session under a different agent,
@@ -121,7 +219,7 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 // actually performed (outgoing agent, incoming agent, attribution boundary).
 func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
 	var resp daemon.HandoffSessionResponse
-	err := c.call(daemon.AccountAwareHandoffMethod, req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), daemon.AccountAwareHandoffMethod, req, &resp)
 	if IsRouteNotServed(err) {
 		return daemon.HandoffSessionResponse{}, daemon.ErrAccountHandoffUnsupported
 	}
@@ -141,7 +239,7 @@ func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.Handof
 // caller cannot accidentally discard the destructive-addressing handle.
 func (c *Client) CreateTab(req daemon.CreateTabRequest) (daemon.CreateTabResponse, error) {
 	var resp daemon.CreateTabResponse
-	err := c.call("CreateTab", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "CreateTab", req, &resp)
 	// call() classifies a committed outcome generically; keep the payload on
 	// that path — a spawned tab whose rollback could not prove it absent
 	// (#3237) still has a minted identity the caller may need to target.
@@ -155,7 +253,7 @@ func (c *Client) CreateTab(req daemon.CreateTabRequest) (daemon.CreateTabRespons
 // name of the tab that was closed.
 func (c *Client) CloseTab(req daemon.CloseTabRequest) (string, error) {
 	var resp daemon.CloseTabResponse
-	if err := c.call("CloseTab", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "CloseTab", req, &resp); err != nil {
 		return "", err
 	}
 	return resp.Name, nil
@@ -167,7 +265,7 @@ func (c *Client) CloseTab(req daemon.CloseTabRequest) (string, error) {
 // caller must render and what the other tab verbs now address the tab by.
 func (c *Client) RenameTab(req daemon.RenameTabRequest) (string, error) {
 	var resp daemon.RenameTabResponse
-	if err := c.call("RenameTab", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "RenameTab", req, &resp); err != nil {
 		return "", err
 	}
 	return resp.Name, nil
@@ -181,8 +279,19 @@ func (c *Client) RenameTab(req daemon.RenameTabRequest) (string, error) {
 // roster through one method.
 func (c *Client) ReorderTab(req daemon.ReorderTabRequest) (daemon.ReorderTabResponse, error) {
 	var resp daemon.ReorderTabResponse
-	if err := c.call("ReorderTab", req, &resp); err != nil {
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "ReorderTab", req, &resp); err != nil {
 		return daemon.ReorderTabResponse{}, err
+	}
+	return resp, nil
+}
+
+// SetAttention sets or clears a session's attention request over /v1/SetAttention
+// — the same route the web clears it with, and the one `af sessions attention`
+// reaches under a remote target or a sandbox credential.
+func (c *Client) SetAttention(req daemon.SetAttentionRequest) (daemon.SetAttentionResponse, error) {
+	var resp daemon.SetAttentionResponse
+	if err := c.call("SetAttention", req, &resp); err != nil {
+		return daemon.SetAttentionResponse{}, err
 	}
 	return resp, nil
 }
@@ -205,7 +314,20 @@ func (c *Client) ResumeStatusPoll(req daemon.ResumeStatusPollRequest) error {
 // the daemon over these same HTTP routes the web UI uses, so the transport alone
 // cannot tell them apart and each client says which it is.
 func (c *Client) AddTask(t task.Task, actor task.Actor) error {
-	return c.call("AddTask", daemon.AddTaskRequest{Task: t, Actor: string(actor)}, &daemon.AddTaskResponse{})
+	_, err := c.AddTaskResult(t, actor)
+	return err
+}
+
+// AddTaskResult is AddTask returning the record the daemon stored, or nil when
+// the daemon predates the field or answered a committed-with-warning error. For a
+// remote target it also asks the daemon to validate the task's project path on its
+// own host (#5859).
+func (c *Client) AddTaskResult(t task.Task, actor task.Actor) (*task.Task, error) {
+	var resp daemon.AddTaskResponse
+	if err := c.call("AddTask", daemon.AddTaskRequest{Task: t, Actor: string(actor), ValidatePath: c.isRemote()}, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Task, nil
 }
 
 // UpdateTask asks the daemon to apply a field-level patch to the task with the
@@ -222,7 +344,7 @@ func (c *Client) AddTask(t task.Task, actor task.Actor) error {
 // actor names the calling surface for the audit trail — see AddTask.
 func (c *Client) UpdateTask(id string, update task.TaskUpdate, expect task.ProjectExpectation, actor task.Actor) (task.Task, error) {
 	var resp daemon.UpdateTaskResponse
-	if err := c.call("UpdateTask", daemon.UpdateTaskRequest{ID: id, Update: update, Expect: expect, Actor: string(actor)}, &resp); err != nil {
+	if err := c.call("UpdateTask", daemon.UpdateTaskRequest{ID: id, Update: update, Expect: expect, Actor: string(actor), ValidatePath: c.isRemote()}, &resp); err != nil {
 		return task.Task{}, err
 	}
 	return resp.Task, nil
@@ -260,8 +382,9 @@ func (c *Client) RemoveTask(id string, expect task.ProjectExpectation) error {
 // TriggerTask asks the daemon to fire a task now through the shared RunTask
 // firing path (the same entrypoint the scheduler uses). expect is the same
 // required project compare-and-swap as UpdateTask's (#3230).
-func (c *Client) TriggerTask(id string, expect task.ProjectExpectation) error {
-	return c.call("TriggerTask", daemon.TriggerTaskRequest{ID: id, Expect: expect}, &daemon.TriggerTaskResponse{})
+// actor names the calling surface for the task's audit trail (#6318).
+func (c *Client) TriggerTask(id string, expect task.ProjectExpectation, actor task.Actor) error {
+	return c.call("TriggerTask", daemon.TriggerTaskRequest{ID: id, Expect: expect, Actor: string(actor)}, &daemon.TriggerTaskResponse{})
 }
 
 // RestartTask asks the daemon to stop one enabled watch command and start a
@@ -304,8 +427,17 @@ func (c *Client) RestartTask(id string, expect task.ProjectExpectation) error {
 // drops the alarms) stays the read path for CLI/API callers that only need the
 // session list.
 func (c *Client) SnapshotWithAlarms(req daemon.SnapshotRequest) (daemon.SnapshotResponse, error) {
+	return c.SnapshotWithAlarmsCtx(context.Background(), req)
+}
+
+// SnapshotWithAlarmsCtx is SnapshotWithAlarms bounded by ctx. The local socket
+// carries no request deadline of its own, so a caller that must not park a
+// goroutine on a never-answered read — the rebind-conflict refresh, whose
+// deadline re-arms an inert form — bounds the transport itself rather than
+// only the wait on it (#4888 review).
+func (c *Client) SnapshotWithAlarmsCtx(ctx context.Context, req daemon.SnapshotRequest) (daemon.SnapshotResponse, error) {
 	var resp daemon.SnapshotResponse
-	if err := c.call("Snapshot", req, &resp); err != nil {
+	if err := c.callCtx(ctx, "Snapshot", req, &resp); err != nil {
 		return daemon.SnapshotResponse{}, err
 	}
 	return resp, nil
@@ -329,6 +461,32 @@ func (c *Client) ListBackends(req daemon.ListBackendsRequest) (daemon.ListBacken
 	var resp daemon.ListBackendsResponse
 	if err := c.call("ListBackends", req, &resp); err != nil {
 		return daemon.ListBackendsResponse{}, err
+	}
+	return resp, nil
+}
+
+// CheckHost asks the daemon to probe a listed host (empty: every listed host)
+// and record its readiness — POST /v1/CheckHost, the same route the web's
+// Hosts section calls. It dials the host, so unlike ListBackends it is not
+// free; the daemon refuses a name outside its own global host list before
+// anything is dialed.
+func (c *Client) CheckHost(req daemon.CheckHostRequest) (daemon.CheckHostResponse, error) {
+	var resp daemon.CheckHostResponse
+	if err := c.call("CheckHost", req, &resp); err != nil {
+		return daemon.CheckHostResponse{}, err
+	}
+	return resp, nil
+}
+
+// ListPrograms reports the daemon host's program catalog and the default a
+// program-less create resolves to for repoPath (#4889). For a remote target
+// this is the only honest answer — the remote daemon's default_program is
+// remote state the client's local config files cannot see.
+func (c *Client) ListPrograms(repoPath string) (daemon.ListProgramsResponse, error) {
+	var resp daemon.ListProgramsResponse
+	req := daemon.ListProgramsRequest{RepoPath: repoPath}
+	if err := c.call("ListPrograms", req, &resp); err != nil {
+		return daemon.ListProgramsResponse{}, err
 	}
 	return resp, nil
 }
@@ -364,6 +522,42 @@ func (c *Client) ListAccounts(agent, repoPath string) (daemon.ListAccountsRespon
 // a Go consumer. Unlike login, registration needs no terminal on the daemon
 // host: #3950 deliberately restores it for the config pane's remote target.
 
+// QuotaReport reads the daemon host's per-agent usage/quota report (#2983) —
+// the web's usage section and a remote `af quota` both render it. HTTP twin of
+// daemon.QuotaReport: the daemon reads ITS host's session records, so the
+// answer describes the daemon a remote client is actually pointed at — the
+// local-records read `af quota` used to refuse for exactly that reason.
+func (c *Client) QuotaReport() (daemon.QuotaReportResponse, error) {
+	var resp daemon.QuotaReportResponse
+	if err := c.call("QuotaReport", daemon.QuotaReportRequest{}, &resp); err != nil {
+		return daemon.QuotaReportResponse{}, err
+	}
+	return resp, nil
+}
+
+// HandoffStatus reads the daemon host's auto-handoff rails state (#6776
+// slice 5) — HTTP twin of daemon.HandoffStatus, so a remote
+// `af accounts handoff status` describes the daemon it is pointed at.
+func (c *Client) HandoffStatus() (daemon.HandoffStatusResponse, error) {
+	var resp daemon.HandoffStatusResponse
+	if err := c.call("HandoffStatus", daemon.HandoffStatusRequest{}, &resp); err != nil {
+		return daemon.HandoffStatusResponse{}, err
+	}
+	return resp, nil
+}
+
+// HandoffReset clears one named auto-handoff rail record on the daemon host
+// (#6776 slice 5) — HTTP twin of daemon.HandoffReset. One call is one
+// mutation: c.call does not replay, so an uncertain transport answer is the
+// caller's to surface, never resend behind the operator's back.
+func (c *Client) HandoffReset(req daemon.HandoffResetRequest) (daemon.HandoffResetResponse, error) {
+	var resp daemon.HandoffResetResponse
+	if err := c.call("HandoffReset", req, &resp); err != nil {
+		return daemon.HandoffResetResponse{}, err
+	}
+	return resp, nil
+}
+
 // RegisterAccount creates an account's credential directory on the daemon host
 // without logging in, for the config pane's Accounts section.
 func (c *Client) RegisterAccount(agent, name string) (daemon.RegisterAccountResponse, error) {
@@ -374,22 +568,61 @@ func (c *Client) RegisterAccount(agent, name string) (daemon.RegisterAccountResp
 	return resp, nil
 }
 
-// There is deliberately no ListProjects here. The web reads the registry over HTTP
-// (web/src/api.ts listProjects hits the daemon's /v1/ListProjects route directly),
-// but the two GO consumers read it in-process: the TUI's switcher union
-// (app/switch_project.go buildProjectListFrom) and the CLI's `af projects list`
-// (api/projects.go) both call config.ListProjects(), the same file-locked read the
-// daemon writes through — a read of on-disk config needs no round trip. A wrapper
-// here would be dead code whose only caller was its own test. RegisterProject stays
-// because it is a WRITE, which must go through the daemon (the single writer, #960).
-
 // RegisterProject registers a git checkout as a durable project through the
 // daemon (#2456) — the single-writer path the TUI's add-project action routes
-// through, replacing the legacy in-process root_agents write. The path is
+// through. The path is
 // resolved on the daemon's filesystem. HTTP twin of RegisterProject.
 func (c *Client) RegisterProject(path string) (config.Project, error) {
+	return c.registerProject(daemon.RegisterProjectRequest{Path: path})
+}
+
+// registerURLSlack is the transport margin added to the daemon's clone budget.
+const registerURLSlack = time.Minute
+
+// resumeAwareFloor is the REST budget floor for the synchronous calls that
+// can land on a paused sandbox and wait out its wake inside the request —
+// resume_cmd's contract budget (session.RemoteResumeBudget) plus the
+// transport rebind and the op's own work after it. A request that outlives
+// the generic REST bound this way does not report a failure for work the
+// daemon still completes, where a retry would then duplicate it (#5571 W11).
+// Read per call: the budget var is test-shrinkable.
+func resumeAwareFloor() time.Duration {
+	return session.RemoteResumeBudget() + time.Minute
+}
+
+// KillWakeBudget is how long a kill of a remote-hook session may legitimately
+// take: a teardown that cannot reach its host runs resume_cmd and then tears
+// down once more, all inside the request (#8339).
+func KillWakeBudget() time.Duration {
+	return resumeAwareFloor() + 2*time.Minute
+}
+
+// RegisterProjectURL asks the daemon to clone a git URL on ITS host, with its
+// credentials, under its projects_root, and register the checkout (W9.10).
+func (c *Client) RegisterProjectURL(url string) (config.Project, error) {
+	return c.registerProject(daemon.RegisterProjectRequest{URL: url})
+}
+
+func (c *Client) registerProject(req daemon.RegisterProjectRequest) (config.Project, error) {
 	var resp daemon.RegisterProjectResponse
-	if err := c.call("RegisterProject", daemon.RegisterProjectRequest{Path: path}, &resp); err != nil {
+	// A URL registration runs the clone inside the request, so the wait is
+	// derived from the daemon's own clone budget rather than a private shorter
+	// number that would report failure for a clone that then succeeds (#6093).
+	wait := time.Duration(0)
+	if req.URL != "" {
+		wait = projectclone.Budget + registerURLSlack
+	}
+	if err := c.callCtxMin(context.Background(), wait, "RegisterProject", req, &resp); err != nil {
+		return config.Project{}, err
+	}
+	return resp.Project, nil
+}
+
+// SetProjectColor sets or clears (empty color) a registered project's display
+// color through the daemon — the single writer. HTTP twin of SetProjectColor.
+func (c *Client) SetProjectColor(req daemon.SetProjectColorRequest) (config.Project, error) {
+	var resp daemon.SetProjectColorResponse
+	if err := c.call("SetProjectColor", req, &resp); err != nil {
 		return config.Project{}, err
 	}
 	return resp.Project, nil
@@ -399,10 +632,86 @@ func (c *Client) RegisterProject(path string) (config.Project, error) {
 // path through the daemon — the single writer (#960) — which resolves the path
 // on its own filesystem, refuses a root another project owns, and publishes
 // projects.changed. HTTP twin of RebindProject.
-func (c *Client) RebindProject(id, path string) (config.Project, error) {
+//
+// expectedRoot and expectedCheckoutID are the (root, checkout) pair the caller
+// showed the user; the daemon applies the rebind only while the registry still
+// records BOTH, and otherwise answers with a *ProjectReboundError (#4822 spec).
+// Both empty means no precondition.
+//
+// A guarded send goes to RebindProjectGuarded: the ROUTE is the capability
+// check, atomic with the mutation (#4888 review). A daemon that predates it
+// answers its marked catch-all 404 — definitive proof the precondition would
+// be ignored — mapped here to daemon.ErrGuardedRebindUnsupported; an
+// intermediary's unmarked 404 stays UnconfirmedHTTPResponseError, since a proxy
+// cannot prove the request did not reach a handler. No Ping probe decides:
+// it is never affine with the mutation it predicts.
+func (c *Client) RebindProject(id, expectedRoot, expectedCheckoutID, path string) (config.Project, error) {
+	method := "RebindProject"
+	if expectedRoot != "" || expectedCheckoutID != "" {
+		method = "RebindProjectGuarded"
+	}
 	var resp daemon.RebindProjectResponse
-	if err := c.call("RebindProject", daemon.RebindProjectRequest{ID: id, Path: path}, &resp); err != nil {
+	req := daemon.RebindProjectRequest{ID: id, Path: path, ExpectedRoot: expectedRoot, ExpectedCheckoutID: expectedCheckoutID}
+	if err := c.call(method, req, &resp); err != nil {
+		if method == "RebindProjectGuarded" && IsRouteNotServed(err) {
+			return config.Project{}, daemon.ErrGuardedRebindUnsupported
+		}
 		return config.Project{}, err
 	}
 	return resp.Project, nil
+}
+
+// ProjectReboundError is the daemon's definitive refusal of a rebind whose
+// expected root no longer matched the registry: another rebind landed first
+// (apiproto.ErrorCodeProjectRebound, #4822). Nothing was written. Detail is the
+// daemon's message, which names the root the project is bound to now.
+type ProjectReboundError struct {
+	Detail string
+}
+
+func (e *ProjectReboundError) Error() string { return e.Detail }
+
+// IsProjectRebound reports whether err (or anything it wraps) is a
+// ProjectReboundError.
+func IsProjectRebound(err error) bool {
+	var rebound *ProjectReboundError
+	return errors.As(err, &rebound)
+}
+
+// SendPrompt asks the daemon to deliver a prompt to an existing session and
+// returns the delivery observation, HTTP twin of daemon.SendPromptWithStatus. A
+// daemon that predates the Status field answers without one; that proves only
+// that submission returned, so it reports could-not-confirm rather than a
+// manufactured "delivered".
+func (c *Client) SendPrompt(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
+	var resp daemon.SendPromptResponse
+	// A prompt to a paused sandbox waits out the wake inside the request —
+	// resume_cmd's contract budget plus the transport rebind and the delivery
+	// after it — so this call's floor clears the resume contract rather than
+	// reporting a failure for a prompt the daemon still delivers (a retry
+	// would then duplicate it) (#5571 W11).
+	if err := c.callCtxMin(context.Background(), resumeAwareFloor(), "SendPrompt", req, &resp); err != nil {
+		return session.PromptCouldNotConfirm, err
+	}
+	if !resp.Status.Valid() {
+		return session.PromptCouldNotConfirm, nil
+	}
+	return resp.Status, nil
+}
+
+// ListProjects reads the daemon's own project registry (HTTP twin of
+// config.ListProjects run on the daemon's host), so a remote `af projects list`
+// describes the targeted machine rather than this one.
+func (c *Client) ListProjects() ([]config.Project, error) {
+	return c.ListProjectsContext(context.Background())
+}
+
+// ListProjectsContext is ListProjects bound to ctx, for a caller (the TUI's
+// poll) that must be able to abandon the read.
+func (c *Client) ListProjectsContext(ctx context.Context) ([]config.Project, error) {
+	var resp daemon.ListProjectsResponse
+	if err := c.callCtx(ctx, "ListProjects", daemon.ListProjectsRequest{}, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Projects, nil
 }

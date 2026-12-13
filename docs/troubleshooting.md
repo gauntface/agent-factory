@@ -27,6 +27,9 @@ that accumulate silently rather than failing loudly:
 - `af_` tmux sessions with no backing session record;
 - abandoned agent-factory homes and daemons under the temp dir, and temp
   directories holding nothing but a socket nobody answers on;
+- free space on each filesystem backing the AF home and the session worktree
+  parent — a warning under the low watermark and a failure nearly full, before
+  state writes, checkouts, and archives start hitting ENOSPC;
 - daemon health: control socket, autostart unit, pid file, binary freshness;
 - client/daemon version skew, and the ways a stale daemon survives an upgrade —
   a second daemon on this home, an autostart unit launching a different `af`
@@ -45,10 +48,9 @@ issues remain; exit status 1 with `unresolved == 0` means checks did not finish.
 case. It is omitted when empty. Advisory warnings alone still allow exit 0.
 
 Rows can also carry `INFO`: a deliberate unknown — something visible but not
-comparable, like a `root` session the daemon adopted rather than launched and
-whose resolved runtime command therefore was never recorded. An `INFO` row is
-neither a problem nor an unfinished check; it appears in the report and the
-`summary.info` count, and never contributes to the exit code.
+comparable. An `INFO` row is neither a problem nor an unfinished check; it
+appears in the report and the `summary.info` count, and never contributes to
+the exit code.
 
 Two flags are worth knowing:
 
@@ -69,6 +71,12 @@ crash, a reboot, or a worktree someone deleted by hand. Select it and press
 **`r`**, or run `af sessions restore <title>`. Restore is the right move first;
 `af sessions kill` is permanent and takes uncommitted work with it.
 
+**A session says [kill pending].** You killed it, and af has not been able to
+finish: the row has the last cause and how many attempts failed. af keeps trying,
+so a host that comes back ends it. If the host is gone for good, the row names
+the command that drops af's record, once enough attempts have failed. The fields
+are in the [HTTP API guide](http-api.md#pending-kill).
+
 **A session is idle and you cannot tell why.** Every idle row carries the reason
 the daemon can mechanically establish — `usage limit`, `process exited`,
 `no change after delivery`, `pane changed · 12m ago`. It never claims the agent
@@ -88,7 +96,7 @@ replacement pane because the mission may already have landed. If it did, retire
 the mission without resending it — **Mark delivered** in the TUI's `c` picker,
 **Mark delivered** in the web pane header, or
 `af sessions retry-limit <title> --delivered`; resending would double-deliver a
-mission that already landed. If it did not, resend it — **Try send** in the TUI
+mission that already landed. If it did not, resend it — **Retry send** in the TUI
 `c` picker, **Retry handoff** in the web pane header, or run
 `af sessions retry-limit <title>`. af never retries this ambiguous submission on
 its own, and later prompts do not change that decision.

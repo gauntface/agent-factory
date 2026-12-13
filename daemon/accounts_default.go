@@ -7,6 +7,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 // The project's default credential account, applied where every surface passes
@@ -42,22 +43,6 @@ func applyDefaultAccount(cfg *config.Config, req *CreateSessionRequest) error {
 		// every case, by the launch boundary itself.
 		return nil
 	}
-	if req.allowReserved {
-		// The daemon's own root-agent ensure loop, and deliberately out of scope.
-		//
-		// A root agent is an always-ensured singleton whose command comes from
-		// `[root_agent]` config rather than from an agent enum — a full command
-		// string, with `--dangerously-skip-permissions` ensured. Nothing has
-		// established that the account boundary can PROVE that shape of launch, and
-		// the boundary fails closed: pulling roots into account scoping as a side
-		// effect of a per-project preference could leave a project's guaranteed
-		// session refusing to start on every ensure tick, for a key the user set
-		// about their ordinary creates. #3386 is about sessions a person makes.
-		//
-		// Scoping a root deliberately belongs in `[root_agent]`, beside the program
-		// it already names, where it would be a choice rather than a consequence.
-		return nil
-	}
 	// The LABEL's agent, which is what an account name is validated against
 	// everywhere else (api/sessions.go, app/account_picker.go). A program_overrides
 	// entry that points the label at another agent is refused by
@@ -67,7 +52,19 @@ func applyDefaultAccount(cfg *config.Config, req *CreateSessionRequest) error {
 	if agent == "" {
 		return nil
 	}
-	project, global := config.DefaultAccountLayersFor(cfg, req.RepoPath, agent)
+	// Read-only, with a launch's patience: the default account decides the
+	// identity the launch runs as. A project config that cannot be read refuses
+	// the create — the global default would bypass the project's own account or
+	// its opt-out (#7077 review). An answered failure keeps the global fallback.
+	var resolved *config.ResolvedConfig
+	if strings.TrimSpace(req.RepoPath) != "" {
+		var rerr error
+		resolved, rerr = checkProjectConfigForLaunch(req.RepoPath)
+		if session.IsProjectConfigUnknown(rerr) {
+			return fmt.Errorf("cannot pick the default account for this session: %w", rerr)
+		}
+	}
+	project, global := config.DefaultAccountLayersFromResolved(cfg, resolved, agent)
 	name := agentaccount.Resolve(req.Account, project.Name, global.Name)
 	if name == "" {
 		return nil

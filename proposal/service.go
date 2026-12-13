@@ -17,6 +17,17 @@ type Session struct {
 	ID     string
 	Title  string
 	RepoID string
+	// OffBox is true when the session's workspace is not on the daemon host
+	// (docker, ssh, sandbox), so its agent cannot open the store's files.
+	OffBox bool
+	// Ready means the agent is idle and its pane takes input.
+	Ready bool
+	// Paused means a client holds the pane's delivery hold (an attached TUI
+	// or a mid-line draft), so a paste could splice into the user's input.
+	Paused bool
+	// NoAgent means the session has no live pane to deliver into (dead, lost,
+	// archived, or not loaded): a delivery is owed until the agent is back.
+	NoAgent bool
 }
 
 // Host is the daemon side of the service: session lookup, the session's Docs
@@ -34,11 +45,9 @@ type Host interface {
 	CloseDocsTabs(sessionID, slug string) (string, error)
 	// Publish sends a proposal.changed event.
 	Publish(Change)
-	// SendPrompt delivers a push prompt to the session through the same path
+	// SendPrompt delivers a prompt to the session through the same path
 	// as af sessions send-prompt.
 	SendPrompt(sessionID, prompt string) (Delivery, error)
-	// PublishPush sends a proposal.push event.
-	PublishPush(PushStatus)
 }
 
 // Change is the payload of a proposal.changed event. Commit is nil for an
@@ -71,6 +80,14 @@ type Summary struct {
 	Rules            string   `json:"rules,omitempty"`
 	Tab              string   `json:"tab,omitempty"`
 	TabError         string   `json:"tab_error,omitempty"`
+	// RulesDelivery reports what a request that asked for the contract to be
+	// delivered to the agent did with it: "delivered", "unconfirmed", "held"
+	// (still owed to the agent), or "failed". It is empty when the request did
+	// not ask for delivery.
+	RulesDelivery string `json:"rules_delivery,omitempty"`
+	// RulesError is why the contract did not reach the agent for the
+	// "held"/"unconfirmed"/"failed" states above.
+	RulesError string `json:"rules_error,omitempty"`
 }
 
 // DetachResult is the result of Service.Detach.
@@ -111,16 +128,19 @@ type Service struct {
 	mu      sync.Mutex
 	watch   watchState
 	lastSet map[string]map[string][]string
-	// push maps session id → push state.
-	push  map[string]*pushEntry
-	now   func() time.Time
-	spawn func(func())
+	// briefs maps session id → briefing send state (the durable debt lives on
+	// the session's briefing marker; this is only the in-flight send's guard).
+	briefs map[string]*briefEntry
+	now    func() time.Time
+	spawn  func(func())
+	// fence refuses a save that arrives after a later save of the same writer.
+	fence fenceTable
 }
 
 // NewService returns a service that uses host.
 func NewService(host Host) *Service {
 	return &Service{
-		host: host, watch: newWatchState(), push: map[string]*pushEntry{},
+		host: host, watch: newWatchState(), briefs: map[string]*briefEntry{},
 		now: time.Now, spawn: func(f func()) { go f() },
 	}
 }
@@ -152,7 +172,7 @@ func (s *Service) resolve(t Target) (*resolved, error) {
 	case t.RepoID != "":
 		r.repoID = t.RepoID
 	default:
-		path, err := config.ResolveUserPath(t.RepoPath)
+		path, err := config.ResolveDaemonHostPath(t.RepoPath)
 		if err != nil {
 			return nil, err
 		}
@@ -286,8 +306,10 @@ func (s *Service) Get(t Target, slug string) (*Detail, error) {
 }
 
 // Start creates proposal slug for the session, attaches the session, and opens
-// its Docs tab.
-func (s *Service) Start(sessionID, slug string, docs []string) (*Summary, error) {
+// its Docs tab. deliverRules asks the service to deliver the rules to the
+// agent as a prompt (the web's start); a plain false only returns them for
+// the caller to show (the CLI's start).
+func (s *Service) Start(sessionID, slug string, docs []string, deliverRules bool) (*Summary, error) {
 	if err := ValidateSlug(slug); err != nil {
 		return nil, err
 	}
@@ -295,18 +317,29 @@ func (s *Service) Start(sessionID, slug string, docs []string) (*Summary, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseOffBox(r); err != nil {
+		return nil, err
+	}
 	if len(docs) == 0 {
 		docs = BuiltinTemplates
+	}
+	before, err := r.store.Head()
+	if err != nil {
+		return nil, err
 	}
 	if err := r.store.Create(slug, docs, agentCommitter(r)); err != nil {
 		return nil, err
 	}
-	return s.attach(r, slug)
+	if own, err := r.store.Head(); err == nil {
+		s.publishSnapshot(r, before, own)
+	}
+	return s.attach(r, slug, deliverRules)
 }
 
 // Attach attaches the session to proposal slug and opens its Docs tab. With
-// an empty slug it reports the current proposal again.
-func (s *Service) Attach(sessionID, slug string) (*Summary, error) {
+// an empty slug it reports the current proposal again. deliverRules delivers
+// the rules to the agent as a prompt like Start's flag.
+func (s *Service) Attach(sessionID, slug string, deliverRules bool) (*Summary, error) {
 	r, err := s.sessionTarget(sessionID)
 	if err != nil {
 		return nil, err
@@ -321,20 +354,51 @@ func (s *Service) Attach(sessionID, slug string) (*Summary, error) {
 		}
 		slug = current
 	}
-	return s.attach(r, slug)
+	return s.attach(r, slug, deliverRules)
 }
 
-func (s *Service) attach(r *resolved, slug string) (*Summary, error) {
+func refuseOffBox(r *resolved) error {
+	if !r.session.OffBox {
+		return nil
+	}
+	return fmt.Errorf("session %q runs off-box (docker/ssh/sandbox), so its agent cannot open the proposal docs on the daemon host: start or attach the proposal from a session with a local worktree", r.session.Title)
+}
+
+func (s *Service) attach(r *resolved, slug string, deliverRules bool) (*Summary, error) {
+	if err := refuseOffBox(r); err != nil {
+		return nil, err
+	}
 	previous, err := r.store.Attached(r.session.ID)
+	if errors.Is(err, errBadAttachment) {
+		previous, err = "", nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err := r.store.Attach(slug, r.session.ID); err != nil {
+	if previous != "" && previous != slug {
+		if err := r.store.RequireSlug(slug); err != nil {
+			return nil, err
+		}
+		if _, err := s.host.CloseDocsTabs(r.session.ID, previous); err != nil {
+			return nil, fmt.Errorf("still attached to %s: closing its Docs tab failed: %w", previous, err)
+		}
+	}
+	before, err := r.store.Head()
+	if err != nil {
 		return nil, err
 	}
-	if previous != "" && previous != slug {
-		_, _ = s.host.CloseDocsTabs(r.session.ID, previous)
+	if deliverRules {
+		// The attachment and the briefing debt commit together, so the
+		// briefing machinery can never see an attach whose contract is not yet owed.
+		err = r.store.AttachOwing(slug, r.session.ID)
+	} else {
+		err = r.store.Attach(slug, r.session.ID)
 	}
+	if err != nil {
+		return nil, err
+	}
+	s.invalidateBrief(r.session.ID)
+	s.publishSnapshot(r, before, "")
 	info, err := s.summary(r, slug)
 	if err != nil {
 		return nil, err
@@ -345,6 +409,9 @@ func (s *Service) attach(r *resolved, slug string) (*Summary, error) {
 		info.TabError = err.Error()
 	} else {
 		info.Tab = tab
+	}
+	if deliverRules {
+		s.brief(r, slug, info)
 	}
 	return info, nil
 }
@@ -363,16 +430,28 @@ func (s *Service) Detach(sessionID string) (*DetachResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	slug, err := r.store.Detach(r.session.ID)
+	slug, err := r.store.Attached(r.session.ID)
+	if errors.Is(err, errBadAttachment) {
+		if _, err := r.store.Detach(r.session.ID); err != nil {
+			return nil, err
+		}
+		s.invalidateBrief(r.session.ID)
+		return &DetachResult{Detached: true}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	res := &DetachResult{Slug: slug, Detached: slug != ""}
-	if slug != "" {
-		if res.Tab, err = s.host.CloseDocsTabs(r.session.ID, slug); err != nil {
-			return nil, fmt.Errorf("detached from %s, but closing its Proposal tab failed: %w", slug, err)
-		}
+	if slug == "" {
+		return res, nil
 	}
+	if res.Tab, err = s.host.CloseDocsTabs(r.session.ID, slug); err != nil {
+		return nil, fmt.Errorf("still attached to %s: closing its Proposal tab failed: %w", slug, err)
+	}
+	if _, err := r.store.Detach(r.session.ID); err != nil {
+		return nil, err
+	}
+	s.invalidateBrief(r.session.ID)
 	return res, nil
 }
 
@@ -382,8 +461,36 @@ func (s *Service) Changes(sessionID string) (*Changes, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer s.markUnsentStale("", "", r.session.ID)
-	return r.store.Changes(r.session.ID)
+	before, err := r.store.Head()
+	if err != nil {
+		return nil, err
+	}
+	c, err := r.store.Changes(r.session.ID)
+	if err != nil {
+		return c, err
+	}
+	s.publishSnapshot(r, before, "")
+	return c, nil
+}
+
+// publishSnapshot publishes the docs that the external snapshot a call took
+// before its own work changed: the commits after before, up to the parent of
+// own, the call's own commit, or up to HEAD when own is "".
+func (s *Service) publishSnapshot(r *resolved, before, own string) {
+	after, err := r.store.Head()
+	if own != "" {
+		after, err = r.store.gitTrim("rev-parse", "--verify", own+"^")
+	}
+	if err != nil || before == "" || after == before {
+		return
+	}
+	docs, err := r.store.changedDocs(before, after)
+	if err != nil {
+		return
+	}
+	for _, d := range docs {
+		s.committed(r, d.slug, d.file, after, AuthorExternal)
+	}
 }
 
 // Checkpoint commits the session's edits to its proposal.
@@ -392,8 +499,26 @@ func (s *Service) Checkpoint(sessionID string) (*Checkpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer s.markUnsentStale("", "", r.session.ID)
-	return r.store.Checkpoint(r.session.ID)
+	before, err := r.store.Head()
+	if err != nil {
+		return nil, err
+	}
+	cp, err := r.store.Checkpoint(r.session.ID)
+	if err != nil {
+		return cp, err
+	}
+	s.publishSnapshot(r, before, cp.Commit)
+	if cp.Commit == "" {
+		return cp, nil
+	}
+	files, _, err := r.store.commitDiff(cp.Commit, cp.Slug)
+	if err != nil {
+		return cp, nil
+	}
+	for _, f := range files {
+		s.committed(r, cp.Slug, f, cp.Commit, AuthorAgent)
+	}
+	return cp, nil
 }
 
 func agentCommitter(r *resolved) Committer {
@@ -425,10 +550,18 @@ func (s *Service) AddDoc(t Target, slug, name string, author Author) (*DocResult
 	if err != nil {
 		return nil, err
 	}
-	file, commit, err := r.store.AddDoc(slug, name, by)
+	before, err := r.store.Head()
 	if err != nil {
 		return nil, err
 	}
+	file, commit, err := r.store.AddDoc(slug, name, by)
+	if err != nil {
+		// The snapshot of other docs' disk edits may have landed before the add
+		// failed; publish it so attached tabs do not go stale (#5594).
+		s.publishSnapshot(r, before, "")
+		return nil, err
+	}
+	s.publishSnapshot(r, before, commit)
 	s.committed(r, slug, file, commit, author)
 	return &DocResult{Slug: slug, Doc: file, Path: filepath.Join(r.store.SlugPath(slug), file), Commit: commit}, nil
 }
@@ -443,10 +576,18 @@ func (s *Service) RemoveDoc(t Target, slug, doc string, author Author) (*DocResu
 	if err != nil {
 		return nil, err
 	}
-	file, commit, err := r.store.RemoveDoc(slug, doc, by)
+	before, err := r.store.Head()
 	if err != nil {
 		return nil, err
 	}
+	file, commit, err := r.store.RemoveDoc(slug, doc, by)
+	if err != nil {
+		// The snapshot of other docs' disk edits may have landed before the
+		// removal failed; publish it so attached tabs do not go stale (#5594).
+		s.publishSnapshot(r, before, "")
+		return nil, err
+	}
+	s.publishSnapshot(r, before, commit)
 	s.committed(r, slug, file, commit, author)
 	return &DocResult{Slug: slug, Doc: file, Path: filepath.Join(r.store.SlugPath(slug), file), Commit: commit}, nil
 }
@@ -457,11 +598,15 @@ func (s *Service) Read(t Target, slug, doc string) (*ReadResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	text, file, commit, err := r.store.ReadAt(slug, doc)
+	text, file, commit, snapshotted, err := r.store.ReadAt(slug, doc)
 	if err != nil {
 		return nil, err
 	}
-	s.seen(r, slug, file)
+	if snapshotted {
+		s.committed(r, slug, file, commit, AuthorExternal)
+	} else {
+		s.seen(r, slug, file)
+	}
 	return &ReadResult{Slug: slug, Doc: file, Text: text, Commit: commit}, nil
 }
 
@@ -475,10 +620,16 @@ func (s *Service) Write(t Target, slug, doc, text string, author Author) (*DocRe
 	if err != nil {
 		return nil, err
 	}
-	file, commit, err := r.store.Write(slug, doc, text, by)
+	before, err := r.store.Head()
 	if err != nil {
 		return nil, err
 	}
+	file, commit, err := r.store.Write(slug, doc, text, by)
+	if err != nil {
+		s.publishSnapshot(r, before, "")
+		return nil, err
+	}
+	s.publishSnapshot(r, before, commit)
 	if commit != "" {
 		s.committed(r, slug, file, commit, author)
 	}
@@ -487,6 +638,16 @@ func (s *Service) Write(t Target, slug, doc, text string, author Author) (*DocRe
 
 // Save is the Docs tab save: a human edit with a three-way merge against base.
 func (s *Service) Save(t Target, slug, doc, text, base string) (*SaveDocResult, error) {
+	return s.SaveFenced(t, slug, doc, text, base, "", 0)
+}
+
+// SaveFenced is Save with a writer fence. writer names one editor (a Docs tab's sync) and seq
+// counts its saves upward: a save whose seq is not above the highest the daemon has seen from
+// that writer for the doc is refused with a *StaleSaveError and commits nothing. That is what
+// stops a request that outlived its client (a timeout, a closed tab) from landing after the
+// writer's later saves: a three-way merge against base cannot, because the late edit merges
+// cleanly. An empty writer or a zero seq is not fenced.
+func (s *Service) SaveFenced(t Target, slug, doc, text, base, writer string, seq int64) (*SaveDocResult, error) {
 	r, err := s.resolve(t)
 	if err != nil {
 		return nil, err
@@ -495,14 +656,35 @@ func (s *Service) Save(t Target, slug, doc, text, base string) (*SaveDocResult, 
 	if n, err := NormalizeDocName(doc); err == nil {
 		file = docFile(n)
 	}
-	res, err := r.store.Save(slug, doc, text, base)
+	var guard SaveGuard
+	if writer != "" && seq > 0 {
+		// Checked, saved and recorded inside the store's lock: two saves of one writer cannot both
+		// pass, and a save that does not commit (a conflict, an I/O error) leaves the mark where it
+		// was, so the writer can send it again with the same seq.
+		guard = &writerGuard{table: &s.fence, key: r.repoID + "\x00" + slug + "\x00" + file + "\x00" + writer, writer: writer, seq: seq}
+	}
+	before, err := r.store.Head()
 	if err != nil {
 		return nil, err
 	}
-	if res.saved {
+	res, err := r.store.SaveGuarded(slug, doc, text, base, guard)
+	if err != nil {
+		var conflict *ConflictError
+		if errors.As(err, &conflict) {
+			if conflict.snapshotted {
+				s.committed(r, slug, file, conflict.Versions.Head, AuthorExternal)
+			}
+		} else {
+			s.publishSnapshot(r, before, "")
+		}
+		return nil, err
+	}
+	switch {
+	case res.saved:
 		s.committed(r, slug, file, res.Commit, AuthorHuman)
-		s.noteHumanSave(r, slug)
-	} else {
+	case res.snapshotted:
+		s.committed(r, slug, file, res.Commit, AuthorExternal)
+	default:
 		s.seen(r, slug, file)
 	}
 	return &SaveDocResult{Slug: slug, Doc: file, SaveResult: *res}, nil

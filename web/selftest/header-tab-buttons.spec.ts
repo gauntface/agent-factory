@@ -41,7 +41,7 @@ async function carrySessionActionsToPhone(
 async function splitTabToRight(page: Page, index: number): Promise<void> {
   await page.evaluate((tabIndex) => {
     const tab = document.querySelector<HTMLElement>(`.af-tab[data-tab-index="${tabIndex}"]`);
-    const pane = document.querySelector<HTMLElement>(".af-term-host .af-pane");
+    const pane = document.querySelector<HTMLElement>(".af-term-host .af-pane:not(.af-pane-hidden)");
     if (!tab || !pane) throw new Error("drag source or target pane not found");
     const transfer = new DataTransfer();
     tab.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: transfer }));
@@ -93,6 +93,64 @@ for (const width of [1280, 390]) {
     await expect(page.locator(".af-toast")).toContainText("header test refusal");
   });
 }
+
+test("holding t creates one terminal tab, not one per key repeat", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 844 });
+  const snapshot = await (await request.post("/v1/Snapshot", { data: {} })).json();
+  const session = snapshot.data.instances.find((s: { title: string }) =>
+    s.title === (process.env.AF_WEB_SESSION_A ?? "probe-a"));
+  expect(session?.id).toBeTruthy();
+  let creates = 0;
+  await page.route("**/v1/CreateTab", route => {
+    creates += 1;
+    return route.fulfill({ json: { data: null, error: { message: "header test refusal", daemon_rejected: true } } });
+  });
+  await page.goto(`/#/session/${encodeURIComponent(session.id)}`);
+  await expect(page.locator(".af-term-title")).toHaveText(session.title);
+  await page.keyboard.press("Control+]");
+  await page.keyboard.down("t");
+  await page.keyboard.down("t");
+  await page.keyboard.down("t");
+  await page.keyboard.up("t");
+  await expect(page.locator(".af-toast")).toContainText("header test refusal");
+  expect(creates).toBe(1);
+});
+
+test("double-clicking a header tab button creates one tab", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 844 });
+  const snapshot = await (await request.post("/v1/Snapshot", { data: {} })).json();
+  const session = snapshot.data.instances.find((s: { title: string }) =>
+    s.title === (process.env.AF_WEB_SESSION_A ?? "probe-a"));
+  expect(session?.id).toBeTruthy();
+  let creates = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/v1/CreateTab", async route => {
+    creates += 1;
+    await held;
+    await route.fulfill({ json: { data: null, error: { message: "header test refusal", daemon_rejected: true } } });
+  });
+  await page.goto(`/#/session/${encodeURIComponent(session.id)}`);
+  await expect(page.locator(".af-term-title")).toHaveText(session.title);
+  const terminal = page.getByRole("button", { name: "New terminal tab", exact: true });
+  await terminal.dblclick();
+  await expect.poll(() => creates).toBe(1);
+  release();
+  await expect(page.locator(".af-toast")).toContainText("header test refusal");
+  expect(creates).toBe(1);
+});
+
+test("phone header tab button dismisses an open More app controls menu", async ({ page, request }) => {
+  const { controls } = await carrySessionActionsToPhone(page, request);
+  await page.route("**/v1/CreateTab", route =>
+    route.fulfill({ json: { data: null, error: { message: "header test refusal", daemon_rejected: true } } }));
+  const terminal = page.getByRole("button", { name: "New terminal tab", exact: true });
+  await expect(terminal).toBeVisible();
+  await terminal.focus();
+  await page.keyboard.press("Enter");
+  await expect(controls).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".af-appbar-tools")).toBeHidden();
+});
 
 for (const key of ["Enter", "Space"]) {
   test(`phone ${key} and Escape dismiss carried desktop session actions`, async ({ page, request }) => {
@@ -214,7 +272,7 @@ test("phone touch pane drop dismisses carried Session actions before recompositi
   });
   await expect(page.locator("body")).toHaveClass(/af-dragging-tab/, { timeout: 2_000 });
   await page.locator(".af-tabbar").evaluate((bar, { pointerId, from }) => {
-    const pane = document.querySelector<HTMLElement>(".af-term-host .af-pane");
+    const pane = document.querySelector<HTMLElement>(".af-term-host .af-pane:not(.af-pane-hidden)");
     if (!pane) throw new Error("focused pane not found");
     const r = pane.getBoundingClientRect();
     const x = r.left + r.width / 2;

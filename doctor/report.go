@@ -214,7 +214,7 @@ func renderRows(r *Report, fixMode, verbose bool) []renderRow {
 // and test-residue-dir because the box #4170 was filed from held 7,642 of them.
 func collapsibleFinding(check string) bool {
 	switch check {
-	case "orphaned-process", "escaped-process", "possible-orphan", "runaway-cpu", "stale-temp-home",
+	case "orphaned-process", "escaped-process", "foreign-home-process", "foreign-home-unresolved", "possible-orphan", "runaway-cpu", "stale-temp-home",
 		checkLeakedDaemon, checkDeadSocketHome, checkTestResidueDir:
 		return true
 	default:
@@ -239,7 +239,7 @@ func collapseProcessFindings(findings []Finding, fixMode bool, incomplete []stri
 		partial[check] = true
 	}
 	var rows []renderRow
-	for _, check := range []string{"orphaned-process", "escaped-process", "possible-orphan", "runaway-cpu", "stale-temp-home",
+	for _, check := range []string{"orphaned-process", "escaped-process", "foreign-home-process", "foreign-home-unresolved", "possible-orphan", "runaway-cpu", "stale-temp-home",
 		checkLeakedDaemon, checkDeadSocketHome, checkTestResidueDir} {
 		group := byCheck[check]
 		if len(group) == 0 {
@@ -352,6 +352,10 @@ func collapsedProcessName(check string) string {
 		return "orphaned-processes"
 	case "escaped-process":
 		return "escaped-processes"
+	case "foreign-home-process":
+		return "foreign-home-processes"
+	case "foreign-home-unresolved":
+		return "foreign-home-unresolved"
 	case "possible-orphan":
 		return "possible-orphans"
 	case "runaway-cpu":
@@ -386,9 +390,17 @@ func unproven(findings []Finding) int {
 func collapsedProcessDetail(check string, total, unproven, fixable, fixed, failed int, fixMode bool) string {
 	switch check {
 	case "orphaned-process":
-		parts := []string{fmt.Sprintf("%s from dead sessions", plural(total, "orphaned process", "orphaned processes"))}
+		// Not every row on this key is a confirmed orphan: report-only rows
+		// mean death could not be corroborated (or a live session's pane
+		// tree could not be read). The collapsed text must not assert death
+		// for them — only the fixable share is proven dead (#6716).
+		parts := []string{fmt.Sprintf("%s from sessions absent from the live listing",
+			plural(total, "marked process", "marked processes"))}
 		if fixable > 0 {
-			parts = append(parts, fmt.Sprintf("%d safe to clean", fixable))
+			parts = append(parts, fmt.Sprintf("%d proven dead and safe to clean", fixable))
+		}
+		if unproven > 0 {
+			parts = append(parts, fmt.Sprintf("%d reported, not killed", unproven))
 		}
 		if fixMode && fixed > 0 {
 			parts = append(parts, fmt.Sprintf("%d fixed", fixed))
@@ -399,6 +411,20 @@ func collapsedProcessDetail(check string, total, unproven, fixable, fixed, faile
 		return strings.Join(parts, ", ")
 	case "escaped-process":
 		return fmt.Sprintf("%s escaped live session pane trees", plural(total, "process", "processes"))
+	case "foreign-home-process":
+		return fmt.Sprintf("%s from another agent-factory home — not attributed to this install", plural(total, "process", "processes"))
+	case "foreign-home-unresolved":
+		// Ownership here is UNPROVEN, not confirmed foreign: a missing or
+		// relative marker, an unreadable or home-less environment, a
+		// derived home that does not exist, or an ancestor chain that
+		// could not be verified — every reason routed here means the
+		// detector refused to identify a specific install. The collapsed
+		// row must say only that: asserting the definite "from another
+		// agent-factory home" claim the foreign-home-process row makes —
+		// or narrowing the cause to one of the reasons — would state, in
+		// the default view, exactly the conclusion the detector withheld
+		// (the same harm the stale-temp-home hedge exists for, #6704).
+		return fmt.Sprintf("%s whose agent-factory home could not be proven — not attributed to this install", plural(total, "process", "processes"))
 	case "possible-orphan":
 		return fmt.Sprintf("%s belong to dead tmux servers without agent-factory markers", plural(total, "process", "processes"))
 	case "runaway-cpu":
@@ -505,6 +531,10 @@ func collapsedProcessRemediation(check string, fixable int, fixMode bool) string
 		return "rerun with `--verbose` for per-process details; inspect report-only processes manually"
 	case "escaped-process":
 		return "rerun with `--verbose` for details; inspect the live session or stop the process manually"
+	case "foreign-home-process":
+		return "rerun with `--verbose` for per-process details; run `af doctor` with the other AGENT_FACTORY_HOME active to manage them"
+	case "foreign-home-unresolved":
+		return "rerun with `--verbose` for per-process details; inspect unproven processes manually — none are attributed to this install"
 	case "possible-orphan":
 		return "rerun with `--verbose` for details; verify ownership before killing anything manually"
 	case "runaway-cpu":
@@ -657,10 +687,14 @@ func findingRemediation(f Finding, fixMode bool) string {
 	switch f.Check {
 	case "escaped-process", "runaway-cpu":
 		return "inspect the live session or stop the process manually"
+	case "foreign-home-process":
+		return "run `af doctor` with the owning AGENT_FACTORY_HOME active, or inspect manually"
+	case "foreign-home-unresolved":
+		return "inspect the process manually to identify its owning install"
 	case "possible-orphan":
 		return "verify ownership, then kill the process manually if stale"
 	case "orphaned-process":
-		return "run `af doctor` with the owning AGENT_FACTORY_HOME active, or inspect manually"
+		return "inspect the process manually — it was reported, not killed"
 	case "leaked-tmux-session":
 		return "verify ownership, then run the tmux kill command shown in the message"
 	case "foreign-daemon":
@@ -675,6 +709,19 @@ func findingRemediation(f Finding, fixMode bool) string {
 		return "run the listed hook command by hand and fix the remote connection"
 	case "agent-program":
 		return "install the agent binary or set the matching program_overrides entry"
+	// The first-run (--setup) checks. Each one's detail already names the
+	// cause, so the fix line says what to do next and how to re-check rather
+	// than sending the reader back to the line above it.
+	case "git":
+		return "install git, then rerun `af doctor --setup`"
+	case "git-identity":
+		return "run the git config commands above, then rerun `af doctor --setup`"
+	case "tmux":
+		return "install tmux as described above, then rerun `af doctor --setup`"
+	case "af-home", "state-dir", "repo-state-dir", "log-storage":
+		return "make the directory writable or set AGENT_FACTORY_HOME to one that is, then rerun `af doctor --setup`"
+	case "config":
+		return "apply the fix named above (or delete the config file to regenerate defaults), then rerun `af doctor --setup`"
 	default:
 		return "inspect the message above and rerun `af doctor`"
 	}

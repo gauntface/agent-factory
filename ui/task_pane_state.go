@@ -13,6 +13,25 @@ import (
 // app layer drives. Split out of task_pane.go to keep that file under the
 // file-length limit (#1145); the rendering and key-handling code stays there.
 
+// SetCreateDefaultPath seeds the create form's default project path with the
+// active project's repo root. In remote mode that root is a daemon-host path
+// (sourced from the daemon's registry via m.repoRoot), which prefills a
+// usually-valid checkout instead of the local cwd — the wrong host's path,
+// which the daemon would reject or, worse, silently rebind (#924's local-cwd
+// fallback was never revisited when remote mode landed). Locally the seed is
+// stored for symmetry but unused: EnterCreateMode falls back to os.Getwd()
+// there, as it always has.
+//
+// The remembered create path (s.createPath) is dropped, so a project switch
+// re-derives the default from the INCOMING project rather than carrying the
+// outgoing project's path forward — including a stale prefill a cancelled
+// create left behind. A held create form's own editPath is NOT touched: the
+// rescope's SetFocus(false) is the cancel that closes it.
+func (s *TaskPane) SetCreateDefaultPath(path string) {
+	s.createDefaultPath = path
+	s.createPath = ""
+}
+
 // SetTasks reconciles the pane with a freshly loaded task list, so a reload can
 // run at any time without costing the user their work (#4487). A row the user
 // has not touched takes the loaded record. What the user is holding survives:
@@ -137,6 +156,14 @@ func (s *TaskPane) ResetTasks(tasks []task.Task) {
 	s.deleted = nil
 	s.editing = false
 	s.tasks = nil
+	// crossRepoRetargets is project-relative: it names where a save landed out
+	// of the project this pane was showing. A ResetTasks is a project switch
+	// (the pane is reloaded for a different scope), so a retarget the previous
+	// scope raised no longer describes the active project — and if the switch
+	// is to the retarget's destination project, the row re-appears, making the
+	// stale "no longer appears in this project's list" notice wrong. Drop it
+	// with the rest of the held state so the next poll cannot surface it (#1836).
+	s.crossRepoRetargets = nil
 	s.SetTasks(tasks)
 }
 
@@ -306,6 +333,18 @@ func (s *TaskPane) DiscardDeletedDraft(id string) {
 	if len(kept) == len(s.tasks) {
 		return
 	}
+	// The edit form is bound to whichever row the cursor rested on. If the
+	// discarded row IS that one — or a prior row-removal path already left the
+	// form open over an out-of-range selection — leaving the form open here
+	// leaves its stale field buffers over a shifted/emptied list: the title
+	// lookup panics when the list emptied, and Enter would otherwise write the
+	// discarded task's values into the neighbour the cursor re-clamped onto.
+	// Close the form, mirroring DeleteTask's contract that a removed row must
+	// not leave a stale form open over a shifted selection (#4838's stated
+	// invariant, which #4798 missed for this discard path). The render and
+	// Enter-save guards in task_pane_edit.go defend the same indexing for any
+	// future path that reaches the form orphaned anyway.
+	formWasOnDiscarded := s.selectedTaskInRange() && s.tasks[s.selectedIdx].ID == id
 	if lostWork {
 		// The name the task was loaded with, not a rename the draft carries:
 		// it is the name the user last saw on the rail and in `af tasks list`.
@@ -325,6 +364,11 @@ func (s *TaskPane) DiscardDeletedDraft(id string) {
 	delete(s.originals, id)
 	s.dirty = len(s.dirtyIDs) > 0 || len(s.deleted) > 0
 	s.selectTaskID(selectedID)
+	if s.editing && !s.creating && (formWasOnDiscarded || !s.selectedTaskInRange()) {
+		s.editing = false
+		s.editError = ""
+		s.editErrorField = -1
+	}
 }
 
 // TakeDiscardedDraftNotice returns one notice naming every draft
@@ -395,4 +439,49 @@ func (s *TaskPane) IsEditing() bool {
 // IsCreating returns true if in create mode.
 func (s *TaskPane) IsCreating() bool {
 	return s.creating
+}
+
+// IsTextFieldFocused reports whether the edit/create form currently has a
+// free-text input focused. The app layer uses it to decide whether a verb key
+// (D delete) is confirmed as an action or falls through to the form to be
+// typed: when a text field is focused the character must reach the input, and
+// when a selector/button stop is focused the verb is confirmed, matching
+// list-mode D. It is false outside the form (listing), so a list-mode D is
+// always confirmed.
+func (s *TaskPane) IsTextFieldFocused() bool {
+	return (s.editing || s.creating) && s.textFocusStop()
+}
+
+// FocusedField names the form stop that has focus ("name", "path", "host", …),
+// or "" outside the form. It exists so a caller drives the form by field
+// identity instead of counting Tab presses, which every new field breaks.
+func (s *TaskPane) FocusedField() string {
+	if !(s.editing || s.creating) {
+		return ""
+	}
+	switch s.focusIndex {
+	case taskFocusName:
+		return "name"
+	case taskFocusTrigger:
+		return "trigger"
+	case taskFocusTriggerValue:
+		return "trigger_value"
+	case taskFocusPrompt:
+		return "prompt"
+	case taskFocusTarget:
+		return "target"
+	case taskFocusOnComplete:
+		return "on_complete"
+	case taskFocusMaxRuns:
+		return "max_runs"
+	case taskFocusHost:
+		return "host"
+	case taskFocusPath:
+		return "path"
+	case taskFocusProgram:
+		return "program"
+	case taskFocusSave:
+		return "save"
+	}
+	return ""
 }

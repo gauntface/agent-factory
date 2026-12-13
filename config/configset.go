@@ -2,11 +2,8 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -36,291 +33,6 @@ import (
 // a daemon RPC. Changes apply exactly as a hand-edit does: on the next af /
 // daemon start (SetResult.RequiresRestart is always true).
 
-// cfgValueKind is the type a settable key accepts.
-type cfgValueKind int
-
-const (
-	cfgString cfgValueKind = iota
-	cfgInt
-	// cfgDuration accepts the preferred Go duration spelling and the legacy
-	// integer-millisecond spelling used by daemon_poll_interval.
-	cfgDuration
-	cfgBool
-	// cfgStringList is a []string key written as a single-line TOML array. The CLI
-	// value is comma-separated and REPLACES the whole list (the MergeListReplace
-	// semantic the manifest already declares) — an empty value clears the key. It
-	// is generic: any []string key whose elements cannot contain a comma can adopt
-	// it by adding a spec entry (see cors_allowed_origins). A list whose elements
-	// MAY contain commas (post_worktree_commands, shell commands) cannot, and stays
-	// hand-edited.
-	cfgStringList
-)
-
-// settableKeySpec describes one settable key (or one dynamic family such as
-// program_overrides.<name>).
-type settableKeySpec struct {
-	kind cfgValueKind
-	// section is the TOML table the key lives under ("" = the root, pre-section
-	// block).
-	section string
-	// dynamic marks a family whose leaf is user-supplied (program_overrides.<x>,
-	// limit_patterns.<x>); the registry key is then the section/prefix name.
-	dynamic bool
-	// structured admits the bare key as one whole compact-JSON value. A dynamic
-	// family may support both forms: program_overrides accepts a whole JSON map,
-	// while program_overrides.<agent> keeps its convenient scalar leaf writer.
-	structured bool
-	// subkeys admits a fixed set of scalar leaves below a structured table. It is
-	// distinct from dynamic: root_agent.enabled and root_agent.program are real
-	// schema fields, while an arbitrary root_agent.<name> must still be rejected.
-	subkeys map[string]settableLeafSpec
-	// parent is populated only on a resolved fixed subkey. It carries the
-	// manifest/scoping key through the shared scalar writer without pretending
-	// the parent is a dynamic family.
-	parent string
-	// validate runs the loader's own validation on the parsed value before the
-	// write, returning the loader's error verbatim where possible. leaf is the
-	// sub-key for a dynamic family (the program name), else the key itself.
-	validate func(leaf, value string) error
-}
-
-// settableLeafSpec is the typed writer contract for one fixed leaf of a
-// structured table.
-type settableLeafSpec struct {
-	kind     cfgValueKind
-	validate func(leaf, value string) error
-}
-
-// settableKeySpecs is the global writer registry. TestManifestAgreesWithSettableKeys
-// pins it bidirectionally to Manifest(), so a new pane row without a real writer
-// is a test failure rather than a read-only row. Repo-only manifest entries are
-// written through their repository config surface and never enter the global panes.
-var settableKeySpecs = map[string]settableKeySpec{
-	"default_program": {kind: cfgString, validate: func(_, v string) error {
-		return ValidateProgramEnum("default_program", "default_program", v, "")
-	}},
-	"appearance":  {kind: cfgString, validate: func(_, value string) error { return ValidateAppearance(value) }},
-	"auto_update": {kind: cfgBool},
-	// The staged-artifact escape hatch (#3864). A plain bool: it only widens what
-	// an upgrade may set aside when it cannot read the owning home, and there is
-	// nothing in the value for a validator to catch.
-	"upgrade_clear_unverifiable_artifacts": {kind: cfgBool},
-	// The opt-in profiling endpoint (#3651). A plain bool: the daemon decides where
-	// it is served (unix socket only) and there is nothing here for a value to get
-	// wrong, so no validator.
-	"debug_pprof":                    {kind: cfgBool},
-	"network.require_token":          {kind: cfgBool, section: "network"},
-	"network.require_loopback_token": {kind: cfgBool, section: "network"},
-	"network.listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error {
-		return validateListenAddrValue(v)
-	}},
-	// The preview origin's bind address (#1856). Same address grammar as
-	// listen_addr, so the identical validator — an empty value disables the
-	// second listener, any host:port binds it.
-	"network.preview_listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error {
-		return validateListenAddrValue(v)
-	}},
-	// A []string written as a single-line TOML array, comma-separated on the CLI
-	// (empty clears it). Each element must be a well-formed browser origin
-	// (scheme://host[:port]); the writer rejects a malformed one eagerly so a typo
-	// cannot become an entry that then silently never matches a request Origin. The
-	// loader stays lenient on a hand-edit — validation lives here at the typed-input
-	// boundary, the same asymmetry #2562 and #2565 preserved. There is no default
-	// origin, so no fallback value to keep valid.
-	"network.cors_allowed_origins": {kind: cfgStringList, section: "network", validate: func(_, v string) error {
-		for _, origin := range splitListValue(v) {
-			if err := validateCORSOrigin(origin); err != nil {
-				return err
-			}
-		}
-		return nil
-	}},
-	// Empty is meaningful (detect code-server/openvscode-server on PATH) and any
-	// non-empty value is a path the daemon resolves — including a "~" it expands
-	// and a binary that may not exist yet — so there is nothing to validate here
-	// that would not reject a legitimate value. The executability check belongs
-	// where the binary is actually run, and already lives there.
-	"vscode_server_binary":           {kind: cfgString},
-	"limit_auto_resume":              {kind: cfgBool},
-	"limit_account_candidates":       {kind: cfgStringList, validate: validateLimitAccountCandidatesValue},
-	"global_agent_skills":            {kind: cfgBool},
-	"docker.mount_agent_credentials": {kind: cfgBool, section: "docker"},
-	"ssh.host_key_verification": {kind: cfgString, section: "ssh", validate: func(_, v string) error {
-		if !IsValidSSHHostKeyVerification(v) {
-			return fmt.Errorf("ssh.host_key_verification must be one of [%s, %s, %s], got %q",
-				SSHHostKeyStrict, SSHHostKeyAcceptNew, SSHHostKeyInsecure, v)
-		}
-		return nil
-	}},
-	// Free-form: any ssh invocation the operator already uses. Its usability is
-	// checked at create time (BackendConfigError), like ssh.host — not here.
-	"sandbox.ssh": {kind: cfgString, section: "sandbox"},
-	"limit_retry_interval": {kind: cfgString, validate: func(_, v string) error {
-		return validateLimitRetryIntervalValue(v)
-	}},
-	"daemon_poll_interval": {kind: cfgDuration, validate: func(_, v string) error { return validateDaemonPollIntervalValue(v) }},
-	"watcher_events_per_minute": {kind: cfgInt, validate: func(_, v string) error {
-		return requirePositiveInt("watcher_events_per_minute", v)
-	}},
-	"log_max_size_mb":    {kind: cfgInt, validate: func(_, v string) error { return requirePositiveInt("log_max_size_mb", v) }},
-	"budget_limit":       {kind: cfgInt, validate: func(_, v string) error { return requirePercent("budget_limit", v) }},
-	"log_max_backups":    {kind: cfgInt, validate: func(_, v string) error { return requireNonNegativeInt("log_max_backups", v) }},
-	"branch_prefix":      {kind: cfgString},
-	"on_archive_command": {kind: cfgString},
-	"worktree_root": {kind: cfgString, validate: func(_, v string) error {
-		if !validateWorktreeRootValue(v) {
-			return fmt.Errorf("worktree_root must be one of [%s, %s], got %q", WorktreeRootSubdirectory, WorktreeRootSibling, v)
-		}
-		return nil
-	}},
-	"detach_keys": {kind: cfgString, validate: func(_, v string) error {
-		if _, err := ParseDetachKey(v); err != nil {
-			return fmt.Errorf("detach_keys: %w", err)
-		}
-		return nil
-	}},
-	"update_channel": {kind: cfgString, validate: func(_, v string) error {
-		if v != UpdateChannelStable && v != UpdateChannelPreview {
-			return fmt.Errorf("update_channel must be one of [%s, %s], got %q", UpdateChannelStable, UpdateChannelPreview, v)
-		}
-		return nil
-	}},
-	"program_overrides": {kind: cfgString, section: "program_overrides", dynamic: true, structured: true, validate: func(leaf, v string) error {
-		return ValidateProgramEnum("program_overrides key", "program_overrides key", leaf, v)
-	}},
-	// The project-scoped credential identity (#3386). A dynamic family keyed by
-	// AGENT, so `af config set default_accounts.codex work --project <path>` is the
-	// gesture, and the whole map is still writable as compact JSON by the config
-	// panes. The validator is the loader's own, so a shape a hand-edit would be
-	// rejected for is rejected at the command that took it — existence of the
-	// account is checked at create time instead, where a missing one matters.
-	"default_accounts": {kind: cfgString, section: "default_accounts", dynamic: true, structured: true, validate: func(leaf, v string) error {
-		return ValidateDefaultAccountEntry("default_accounts key", leaf, v)
-	}},
-	"limit_patterns": {kind: cfgString, section: "limit_patterns", dynamic: true, structured: true, validate: func(leaf, v string) error {
-		if err := ValidateProgramEnum("limit_patterns key", "limit_patterns key", leaf, v); err != nil {
-			return err
-		}
-		if _, err := regexp.Compile(v); err != nil {
-			return fmt.Errorf("limit_patterns.%s is not a valid regular expression: %w", leaf, err)
-		}
-		return nil
-	}},
-	"session_env_passthrough": {structured: true},
-	"root_agents":             {structured: true},
-	"root_agent": {structured: true, subkeys: map[string]settableLeafSpec{
-		"enabled": {kind: cfgBool},
-		"program": {kind: cfgString},
-	}},
-	"keys": {structured: true},
-}
-
-func requirePositiveInt(name, v string) error {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return fmt.Errorf("%s must be an integer, got %q", name, v)
-	}
-	if n <= 0 {
-		return fmt.Errorf("%s must be a positive integer, got %d", name, n)
-	}
-	return nil
-}
-
-func requirePercent(name, v string) error {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return fmt.Errorf("%s must be an integer, got %q", name, v)
-	}
-	if n < 0 || n > 100 {
-		return fmt.Errorf("%s must be between 0 and 100, got %d", name, n)
-	}
-	return nil
-}
-
-func requireNonNegativeInt(name, v string) error {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return fmt.Errorf("%s must be an integer, got %q", name, v)
-	}
-	if n < 0 {
-		return fmt.Errorf("%s must be a non-negative integer, got %d", name, n)
-	}
-	return nil
-}
-
-// splitListValue parses a comma-separated CLI list value into its trimmed,
-// non-empty elements. Whitespace around a comma and a trailing comma are
-// tolerated (an empty element is dropped, not an error), so "a, b," and "a,b"
-// both yield [a b]. An empty or whitespace-only input yields no elements, which
-// the caller reads as "clear the list".
-func splitListValue(v string) []string {
-	var out []string
-	for _, part := range strings.Split(v, ",") {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
-// validateCORSOrigin rejects anything that is not a well-formed browser origin: a
-// bare scheme://host[:port] with no path, query, fragment, userinfo, opaque data,
-// or trailing slash. originAllowed (daemon/httpauth.go) matches the request Origin
-// EXACTLY, so a value carrying a path or a trailing slash parses fine yet can
-// never match a real browser Origin — a silent dead entry. Catching it here, at
-// `af config set`, makes that an immediate, actionable error; the loader stays
-// lenient for a hand-edit.
-func validateCORSOrigin(origin string) error {
-	shape := fmt.Errorf("network.cors_allowed_origins entry %q is not a valid browser origin; use scheme://host[:port] with no path or trailing slash (e.g. https://af.example.com)", origin)
-	u, err := url.Parse(origin)
-	if err != nil {
-		return shape
-	}
-	if u.Scheme == "" || u.Host == "" || u.User != nil ||
-		u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return shape
-	}
-	// The canonical scheme://host serialization must reproduce the input exactly,
-	// which rejects a trailing slash or anything url.Parse would otherwise tolerate.
-	if u.Scheme+"://"+u.Host != origin {
-		return shape
-	}
-	return nil
-}
-
-// isCommaListKey reports whether key is settable as a comma-separated list
-// (its spec kind is cfgStringList). It is the SINGLE per-key opt-in for the comma
-// syntax: the writer (canonicalizeScalar) comma-splits input for exactly these
-// keys, and the editor/get renderer (CurrentValue) comma-joins exactly these keys.
-// Both gate on this one property so they cannot drift, and a []string key that has
-// NOT opted in is never comma-split or comma-joined by its type alone — which
-// would silently mangle a value whose elements can contain a comma. A dynamic
-// family is never a comma list (its leaves are scalars).
-func isCommaListKey(key string) bool {
-	key = canonicalConfigKey(key)
-	spec, ok := settableKeySpecs[key]
-	return ok && !spec.dynamic && spec.kind == cfgStringList
-}
-
-// SettableKeys returns the sorted, human-facing list of keys `config set`
-// accepts; dynamic families are rendered as prefix.<name>.
-func SettableKeys() []string {
-	out := make([]string, 0, len(settableKeySpecs)+4)
-	for k, s := range settableKeySpecs {
-		if !s.dynamic || s.structured {
-			out = append(out, k)
-		}
-		if s.dynamic {
-			out = append(out, k+".<name>")
-		}
-		for leaf := range s.subkeys {
-			out = append(out, k+"."+leaf)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // SetResult reports a successful `config set`.
 type SetResult struct {
 	Key   string `json:"key"`
@@ -340,6 +52,49 @@ type SetResult struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
+// listenerWriteRefusal names the one `af config` refusal that is not a syntax
+// or drift problem: a write that would LEAVE the control-plane listener in the
+// #5137 refused posture — non-loopback listen_addr, require_token false, and
+// no allow_unauthenticated_network opt-in.
+//
+// cfg is the config the edit RESULTS in — parsed from the bytes about to be
+// written inside the file lock — so the judgment covers the pairing, never one
+// key alone (#2412: two racing writers can each turn on one half of the
+// exposure). A write that lands the refused combination is refused with the
+// SAME message the daemon would emit at bind (ListenerBindRefusal), and the
+// file is left untouched: refusing the write is refusing to create a config
+// the daemon must then refuse to serve.
+//
+// The gate is scoped to the two keys a write can use to CREATE the refused
+// posture — network.listen_addr pointed at the network, and require_token
+// turned off. An unrelated write on an already-refused config (a hand-edit
+// left one) is allowed: it did not create the posture, it leaves it no worse,
+// and refusing it would strand every other config edit behind an unrelated
+// fix — while every remediation write lands a safe resulting config and is
+// therefore allowed.
+//
+// network.allow_unauthenticated_network is deliberately NOT gated. The only
+// write of it that lands on a refused resulting posture is the REVOCATION —
+// setting it false, or unsetting it, under a non-loopback tokenless bind —
+// and refusing that write would keep the very listener it is revoking serving
+// unauthenticated. `af doctor`'s own remediation for an opted-in exposure is
+// `af config set network.allow_unauthenticated_network false`; it must land so
+// the daemon's next apply can retire the listener into the refused state the
+// operator just asked for.
+//
+// network.require_loopback_token is deliberately absent too: it is inert while
+// require_token is false (tokenDisabled short-circuits the gate), so it neither
+// creates nor rescues the exposure. network.preview_listen_addr is a separate
+// listener that never serves the control plane, so it is governed by its own
+// notice (PreviewListenerExposureNotice) and stays warning-only.
+func listenerWriteRefusal(key string, resulting *Config) string {
+	switch canonicalConfigKey(key) {
+	case "network.listen_addr", "network.require_token":
+		return ListenerBindRefusal(resulting)
+	}
+	return ""
+}
+
 // exposureWarning returns a warning when cfg — the config that RESULTS from
 // this set, parsed from the bytes about to be written — serves an
 // unauthenticated control plane to the network, i.e. the combination of a
@@ -351,32 +106,21 @@ type SetResult struct {
 // before the file lock, which two racing writers could each read stale. See
 // scalarWrite.apply.
 //
-// It exists because this is now easy to do by accident. Before `listen_addr`
-// became settable, exposing the listener took a deliberate hand-edit; now it is
-// one command that exits 0 and prints nothing. The daemon already knows this
-// pairing is dangerous and warns about exactly it (daemon/httpserver.go) — but
-// only into the log, at the next daemon start, which is neither where nor when
-// the user is looking. This says it at the moment they type it.
-//
-// It WARNS and nothing more: it does not refuse (that would break scripting) and
-// does not auto-set require_token (silently changing a key the user did not name
-// is worse than the surprise it prevents). The user stays in control; they just
-// stop being surprised.
-//
-// Warning is now the ONLY response anywhere: #2090 briefly made the daemon
-// refuse to start on this pairing, and #2168 Phase 0 reversed that by owner
-// decision ("assume users are safe and will do the right thing"). #2168 Phase 2
-// had proposed escalating THIS warning into a refusal as well; that was dropped
-// with the rest. So this is the notice a user gets when they type the command,
-// and the daemon repeats it once when the listener binds (startHTTPServer) — it
-// no longer forecasts a failure, because there is not going to be one.
+// Since #5137 this warning only ever describes an OPTED-IN exposure: a write
+// whose result would be refused outright never reaches it — listenerWriteRefusal
+// already refused that write with the shared remediation message. What is left
+// for the warning is the combination that IS going to serve unauthenticated —
+// non-loopback listen_addr, token off, and allow_unauthenticated_network = true
+// — so the operator sees the risk they just accepted stated plainly, once.
 //
 // Both directions of the pairing warn, because either key can create the
 // exposure: pointing listen_addr at the network while the token is off, or
 // turning the token off while listen_addr is already on the network. Setting
 // any OTHER key stays silent even on an already-exposed config — this speaks to
 // the change the user just made, and warning on every unrelated `config set`
-// would train them to ignore it.
+// would train them to ignore it. Setting network.allow_unauthenticated_network
+// itself stays silent too: opting in IS the acknowledgement, so warning about
+// it would be noise.
 //
 // network.preview_listen_addr is the parallel surface for the web-tab preview
 // listener (#1856). It has NO "other half" pairing: the preview origin never
@@ -394,9 +138,9 @@ type SetResult struct {
 // before the switch, so both CLI spellings warn.
 //
 // The exposure test is ListenerServesUnauthenticatedNetwork — the SAME predicate
-// the daemon's refusal uses, itself built on the IsLoopbackListenAddr the token
-// gate derives from. Two definitions of "is this exposed" drifting apart is
-// precisely how a security check rots, so there is only one.
+// the daemon's refusal builds on, itself built on the IsLoopbackListenAddr the
+// token gate derives from. Two definitions of "is this exposed" drifting apart
+// is precisely how a security check rots, so there is only one.
 func exposureWarning(cfg *Config, key string) string {
 	if cfg == nil {
 		return ""
@@ -404,15 +148,7 @@ func exposureWarning(cfg *Config, key string) string {
 	key = canonicalConfigKey(key)
 	switch key {
 	case "network.listen_addr", "network.require_token":
-		addr := cfg.ListenAddr
-		if !ListenerServesUnauthenticatedNetwork(addr, cfg.RequireToken) {
-			return ""
-		}
-		return fmt.Sprintf("network.listen_addr %q is reachable from the network and network.require_token is false, which puts a "+
-			"plain-HTTP control plane with no authentication in front of anyone who can reach it — including "+
-			"DeliverPrompt, which runs instructions through your agents. The daemon will serve this on its next start. "+
-			"Run `af config set network.require_token true` to require a token (`af token show` prints it), or set network.listen_addr "+
-			"back to a loopback address such as 127.0.0.1:8443, or \"\" to turn the web server off.", addr)
+		return ListenerExposureNotice(cfg)
 	case "network.preview_listen_addr":
 		// PreviewListenerExposureNotice is itself non-transition-gated: it returns
 		// a notice whenever cfg.PreviewListenAddr is non-empty and non-loopback,
@@ -485,8 +221,8 @@ func SetGlobalConfigValueWithDigest(key, rawValue string) (*SetResult, ConfigDig
 	if err := RetiredThemeKeyError(key); err != nil {
 		return nil, ConfigDigest{}, err
 	}
-	if key == "auto_yes" {
-		return nil, ConfigDigest{}, RemovedAutoYesError()
+	if err := removedKeyError(key); err != nil {
+		return nil, ConfigDigest{}, err
 	}
 	section, leaf, spec, ok := resolveSettable(key)
 	if !ok {
@@ -550,8 +286,8 @@ func SetProjectConfigValue(selector, key, rawValue string) (*SetResult, error) {
 	if err := RetiredThemeKeyError(key); err != nil {
 		return nil, err
 	}
-	if key == "auto_yes" {
-		return nil, RemovedAutoYesError()
+	if err := removedKeyError(key); err != nil {
+		return nil, err
 	}
 	project, err := ResolveProjectSelector(selector)
 	if err != nil {
@@ -808,6 +544,15 @@ func (w scalarWrite) apply(locked lockedTarget, prettyPath string) (*SetResult, 
 	}
 	updated = setTOMLScalar(updated, "", SchemaVersionField, strconv.Itoa(GlobalConfigSchemaVersion))
 
+	// A host list and its default are one fact. The loader drops a default that
+	// names no listed host (sanitizeHosts), so a write that leaves one dangling
+	// would report success for a setting that never takes effect; refuse it here,
+	// against the bytes this write produces, before sanitization hides it.
+	if w.key == "hosts" || w.key == "default_host" {
+		if err := ValidateHostsInTOML([]byte(updated)); err != nil {
+			return nil, ConfigDigest{}, fmt.Errorf("invalid value for %s: %w", w.key, err)
+		}
+	}
 	// Final gate: the edited bytes must parse and validate exactly as the loader
 	// would, so `config set` can never leave an unloadable config. The parsed
 	// result is also the config this write RESULTS in — the same values
@@ -844,6 +589,16 @@ func (w scalarWrite) apply(locked lockedTarget, prettyPath string) (*SetResult, 
 		if drift := configRewriteDrift(before, resulting, w.key, SchemaVersionField); drift != "" {
 			return nil, ConfigDigest{}, fmt.Errorf("internal error: setting %s in %s would change %s (no changes written)", w.key, prettyPath, drift)
 		}
+	}
+	// #5137: refuse to leave the file in a posture the daemon will refuse to
+	// bind — a non-loopback listen_addr with the token off and no explicit
+	// opt-in. Judged on `resulting` (the locked bytes' meaning), so two racing
+	// writers each touching one half of the pairing still converge on the
+	// refusal rather than each seeing a stale safe half (#2412). The message is
+	// ListenerBindRefusal's own, so the write refusal and the daemon's bind
+	// refusal read identically. Nothing is written.
+	if refusal := listenerWriteRefusal(w.key, resulting); refusal != "" {
+		return nil, ConfigDigest{}, fmt.Errorf("refusing to write: %s", refusal)
 	}
 	if err := locked.write([]byte(updated), 0644); err != nil {
 		return nil, ConfigDigest{}, err
@@ -917,6 +672,16 @@ func (w scalarWrite) applyProject(path, prettyPath string) (*SetResult, error) {
 	if guarded {
 		if drift := projectRewriteDrift(before, resulting, w.key); drift != "" {
 			return nil, fmt.Errorf("internal error: setting %s in %s would change %s (no changes written)", w.key, prettyPath, drift)
+		}
+	}
+	// An account_handoff write commits a MERGED table, not just this file:
+	// the leaves passed their own checks, but ordering binds the effective
+	// values the resolver produces. Validate the overlay onto the global
+	// layer now rather than persist a file every subsequent resolve fails
+	// on (Codex on #6793).
+	if IsAccountHandoffKey(w.key) {
+		if err := validatePersonalAccountHandoffMerge(resulting); err != nil {
+			return nil, err
 		}
 	}
 	value := w.canonical

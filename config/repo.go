@@ -39,6 +39,25 @@ var ErrNotGitRepository = errors.New("not inside a git repository")
 // call site narrates the failure.
 var ErrRepoProbeUnanswered = errors.New("git repository probe did not complete")
 
+// ResolveWentUnanswered reports whether a repository or config resolution
+// failed WITHOUT AN ANSWER: a git or checkout-identity probe that could not
+// complete (ErrRepoProbeUnanswered), ran out of its deadline, or was cancelled.
+// Its complement is a failure that IS an answer — not a repository, a config
+// that does not parse, a value that does not validate.
+//
+// The distinction is the one #6746 drew inside this package and #7077 drew
+// for its callers: slow is not absent. A caller that would otherwise treat a
+// failed project resolve as "no project config, use the global one" must not
+// do that for this class, because the project's config may exist and differ.
+func ResolveWentUnanswered(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrRepoProbeUnanswered) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
 // unansweredProbeError joins ErrRepoProbeUnanswered into an error's chain
 // without changing what the error prints.
 type unansweredProbeError struct{ err error }
@@ -550,6 +569,20 @@ func RepoFromPathContext(ctx context.Context, path string) (*RepoContext, error)
 // the bare directory. All worktrees of one repository therefore share it.
 func ResolveMainRepoRoot(path string) (string, error) {
 	return resolveMainRepoRoot("-C", path)
+}
+
+// PathIsDeterminatelyFree reports that no repository owns path, on evidence
+// rather than on a failure: git answered that it is not inside a repository, or
+// the path itself is provably gone. Every other failure leaves the question
+// open — see normalizeDeleteProjectPath, which refuses to act on one.
+func PathIsDeterminatelyFree(path string, probeErr error) bool {
+	if errors.Is(probeErr, ErrNotGitRepository) {
+		return true
+	}
+	if _, err := os.Stat(path); err != nil && PathDeterminatelyAbsent(err) {
+		return true
+	}
+	return false
 }
 
 // RepoIDFromRoot computes a repo ID from an absolute repo root path.
