@@ -56,6 +56,27 @@ func (r *redactor) noteUnknownJSONRecord(v any) {
 					r.noteTmuxName(s)
 				case key == "repo_path":
 					repoPaths[s] = struct{}{}
+				case key == "parent":
+					// parent is the resolved parent session TITLE (#8235 PR 3) —
+					// the same user-chosen text title carries. Register it for the
+					// log-tail scrub the way noteSession does (r.noteTitle(d.Parent)),
+					// but do NOT add it to the worktree-title set: a parent title
+					// does not appear in a worktree path, so the worktree-path
+					// derivation below (noteWorktreeTitle/noteWorktreeSubdirectoryTitle)
+					// is not its business — the typed path does not pass Parent to
+					// them either.
+					r.noteTitle(s)
+				case key == "report_to":
+					// report_to is a mail address that is either the reserved
+					// literal "human" or a session title (#8235 PR 3). Register it
+					// for the log-tail scrub the way noteSession does
+					// (r.noteTitle(d.ReportTo) unless d.ReportTo == "human"),
+					// matching the typed path's exception: "human" is never
+					// user-authored. As with parent above, do not add it to the
+					// worktree-title set.
+					if s != "human" {
+						r.noteTitle(s)
+					}
 				}
 			}
 		case []any:
@@ -185,7 +206,9 @@ var sensitiveJSONKeys = map[string]bool{
 	//   - setup_hook_failed quotes the retained hook log's path under the
 	//     operator's AF home and can carry an output tail (#6667); the typed
 	//     path marks it, so the field drops wholesale here.
-	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true,
+	//   - account_refresh names the account and can quote a credential path or
+	//     the token endpoint's error text (#8340); the typed path marks it.
+	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true, "account_refresh": true,
 	"name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
 	// The usage-limit swap's account labels (#3127), mirrored here for the reason
 	// every entry above is: a record the typed decode REJECTS must never be less
@@ -348,6 +371,14 @@ var sensitiveJSONKeys = map[string]bool{
 	// the socket scalar is blanked, the same whole-value treatment path and
 	// path_bytes give the other collapsePathField-collapsed scalars.
 	"runtime_server_socket": true,
+	// parent and report_to are the tree's two title-shaped fields (#8235 PR 3):
+	// parent is the resolved parent session TITLE, and report_to is a mail
+	// address that is either the reserved literal "human" or a session title.
+	// redactInstanceData blanks both, so a record the typed decode rejects
+	// must not ship them either. parent_id stays structural (it is a minted
+	// instance id like id, classified verbatim in verbatimInstanceFields), and
+	// this key match is exact so "parent" does not touch "parent_id".
+	"parent": true, "report_to": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any

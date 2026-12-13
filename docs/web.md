@@ -47,21 +47,21 @@ register — a clone can take a while, so the dialog closes and the project
 appears when it finishes. Click **Add project** to register it. **Cancel**
 leaves it unchanged. The switcher's
 **Delete project** asks for confirmation, then archives ordinary live sessions
-(restorable) and tears down in-place or external-worktree sessions, including
-the root agent, removing their session records (not restorable). Those in-place
+(restorable) and tears down in-place or external-worktree sessions, removing
+their session records (not restorable). Those in-place
 worktrees, branches, and uncommitted changes stay where they are. It removes the
 project registration while preserving the real repository.
 
 The **rail** lists the selected project's sessions. Click a row to select it and
 attach its terminal. The main pane shows that session's title and tabs. The rail count
-is the number of rows currently shown. The root agent is pinned first, then live
-sessions oldest first, then archived sessions newest first.
+is the number of rows currently shown. Live sessions come oldest first, then
+archived sessions newest first.
 
 The rail shows state by glyph only. Hover a row to read its state in words.
 
 | Rail signal | Meaning |
 | --- | --- |
-| Blinking yellow circle | The session needs you — the agent ran `af sessions attention`, or the daemon flagged a prompt whose delivery it couldn't confirm (`sent-unverified` or `could-not-confirm`) still staged in the composer, or the daemon found Claude Code stopped on a launch dialog af won't answer by itself (a folder-trust dialog in a pane too narrow to read, for example). Hover the row for its reason |
+| Blinking yellow circle | The session needs you — the agent ran `af sessions attention`, or the daemon flagged a prompt whose delivery it couldn't confirm (`sent-unverified` or `could-not-confirm`) still staged in the composer, or the daemon found an agent stopped on a launch dialog af won't answer by itself (a folder-trust dialog in a pane too narrow to read, for example). Hover the row for its reason |
 | No glyph | The agent is idle |
 | Muted spinner | Work is in progress |
 | Hollow circle | The agent process is dead, or a prompt was not delivered |
@@ -72,7 +72,8 @@ The rail shows state by glyph only. Hover a row to read its state in words.
 The secondary line shows the branch when available. The selected row also shows
 idle detail, such as `pane changed · 12m ago`. These are observations of terminal activity,
 not a claim that the agent finished or asked a question. Diagnostic title prefixes
-such as `[lost]`, `[deleting]`, `[limit]`, and `[remote]` add context.
+such as `[lost]`, `[deleting]`, `[kill pending]`, `[limit]`, and `[remote]` add
+context.
 
 Agents learn `af sessions attention --self` from the af skill, and run it only when
 they are blocked on a decision or question that only you can answer. The yellow
@@ -171,7 +172,7 @@ closes the form before submission.
 
 The **Agent** tab streams the agent's terminal output. Click the terminal to give
 it keyboard focus and type a follow-up prompt. While attached, ordinary keys go
-to the agent, including `Escape`; the agent decides what they do. Press `ctrl+]`
+to the agent, including `Escape`; the agent decides what they do. Press `Ctrl+]`
 to return keyboard focus to navigation. Clicking the rail or opening its mobile
 drawer also returns to navigation.
 
@@ -222,10 +223,6 @@ confirmation:
 - **Delete session** permanently tears down the session and removes its record. It removes
   Agent Factory-managed worktrees and deletes only branches created by Agent
   Factory. In-place or external worktrees and pre-existing branches are preserved.
-  The daemon-managed root is the exception: deleting it interrupts scheduled and
-  watch-task delivery to the root session until it self-heals (usually about two
-  minutes) or the daemon restarts; other scheduled and watch tasks keep running.
-  Disable it in [configuration](configuration.md#root-agents-always-ensured) to keep it down.
 
 Pending creation rows have no destructive actions. An action belongs to the row
 whose button you clicked, even when a different session is selected.
@@ -415,7 +412,7 @@ the listener or putting it behind a proxy.
 ### Keyboard reference
 
 These are the web client's bindings. Shortcuts for the rail and view switching
-apply outside focused form controls and attached terminals. While attached, `ctrl+]`
+apply outside focused form controls and attached terminals. While attached, `Ctrl+]`
 detaches, and `Alt+j`, `Alt+k`, and `Alt+w` still act on panes. Other keys pass
 through to the agent unless a modal or menu handles them.
 
@@ -423,7 +420,7 @@ through to the agent unless a modal or menu handles them.
 | --- | --- |
 | `j` · `k`, `↓` · `↑` | Move the Sessions rail selection without attaching |
 | `Enter` | Attach the selected session in navigation mode |
-| `ctrl+]` | Detach the terminal and return to navigation |
+| `Ctrl+]` | Detach the terminal and return to navigation |
 | `Escape` | Close an open modal or menu; otherwise pass through to an attached agent |
 | `1`–`9` | Select a tab in navigation mode |
 | `t` · `T` | Open a terminal tab · a VS Code tab, when the session supports that kind |
@@ -431,6 +428,12 @@ through to the agent unless a modal or menu handles them.
 | `[` · `]` | Cycle Sessions · Tasks · Config in navigation mode |
 | `Alt+j` · `Alt+k` | Cycle pane focus in Sessions, including while attached |
 | `Alt+w` | Close the focused pane in Sessions |
+| `?` | Show the keyboard-shortcut overlay in navigation mode; `Escape` or `?` closes it |
+
+The same reference lives inside the app: press `?` in navigation mode or click
+**Keys** in the app bar for the overlay, which the client generates from its own
+bindings table. With a terminal focused, `?` types into the terminal instead.
+The Keys button is desktop-only; on a phone the keybar is the input surface.
 
 The web view-cycle and split-pane chords are defined by the browser client;
 the TUI has its own [keyboard reference](tui.md).

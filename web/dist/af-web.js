@@ -6599,6 +6599,39 @@ function unreachableDetail(s, now = /* @__PURE__ */ new Date()) {
   }
   return `unreachable ${formatPaneChurnAge(since, now)} ago \xB7 ${u.error}`;
 }
+function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
+  const p = s.paused;
+  if (!p) {
+    return "";
+  }
+  if (s.resuming) {
+    return "resuming paused sandbox";
+  }
+  const since = p.since ? new Date(p.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const reason = p.reason?.trim() ?? "";
+  return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
+}
+function isKillPending(s) {
+  return s.user_killed === true && !hasInFlightOp(s);
+}
+function killPendingDetail(s, now = /* @__PURE__ */ new Date()) {
+  if (!isKillPending(s)) {
+    return "";
+  }
+  const k = s.kill_pending ?? {};
+  const since = k.since ? new Date(k.since) : null;
+  const age = since && !Number.isNaN(since.getTime()) ? formatPaneChurnAge(since, now) : "";
+  const failures = k.failures ?? 0;
+  if (failures <= 0) {
+    return age === "" ? "kill pending" : `kill pending for ${age}`;
+  }
+  const lead = k.state === "failing" ? "kill keeps failing" : k.state === "stopped" ? "kill stopped" : "kill retrying";
+  const attempts = `${failures} failed ${failures === 1 ? "attempt" : "attempts"}${age === "" ? "" : ` in ${age}`}`;
+  return [lead, attempts, k.remedy ?? "", k.last_cause ?? ""].filter((part) => part !== "").join(" \xB7 ");
+}
 function formatPaneChurnAge(churn, now) {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -6611,6 +6644,9 @@ function rowStatus(s) {
   const op = s.in_flight_op ?? InFlightOp.None;
   if (op !== InFlightOp.None) {
     return WORKING;
+  }
+  if (isKillPending(s) && !isArchived(s)) {
+    return { icon: DEAD_ICON, kind: "dead", label: "Kill pending" };
   }
   return dotForLiveness(livenessOf(s));
 }
@@ -6776,20 +6812,12 @@ function canHandoff(s) {
 function canProposal(s) {
   return !isArchived(s) && !isOffBoxWorkspace(s);
 }
-function isRootSession(s) {
-  return s.is_root === true;
-}
 function compareSessionsForRail(a, b) {
   const aArchived = isArchived(a);
   const aa = aArchived ? 1 : 0;
   const bb = isArchived(b) ? 1 : 0;
   if (aa !== bb) {
     return aa - bb;
-  }
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
   }
   const at = a.created_at ?? "";
   const bt = b.created_at ?? "";
@@ -6806,28 +6834,31 @@ function isOffBoxWorkspace(s) {
 function rowTitle(s) {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
+  const killPending = isKillPending(s);
   let title = s.title;
   if (isOffBoxWorkspace(s)) {
     title = "[remote] " + title;
   }
-  if (lv === Liveness.Lost) {
+  if (lv === Liveness.Lost && !killPending) {
     title = "[lost] " + title;
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
     title = "[deleting] " + title;
   }
-  if (lv === Liveness.LimitReached) {
+  if (lv === Liveness.LimitReached && !killPending) {
     title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
   }
   if (archiveWarningText(s) !== "") {
     title = "[archive incomplete] " + title;
   }
-  if (s.unreachable?.since && s.unreachable?.error) {
+  if (s.unreachable?.since && s.unreachable?.error && !killPending) {
     title = "[unreachable] " + title;
+  }
+  if (s.paused && !killPending) {
+    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+  }
+  if (killPending) {
+    title = "[kill pending] " + title;
   }
   if (s.model_change) {
     title = "[model changed] " + title;
@@ -6852,23 +6883,19 @@ function setupHookFailedText(s) {
   const note = s.setup_hook_failed?.trim() ?? "";
   return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
 }
+var ACCOUNT_REFRESH_PREFIX = "af account ";
+function accountRefreshText(s) {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
 function sessionWarningText(s) {
   return [
     archiveWarningText(s),
     callbackUnavailableText(s),
     agentConfigSkippedText(s),
-    setupHookFailedText(s)
+    setupHookFailedText(s),
+    accountRefreshText(s)
   ].filter((t) => t !== "").join(" \xB7 ");
-}
-function rootRecreateNote(s) {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
 }
 function limitBadgePrefix(s) {
   if (!s.limit_reset_at) {
@@ -7072,7 +7099,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "182c720d4508";
+var CLIENT_VERSION = "df9c1c9883e1";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -7590,67 +7617,185 @@ function nextSelection(orderedIds, selectedId, delta) {
   }
   return orderedIds[next] ?? null;
 }
-function decideKey(key, ctx, mods = {}) {
-  if (ctx.modalOpen) {
-    return key === "Escape" ? { kind: "closeModal" } : { kind: "none" };
-  }
-  if (mods.alt === true && (key === "j" || key === "k" || key === "w")) {
-    if (ctx.view !== "sessions" || !ctx.selectedId) {
-      return { kind: "none" };
+var KEY_GROUPS = [
+  { id: "navigation", title: "Navigation" },
+  { id: "attach", title: "Attach and detach" },
+  { id: "tabs", title: "Tabs" },
+  { id: "panes", title: "Panes" }
+];
+var anyFocus = (ctx) => !ctx.modalOpen;
+var onRail = (ctx) => !ctx.modalOpen && ctx.focus === "rail";
+var onRailSessions = (ctx) => onRail(ctx) && ctx.view === "sessions";
+var onRailSessionsSelected = (ctx) => onRailSessions(ctx) && ctx.selectedId !== null;
+var KEY_BINDINGS = [
+  // Split-pane keys (feat: drag-and-drop split tabs): an Alt chord over the
+  // j/k/w movement vocabulary so they read as "same motion, on PANES not the
+  // rail". They fire in EITHER focus mode — a split is only meaningful while
+  // attached, and in terminal mode a bare j/k/w must still reach the agent; the
+  // Alt guard is what keeps them from leaking there. They are consumed even
+  // with no selection / outside the sessions view: a pane action with no panes
+  // is a no-op, never a rail navigation.
+  {
+    group: "panes",
+    chords: [
+      { key: "j", mods: { alt: true }, label: "Alt+j" },
+      { key: "k", mods: { alt: true }, label: "Alt+k" }
+    ],
+    description: "Cycle pane focus",
+    when: anyFocus,
+    action: (chord, ctx) => ctx.view === "sessions" && ctx.selectedId ? { kind: "cyclePane", delta: chord.key === "j" ? 1 : -1 } : { kind: "none" }
+  },
+  {
+    group: "panes",
+    chords: [{ key: "w", mods: { alt: true }, label: "Alt+w" }],
+    description: "Close the focused pane",
+    when: anyFocus,
+    action: (_chord, ctx) => ctx.view === "sessions" && ctx.selectedId ? { kind: "closePane" } : { kind: "none" }
+  },
+  // ctrl+] is the terminal-detach chord (#2517), mirroring the TUI's
+  // tea.KeyCtrlCloseBracket (app/interactive.go). It is guarded against
+  // Alt/AltGr: on Windows AltGr arrives as ctrl+alt, and "]" is an AltGr key on
+  // many EU layouts (German AltGr+9, Spanish, French, Italian, …), so a "]"
+  // typed via AltGr must NOT be read as the chord — it has to reach the agent.
+  // Both altKey and the AltGraph modifier are excluded (Chromium on Linux
+  // signals AltGr through the latter, not ctrlKey), matching clipboard.ts's
+  // Ctrl-chord guard. Ordered before the bare ] view cycle so a habitual repeat
+  // after detaching is inert, not a view switch; its toRail is a no-op when
+  // already on the rail.
+  {
+    group: "attach",
+    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "Ctrl+]" }],
+    description: "Detach the terminal and return to the rail",
+    when: anyFocus,
+    action: (_chord, ctx) => ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" }
+  },
+  // Rail navigation (the default): j/k and the arrows move the selection. These
+  // are the SESSIONS view's model, like the tab keys below — the tasks view is
+  // a mouse/button-driven list surface, so they pass through there.
+  {
+    group: "navigation",
+    chords: [
+      { key: "j" },
+      { key: "k" },
+      { key: "ArrowDown", label: "\u2193" },
+      { key: "ArrowUp", label: "\u2191" }
+    ],
+    description: "Move the rail selection",
+    when: onRailSessions,
+    action: (chord, ctx) => {
+      const next = nextSelection(
+        ctx.orderedIds,
+        ctx.selectedId,
+        chord.key === "j" || chord.key === "ArrowDown" ? 1 : -1
+      );
+      return next ? { kind: "select", id: next } : { kind: "none" };
     }
-    if (key === "j") {
-      return { kind: "cyclePane", delta: 1 };
+  },
+  // View switching: [ / ] cycle the top-level view. Rail-mode ONLY — a modal
+  // owns the keyboard (every other row's when starts there) and a focused
+  // terminal forwards them to the agent — shared across every view, unlike the
+  // session keys above and below.
+  {
+    group: "navigation",
+    chords: [{ key: "[" }, { key: "]" }],
+    description: "Cycle the Sessions \xB7 Tasks \xB7 Config views",
+    when: onRail,
+    action: (chord, ctx) => ({ kind: "switchView", view: cycleView(ctx.view, chord.key === "]" ? 1 : -1) })
+  },
+  // `?` opens the keys overlay (#8270) — the web's analogue of the TUI's `?`
+  // help (KeyHelp). Rail mode only: a focused terminal must receive a typed `?`
+  // for the agent (shells need it), and a modal owns the keyboard.
+  {
+    group: "navigation",
+    chords: [{ key: "?" }],
+    description: "Show or close these keys",
+    when: onRail,
+    action: () => ({ kind: "openKeys" })
+  },
+  // Escape closes an open modal — the modal owns the keyboard while open, so it
+  // is the one row gated ON a modal rather than around it. In rail mode with
+  // nothing open Escape is a pass-through; attached, it is the agents'
+  // INTERRUPT key (#2517) and forwards like every other key.
+  {
+    group: "navigation",
+    chords: [{ key: "Escape" }],
+    description: "Close a modal or menu",
+    when: (ctx) => ctx.modalOpen,
+    action: () => ({ kind: "closeModal" })
+  },
+  // Enter attaches the current selection to the terminal and hands it the
+  // keyboard.
+  {
+    group: "attach",
+    chords: [{ key: "Enter" }],
+    description: "Attach the selected session",
+    when: onRailSessions,
+    action: (_chord, ctx) => ctx.selectedId ? { kind: "attach" } : { kind: "none" }
+  },
+  // Tab management, mirroring the TUI's nav-mode tab keys (#930 t/w/1-9). Rail
+  // mode + a selected session only: in terminal mode these reach the agent (a
+  // shell needs t/w/digits), exactly like the TUI forwards everything while
+  // interactive.
+  {
+    group: "tabs",
+    chords: ["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((key) => ({ key })),
+    display: ["1\u20139"],
+    description: "Select a tab",
+    when: onRailSessionsSelected,
+    // A digit past the last tab or onto the already-active tab is a no-op.
+    action: (chord, ctx) => {
+      const index = Number(chord.key) - 1;
+      return index < ctx.tabCount && index !== ctx.activeTab ? { kind: "switchTab", index } : { kind: "none" };
     }
-    if (key === "k") {
-      return { kind: "cyclePane", delta: -1 };
-    }
-    return { kind: "closePane" };
-  }
-  if (key === "]" && mods.ctrl === true && mods.alt !== true && mods.altGraph !== true) {
-    return ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" };
-  }
-  if (ctx.focus === "terminal") {
-    return { kind: "none" };
-  }
-  if (key === "[") {
-    return { kind: "switchView", view: cycleView(ctx.view, -1) };
-  }
-  if (key === "]") {
-    return { kind: "switchView", view: cycleView(ctx.view, 1) };
-  }
-  if (ctx.view !== "sessions") {
-    return { kind: "none" };
-  }
-  if (key === "Enter") {
-    return ctx.selectedId ? { kind: "attach" } : { kind: "none" };
-  }
-  if (ctx.selectedId) {
-    if (key.length === 1 && key >= "1" && key <= "9") {
-      const index = key.charCodeAt(0) - "1".charCodeAt(0);
-      if (index < ctx.tabCount && index !== ctx.activeTab) {
-        return { kind: "switchTab", index };
-      }
-      return { kind: "none" };
-    }
-    if (key === "t" || key === "T") {
-      if (mods.ctrl || mods.meta || mods.alt) return { kind: "none" };
-      const tabKind = mods.shift ?? key === "T" ? "vscode" : "shell";
+  },
+  // t opens a terminal tab, T a VS Code tab; creation uses the daemon's
+  // per-kind verdict. The mod guards keep browser chords: Ctrl/Cmd+Shift+T
+  // reopens a closed tab; Shift+Alt+T focuses Chrome's toolbar.
+  {
+    group: "tabs",
+    chords: [
+      { key: "t", mods: { ctrl: false, meta: false, alt: false } },
+      { key: "T", mods: { ctrl: false, meta: false, alt: false } }
+    ],
+    description: "New terminal tab \xB7 new VS Code tab",
+    when: onRailSessionsSelected,
+    // Caps Lock flips the reported case; Shift, not case, picks the kind.
+    action: (chord, ctx, mods) => {
+      const tabKind = mods.shift ?? chord.key === "T" ? "vscode" : "shell";
       return ctx.newTabKinds.includes(tabKind) ? { kind: "newTab", tabKind } : { kind: "none" };
     }
-    if (key === "w") {
-      return ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" };
+  },
+  // w closes the active non-agent tab — never the agent tab, and only when the
+  // daemon's CloseTab allows it (a live, unarchived session).
+  {
+    group: "tabs",
+    chords: [{ key: "w" }],
+    description: "Close the active tab",
+    when: onRailSessionsSelected,
+    action: (_chord, ctx) => ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" }
+  }
+];
+function chordMatches(chord, key, mods) {
+  if (chord.key !== key) {
+    return false;
+  }
+  const need = chord.mods;
+  if (!need) {
+    return true;
+  }
+  return (need.alt === void 0 || mods.alt === true === need.alt) && (need.ctrl === void 0 || mods.ctrl === true === need.ctrl) && (need.altGraph === void 0 || mods.altGraph === true === need.altGraph) && (need.shift === void 0 || mods.shift === true === need.shift) && (need.meta === void 0 || mods.meta === true === need.meta);
+}
+function decideKey(key, ctx, mods = {}) {
+  for (const binding of KEY_BINDINGS) {
+    if (!binding.when(ctx)) {
+      continue;
+    }
+    const chord = binding.chords.find((c) => chordMatches(c, key, mods));
+    if (chord) {
+      return binding.action(chord, ctx, mods);
     }
   }
-  let delta;
-  if (key === "ArrowDown" || key === "j") {
-    delta = 1;
-  } else if (key === "ArrowUp" || key === "k") {
-    delta = -1;
-  } else {
-    return { kind: "none" };
-  }
-  const next = nextSelection(ctx.orderedIds, ctx.selectedId, delta);
-  return next ? { kind: "select", id: next } : { kind: "none" };
+  return { kind: "none" };
 }
 
 // node_modules/lucide/dist/esm/icons/archive-restore.mjs
@@ -8968,7 +9113,8 @@ var COMMA_LIST_KEYS = /* @__PURE__ */ new Set([
   "account_handoff.exclude_sessions",
   "limit_account_candidates",
   "network.allowed_hosts",
-  "network.cors_allowed_origins"
+  "network.cors_allowed_origins",
+  "remote_env.names"
 ]);
 function commaJoinStringList(value) {
   if (!value.every((elem) => typeof elem === "string")) {
@@ -13267,7 +13413,7 @@ function openAccountLogin(opts) {
   const note = h(
     "p",
     { class: "af-assistant-note" },
-    `Running ${login.program} on the daemon host with this account's credential directory. af never reads the credential. The pane prints a URL and a device code \xB7 sign in on any device, then paste the code back here.`
+    `Running ${login.program} on the daemon host with this account's credential directory. af never handles your sign-in. The pane prints a URL and a device code \xB7 sign in on any device, then paste the code back here.`
   );
   const termHost2 = h("div", { class: "af-assistant-term" });
   const body = h("div", { class: "af-assistant-body" }, note, termHost2);
@@ -14318,34 +14464,10 @@ function confirmModal(opts) {
       if (message && card.isConnected) confirmBtn.focus();
     };
   }
-  let acknowledgment;
-  if (opts.action === "kill" && opts.isRoot) {
-    body.append(h(
-      "p",
-      { class: "af-modal-text af-modal-danger" },
-      `\u201C${opts.sessionTitle}\u201D is the daemon-managed root agent. Deleting it stops scheduled and watch-task delivery to it until it self-heals (usually about two minutes) or you restart the daemon.`
-    ));
-    acknowledgment = h("input", { type: "checkbox", class: "af-config-check", required: true });
-    body.append(h("label", { class: "af-modal-text" }, acknowledgment, " I understand that deleting this root session interrupts task delivery."));
-  }
   asForm(card, () => {
-    if (acknowledgment && !acknowledgment.checked) {
-      handle.setError("Acknowledge the interruption to root task delivery before deleting this session.");
-      return;
-    }
     handle.setError(null);
     opts.onConfirm();
   });
-  if (acknowledgment) {
-    const checkbox = acknowledgment;
-    const focusAcknowledgment = () => {
-      if (card.isConnected) (checkbox.disabled ? card : checkbox).focus({ preventScroll: true });
-    };
-    card.addEventListener("focus", () => {
-      if (!checkbox.disabled) focusAcknowledgment();
-    });
-    queueMicrotask(focusAcknowledgment);
-  }
   return handle;
 }
 function deleteProjectMessage(statement) {
@@ -14591,6 +14713,63 @@ var InstallAffordance = class {
     });
   }
 };
+
+// src/keys_overlay.ts
+function bindingLabels(binding) {
+  return binding.display ?? binding.chords.map((chord) => chord.label ?? chord.key);
+}
+function keysGroup(id, title) {
+  const rows = KEY_BINDINGS.filter((binding) => binding.group === id);
+  if (rows.length === 0) {
+    return null;
+  }
+  const list = h("div", { class: "af-keys-rows" });
+  for (const row of rows) {
+    const chords = h("span", { class: "af-keys-chords" });
+    bindingLabels(row).forEach((label, i) => {
+      if (i > 0) {
+        chords.append(h("span", { class: "af-keys-sep", ariaHidden: "true" }, "\xB7"));
+      }
+      chords.append(h("kbd", { class: "af-keys-kbd" }, label));
+    });
+    list.append(h("div", { class: "af-keys-row" }, chords, h("span", { class: "af-keys-desc" }, row.description)));
+  }
+  return h("section", { class: "af-keys-group" }, h("h3", { class: "af-keys-group-title" }, title), list);
+}
+function keysOverlay(onCancel) {
+  const { handle, body, cancelBtn, confirmBtn } = modalChrome({
+    title: "Keyboard shortcuts",
+    confirmLabel: "Close",
+    confirmClass: "af-primary",
+    onCancel
+  });
+  cancelBtn.hidden = true;
+  confirmBtn.addEventListener("click", (event) => {
+    event.preventDefault();
+    onCancel();
+  });
+  for (const group of KEY_GROUPS) {
+    const section = keysGroup(group.id, group.title);
+    if (section) {
+      body.append(section);
+    }
+  }
+  const onQuestionMark = (event) => {
+    if (event.key !== "?") {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    onCancel();
+  };
+  handle.el.addEventListener("keydown", onQuestionMark);
+  const innerClose = handle.close.bind(handle);
+  handle.close = () => {
+    handle.el.removeEventListener("keydown", onQuestionMark);
+    innerClose();
+  };
+  return handle;
+}
 
 // src/tab_create.ts
 function tabCreateKey(generation, sessionId, kind) {
@@ -18110,6 +18289,9 @@ function budgetGateUnavailableReason(trigger) {
   return trigger === "watch" ? "Applies to scheduled tasks only." : null;
 }
 function capUnavailableReason(trigger, targetSession) {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
   if (trigger !== "watch") {
     return "Cron fires already coalesce.";
   }
@@ -18792,18 +18974,27 @@ function taskFormModal(opts) {
   triggerSelect.setAttribute("aria-label", "Trigger type");
   triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
   triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
+  if (opts.seed) {
+    triggerSelect.append(h("option", { value: "none" }, "No trigger"));
+  }
   const picker = new SchedulePicker();
   const watchInput = h("input", { type: "text", class: "af-input", placeholder: "tail -F events.log", autocomplete: "off" });
   watchInput.setAttribute("aria-label", "Watch command");
   const watchField = field("Watch command", watchInput);
   watchField.hidden = true;
+  const noTriggerReason = h("p", { class: "af-muted" });
+  noTriggerReason.textContent = "The task saves with no trigger.";
+  const noTriggerField = fieldGroup("Trigger", noTriggerReason);
+  noTriggerField.hidden = true;
   const syncTriggerFields = () => {
     const isWatch = triggerSelect.value === "watch";
+    const isNone = triggerSelect.value === "none";
     for (const row of picker.rows) {
-      row.hidden = isWatch;
+      row.hidden = isWatch || isNone;
     }
     watchField.hidden = !isWatch;
-    if (!isWatch) {
+    noTriggerField.hidden = !isNone;
+    if (!isWatch && !isNone) {
       picker.refresh();
     }
   };
@@ -18854,7 +19045,10 @@ function taskFormModal(opts) {
   const capReason = h("p", { class: "af-muted" });
   const capReasonField = fieldGroup("Max concurrent runs", capReason);
   const syncCap = () => {
-    const reason = capUnavailableReason(triggerSelect.value === "watch" ? "watch" : "cron", targetInput.value);
+    const reason = capUnavailableReason(
+      triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron",
+      targetInput.value
+    );
     capField.hidden = reason !== null;
     capReasonField.hidden = reason === null;
     capReason.textContent = reason ?? "";
@@ -18962,7 +19156,8 @@ function taskFormModal(opts) {
     const s = opts.seed;
     nameInput.value = s.name ?? "";
     const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : "cron";
+    const isCron = !!(s.cron_expr && s.cron_expr.trim() !== "");
+    triggerSelect.value = isWatch ? "watch" : isCron ? "cron" : "none";
     picker.seed(s.cron_expr ?? "");
     watchInput.value = s.watch_cmd ?? "";
     syncTriggerFields();
@@ -18982,6 +19177,7 @@ function taskFormModal(opts) {
     field("Trigger", triggerSelect),
     ...picker.rows,
     watchField,
+    noTriggerField,
     field("Prompt", promptArea),
     field("Target session", targetInput),
     onCompleteField,
@@ -18995,12 +19191,16 @@ function taskFormModal(opts) {
   );
   const card = handle.el.firstElementChild;
   asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : "cron";
+    const trigger = triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron";
     const name = nameInput.value.trim();
     const watchCmd = watchInput.value.trim();
     const prompt = promptArea.value.trim();
     if (name === "" || projectSelect.value === "") {
       handle.setError("Enter a name and choose a project.");
+      return;
+    }
+    if (trigger === "none" && (opts.seed === void 0 || opts.seed.enabled)) {
+      handle.setError("An enabled task needs a trigger \u2014 pick cron or watch, or disable the task first.");
       return;
     }
     const scheduleErr = trigger === "cron" ? picker.validate() : null;
@@ -19527,10 +19727,7 @@ function isOpenableSession(s) {
   if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
     return false;
   }
-  if (isRestoringLiveSession(s)) {
-    return true;
-  }
-  return s.is_root === true && !hasInFlightOp(s);
+  return isRestoringLiveSession(s);
 }
 function retryActionForSession(s) {
   if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
@@ -19822,6 +20019,18 @@ function expiredTokenlessView(state, actions2) {
   }
   return scopeRecovery(h("main", { class: "af-login af-recovery af-recovery-login" }, ...children));
 }
+function keysOpenButton(phone, onPress) {
+  const el2 = h("button", { type: "button", class: "af-keys-open" }, h("kbd", { class: "af-keys-kbd" }, "?"), "Keys");
+  el2.title = "Keyboard shortcuts (?)";
+  el2.setAttribute("aria-label", "Keyboard shortcuts");
+  el2.addEventListener("click", onPress);
+  const syncHidden = () => {
+    el2.hidden = phone.matches;
+  };
+  phone.addEventListener("change", syncHidden);
+  syncHidden();
+  return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
+}
 var AppShell = class {
   constructor(actions2, termHost2, modalHost2, installEl) {
     this.actions = actions2;
@@ -19875,8 +20084,13 @@ var AppShell = class {
     this.navBadge.setAttribute("aria-hidden", "true");
     this.navBadge.hidden = true;
     this.navToggle.append(this.navBadge);
+    this.keysButton = keysOpenButton(this.phone, () => {
+      this.appControls.dismiss();
+      this.actions.openKeys();
+    });
     this.appControls = appbarControls([
-      ...this.installEl ? [this.installEl] : []
+      ...this.installEl ? [this.installEl] : [],
+      this.keysButton.el
     ], this.phone, () => {
     }, () => {
       const panel = this.terminalChrome?.menu.panel;
@@ -20046,6 +20260,7 @@ var AppShell = class {
     this.actions.layoutChanged();
   }
   appControls;
+  keysButton;
   sessionsBody;
   tasksPane;
   configPane;
@@ -20198,6 +20413,7 @@ var AppShell = class {
     this.terminalChrome?.dispose();
     this.phone.removeEventListener("change", this.schedulePhoneSync);
     this.sessionFirst?.setActive(false);
+    this.keysButton.dispose();
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
     applyProjectColor(this.el, null, themeSurfaces);
@@ -21691,7 +21907,6 @@ var AppShell = class {
       managed.title,
       managed.lifecycle_action ?? null,
       managed.can_kill === true,
-      managed.is_root === true,
       this.pendingRestores?.has(managed.id) === true
     ]);
     if (sig !== this.headActionSig) {
@@ -21869,13 +22084,20 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
-  const outageDetail = unreachableDetail(s);
+  const killDetailText = killPendingDetail(s);
+  const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
+  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
   if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (outageDetail !== "" && s.unreachable) {
+    if (killDetailText !== "") {
+      idle.dataset.killPending = JSON.stringify(s.kill_pending ?? {});
+    } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+      idle.dataset.pausedSince = s.paused.since;
+      idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (outageDetail !== "" && s.unreachable) {
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
       idle.dataset.unreachableError = s.unreachable.error ?? "";
     } else if (s.last_pane_churn_at) {
@@ -21897,7 +22119,8 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
     placed.title = placementDetail(s);
     branchParts.push(" \xB7 ", placed);
   }
-  const branch = h("div", { class: "af-row-branch" }, ...branchParts);
+  const wraps = killDetailText !== "" && !!s.kill_pending?.remedy;
+  const branch = h("div", { class: `af-row-branch${wraps ? " af-row-branch-wrap" : ""}` }, ...branchParts);
   const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
   const main = h("div", { class: "af-row-main" }, title, stateLabel, branch);
   const cls = `af-row af-row-operator-${operator}${selected ? " af-row-selected" : ""}${isArchived(s) ? " af-row-archived" : ""}${actionable ? "" : " af-row-inert"}${creating ? " af-row-creating" : ""}`;
@@ -21954,6 +22177,21 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   return row;
 }
 function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-kill-pending]")) {
+    const pending = JSON.parse(idle.dataset.killPending ?? "{}");
+    repaintIdleDetail(idle, killPendingDetail({ user_killed: true, kill_pending: pending }, now));
+  }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-paused-since]")) {
+    const detail = pausedDetail(
+      {
+        paused: { since: idle.dataset.pausedSince, reason: idle.dataset.pausedReason }
+      },
+      now
+    );
+    if (detail !== "") {
+      idle.textContent = detail;
+    }
+  }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
       {
@@ -21961,15 +22199,7 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       },
       now
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row");
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
-      );
-    }
+    repaintIdleDetail(idle, detail);
   }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
@@ -21979,15 +22209,18 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       },
       now
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row");
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
-      );
-    }
+    repaintIdleDetail(idle, detail);
+  }
+}
+function repaintIdleDetail(idle, detail) {
+  idle.textContent = detail;
+  const row = idle.closest(".af-row");
+  if (row) {
+    const reason = detail ? `; ${detail}` : "";
+    row.setAttribute(
+      "title",
+      `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
+    );
   }
 }
 
@@ -22798,6 +23031,9 @@ function openModal(m, focusCard = false, explicitInvoker) {
     if (focusCard) m.el.querySelector(".af-modal-card")?.focus({ preventScroll: true });
   });
 }
+function openKeysOverlay() {
+  openModal(keysOverlay(() => closeModal()), true);
+}
 function doOpenConfigAssistant() {
   const tok = token;
   if (tok === null) {
@@ -22883,21 +23119,8 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
   const target = { id: session.id, title: session.title };
   const dialogGeneration = ++modalGeneration;
   const immediateRestore = action === "restore" && !restoreRequiresConfirmation(session);
-  const hasRootAcknowledgment = action === "kill" && session.is_root === true;
-  const refreshRootConsent = (latest) => {
-    if (action === "kill" && latest?.is_root === true && !hasRootAcknowledgment) {
-      openConfirm("kill", { ...session, title: latest.title, is_root: true }, invoker);
-      return true;
-    }
-    return false;
-  };
   const mountConfirmation = (m) => {
     openModal(m, true, invoker);
-    const refresh = () => {
-      refreshRootConsent(store.get().sessions.find((s) => s.id === target.id));
-    };
-    stopModalProjectionWatch = store.subscribe(refresh);
-    refresh();
   };
   const onConfirm = () => {
     const tok = token;
@@ -22909,7 +23132,6 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       modal.setError("This session is no longer available to delete.");
       return;
     }
-    if (refreshRootConsent(latest)) return;
     if (action === "restore" && pendingRestores.has(target.id)) return;
     const m = modal;
     const requestGeneration = action === "restore" ? connectionGeneration : 0;
@@ -22999,7 +23221,6 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
         action,
         sessionTitle: target.title,
         immediateRestore,
-        isRoot: hasRootAcknowledgment,
         archived: isArchived(session),
         offBox: isOffBoxWorkspace(session),
         externalWorktree: session.worktree?.external_worktree === true,
@@ -24432,6 +24653,7 @@ var actions = {
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
   openConfigAssistant: doOpenConfigAssistant,
+  openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
@@ -24822,6 +25044,9 @@ function onKeydown(e) {
   switch (action.kind) {
     case "closeModal":
       closeModal();
+      break;
+    case "openKeys":
+      openKeysOverlay();
       break;
     case "select":
       moveSelection(action.id);

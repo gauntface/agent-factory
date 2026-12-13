@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -56,6 +55,16 @@ func (m *Manager) captureAgentConversationAsync(repoID, key string, inst *sessio
 // instance's parked baseline (#6946) and puts it back.
 func (m *Manager) startConversationCaptureLocked(repoID, key string, inst *session.Instance, snap session.ConversationCaptureSnapshot, token session.AgentRuntimeToken) bool {
 	if token.Agent() != tmux.ProgramCodex {
+		return false
+	}
+	// A row whose agent runs off this host has no Codex store or process here
+	// to read: the sandbox's agent-server captures its id and Snapshot reports
+	// it (#5571 W7.2). Armed here, the loop asked every ten seconds a question
+	// this daemon can never answer, and its one warning — af has no launch
+	// record of the agent's process; record it with set-conversation, which
+	// is refused off-host — was the line #8341 quoted. The deferred arm
+	// already declines such a row (its baseline binds no store).
+	if inst.Capabilities().Workspace != session.WorkspaceLocalWorktree {
 		return false
 	}
 	if inst.AgentRuntimeToken() != token {
@@ -539,19 +548,6 @@ func (m *Manager) captureAgentConversationAttempt(repoID, key string, inst *sess
 	if !inst.SetAgentConversationForRuntime(token, conv) {
 		return nil
 	}
-	// A pending re-create notice was decided before this id existed (#2629). A
-	// root whose command selects its own conversation records nothing at launch,
-	// so the heal could only say "context unknown" — and if the id just captured
-	// IS the carried one, af has now proven the continuity it could not see. Ask
-	// for the verdict again so the refreshed answer rides the write below rather
-	// than waiting for an unrelated one. A no-op for every ordinary session and
-	// for any notice already acknowledged.
-	//
-	// The previous value is captured BEFORE the refresh so a failed persist can
-	// put it back; reading it afterwards would only ever return the new one.
-	previousNotice := inst.RootRecreateContext()
-	noticeRefreshed := inst.RefreshRecreateContext()
-
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	// Snapshot INSIDE the lock, and announce inside it too. Both matter: a payload
@@ -566,26 +562,14 @@ func (m *Manager) captureAgentConversationAttempt(repoID, key string, inst *sess
 	// holds this same per-repo lock from before it registers the capture until after
 	// it publishes EventSessionCreated, so this Lock() cannot be taken until that
 	// event is out. Clients upsert created and updated identically, so the reverse
-	// order would let the create's older payload land last and put a just-cleared
-	// notice back on the row. That guarantee lives in CreateSession's lock scope —
-	// narrowing it there re-opens this, which is why it is named here.
+	// order would let the create's older payload land last. That guarantee lives
+	// in CreateSession's lock scope — narrowing it there re-opens this, which is
+	// why it is named here.
 
 	data := inst.ToInstanceData()
 	persistErr := persistInstanceData(repoID, data)
-	if persistErr == nil && noticeRefreshed {
-		m.publishEvent(agentproto.EventSessionUpdated, data)
-	}
 	repoStartLock.Unlock()
 	if persistErr != nil {
-		if noticeRefreshed {
-			// Memory and disk must not diverge over a write that did not happen. The
-			// refresh can go either way — clearing an `unknown` that capture just
-			// disproved, or escalating one — so leaving it applied would either drop a
-			// warning this daemon still owes the user or show one disk contradicts,
-			// and a restart would flip it back either way (the #2814 ack-path fix,
-			// applied to its sibling write).
-			inst.ReconcileRootRecreateContext(previousNotice)
-		}
 		m.warn().Printf("failed to persist conversation id for %q: %v", inst.Title, persistErr)
 	}
 	return nil

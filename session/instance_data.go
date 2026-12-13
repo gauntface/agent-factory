@@ -3,8 +3,8 @@ package session
 import (
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/session/git"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // ToInstanceData converts an Instance to its serializable form
@@ -31,23 +31,29 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		Status:                   i.statusLocked(),
 		Liveness:                 i.liveness,
 		InFlightOp:               i.inFlightOp,
-		LifecycleAction:          lifecycleActionFor(i.ID, i.Title, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero()),
+		LifecycleAction:          lifecycleActionFor(i.ID, i.liveness, i.inFlightOp, i.startupStateUnknown, i.userKilled, i.pendingAccountSwap != nil, i.pendingAccountSwapCommittedLocked(), i.unreachableDataLocked() != nil, !i.prune.prunedAt.IsZero()),
 		CanKill:                  canKillFor(i.ID, i.inFlightOp),
 		CanHandoff:               i.canHandoffLocked(),
 		CurrentAgent:             i.currentAgentNameLocked(),
-		IsRoot:                   IsReservedTitle(i.Title),
 		ModelChange:              agentModelChangeForLiveness(i.agentModelChange, i.liveness),
 		ArchiveWarning:           i.archiveWarning,
 		CallbackUnavailable:      i.callbackUnavailable,
 		AgentConfigSkipped:       append([]string(nil), i.agentConfigSkipped...),
 		SetupHookFailed:          i.setupHookFailed,
+		AccountRefresh:           i.accountRefresh,
+		RemoteEnv:                append([]remoteenv.Entry(nil), i.remoteEnvEntries...),
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
+		KillNeedsOperator:        cloneKillNeedsOperator(i.killNeedsOperator),
+		KillPending:              i.killPendingDataLocked(),
 		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
 		RebuildTeardownPending:   i.rebuildTeardownPending,
 		Unreachable:              i.unreachableDataLocked(),
+		Paused:                   clonePausedData(i.paused),
+		Resuming:                 i.resuming,
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
 		LastPromptDeliveryStatus: i.lastPromptDeliveryStatus,
+		LastPromptDeliveryNote:   i.lastPromptDeliveryNote,
 		LastPaneChurnAt:          i.lastPaneChurnAt,
 		Height:                   i.Height,
 		Width:                    i.Width,
@@ -83,7 +89,6 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		HandoffDeliveryStatus:    i.handoffDeliveryStatus,
 		UserKilled:               i.userKilled,
 		StartupStateUnknown:      i.startupStateUnknown,
-		RootRecreateContext:      i.rootRecreateContext,
 		Attention:                cloneAttention(i.attention),
 		DialogHoldFlagged:        i.dialogHoldFlagged,
 	}
@@ -224,6 +229,12 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 	data.TaskRunInterruptedAt = i.taskRunInterruptedAt
 	data.TaskRunFailurePending = i.taskRunFailurePending
 	data.BacklogItem = i.BacklogItem
+	data.CreatedBySandbox = i.createdBySandbox
+	data.CreatedByOperator = i.createdByOperator
+	data.CreatorAccountEligible = i.creatorAccountEligible
+	data.CreatorPushEligible = i.creatorPushEligible
+	data.ParentID = i.parentID
+	data.ReportTo = i.reportTo
 	gate := i.runGateActiveLocked()
 	data.TaskRunIdleEdgeHeld = gate && i.taskRunIdleEdgeHeld
 	data.TaskRunTurnGateHeld = gate && i.taskRunTurnGateHeld
@@ -244,50 +255,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		data.PendingOnComplete = i.owedOnComplete
 	}
 
-	// Persist each tab so the full local agent+shell tab list survives a restart
-	// (Sachin's hard requirement for #930): on reload FromInstanceData restores
-	// each local tab's tmux session by its exact persisted name. An off-box
-	// session's fixed Agent tab has no daemon-side tmux, so it serializes with an
-	// empty TmuxName and is re-seeded when the AgentServer is launched.
-	// Staged-but-undrained rows are persisted in their OWN field. A sandbox recovery
-	// that fails BEFORE Launch leaves them only in pendingMetadataTabs, and both
-	// failure paths persist whatever this returns — so dropping them loses the tab
-	// permanently. Appending them to Tabs is equally wrong: Tabs reserves index 0
-	// for the agent, and a failed recovery leaves it empty, so a staged web tab
-	// would land in that slot (#3062).
-	data.PendingTabs = append(data.PendingTabs, i.pendingMetadataTabs...)
-	for _, tab := range i.Tabs {
-		data.Tabs = append(data.Tabs, i.tabDataLocked(tab))
-	}
-	// An archived off-box row is inert, but the web rail still renders its
-	// metadata-only tabs as restore placeholders. After a daemon restart those
-	// rows live in pendingMetadataTabs, outside the ordered roster by design; make
-	// them visible only in the snapshot projection, behind an implicit agent row.
-	// ForStorage restores snapshotStorageTabs before writing instances.json, so
-	// durability keeps using PendingTabs and never reintroduces the index-0 bug.
-	if len(i.pendingMetadataTabs) > 0 {
-		data.snapshotTabsProjected = true
-		data.snapshotStorageTabs = data.Tabs
-		data.Tabs = append([]TabData(nil), data.Tabs...)
-		if len(data.Tabs) == 0 {
-			data.Tabs = append(data.Tabs, TabData{Name: "agent", Kind: TabKindAgent})
-		}
-		for _, td := range i.pendingMetadataTabs {
-			if !isRestorableRow(td) {
-				data.Tabs = append(data.Tabs, td)
-			}
-		}
-	}
-
-	// Cleanup handles for tabs whose roster removal is durable but whose tmux
-	// teardown was never confirmed (#2669). Projected alongside Tabs, and from the
-	// same critical section, so a snapshot can never show a tab as both gone and
-	// untracked: whichever side of the close the read lands on, exactly one of the
-	// two lists names the tmux session.
-	if len(i.pendingTabCleanup) > 0 {
-		data.PendingTabCleanup = append([]TabCleanupData(nil), i.pendingTabCleanup...)
-	}
-	data.PendingRemoteTabClose = i.remoteCloseDataLocked()
+	i.tabsIntoDataLocked(&data)
 
 	// Keep writing the legacy single TmuxName field (set from the agent tab) for
 	// one release: a binary rolled back to before #930 PR 2 still finds the
@@ -420,6 +388,12 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	data = data.RestoreOffBoxSwapInFlightRollbackFence()
 	data = data.restoreMissingHandoffMissionEvidence()
 	data = data.restoreMissingAccountSwapMissionEvidence()
+	// The root-agent markers decode into the record type only so an older
+	// instances.json has a landing spot (#8247). Nothing in memory may act on
+	// them: drop them here, before any projection (wire rows, UI pin/ack
+	// affordances) can re-emit the removed feature's signal.
+	data.IsRoot = false
+	data.RootRecreateContext = ""
 	id := data.ID
 	if id == "" {
 		// Legacy records predate stable session identity. Materialized instances
@@ -493,6 +467,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// finished run from an interrupted one.
 		taskRunActive:               data.TaskRunActive,
 		BacklogItem:                 data.BacklogItem,
+		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator, creatorAccountEligible: data.CreatorAccountEligible, creatorPushEligible: data.CreatorPushEligible, parentID: data.ParentID, reportTo: data.ReportTo},
 		taskRunInterrupted:          data.TaskRunInterrupted && !data.TaskRunActive,
 		taskRunInterruptedByRespawn: data.TaskRunInterrupted && !data.TaskRunActive && data.TaskRunInterruptedByRespawn,
 		taskRunInterruptedAt:        data.TaskRunInterruptedAt,
@@ -501,22 +476,31 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// Gate on the run still being in flight, mirroring the write side and
 		// the held flag: a finished run's stale observation cannot release the
 		// next run's delivery window.
-		taskRunTurnObservedAt:    taskRunTurnObservedAtFromData(data),
-		taskRunPromptAttemptAt:   taskRunAttemptAt,
-		taskRunPromptBound:       data.TaskRunActive && data.TaskRunPromptBound,
-		agentModelChange:         agentModelChangeForLiveness(data.ModelChange, liveness),
-		archiveWarning:           data.ArchiveWarning,
-		callbackUnavailable:      data.CallbackUnavailable,
-		agentConfigSkipped:       append([]string(nil), data.AgentConfigSkipped...),
-		setupHookFailed:          data.SetupHookFailed,
-		lostRestoreFailure:       lostRestoreFailureFromData(data.LostRestoreFailure),
-		lostRestoreWait:          lostRestoreWaitFromData(data.LostRestoreWait),
-		lostAgentGone:            liveness == LiveLost && data.LostAgentGone,
-		rebuildTeardownPending:   data.RebuildTeardownPending,
-		unreachableSince:         unreachableSinceFromData(data.Unreachable),
-		unreachableErr:           unreachableErrFromData(data.Unreachable),
+		taskRunTurnObservedAt:  taskRunTurnObservedAtFromData(data),
+		taskRunPromptAttemptAt: taskRunAttemptAt,
+		taskRunPromptBound:     data.TaskRunActive && data.TaskRunPromptBound,
+		agentModelChange:       agentModelChangeForLiveness(data.ModelChange, liveness),
+		archiveWarning:         data.ArchiveWarning,
+		callbackUnavailable:    data.CallbackUnavailable,
+		agentConfigSkipped:     append([]string(nil), data.AgentConfigSkipped...),
+		setupHookFailed:        data.SetupHookFailed,
+		accountRefresh:         data.AccountRefresh,
+		remoteEnvEntries:       append([]remoteenv.Entry(nil), data.RemoteEnv...),
+		lostRestoreFailure:     lostRestoreFailureFromData(data.LostRestoreFailure),
+		lostRestoreWait:        lostRestoreWaitFromData(data.LostRestoreWait),
+		killNeedsOperator:      cloneKillNeedsOperator(data.KillNeedsOperator),
+		killPending:            killPendingFromData(data),
+		lostAgentGone:          liveness == LiveLost && data.LostAgentGone,
+		rebuildTeardownPending: data.RebuildTeardownPending,
+		unreachableSince:       unreachableSinceFromData(data.Unreachable),
+		unreachableErr:         unreachableErrFromData(data.Unreachable),
+		// The pause marker is durable: a row reloaded with it stays paused —
+		// never probed, never lost — until an op's EnsureRemoteAwake resumes it
+		// (#5571 W11). resuming is transition state and reloads cleared.
+		paused:                   clonePausedData(data.Paused),
 		lastPromptAttemptAt:      data.LastPromptAttemptAt,
 		lastPromptDeliveryStatus: data.LastPromptDeliveryStatus,
+		lastPromptDeliveryNote:   data.LastPromptDeliveryNote,
 		lastPaneChurnAt:          data.LastPaneChurnAt,
 		Height:                   data.Height,
 		Width:                    data.Width,
@@ -549,13 +533,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		handoffDeliveryStatus:    data.HandoffDeliveryStatus,
 		userKilled:               data.UserKilled,
 		startupStateUnknown:      data.StartupStateUnknown,
-		// Survives the restart on purpose (#2629): a root that came back amnesiac
-		// is still amnesiac, and a daemon restart is a likely part of the same
-		// outage. An unrecognized value from a newer binary loads as-is and
-		// renders nothing, which is the rollforward-safe direction.
-		rootRecreateContext: data.RootRecreateContext,
-		attention:           cloneAttention(data.Attention),
-		dialogHoldFlagged:   data.DialogHoldFlagged,
+		attention:                cloneAttention(data.Attention),
+		dialogHoldFlagged:        data.DialogHoldFlagged,
 	}
 	// The restart twin of the live edge (#5278): a run persisted mid-flight
 	// whose prompt boundary reloads unbound AND whose last send verdict is a
@@ -765,6 +744,10 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 			if err != nil {
 				return nil, fmt.Errorf("failed to restore git worktree: %w", err)
 			}
+			// The archived worktree's own occupant nonce is the identity proof
+			// registered-only cleanup accepts when the recorded branch moved
+			// inside the worktree before archive (#8265).
+			gw.SetArchiveNonce(data.ArchiveNonce)
 			if recovery := data.Worktree.RelocationRecovery; recovery != nil {
 				recoveryState, stateErr := runtimeRelocationRecoveryState(recovery)
 				if stateErr != nil {
@@ -886,8 +869,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	// worktree moved to the global archive dir at archive time, so there is
 	// nothing to re-spawn or reconnect. Skipping Start leaves started=false and
 	// no tmux binding, which is exactly what makes the status poll (skips
-	// !Started), the Lost-restore loop (gates on ==Lost), and EnsureRootAgents
-	// pass it by — the session sits quiescent until an explicit RestoreArchived.
+	// !Started) and the Lost-restore loop (gates on ==Lost) pass it by — the
+	// session sits quiescent until an explicit RestoreArchived.
 	// This is also #970-consistent: a load must never itself un-archive a
 	// session (no worktree move, no spawn) as a side effect. gitWorktree is
 	// already bound above to the persisted (archived) path so restore knows
@@ -910,7 +893,25 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 	// remote backend with no live agent-server client.
 	if isSandboxBackendType(data.BackendType) {
 		instance.mu.Lock()
-		if instance.liveness != LiveLost {
+		switch {
+		case instance.paused != nil && !instance.userKilled && !instance.startupStateUnknown:
+			// A paused row is deliberately suspended — it must reload paused,
+			// never Lost (#5571 W11). Lost is refused by every op guard BEFORE
+			// the resume gate (send-prompt, attach, preview all reject a Lost
+			// target upstream of ensureRemoteAwake) and by the transport-side
+			// reattach guard as well — so Lost would park a resumable sandbox
+			// on the recovery path forever. The recorded liveness stands
+			// (Ready by the pause contract); a record that somehow reads
+			// Lost/Dead under the marker is promoted to the operational claim
+			// the resume path needs — resume_cmd reports the host's true
+			// state, not this label. Killed tombstones and unknown-state rows
+			// keep their loss: a teardown retry or an unknowable row must not
+			// look wakable.
+			if instance.liveness == LiveLost || instance.liveness == LiveDead {
+				instance.assignLivenessLocked(LiveReady)
+				instance.touchLocked()
+			}
+		case instance.liveness != LiveLost:
 			instance.assignLivenessLocked(LiveLost)
 			instance.touchLocked()
 		}
@@ -957,8 +958,3 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 
 	return instance, nil
 }
-
-// restoreTmuxSession constructs a tmux session for an exact persisted name. It
-// is a package var (not a direct call) so restore-survival tests can inject
-// mock-backed sessions and stay hermetic; production uses the real constructor.
-var restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName

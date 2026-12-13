@@ -50,22 +50,6 @@ func canonicalizeStructuredValueAgainst(key, raw string, existing map[string]str
 	if !ok {
 		return "", "", fmt.Errorf("%q does not name a writable global config field", key)
 	}
-	if key == "root_agent" {
-		var decoded rootAgentConfigJSON
-		if err := decodeCompactJSON(key, raw, &decoded); err != nil {
-			return "", "", err
-		}
-		if err := rejectStructuredNulls(key, raw); err != nil {
-			return "", "", err
-		}
-		value := reflect.ValueOf(decoded)
-		encoded, err := encodeStructuredTOML(key, value)
-		if err != nil {
-			return "", "", err
-		}
-		return editorValue(value), encoded, nil
-	}
-
 	// account_handoff gets the same sparse-write treatment: the wrapper's
 	// pointer leaves keep an omitted member absent on disk so the field-wise
 	// merge (preserveStructuredMembers) and lower layers still own it. Each
@@ -164,15 +148,6 @@ func canonicalizeStructuredValueAgainst(key, raw string, existing map[string]str
 		return "", "", err
 	}
 	return canonical, encoded, nil
-}
-
-// rootAgentConfigJSON preserves JSON field presence while a structured value is
-// encoded. RootAgent.Enabled deliberately lacks omitempty for full Config
-// serialization, but a personal override that omits enabled must keep inheriting
-// that field from lower layers rather than materializing enabled=false.
-type rootAgentConfigJSON struct {
-	Enabled *bool   `json:"enabled,omitempty" toml:"enabled,omitempty"`
-	Program *string `json:"program,omitempty" toml:"program,omitempty"`
 }
 
 // accountHandoffConfigJSON is the sparse-write mirror of AccountHandoffConfig:
@@ -337,6 +312,14 @@ func validateStructuredConfigValue(key string, field reflect.Value) error {
 			return err
 		}
 		field.Set(reflect.ValueOf(normalized))
+	case "remote_env":
+		// The names the table requests injected must each be a POSIX name —
+		// the same eager check the remote_env.names leaf writer runs, so a
+		// whole-table write cannot smuggle an entry the leaf form refuses.
+		re := field.Interface().(RemoteEnvConfig)
+		if err := ValidateRemoteEnvNames("remote_env.names", re.Names); err != nil {
+			return err
+		}
 	case "default_accounts":
 		for agent, name := range field.Interface().(map[string]string) {
 			if err := ValidateDefaultAccountEntry("default_accounts key", agent, name); err != nil {

@@ -21,7 +21,9 @@ reaches the workspace's own `127.0.0.1:<port>` through the agent-server's port
 relay over the session's existing connection, so the tab shows the dev server
 running inside the sandbox, never a daemon-host port. Plain HTTP external URLs
 cannot be framed by the HTTPS web UI. Admitted remote web tabs
-can be closed, renamed, and reordered like local web tabs.
+can be closed, renamed, and reordered like local web tabs. A docs tab needs
+nothing from the workspace — it edits a proposal in the daemon's own store —
+so it is admitted on every backend.
 
 | Backend | Where the agent runs | Selected with |
 |---------|----------------------|---------------|
@@ -128,6 +130,15 @@ credential-helper resources deliberately with `docker.run_args`, or set the
 global `docker.mount_agent_credentials` grant (below); host paths and native
 keyrings are not implicitly mounted into a container.
 
+The global-only `[remote_env]` table (#8236) injects operator-chosen variables
+into a docker session by the same name-only channel: each resolved name joins
+the forwarded set as a bare `-e NAME`, and docker resolves the value in the
+client's own environment — which the daemon overlays the injected pairs onto —
+so no value ever reaches the `docker run` command line. That includes names
+whose value lives only in the operator env file: they are absent from the
+daemon's process environment, yet still arrive. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Agent credentials in a container
 
 Most agents authenticate from a **file in the daemon user's home** (an OAuth
@@ -153,7 +164,7 @@ for **that session's own agent** — and only that agent. The mapping is:
 | amp | `~/.local/share/amp/secrets.json` *(amp's stored API key; if you enabled amp's native keyring storage there is no file, so name `AMP_API_KEY` in `session_env_passthrough` instead)* |
 | opencode | `~/.local/share/opencode/auth.json` |
 | aider | *(none — authenticates via API-key env vars; name it in `session_env_passthrough`)* |
-| devin | `~/.config/devin/config.json` *(no effect unless your image also carries the devin CLI)* |
+| devin | `~/.local/share/devin/credentials.toml` *(no effect unless your image also carries the devin CLI)* |
 
 **Exactly one row applies per session** — the one for the session's resolved
 agent. A codex session is never handed the Claude token, and vice versa (a docker
@@ -913,8 +924,12 @@ make session-image        # builds af-session:local from scripts/container/Docke
 It is based on `node:22-trixie-slim` (glibc 2.41; Node 22 for the codex CLI) and
 **includes `claude` and `codex`** — the two agents this repo's sessions use. The
 Dockerfile carries commented, one-uncomment install lines for the other agents
-(`gemini`, `amp`, `opencode`, `aider`); `devin` is not installed because af
-forwards it no per-agent credentials. Override the tag with
+(`gemini`, `amp`, `opencode`, `aider`). `devin` has no such line: it is not an
+npm package (its installer keeps a versioned binary tree under
+`~/.local/share/devin`), so there is no one-line install to uncomment. An image
+that adds devin gets its login like the others, through
+`docker.mount_agent_credentials` (`~/.local/share/devin/credentials.toml`) or an
+account. Override the tag with
 `make session-image SESSION_IMAGE=my-org/af-runtime:latest`, then set that in the
 repo's `docker.image`. There is no registry step (bring-your-own, built locally).
 
@@ -1282,6 +1297,19 @@ global `session_env_passthrough` list are sent to the remote as names only; if a
 matching variable exists in the remote account's environment, the agent may
 inherit it. A local token is never copied to the SSH host implicitly.
 
+The one deliberate exception is the operator's `[remote_env]` set (#8236): the
+resolved pairs stream over the ssh channel's stdin into a `0600` env file in
+the session's remote directory, and the agent-server's launch sources it — so
+an injected value can *override* the remote account's ambient value for the
+same name (that is the feature's property), while af's own identity and
+account pins still win their collisions. `hosts.<name>.remote_env` adds names
+for one listed host on top of the global `remote_env.names`. On adoption the
+set travels only when the workspace's recorded transport still resolves to the
+currently selected host entry — the global set is also refused outright when
+the session targets the repository's own `[ssh]` table rather than a listed
+host. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Requirements on the remote host
 
 - An SSH server you can log into with a key, permitting **TCP forwarding**
@@ -1341,10 +1369,14 @@ session against a containerized sshd host through its own RPCs (create, prompt,
 preview, tab, archive, restore, kill, and a task-fired create).
 `TestSandboxDisruptionsE2E` then hits one live session: a daemon restart (same
 agent-server process, roster and conversation, no re-provision) and a killed ssh
-connection (reconnects with no operator action). A third case archives the
-session, restarts the host container and the daemon, restores, and compares a
-stdout-only fingerprint (HEAD, a staged file, an unstaged edit, an untracked file
-and an ignored one) taken before the archive with one taken after the restore. `make backend-sandbox-e2e` runs both tests by hand; it is not a routine
+connection (reconnects with no operator action). A third hit SIGKILLs the
+agent-server while the session's `af` link names an older-stamped build, then
+asserts the reattach relaunches it, sees the skew, and upgrades it in place to
+the daemon's version — the tmux session is re-adopted and the agent's own
+process is untouched. A fourth case archives the session, restarts the host
+container and the daemon, restores, and compares a stdout-only fingerprint
+(HEAD, a staged file, an unstaged edit, an untracked file and an ignored one)
+taken before the archive with one taken after the restore. `make backend-sandbox-e2e` runs both tests by hand; it is not a routine
 local gate.
 
 `make backend-ssh-roundtrip` runs the real end-to-end SSH round-trips on a host
@@ -1437,6 +1469,12 @@ the host. The file carries `global_agent_skills`, `worktree_root`, `branch_prefi
 `post_worktree_commands` as the daemon sees them — uncommitted `.agent-factory`
 edits and hooks saved in the TUI included. It never carries `sandbox.ssh`, `hosts`,
 `move_cmd` or accounts.
+
+Operator-chosen `[remote_env]` values (#8236) travel by a separate channel —
+never through the policy file: the resolved pairs stream over the session's
+connection stdin into a `0600` env file in the session directory, which the
+agent-server's launch sources. The same mechanism delivers on `backend =
+"ssh"` and on a hook `provision_cmd` whose ssh host af provisions itself.
 
 
 ### Inspect a sandbox session's work
@@ -1604,17 +1642,24 @@ See `examples/hooks/session-setup.sh` for a documented example covering
 On a host in the global host list (`[hosts.<name>]`), af copies the session's
 selected account into **that session's own scope** — `<session dir>/account` on the
 host — and points the agent at it with the agent's own variable (`CLAUDE_CONFIG_DIR`,
-`CODEX_HOME` or `GEMINI_CLI_HOME`). It never writes the remote user's global agent
+`CODEX_HOME` or `GEMINI_CLI_HOME`, and `XDG_DATA_HOME` for devin, which has no
+variable of its own). It never writes the remote user's global agent
 config, so the host's own login is neither read nor replaced.
 
 - **Only credential files travel** (claude `.credentials.json`, codex `auth.json`,
-  gemini's OAuth files) — not history, settings or skills (af's own
+  gemini's OAuth files, devin's `devin/credentials.toml`) — not history, settings or skills (af's own
   `agent-factory` skill is the exception: it rides the swap archive for codex and
   gemini when the session's provisioned policy snapshot grants
   `global_agent_skills` — a later live grant or revocation is not what the swap
   acts on, since a swap does not refresh that snapshot). They are sent over the
   ssh session's stdin as an archive, so no secret appears in a command line, a
   script or a log.
+- **devin runs in-process under an account.** Its scope is its data home, and devin
+  keeps its background daemon's socket there; under a `<session dir>/account` path
+  that socket can pass the platform's unix-socket length limit, which devin refuses
+  to start with. So an account-scoped devin launch adds `--process-model
+  in-process` (devin 3000.13.4 or newer), and the session's devin process ends with
+  its pane. Commands devin runs inherit the scope as `XDG_DATA_HOME` too.
 - **Only to a listed host.** The licence to send credentials is the host-list
   entry, which only the operator writes. A target a repository named (its `[ssh]`
   section) or a free-form `sandbox.ssh` command is refused before anything is sent.
@@ -1633,7 +1678,29 @@ config, so the host's own login is neither read nor replaced.
   host. The comparison is on the entry's text, not on a resolved address: if DNS
   re-points a name while its entry stays unchanged, af does not detect it, and a
   running session keeps using the address it was provisioned on.
-- **Refreshes are written back — as a versioned compare-and-swap from a bounded
+- **claude and codex get an access-token-only copy, and the daemon refreshes it.**
+  These two agents replace their refresh token on every refresh and revoke the
+  whole login when a used one is presented again, so every extra copy that can
+  refresh is a way to log all of them out (#8340). Their off-box scopes therefore
+  never receive a refresh token. Every send (at create, restore, handoff, and the
+  reconcile's push) carries the registry file with every refresh token removed:
+  for claude, the login's and each MCP server's; for codex, `refresh_token` is
+  blanked, because its format requires the key. A send whose file cannot be
+  reduced this way is refused. While any off-box scope carries the account, a
+  paused one included, the daemon refreshes the registry copy 30 minutes before
+  the access token expires. It uses the agent's own token request and the agent's
+  own lock, and a successful refresh is pushed into every scope within seconds.
+  A sync-in or handoff that finds the token close to expiry refreshes it first.
+  A paused sandbox gets the current copy when it resumes, before the operation
+  that woke it reaches the agent. Nothing a scope writes to these files comes
+  back: the scope converges to the registry's copy, and teardown and handoff
+  write nothing back. When the last off-box scope on an account goes away, the
+  daemon stops refreshing it, with no final refresh, and local sessions refresh
+  it themselves again. An MCP server logged in inside the scope lasts one token
+  lifetime, then needs logging in again. The daemon does not refresh claude on
+  macOS, which keeps its live login in the Keychain, or codex with
+  `cli_auth_credentials_store` set to anything but `file`.
+- **Other agents' refreshes are written back — as a versioned compare-and-swap from a bounded
   stream.** af remembers the version (a content digest) of each credential file it
   synced into the session. A file the agent did not change is never written back, and
   a changed one replaces the registry copy only while the registry still holds the
@@ -1650,12 +1717,48 @@ config, so the host's own login is neither read nor replaced.
   credential at the size cap is accepted.
   Replacement is atomic, mode 0600, credential files only. Teardown writes back one
   last time, then removes the scope. A refresh that loses the race stays on the host
-  and is discarded with the session; fan-out to live sessions is not built yet.
+  and is discarded with the session.
+- **Refreshes reach every live session on the account.** On a ticker the daemon
+  reconciles each live session's scope: the bounded pull commits a refresh its
+  agent wrote, and where the registry then holds something newer — another
+  session's committed refresh, or the daemon's own refresh of a claude or codex
+  login — it is pushed into this scope. A pull commit is
+  gated twice before it can land: the pulled file must look like a refresh of
+  that account — it must parse as the agent's format and carry the same
+  identity fields as the registry copy, so garbage or another account's token
+  is refused, logged, and never reaches a sibling session (devin's file, in which
+  nothing rotates, must decode to the registry copy exactly: every optional key
+  its format defines redirects the key or devin's updater, so an added one is
+  refused too); the same check guards every credential's last write-back at
+  teardown, and the write-back on handoff `--account`'s outgoing-account path
+  (#8287) — and the host must still hold the live send licence, so a host taken
+  off the list keeps a
+  reachable, removable scope but commits nothing and is sent nothing new. The
+  push is
+  conditional and lossless: the host moves each destination aside, re-proves
+  the displaced file's digest against what the pull observed, then links the
+  staged copy into the emptied path — atomic no-clobber, with the same
+  guarantee on filesystems without hard links (a noclobber create, never a
+  rename that could clobber) — so
+  an agent write at any point in the window either fails the re-proof or wins
+  the path back. No host-side write is ever silently clobbered: the
+  stale-never-wins rule runs in both directions. A credential the agent
+  deleted from its scope is restored the
+  same way (absence needs no proof, since nothing is overwritten). Each session
+  converges independently under its own lock, the registry is the hub, and first
+  committer wins; propagation takes on the order of a reconcile tick rather than
+  a session lifetime. A reconcile never runs during a teardown, a swap, or any moment
+  the account's identity is in doubt (an in-flight swap's durable record fences
+  it), and a workspace rebuilt after a daemon restart re-arms its baseline
+  wherever host and registry already agree — where they diverge and no
+  baseline can order them, the registry is the designated authority and the
+  scope converges to its copy, so a file can never silently stop syncing.
 - **`handoff --account` and limit failover work on a listed host.** The new account is
   staged beside the live scope while the old agent still runs; the agent-server then
   stops the agent, moves the old scope aside, moves the new one into place and starts
   the agent again, so the old agent never writes into the new account's files. The old
-  account is written back (the same compare-and-swap) and removed. The agent keeps its
+  account is written back (the same compare-and-swap; nothing comes back for claude
+  or codex) and removed. The agent keeps its
   identity environment from launch, so the swap is within the **same agent** — a
   cross-agent `--to` with `--account` is refused. The replacement starts a **fresh
   conversation** (a transcript lives in the old account's store) and is told so, with
@@ -1705,14 +1808,36 @@ config, so the host's own login is neither read nor replaced.
 - **Sessions on one host share its ssh user**, so they can read each other's
   workspaces and synced credentials, exactly as local worktrees share one user
   today. A Unix user per session is a later hardening, not part of this contract.
+- **The scope is the agent's config root on the host,** so its per-path state —
+  claude's `projects/`, codex's `sessions/` — lands inside the session dir with
+  it, never in the remote user's global agent config, and leaves the host with
+  the scope at teardown.
+- **Codex starts on its own workspace's trust, and nothing more.** The scope
+  holds only `auth.json`, so before codex starts af appends one table to the
+  scope's `config.toml` — `[projects."<the session's workspace>"]`
+  `trust_level = "trusted"` — after anything `sandbox_agent_config` placed there,
+  and never over an entry already present. That is the trust af would otherwise
+  answer on codex's folder-trust screen. Nothing approval- or hook-related is
+  seeded, and none of it rides back to the account. Codex's hooks review and its
+  approval prompts still appear unless the codex command itself opts out —
+  `--dangerously-bypass-hook-trust` skips the review, `-a never` (or
+  `--dangerously-bypass-approvals-and-sandbox`) the prompts — which you set with
+  `program_overrides.codex`; af never adds either. An account-scoped session
+  accepts those flags and few others: see
+  [Run unattended on an account](usage-limits.md#run-unattended-on-an-account)
+  for a working command. While one of those screens is
+  up, af holds prompt delivery and sends no key: a send is refused with the
+  reason, and a create whose prompt cannot be delivered fails with it.
 
 **Operator-selected agent config.** The global-only `sandbox_agent_config` key
 (`agent:file` entries from a closed set: `claude:settings.json`, `claude:CLAUDE.md`,
 `claude:.claude.json`, `codex:config.toml`, `codex:AGENTS.md`) lists agent
 personalization af places in that same scope — read from the operator's own agent
 home on the daemon machine, written beside the synced credentials, one way, and
-removed with them. It applies only on a listed host and only to an account-scoped
-session; a repository can never set it. A copied codex `config.toml` is rewritten to
+removed with them. It applies only to an account-scoped session whose target
+licenses account sync — a listed host, or a `provision_cmd` hook sandbox its
+project opted in via `[hook_credentials] agent` (see below); a repository can
+never set it. A copied codex `config.toml` is rewritten to
 the file credential store so it cannot override the session's account. A declared
 file af cannot place — missing, unreadable, not a regular file, unparsable, or
 pushing the placement archive over its 64 MiB bound — is skipped rather than
@@ -1721,9 +1846,267 @@ skip is not silent: the session row carries one `agent:file: <reason>` entry per
 skipped file in `agent_config_skipped`, surfaced on `af sessions get`, the TUI row,
 and the web view until a later provision or account swap places every file.
 
-Not yet built: fanning a refresh out to every live session on the same account
-(providers that rotate refresh tokens log the others out), write-back on a timer or
-after a daemon restart.
+For `provision_cmd` (remote-hook) hosts — not `[hosts.<name>]` entries, so a
+host row can never license one — the opt-in is a `[hook_credentials]` table
+holding two booleans, settable only in the global config or a personal project
+config (a checked-in value is a load error): `push` lends push credentials to
+hook sandboxes — see
+[Push credentials (provision_cmd hook sandboxes)](#push-credentials-provision_cmd-hook-sandboxes)
+below — and `agent` lends the session's registered account — synced in at
+provision, kept in step with the registry while the session lives, removed at
+teardown — for whichever agent the session runs.
+
+## Push credentials (listed hosts)
+
+On a host you opt in, a session can `git push` its origin and run `gh` (for
+example `gh pr create`) **as you**, with the daemon machine's own GitHub login. No
+secret is stored on the host: each time git or gh needs the credential, the session
+asks the daemon for it over the session's own af callback.
+
+Opt in from the global config. A repository can never set these, and checked-in
+values are a load error:
+
+```toml
+[hosts.box1]
+host = "box1.tailnet.ts.net"
+push_credentials = true
+
+# The free-form sandbox.ssh target has its own switch.
+[sandbox]
+ssh = "ssh box3"
+push_credentials = true
+```
+
+**Opting a host in trusts the machine.** Every session on a host runs as the one
+ssh user af connects as. So anything that has ever run as that user, or ever will,
+can read a session's callback file and ask for its push credential as that
+session. So can any login on the machine that can reach that user's files, such
+as one that can sudo, or root. That includes your own sessions, a repository's
+hooks and build scripts, and a process left behind by a session that has since
+ended, including one from before you opted in. Neither archiving a session nor
+killing it reaps a process its hooks detached. af taints a machine whenever it
+places code you didn't place there (below). It can't see what ran there before
+it kept those records, or outside af, so it can't prove that no such process
+exists.
+
+So opt in only a fresh, dedicated machine that runs nothing but your own af
+sessions, and opt it in from the moment you list it. A listed host that isn't
+opted in is one other sessions may start sessions on. One command does both:
+
+```bash
+af hosts add build af-push@build.tailnet.ts.net --push-credentials
+```
+
+Per-session Unix users would remove this
+([#6432](https://github.com/sachiniyer/agent-factory/issues/6432)).
+
+Both are off by default, so listing a host never opts it in. The daemon reads them
+on every request: turn one off, or remove the host, and the next request is
+refused. Turning one on wires the sessions created or restored after it; a session
+already running keeps the wiring it was provisioned with until its next restore. This covers https GitHub origins, meaning `github.com` or the enterprise
+host the daemon's `GH_HOST` names. An ssh origin keeps using the host's own ssh keys.
+
+- **Only sessions you created.** A session started from inside another session,
+  for example by an agent running `af sessions create` through its af callback,
+  never gets push credentials. Neither does a session af has no record of who
+  created, such as one from before af kept that record: re-create it to make it
+  eligible.
+- **Only a machine no code you didn't place has run on.** When af places code
+  you didn't place on a machine, it records a *taint* on that machine first,
+  before any of the code can run, whichever login it runs as. That covers:
+  - a session started from inside another session;
+  - one on a repository's own `[ssh]` target;
+  - a create that failed after its hooks ran;
+  - a re-provision of any of these;
+  - a session from before af kept these records.
+
+  A tainted machine gives no push credentials, and can't be opted in, until you
+  recreate or wipe its users and run `af hosts reset-trust <name>`. Nothing
+  else clears a taint: not killing the session, not archiving it, not
+  restarting the daemon. `af hosts check` and `af doctor` show each taint, the
+  session that made it, and an entry id; `af hosts reset-trust --entry <id>`
+  clears that one entry. A session a sandbox credential starts on a listed host
+  is a session started from inside another session: it records the sandbox as
+  its creator, is never itself push-eligible, and taints the machine like any
+  other. While any
+  host is opted in, af also refuses to place code you didn't place on a machine
+  it can't identify, rather than guess. One placed while nothing was opted in is
+  kept as an *unconfirmed* taint. Since af can't show it ran on another machine,
+  no host gets push credentials, or can be opted in, until you clear it with
+  `af hosts reset-trust --entry <id>`. That holds however a host was opted in,
+  editing `config.toml` by hand included. A reset is durable: restarting the daemon
+  doesn't bring a cleared taint back.
+- **One machine, compared carefully.** af treats two hosts as one machine when
+  a name matches or an address does. Case, a trailing dot, and a short name for
+  a full one don't matter. Addresses count as configured, as af's ssh dialed
+  them, and as DNS resolves them. A `sandbox.ssh` command's destination is the
+  one `ssh -G` reports, so your ssh config's `HostName` counts. An opted-in host
+  whose name doesn't resolve, or a `sandbox.ssh` that ssh can't confirm (a
+  `ProxyCommand`, a wrapper script, shell syntax), gets no push credentials.
+  Each placement is its own taint. A reset by host clears only taints whose
+  every recorded address is that host's, so a name that moved between machines
+  never clears the other machine. af can't link two literal addresses of one
+  machine that no name connects.
+- **Only through the session's own connection.** Every af callback, not only
+  this one, is accepted only through the requesting session's own ssh forward.
+  A callback credential copied out of a session directory doesn't work through
+  any other session's connection, on the daemon's network listener, or from off
+  the host. A `sandbox.ssh` that shares one `ControlMaster` connection between
+  sessions can't carry af callbacks for the sessions multiplexed through it,
+  and the daemon log says so when it refuses one.
+- **Only the machine you opted in.** The opt-in follows the machine the host
+  entry named when the session was placed: its host, user and port. Re-point
+  `[hosts.<name>]` at another machine, or change `sandbox.ssh`, and sessions
+  still on the old one stop getting it. A different `identity_file` doesn't
+  count, because it changes how af connects, not where. The licence compares
+  the entry as configured, so a DNS or `/etc/hosts` change that points the same
+  name at another machine isn't detected.
+- **Where the token comes from.** It's the daemon machine's own login: its `GH_TOKEN` /
+  `GITHUB_TOKEN` (or `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN` for an
+  enterprise host) when set, and otherwise `gh auth token --hostname <host>`. That
+  `gh` is found on absolute `PATH` entries only, so no working directory can choose
+  it. The token is read fresh on each request and kept in memory for at most a minute, so a re-login or a
+  rotation on the daemon machine reaches every session. With no login there, git
+  reports `af: no push credential: the daemon box has no GitHub login for this
+  origin's host`.
+- **How git and gh find it.** At provision, and again at restore, af writes into
+  the workspace's **repo-local** `.git/config` and never into `~/.gitconfig`:
+
+  ```
+  credential.https://github.com.helper =       # empty: resets the helper list
+  credential.https://github.com.helper = !'<session dir>/af' internal git-credential --session-dir '<session dir>'
+  credential.https://github.com.useHttpPath = true
+  ```
+
+  It also writes a gh shim at `<session dir>/gh`, first on the session's `PATH`, and
+  `push-origin.json`, a non-secret record of the origin. The empty reset is
+  load-bearing. Without it, git would also hand the token to the host user's own
+  global credential helpers, and `credential.helper=store` writes it in plain text
+  to `~/.git-credentials`.
+- **What git gets.** A credential for the session's **own origin repository**
+  only, checked against the daemon's checkout, never against anything the host
+  says. A submodule, a re-pointed `origin`, or a script pushing to another
+  repository gets nothing.
+- **When af can't supply it**, because the switch is off, the daemon machine
+  has no login, the daemon is unreachable, or one of af's own pushes is
+  running, the helper asks the host user's **own** git credential helpers
+  instead, and then the host user's own `GH_TOKEN` / `GITHUB_TOKEN` (or the
+  enterprise pair). It asks them from outside the workspace, with prompts off
+  and the session directory off `PATH`, in the order git used before af was
+  wired in. A host login therefore keeps working, and af's token still never
+  reaches those helpers: inside that fallback the gh shim fetches nothing, and
+  the token it gives a `gh` process is removed before any host helper runs and
+  is never mistaken for the host's own. If
+  they have nothing either, git stops rather than prompting, and says why.
+- **What gh gets.** The shim runs the host's real `gh`, found on absolute `PATH`
+  entries only. The token goes into that one process's environment: `GH_TOKEN`,
+  or `GH_HOST` plus `GH_ENTERPRISE_TOKEN`. So **gh carries the daemon machine's
+  full GitHub login**, exactly as `gh` does on a local worktree. af scopes git to
+  the session's repository but can't scope gh. To limit it on GitHub's side today,
+  log the daemon machine's `gh` in with a fine-grained personal access token
+  limited to the repositories and permissions you want.
+- **When it stops.** Archive, kill, reap and replacement all revoke the session's
+  af callback, so the helper stops working at once, even if the host is
+  unreachable. The wiring left in a preserved workspace is inert, and kill removes
+  it with the session directory. A restore applies or removes the wiring according
+  to the switch at that time. A daemon restart re-derives the same callback, so
+  pushes keep working after reattach.
+- **af's own pushes don't get it.** The automatic preserve-push that Lost recovery
+  and limit failover run is refused the credential while it runs. If that push
+  doesn't confirm success, the refusal stays for as long as that runtime's
+  callback credential lives, a daemon restart included. Those pushes keep using
+  whatever login the host has of its own, so this feature changes no push af
+  makes on its own. `af sessions archive --push` and the agent's own
+  pushes are answered.
+
+**What this protects against, and what it doesn't:**
+
+| Who | Gets the token? |
+|---|---|
+| Another session on the same host | **Not through af.** Its wiring names its own session directory, the daemon answers it only for its own origin and only through its own forward, and the token is never stored on the host. While the host is opted in, af has placed no code you didn't place on its machine since the last reset: it refuses to, and answers nobody on a machine where such code ever went. **But** sessions on one host share its ssh user. Any process running as that user can read a session's `0600` `af-callback.env`, connect to that session's own socket, and ask as that session, for that session's origin, until that session ends. That includes one of your sessions, or something a past session left running. That is the trust opting in grants (above). A Unix user per session would close it ([#6432](https://github.com/sachiniyer/agent-factory/issues/6432)). |
+| A repository running on a host you didn't opt in | **No.** A session it creates through af is never eligible. A machine one ran on is tainted: no push credentials, and no opting it in, until you recreate or wipe its users and run `af hosts reset-trust`. |
+| Programs the agent runs (a Makefile, a script, a repository's git hooks) | **Never handed it.** af puts the token in no environment, command line or file of theirs. They run with the agent's authority, so they can run `git push` or `gh` themselves, exactly as on a local worktree with your `gh` login, and git is answered only for the session's own origin. |
+| Commands af runs itself | **The same, stated plainly.** `post_worktree_commands` and process tabs run in the session after provisioning has wired the helper and the shim and the callback is up. While the switch is on, they can call the helper or `gh` like any program in the session, and none of them is handed the token. `on_archive_command` for a sandbox session runs on the daemon machine, after the archive has revoked the callback, so it never sees the credential. |
+| Other users on the host | **No.** The session directory is `0700`, the callback file and socket are `0600`, and the token is never on a command line. Root on the host is trusted, as for synced accounts. |
+| A copy of the workspace or session directory | **No.** Neither the workspace nor `.git/config` holds a secret. The callback credential in `af-callback.env` is accepted, on every af route, only through that session's own forward. So it is useless through any other session's connection, on the network listener, or off the host, and it stops working when the session ends. |
+| A compromised host you opted in | **Yes**, for its live sessions' origins, with gh carrying your full login. Turning `push_credentials` on means you trust that host with your GitHub authority. |
+
+Not covered yet: cloning a private repository through the helper on a listed host
+(the af callback comes up after the clone, so the host still needs read access of
+its own — a `provision_cmd` hook sandbox's clone *is* covered; see below), ssh
+origins, and a repository-scoped token source.
+
+## Push credentials (provision_cmd hook sandboxes)
+
+A session on a `provision_cmd`-provisioned hook sandbox
+([remote hooks](remote-hooks.md)) can be lent the same credential: its clone of a
+private https GitHub origin at provision, and `git push` / `gh` inside the live
+session — all as the daemon machine's own GitHub login, none of it stored on the
+sandbox.
+
+Opt in per project, or globally for every project, from the machine-local config
+only. A repository can never set it, and a checked-in value is a load error
+(exactly like `push_credentials`):
+
+```bash
+af config set hook_credentials.push true                    # every project
+af config set --project /path/to/repo hook_credentials.push true   # one project
+```
+
+Turn it off the same way with `false`. `af config get --repo <path>
+hook_credentials.push` shows the value a project resolves to; `af doctor` shows
+when the global opt-in is on. The daemon re-reads the licence on every request:
+turning it off refuses the next request, and a restore without it leaves the
+workspace unwired.
+
+**How the trust model differs from a listed host.** There is no machine to opt in
+and no taint ledger: the sandbox is made for the one session and retired with it
+(`provision_cmd` / `delete_cmd`), so the rules a long-lived machine needs do not
+apply. What the opt-in grants instead:
+
+- **Anything in the live sandbox can use your GitHub authority for that
+  session's own origin.** The credential arrives per use over the session's af
+  callback (or, for the cold clone, or a `workspace_seed` adopt's
+  `git fetch origin`, through the ssh channel af itself is running). While the
+  session is live, every process inside the sandbox —
+  the agent, its hooks, anything it spawned — can ask for the credential the
+  same way the session does. Opt in only a project whose hook sandbox you trust
+  with your GitHub login for its repository.
+- **The project's `provision_cmd` chooses where the credential goes.** The
+  opt-in licenses the project; the destination is whatever that repo's
+  `remote_hooks` resolves to — checked-in `.agent-factory/config.json`
+  included, since it shadows the machine-local project config. That hook runs
+  on this machine **as you** on every provision and restore, so opting in
+  trusts the repo's hook script with your full local login — a capability it
+  already holds, independently of the credential af lends to the sandbox it
+  returns. The **global** `af config set hook_credentials.push true` extends
+  exactly this grant to every registered project's hooks.
+- **A hook create from a lane is an exec-capable verb.** When one session
+  creates another through `af sessions create --backend hook`, the project's
+  `provision_cmd` runs locally on the daemon host — the create is a verb that
+  executes repo-chosen code on this machine whether or not the lane lands
+  credentialed.
+- **Sessions created by another session are covered.** A lane's agent can
+  dispatch further lanes to the project's hook sandboxes, and those sessions get
+  credentials under the same project opt-in. (A sandbox-credential create on a
+  *listed host* remains ineligible — the listed-host rules above still apply
+  unchanged.)
+- **The clone is covered.** `af`'s own provision-time clone of a private https
+  GitHub origin is lent the credential straight from the daemon — no callback,
+  no disk, no argv. With `workspace_seed`, the adopt's `git fetch origin`
+  against the repointed `origin` is too (same credential path).
+- **`launch_cmd` hook sessions are not covered.** That contract hands the
+  transport and workspace to the hook script, so af neither clones nor wires
+  the callback into it.
+- **Access ends with the session.** Kill, archive and reap revoke the callback
+  and the wiring goes with the sandbox or the session directory; a request from
+  a dead session's callback is refused.
+
+Everything else is the listed-host model: https GitHub origins only, the
+session's own repository only, the token fetched fresh per request from the
+daemon machine's `gh` login (never in argv, logs, the provision JSON, or any
+file on the sandbox), `gh` carrying the full login, and `af`'s own pushes never
+receiving it.
 
 ## Archive and restore
 
@@ -1806,7 +2189,8 @@ What the sandbox host needs, and what af does to it:
   the configured value and substitutes the placeholder for the other. The
   host user's global git config is left untouched.
 - **Credentials.** The clone uses value-free GitHub credentials: no token value is
-  written into the clone's config. The per-session agent-server token goes
+  written into the clone's config. Pushing and `gh` authenticate as you only on a
+  host you opted in; see [Push credentials](#push-credentials-listed-hosts). The per-session agent-server token goes
   through stdin into a `0600` file in the session directory, never through argv
   or the environment of a process the agent starts.
 - **Callback credential.** For the agent inside the sandbox to call back into
@@ -1816,17 +2200,44 @@ What the sandbox host needs, and what af does to it:
   daemon already gives sandboxes a working callback.
   When that is not the case the create is **not** refused: the session is created
   without a callback credential and the reason is reported (`callback_unavailable_reason`
-  in the backend picker). The credential admits a bounded `af` surface —
-  `Snapshot` returns the caller's project (the sandbox-safe projection
-  withholds the tmux name and the repository paths), and every other admitted
-  route is bounded by its handler to the caller's own project.
-- **Daemon restart.** The agent-server is started with `nohup`, so it
-  outlives a daemon restart on the host, and on start the daemon tries to
-  reattach to it in the background (`ReattachSandbox`): it re-dials the tunnel
-  and rebinds the same agent-server, with no re-provision. What happens next
-  depends on the row:
-  - **Reattach succeeds.** The row is live again with the same agent-server.
-    Nothing is pushed, replaced or restarted.
+  in the backend picker). The credential acts with **local-agent parity** on
+  the session, tab, and task surface: whatever `af` verbs an agent running in a
+  local session of the same project can call — create sessions on any backend
+  the project supports, send prompts, open and manage tabs, add and run tasks —
+  the sandbox's agent can call through its callback, bounded to the caller's
+  own project. `Snapshot` returns that project (the sandbox-safe projection
+  withholds the tmux name and the repository paths); every session and task
+  verb resolves inside it; and anything the credential creates records the
+  sandbox's session as its creator. What it cannot do is name a daemon-host
+  path: project path selectors are replaced by the caller's own project rather
+  than resolved, so a `--here` or `project_path` it sends is read as its own
+  project, never as another checkout.
+- **Daemon restart.** The agent-server is launched detached — under a
+  `systemd-run --user` scope where the host runs a *persistent* systemd user
+  manager (lingering on: logind otherwise stops `user@UID.service` ~10s after
+  the uid's last session closes and takes the scope — and the agent-server —
+  with it, which is exactly what this detach exists to survive — so hosts
+  whose user does not linger, set with `loginctl enable-linger`, fall through
+  to the `setsid`+`nohup` arm used everywhere else) — so it outlives both the
+  provisioning ssh session and a daemon restart on the host. On start the
+  daemon tries to reattach to it in the background (`ReattachSandbox`): it
+  re-dials the tunnel and rebinds the same agent-server, with no re-provision.
+  When the answering server is a different build than the daemon — the row's
+  runtime outlived an `af upgrade` — it is upgraded in place through the same
+  restart path: the daemon's binary is staged, the old process is stopped the
+  way a crash stops it (SIGKILL, so the workspace and tmux server it adopted
+  are untouched), the persisted launch is replayed against the staged build,
+  and the surviving tmux session is re-adopted with the agent's process and
+  conversation intact. The skew check is "different build", so an `af
+  downgrade` converges skewed servers DOWN the same way — it is as
+  destructive to the running rows as an upgrade. A build that cannot be
+  staged binds the old server rather than kill it; note a `sandbox.binary`
+  pin is itself the staged build, so a pinned row never upgrades in place —
+  the skip warning names the pin, and the remedy is to update or unset it.
+  What happens next depends on the row:
+  - **Reattach succeeds.** The row is live again with the same agent-server —
+    same version, or the in-place upgrade above left the new build serving it.
+    Nothing is pushed, re-cloned or re-run.
   - **The agent-server crashed but its host is still up** (the host answered
     over a working transport but the agent-server did not, leaving the
     worktree and tmux server the agent runs in alive). When the row recorded
@@ -1854,9 +2265,13 @@ What the sandbox host needs, and what af does to it:
     reads as *absent* (`probeAbsent` in `daemon/restore.go` and
     `daemon/lostrestore_attempt.go`), not as a sandbox that answered dead. Absent
     means replacement is unconditional: the old runtime is torn down and a
-    fresh sandbox is provisioned from the session's branch on `origin`.
-    **Nothing is pushed first, so work the sandbox never pushed is not
-    preserved on this path**; only what already reached `origin` comes back.
+    fresh sandbox is provisioned from the session's branch on `origin`. A hook
+    session whose project configures `resume_cmd` is the exception ([remote
+    hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)): restore wakes
+    and reattaches the existing sandbox first, and refuses rather than replacing
+    a host that will not wake. **Nothing is pushed first, so work the sandbox
+    never pushed is not preserved on this path**; only what already reached
+    `origin` comes back.
     For a branch af chose at create and never saw pushed, the daemon verifies
     it at `origin` before fetching; an `origin` it cannot reach refuses the
     restore and reaps nothing rather than guess the branch.

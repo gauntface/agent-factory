@@ -19,11 +19,13 @@ import (
 // restored, honoring the configured worktree_root placement (#1540) exactly as
 // NewGitWorktree does at creation — routing through the shared
 // resolveWorktreePlacement. Sibling mode returns {repoParent}/{repoName}-
-// {safeTitle}; subdirectory mode returns {AF_HOME}/worktrees/{branchName}, so a
-// subdirectory user gets the worktree back where it belongs instead of stranded
-// beside the repo. branchName is the session's persisted branch (used only for
-// subdirectory placement). A numeric suffix is appended if the path is occupied,
-// and the result is validated to sit strictly inside the worktree parent (#461).
+// {safeTitle}; subdirectory mode returns {AF_HOME}/worktrees/{leaf}, where leaf
+// is the branch name collapsed into one path component by
+// subdirectoryLeafForBranch, so a subdirectory user gets the worktree back where
+// it belongs instead of stranded beside the repo. branchName is the session's
+// persisted branch (used only for subdirectory placement). A numeric suffix is
+// appended if the path is occupied, and the result is validated to sit strictly
+// inside the worktree parent (#461).
 func RestoreWorktreePath(repoPath, title, branchName string) (string, error) {
 	cfg, err := config.LoadConfig()
 	if err != nil {
@@ -524,6 +526,9 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 	src := sourceClaim.Path
 	if g.externalWorktree {
 		return fmt.Errorf("cannot relocate an in-place/external worktree at %s (it is user-owned)", src)
+	}
+	if g.seededWorkspace {
+		return fmt.Errorf("cannot relocate a seeded worktree at %s: the checkout belongs to the provisioner's snapshot, not af's storage", src)
 	}
 	if src == "" {
 		return fmt.Errorf("cannot relocate worktree: source path is empty")

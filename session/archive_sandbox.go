@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -280,6 +281,7 @@ func (i *Instance) bindProvisionResult(res ProvisionResult) error {
 	i.backend = res.Backend
 	i.remoteClient = rc
 	i.runtimeTeardown = res.Teardown
+	i.setHostWakeFailureLocked("") // a bound runtime answered, or is a new one (#8339)
 	// A bound runtime supersedes the refused cleanup handle a fail-closed
 	// reload may have retained: the live backend's own cleanup identity is
 	// authoritative now, and keeping the stale one would let a later snapshot
@@ -294,12 +296,17 @@ func (i *Instance) bindProvisionResult(res ProvisionResult) error {
 	// Same provision-evidence install: a fresh runtime that ran the setup hook
 	// clean clears the note an older provision recorded (#6667).
 	i.setupHookFailed = res.SetupHookFailed
+	// And the injected-env record is the same class (#8236): a reprovision
+	// re-resolves the operator's set, so the freshest projection replaces the
+	// old one; a reattach that provisions nothing passes its prior list back.
+	i.remoteEnvEntries = append([]remoteenv.Entry(nil), res.RemoteEnv...)
 	i.touchLocked()
 	if i.runtimeCleanupStateUnknown {
 		i.runtimeCleanupStateUnknown = false
 		i.touchLocked()
 	}
 	i.mu.Unlock()
+	i.recordBoundPlacement()
 	return nil
 }
 

@@ -253,10 +253,14 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// readiness verdicts it learned while unproven. A refusal here costs a retry
 	// once probation releases; the readiness cache is only advisory until then,
 	// and the supervisor's refresh timer stands down for the same window.
-	"CheckHost":            blockedDuringProbation,
+	"CheckHost": blockedDuringProbation,
+	// ResetPushTrust clears the operator's durable push-credential taints (#5571
+	// W7.8): a trust decision a rolled-back candidate must not have made.
+	"ResetPushTrust":       blockedDuringProbation,
 	"CreateTab":            blockedDuringProbation,
 	"DeleteProject":        blockedDuringProbation,
 	"DeliverPrompt":        blockedDuringProbation,
+	"ForgetSessionRecord":  blockedDuringProbation,
 	"HandoffSession":       blockedDuringProbation,
 	"HandoffSessionV2":     blockedDuringProbation,
 	"KillSession":          blockedDuringProbation,
@@ -356,10 +360,14 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// Slice 1 (#5136) is a strictly read-only listing — the same admission
 	// class as Snapshot and ListTasks; the mutating --apply lands in the
 	// follow-up and must move this back.
-	"PruneSessions":           allowedDuringProbation,
-	"ReleaseUpgradeProbation": allowedDuringProbation,
-	"Shutdown":                allowedDuringProbation,
-	"Snapshot":                allowedDuringProbation,
+	"PruneSessions": allowedDuringProbation,
+	// The forget-record twin (#8286) shares PruneSessions' handler, which
+	// keeps the same split: dry runs are reads and answer; applies re-enter
+	// the mutation gate through requireStateMutationAdmission.
+	"PruneSessionsForgetRecord": allowedDuringProbation,
+	"ReleaseUpgradeProbation":   allowedDuringProbation,
+	"Shutdown":                  allowedDuringProbation,
+	"Snapshot":                  allowedDuringProbation,
 	// A name suggestion is a best-effort read (no readiness gate), so it answers
 	// during probation like the other read-only lookups (#2470).
 	"SuggestSessionName": allowedDuringProbation,
@@ -377,6 +385,18 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"WriteProposalDoc":    blockedDuringProbation,
 	"PullProposalChanges": blockedDuringProbation,
 	"CheckpointProposal":  blockedDuringProbation,
+	// Mail reads answer during probation (same class as the proposal reads:
+	// the store is on disk, not in the candidate's memory). SendMail and
+	// CheckMail can both mutate the store — an append, and marking handled —
+	// so they wait like the other mutations: a candidate under validation
+	// must not leave behind mail its rolled-back predecessor never sent.
+	"SendMail":  blockedDuringProbation,
+	"CheckMail": blockedDuringProbation,
+	"ListMail":  allowedDuringProbation,
+	"GetMail":   allowedDuringProbation,
+	// FinishDispatch mutates twice — the report append and the dispatch
+	// close — so it waits like the other mutations (#8235 PR 4).
+	"FinishDispatch": blockedDuringProbation,
 }
 
 func TestControlServerProbationAdmissionLedger(t *testing.T) {

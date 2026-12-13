@@ -46,6 +46,15 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 		// the empty composer of its kind, so its draft rows are never a
 		// dialog's (claudeScreenOf, #7464).
 		screen := claudeScreenOf(content)
+		// First-run screens hold before every answerable dialog: a fresh config
+		// dir's theme/login/security screens and the bypass-permissions
+		// acceptance are all screens af never answers — "No, exit" is the
+		// bypass dialog's preselected row, and an automated Enter must never
+		// confirm it (#8296). The scope seed prevents them; this clause is the
+		// fail-closed net when the seed missed or the flow changed.
+		if verdict := claudeFirstRunScreenOf(screen); verdict != claudeFirstRunNone {
+			return true
+		}
 		if claudeTrustPromptPresent(screen) {
 			// A composer's closing rule under the dialog's footer: the dialog
 			// is in a draft whose prompt the pane is too short to show. Hold,
@@ -299,6 +308,18 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 				return true
 			}
 			if !cursor.Visible {
+				return true
+			}
+		}
+		// The startup hooks review and the approval overlay: screens af never
+		// answers, each of which takes a typed prompt as its answer — a digit
+		// or Enter picks a hooks option, "y", "p" or Enter approves a command
+		// (#8341). Held on the same hidden-cursor oracle, whole or painting,
+		// and no key is sent: the answer is the user's, or the launch
+		// command's own opt-in (codex_blocking_screens.go).
+		if codexHooksReviewOf(content) || codexApprovalOverlayOf(content) {
+			cursor, err := t.readPaneCursorState()
+			if err != nil || !cursor.Visible {
 				return true
 			}
 		}

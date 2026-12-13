@@ -86,7 +86,7 @@ var errNotAttempted = errors.New("delivery not attempted")
 // The marker used to be a PROSE invariant every call site had to remember, and
 // two messages that read fine to a human broke it by saying "event not
 // delivered" instead (#3477) — silently costing the watcher its rate-slot refund
-// on the root-agent paths. A substring contract cannot be enforced by a comment,
+// on those paths. A substring contract cannot be enforced by a comment,
 // so it is enforced here, at the one constructor every pre-flight failure passes
 // through: whatever a call site writes, the wire text is refundable. Call sites
 // should still SPELL the marker where it reads naturally (most already do, and
@@ -150,11 +150,63 @@ func isNotAttemptedErr(err error) bool {
 	return err != nil && (errors.Is(err, errNotAttempted) || strings.Contains(err.Error(), notDeliveredMarker))
 }
 
+// The target-lost refusals (#8150): the two wire phrases a Lost/Dead session's
+// delivery refusal carries, from both transports that produce it
+// (prompt_target_liveness.go over the control socket, stream_liveness.go over
+// the agent websocket). Like notDeliveredMarker the match is on text because
+// the delivery reaches the manager over net/rpc, which flattens any type. The
+// phrases are specific to the Lost/Dead states — the Archived and not-running
+// refusals carry different prose — so a "recover the session" verdict is the
+// only error this ever counts toward the task's consecutive-refusal run.
+func isTargetNotLiveErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "is Lost; prompt not delivered") ||
+		strings.Contains(err.Error(), "is Dead; prompt not delivered")
+}
+
+// targetLostMarkedError wraps a Lost/Dead refusal whose recording crossed the
+// consecutive-refusal threshold: the row's last_run_status was already stamped
+// "target-lost" under the store lock, so the cron fire's error-exit defer must
+// not overwrite the marker with the generic "errored:" line. The wrapped error
+// keeps the notAttempted tag so the watch paths still refund the rate slot.
+type targetLostMarkedError struct{ err error }
+
+func (e *targetLostMarkedError) Error() string { return e.err.Error() }
+func (e *targetLostMarkedError) Unwrap() error { return e.err }
+
+func isTargetLostMarkedErr(err error) bool {
+	var m *targetLostMarkedError
+	return errors.As(err, &m)
+}
+
+// errTargetBackedOff marks a delivery skipped while the task's lost-target
+// backoff window is still open (#8150): nothing was attempted, and the caller
+// handles it as a hold, not a failure — the scheduler logs nothing, the watch
+// drainer parks the head until the window's named end, and a manual `af tasks
+// trigger` reports the window rather than a silent skip.
+var errTargetBackedOff = errors.New("target session is marked lost; deliveries backed off")
+
+// targetBackedOffError carries the window's end so the drainer can sleep until
+// exactly it instead of polling on a fixed cadence. Is answers both its own
+// sentinel and errNotAttempted: a gated attempt provably delivered nothing,
+// the same rule the pre-flight family is built on (tearingDownError).
+type targetBackedOffError struct{ next time.Time }
+
+func (e *targetBackedOffError) Error() string {
+	return fmt.Sprintf("%v until %s", errTargetBackedOff, e.next.Format(time.RFC3339))
+}
+
+func (e *targetBackedOffError) Is(target error) bool {
+	return target == errTargetBackedOff || target == errNotAttempted
+}
+
 // deferWhileAttached reports whether an automated delivery must be held because a
 // TUI is attached full-screen to the target (#1586). Every SendPrompt delivery
-// path routes through this: the fast "exists" path AND both wait-then-send paths
-// (the concurrent-create retry here and the re-emerging-root path in
-// rootagent.go). A TUI can attach during either wait — PauseStatusPoll leases by
+// path routes through this: the fast "exists" path AND the wait-then-send path
+// (the concurrent-create retry here). A TUI can attach during the wait —
+// PauseStatusPoll leases by
 // (repoID, title) even before the session exists — so all three must re-check the
 // lease right before sending, or an automated prompt pastes into the pane the
 // user is typing in (#1638). Only automated deliveries set DeferWhileAttached; a
@@ -269,19 +321,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 	unlock := m.lockTarget(repo.ID, req.Title)
 	defer unlock()
 	testHookDeliverAfterTargetLock()
-	var sandboxTargetID string
-	if req.SandboxOwner != "" {
-		// Provenance of a sandbox-created task (#5571 W3.5): the target must STILL
-		// be an existing off-box, unarchived session in the owner's project. The
-		// check returns the authorized session's ID and the send below goes to
-		// exactly that ID (re-verified under the op lock by the guard), so a title
-		// that is re-pointed at another session after this check is never reached.
-		id, err := m.checkSandboxTaskDelivery(req.SandboxOwner, repo.ID, req.Title)
-		if err != nil {
-			return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("%w; %s", err, notDeliveredMarker))
-		}
-		sandboxTargetID = id
-	}
 
 	exists, deleting, err := m.targetSessionState(repo.ID, req.Title)
 	if err != nil {
@@ -313,14 +352,9 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 		}
 		send := SendPromptRequest{
 			Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-			TaskID: req.TaskID,
+			TaskID: req.TaskID, SessionID: req.SessionID,
 		}
-		var guard func(*session.Instance, string) error
-		if req.SandboxOwner != "" {
-			send.ID = sandboxTargetID
-			guard = m.sandboxDeliveryGuard(sandboxTargetID, repo.ID)
-		}
-		deliveryStatus, err := m.sendPromptGuarded(send, guard)
+		deliveryStatus, err := m.sendPromptGuarded(send, nil)
 		if err != nil {
 			if errors.Is(err, errTargetLimitReached) {
 				return TaskStatusLimitParked, session.PromptNotDelivered, false, session.InstanceData{}, nil
@@ -328,22 +362,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, err
 		}
 		return "sent", deliveryStatus, false, session.InstanceData{}, nil
-	}
-
-	if req.SandboxOwner != "" {
-		// Defense in depth: the check above proved the target exists, so reaching
-		// here means it vanished under us. A sandbox-created task never creates.
-		return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("%w; %s", sandboxRefusal(
-			"the target session no longer exists; a sandbox-created task never creates one"), notDeliveredMarker))
-	}
-
-	// If the absent target is this repo's daemon-managed root agent — only
-	// momentarily gone while the ensure loop re-materializes it — wait for it to
-	// return and send into it, rather than falling through to auto-create (which
-	// the reserved-name guard would reject, dropping the event with a misleading
-	// "pick another name" error; #1223).
-	if status, deliveryStatus, handled, rerr := m.deliverToReemergingRoot(repo, req); handled {
-		return status, deliveryStatus, false, session.InstanceData{}, rerr
 	}
 
 	// The session is absent and, because deliveries to this target serialize on
@@ -377,7 +395,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			}
 			deliveryStatus, serr := m.SendPromptWithStatus(SendPromptRequest{
 				Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-				TaskID: req.TaskID,
+				TaskID: req.TaskID, SessionID: req.SessionID,
 			})
 			if serr != nil {
 				if errors.Is(serr, errTargetLimitReached) {
@@ -474,6 +492,16 @@ func (m *Manager) createMissingPromptTarget(req DeliverPromptRequest) (_ session
 		// reloads the task's CURRENT policy, so this records that intent at
 		// creation and carries it across such an edit.
 		TaskTargetSession: true,
+		// The caller's session claim (#8235 PR 3): a send-prompt --create run
+		// inside an af pane hangs the auto-created session under that session;
+		// a task delivery carries no claim — its parent comes from the task's
+		// added_by inside the create's dispatch resolution.
+		SessionID: req.SessionID,
+		// Provenance parity with createSessionScoped: a sandbox's send-prompt
+		// --create and a sandbox-owned task's auto-created target record the
+		// sandbox session as their creator, so the row says who made it and the
+		// generic credential-lending rules apply to the placement.
+		CreatedBySandbox: req.SandboxOwner,
 	})
 }
 

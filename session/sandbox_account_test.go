@@ -4,6 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -19,7 +23,120 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
 
-const testSecretA = "refresh-token-AAAA"
+// Fake credentials for the account-sync tests: each is structurally valid for
+// its agent's credential file — it parses as the agent's JSON format, carries
+// the keys that format is defined around (accountCredentialRequiredKeys), and
+// holds a stable per-account identity. A refresh minted for the SAME account —
+// rotating secrets and their stamps only — passes the pulled-content gate
+// (validatePulledCredential); one minted for a different account does not.
+
+// fakeClaudeCred is a structurally valid .credentials.json: a claudeAiOauth
+// object whose rotating secrets change with the token, while its accountUuid —
+// an identity field (credentialIdentityFields) — stays fixed for a given
+// accountID, so a token minted for another accountID is another account's
+// credential. The plan metadata (subscriptionType, scopes) is the same for
+// every token, though a refresh may change it (#8319).
+func fakeClaudeCred(token, accountID string) string {
+	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":"pro","scopes":["user:inference","user:profile"]}}`,
+		token, token, accountID)
+}
+
+// fakeClaudeCredWithPlan is fakeClaudeCred with a caller-chosen plan tier —
+// plan metadata, not identity, so a refresh that changes it still commits
+// (#8319).
+func fakeClaudeCredWithPlan(token, accountID, plan string) string {
+	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":%q,"scopes":["user:inference","user:profile"]}}`,
+		token, token, accountID, plan)
+}
+
+// fakeClaudeCredSized is fakeClaudeCred padded to exactly size bytes with a
+// fixed filler field, so a bound test can put a real credential AT the cap:
+// the pad is identical for every token of one account, never a rotating
+// secret.
+func fakeClaudeCredSized(token, accountID string, size int) string {
+	open := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"refreshToken":"rt-%s","expiresAt":4102444800000,"accountUuid":%q,"subscriptionType":"pro","scopes":["user:inference","user:profile"],"pad":"`,
+		token, token, accountID)
+	const tail = `"}}`
+	return open + strings.Repeat("p", max(0, size-len(open)-len(tail))) + tail
+}
+
+// fakeCodexAuth is a structurally valid auth.json for codex's OAuth login: the
+// account_id is the identity, the tokens all rotate.
+func fakeCodexAuth(token, accountID string) string {
+	return fmt.Sprintf(`{"OPENAI_API_KEY":null,"tokens":{"id_token":"id-%s","access_token":"at-%s","refresh_token":"rt-%s","account_id":%q},"last_refresh":"2026-01-01T00:00:00Z"}`,
+		token, token, token, accountID)
+}
+
+// fakeGeminiOAuthCreds is a structurally valid .gemini/oauth_creds.json: scope,
+// token_type and aud stay fixed per account; the tokens and their stamps rotate;
+// and the id_token carries a Google id_token JWT whose "sub"/"email" claim names
+// the account (derived from accountID), which a refresh keeps and a re-login to
+// another Google account rewrites — so a token minted for a different accountID
+// carries a different account claim and is refused by the content gate.
+func fakeGeminiOAuthCreds(token, accountID string) string {
+	return geminiOAuthCredsJSON(token, geminiIDToken(accountID))
+}
+
+// geminiOAuthCredsJSON builds a .gemini/oauth_creds.json with a caller-chosen
+// id_token, so a test can vary the JWT's account claim independently of the
+// rotating tokens. The wheel it turns is the content gate's id_token binding.
+func geminiOAuthCredsJSON(token, idToken string) string {
+	return fmt.Sprintf(`{"access_token":"at-%s","refresh_token":"rt-%s","scope":"https://www.googleapis.com/auth/cloud-platform","token_type":"Bearer","expiry_date":4102444800000,"id_token":%q,"aud":"32555940559.apps.googleusercontent.com"}`,
+		token, token, idToken)
+}
+
+// geminiIDToken is a structurally valid Google id_token JWT whose payload
+// carries the account's "sub" and "email" claims, both derived from accountID.
+// The content gate decodes the JWT payload to bind which Google account the
+// tokens authenticate as (#8330); it does not verify the signature, so a fixed
+// signature segment is enough for a fixture. The claims are derived from
+// accountID so a refresh of the SAME account keeps them, while a token minted
+// for a different accountID carries different claims.
+func geminiIDToken(accountID string) string {
+	return geminiIDTokenWith(accountID, accountID)
+}
+
+// geminiIDTokenWith builds a Google id_token JWT carrying the given sub and
+// email claims, so a test can flip one independent of the other.
+func geminiIDTokenWith(sub, email string) string {
+	enc := func(m map[string]any) string {
+		b, _ := json.Marshal(m)
+		return base64.RawURLEncoding.EncodeToString(b)
+	}
+	header := enc(map[string]any{"alg": "RS256", "typ": "JWT"})
+	payload := enc(map[string]any{
+		"iss":   "https://accounts.google.com",
+		"aud":   "32555940559.apps.googleusercontent.com",
+		"email": email,
+		"sub":   sub,
+	})
+	return header + "." + payload + ".fixed-signature"
+}
+
+// fakeGeminiCredFile mints a structurally valid version of whichever of
+// gemini's credential files rel names.
+func fakeGeminiCredFile(rel, token, accountID string) string {
+	switch rel {
+	case ".gemini/google_accounts.json":
+		return fmt.Sprintf(`{"active":%q}`, accountID)
+	case ".gemini/gemini-credentials.json":
+		// The real file is ONE FileKeychain seal — "iv:authTag:ciphertext",
+		// hex — not the JSON map it decrypts to (a 16-byte iv, a 16-byte tag,
+		// a ciphertext). A refresh is a different seal of the same keychain,
+		// so the fixture derives its fields deterministically from the token.
+		sum := sha256.Sum256([]byte(token + ":" + accountID))
+		return fmt.Sprintf("%x:%x:%x", sum[:16], sum[:16], sum[:])
+	default: // .gemini/oauth_creds.json
+		return fakeGeminiOAuthCreds(token, accountID)
+	}
+}
+
+var (
+	// testSecretA is account A's .credentials.json content.
+	testSecretA = fakeClaudeCred("AAAA", "acct-A")
+	// testGeminiCred is the gemini account's .gemini/oauth_creds.json content.
+	testGeminiCred = fakeGeminiOAuthCreds("g", "acct-gem")
+)
 
 func writeAccount(t *testing.T, agent, secret string) sessionenv.Account {
 	t.Helper()
@@ -85,10 +202,11 @@ func TestAccountSyncOnlyToAListedHost(t *testing.T) {
 }
 
 func TestAccountSyncLandsInTheSessionScopeOnly(t *testing.T) {
+	wholeCopySync(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	acctA := writeAccount(t, "claude", testSecretA)
-	acctB := writeAccount(t, "claude", "refresh-token-BBBB")
+	acctB := writeAccount(t, "claude", fakeClaudeCred("BBBB", "acct-B"))
 	a := workspaceOn(t, acctA, "box1")
 	b := workspaceOn(t, acctB, "box1")
 
@@ -113,10 +231,11 @@ func TestAccountSyncLandsInTheSessionScopeOnly(t *testing.T) {
 	again, _ := os.ReadFile(filepath.Join(a.AccountDir(), ".credentials.json"))
 	assert.Equal(t, testSecretA, string(again))
 	bGot, _ := os.ReadFile(filepath.Join(b.AccountDir(), ".credentials.json"))
-	assert.Equal(t, "refresh-token-BBBB", string(bGot))
+	assert.Equal(t, fakeClaudeCred("BBBB", "acct-B"), string(bGot))
 }
 
 func TestAccountRefreshOnTheHostFlowsBack(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", testSecretA)
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
@@ -126,12 +245,13 @@ func TestAccountRefreshOnTheHostFlowsBack(t *testing.T) {
 	assert.Zero(t, n, "an unchanged credential must not be rewritten")
 
 	// The agent on the host rotates its token.
-	require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), ".credentials.json"), []byte("rotated-token"), 0o600))
+	rotated := fakeClaudeCred("rotated", "acct-A")
+	require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), ".credentials.json"), []byte(rotated), 0o600))
 	n, err = w.pullAccountBack(time.Minute)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
 	got, _ := os.ReadFile(filepath.Join(acct.Dir, ".credentials.json"))
-	assert.Equal(t, "rotated-token", string(got), "the refresh must reach the registry copy")
+	assert.Equal(t, rotated, string(got), "the refresh must reach the registry copy")
 	info, _ := os.Stat(filepath.Join(acct.Dir, ".credentials.json"))
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	hist, _ := os.ReadFile(filepath.Join(acct.Dir, "history.jsonl"))
@@ -139,16 +259,17 @@ func TestAccountRefreshOnTheHostFlowsBack(t *testing.T) {
 }
 
 func TestAccountTeardownWritesBackThenRemoves(t *testing.T) {
-	acct := writeAccount(t, "codex", "codex-token-1")
+	wholeCopySync(t)
+	acct := writeAccount(t, "codex", fakeCodexAuth("token-1", "acct-codex"))
 	w := workspaceOn(t, acct, "box1")
 	require.NoError(t, w.syncAccountIn(time.Minute))
 	require.DirExists(t, w.AccountDir())
-	require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), "auth.json"), []byte("codex-token-2"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(w.AccountDir(), "auth.json"), []byte(fakeCodexAuth("token-2", "acct-codex")), 0o600))
 
 	require.NoError(t, w.teardownAccount(time.Minute))
 	assert.NoDirExists(t, w.AccountDir(), "teardown must remove the synced credentials from the host")
 	got, _ := os.ReadFile(filepath.Join(acct.Dir, "auth.json"))
-	assert.Equal(t, "codex-token-2", string(got), "the last refresh is written back before removal")
+	assert.Equal(t, fakeCodexAuth("token-2", "acct-codex"), string(got), "the last refresh is written back before removal")
 
 	require.NoError(t, w.teardownAccount(time.Minute), "teardown is idempotent")
 }
@@ -156,6 +277,7 @@ func TestAccountTeardownWritesBackThenRemoves(t *testing.T) {
 // The archive comes from the HOST and is untrusted: a name off the allowlist, a
 // traversal or a link must refuse the whole write-back and write nothing.
 func TestAccountWriteBackRefusesAHostileArchive(t *testing.T) {
+	wholeCopySync(t)
 	acct := writeAccount(t, "claude", testSecretA)
 	for name, hdr := range map[string]*tar.Header{
 		"traversal": {Name: "../../evil", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
@@ -307,7 +429,7 @@ func TestAgentServerLaunchScriptCarriesTheGuardBetweenIdentityAndStart(t *testin
 // scrub empties those selectors — so without naming the pins as explicit extras a
 // project .env could put a service-account identity back.
 func TestGeminiIdentityPinsSurviveTheLaunchFilters(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	// What the launch shell exports after sourcing the identity file.
@@ -345,7 +467,7 @@ func TestGeminiIdentityPinsSurviveTheLaunchFilters(t *testing.T) {
 // — a deliberate EMPTY included, because ${NAME+x} is true for defined-empty —
 // while an unforwarded name is remote ambient state and pinned unconditionally.
 func TestAccountScrubEnv_LoaderNamesAreConditionalOnPassthrough(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	loader := sessionenv.AccountLoaderFilledNames("gemini")
 	require.NotEmpty(t, loader)
 
@@ -380,7 +502,7 @@ func TestAccountScrubEnv_LoaderNamesAreConditionalOnPassthrough(t *testing.T) {
 // value keeps it — including a defined-EMPTY one, which ${NAME+x} reads as set
 // — and an unforwarded name is neutralized whatever the remote env held.
 func TestAccountScrubEnv_ConditionalRunsInTheRemoteEnvironment(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
 			SessionEnvPassthrough: []string{"GIT_CONFIG_COUNT", "CLOUD_SHELL", "GCE_METADATA_IP"}}}
@@ -413,7 +535,7 @@ func TestAccountScrubEnv_ConditionalRunsInTheRemoteEnvironment(t *testing.T) {
 // A fresh gemini scope must start without the authentication picker: the Google-login
 // selection is seeded, and nothing else from the account's own settings travels.
 func TestGeminiScopeIsSeededWithTheGoogleLoginSelectionOnly(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	require.NoError(t, os.MkdirAll(filepath.Join(acct.Dir, ".gemini"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(acct.Dir, ".gemini", "settings.json"),
 		[]byte(`{"mcpServers":{"secret-tool":{"command":"x"}},"theme":"dark"}`), 0o600))
@@ -487,16 +609,43 @@ func TestAccountScopeMarkerReachesTheAgentServerOnly(t *testing.T) {
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NoError(t, w.writeRuntimeIdentity(time.Second))
 	assert.Contains(t, sh.stdin[1], AccountScopeAgentEnv+"='claude'", "the identity file marks the launch account-scoped")
+	assert.Contains(t, sh.stdin[1], sessionenv.AccountScopeDirEnv+"='"+w.AccountDir()+"'",
+		"the pane-facing scope dir lands in the identity file for the exec shim's first-run seed (#8296)")
 
 	cmd, err := w.agentServerCommand()
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(cmd, AccountScopeAgentEnv), "named once, as an extra")
 	assert.NotContains(t, cmd, "--session-env "+AccountScopeAgentEnv)
+	// The scope dir, unlike the marker, rides BOTH channels: an extra so the
+	// agent-server's re-exec filter keeps it, and --session-env so the pane
+	// inherits it (#8296).
+	assert.Equal(t, 2, strings.Count(cmd, sessionenv.AccountScopeDirEnv), "extra plus --session-env")
+	assert.Contains(t, cmd, "--session-env "+sessionenv.AccountScopeDirEnv)
 
 	plain := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "claude", spec: ProvisionSpec{Title: "t"}}
 	pcmd, err := plain.agentServerCommand()
 	require.NoError(t, err)
 	assert.NotContains(t, pcmd, AccountScopeAgentEnv)
+	assert.NotContains(t, pcmd, sessionenv.AccountScopeDirEnv)
+}
+
+// A codex account's synced scope is CODEX_HOME, and the pane-facing scope dir
+// names the same directory: the exec shim seeds codex's folder trust only when
+// the two agree (#8341), so both must land with one value and both must reach
+// the pane.
+func TestCodexAccountScopeDirIsTheCodexHome(t *testing.T) {
+	acct := writeAccount(t, "codex", `{"OPENAI_API_KEY":"sk-fixture"}`)
+	sh := &recordingShell{}
+	w := &sandboxWorkspace{shell: sh, SessionDir: t.TempDir(), tokenRef: "ref", agentServerToken: "tok", program: "codex",
+		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
+	require.NoError(t, w.writeRuntimeIdentity(time.Second))
+	assert.Contains(t, sh.stdin[1], "CODEX_HOME='"+w.AccountDir()+"'")
+	assert.Contains(t, sh.stdin[1], sessionenv.AccountScopeDirEnv+"='"+w.AccountDir()+"'")
+
+	cmd, err := w.agentServerCommand()
+	require.NoError(t, err)
+	assert.Contains(t, cmd, "--session-env CODEX_HOME")
+	assert.Contains(t, cmd, "--session-env "+sessionenv.AccountScopeDirEnv)
 }
 
 // A cloud-authentication selector in the HOST's environment must not route an
@@ -571,7 +720,7 @@ func TestRemoteLaunchNeutralizesHostCloudAuthSelectors(t *testing.T) {
 // reseats it to the forwarded spelling's value, emitted after every loader
 // line so the expansion sees the kept value.
 func TestAccountScrubEnv_ProxyCaseTwinReseat(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
 			SessionEnvPassthrough: []string{"HTTPS_PROXY", "no_proxy"}}}
@@ -596,7 +745,7 @@ func TestAccountScrubEnv_ProxyCaseTwinReseat(t *testing.T) {
 // reach applyAccount as an explicit empty and a lowercase-preferring
 // reader would lose the operator's proxy (Codex P2 on 8dcd89757).
 func TestAccountScrubEnv_ForwardedTwinReseatsToSibling(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "gemini",
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target,
 			SessionEnvPassthrough: []string{"HTTPS_PROXY", "https_proxy", "http_proxy"}}}
@@ -618,7 +767,7 @@ func TestAccountScrubEnv_ForwardedTwinReseatsToSibling(t *testing.T) {
 // internal proxy address, so it must never reach a file the daemon reads
 // back.
 func TestAccountScrubEnv_DiscardedReportIsNamesOnlyAndPrePin(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	const secretProxy = "http://s3cr3t.corp.internal:8888"
 	const secretProject = "s3cr3t-internal-proj-do-not-log"
 	dir := t.TempDir()
@@ -671,7 +820,7 @@ func TestAccountScrubEnv_DiscardedReportIsNamesOnlyAndPrePin(t *testing.T) {
 // probing, and a launch that drops nothing leaves no file at all (#7668
 // R3).
 func TestAccountScrubEnv_StaleOrSymlinkReportIsRemoved(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	dir := t.TempDir()
 	victim := filepath.Join(dir, "victim.txt")
 	require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0o600))
@@ -703,7 +852,7 @@ func TestAccountScrubEnv_StaleOrSymlinkReportIsRemoved(t *testing.T) {
 // fields, config-root names, forwarded names, or an oversized dump — and
 // removing the read-back must leave this test failing.
 func TestWarnDiscardedAccountEnvNames_ReportReadBackTrustsOnlyAfSet(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	dir := t.TempDir()
 	report := "ghp_FAKEtoken123 sk_live_abc123 hunter2 AKIAIOSFODNN7EXAMPLE " +
 		"GEMINI_CLI_HOME HTTPS_PROXY HTTP_PROXY " + strings.Repeat("X", 300000)
@@ -728,14 +877,15 @@ func TestWarnDiscardedAccountEnvNames_ReportReadBackTrustsOnlyAfSet(t *testing.T
 	require.Less(t, len(out), 8192, "the read-back is bounded: an oversized report cannot flood the log")
 }
 
-// The notice is scoped to gemini account sessions (#7668): a claude scope's
-// identity file carries no detection block and its launch warns nothing.
+// The notice is scoped to gemini and devin account sessions (#7668, #8288
+// review): a claude scope's identity file carries no detection block and its
+// launch warns nothing.
 func TestAccountScrubEnv_NoDetectionBlockForNonGemini(t *testing.T) {
 	acct := writeAccount(t, "claude", testSecretA)
 	w := &sandboxWorkspace{shell: &recordingShell{}, SessionDir: "/s", program: "claude",
 		spec: ProvisionSpec{Title: "t", Account: acct, AccountSyncHost: "box1", AccountSyncTarget: box1Target}}
 	require.NotContains(t, w.accountScrubEnv(), "af-discarded-env",
-		"the remote detection block is emitted for gemini account sessions only")
+		"the remote detection block is emitted for gemini and devin account sessions only")
 }
 
 // The read-back is WIRED, not just callable: startAgentServer emits the
@@ -744,7 +894,7 @@ func TestAccountScrubEnv_NoDetectionBlockForNonGemini(t *testing.T) {
 // af binary exists under localShell) and the warning still fires, exactly
 // like the mount path's warn-before-dependent-steps placement.
 func TestStartAgentServer_WarnsFromTheDiscardedReport(t *testing.T) {
-	acct := writeAccount(t, "gemini", "gemini-cred")
+	acct := writeAccount(t, "gemini", testGeminiCred)
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, discardedEnvReportName),
 		[]byte("HTTP_PROXY GEMINI_API_KEY"), 0o600))

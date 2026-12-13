@@ -33,10 +33,14 @@ import {
   rowDot,
   rowStatus,
   rowTitle,
+  pausedDetail,
+  killPendingDetail,
   unreachableDetail,
   sessionWarningText,
   SETUP_HOOK_FAILED_PREFIX,
   setupHookFailedText,
+  ACCOUNT_REFRESH_PREFIX,
+  accountRefreshText,
 } from "./status.js";
 import { InFlightOp, Liveness, Status, type SessionData } from "./types.js";
 
@@ -288,6 +292,49 @@ test("unreachable detail mirrors the TUI outage line", () => {
   );
 });
 
+test("paused/resuming markers and detail mirror the TUI pause line", () => {
+  const now = new Date("2026-12-10T15:00:00Z");
+  // The markers are static text in the same slot as [unreachable]; resuming
+  // wins while the wake is in flight (render.go, #5571 W11).
+  assert.equal(
+    rowTitle(sess({
+      title: "w", backend_type: "remote",
+      paused: { since: "2026-12-10T14:40:00Z", reason: "idle for 15m" },
+    })),
+    "[paused] [remote] w",
+  );
+  assert.equal(
+    rowTitle(sess({
+      title: "w", backend_type: "remote",
+      paused: { since: "2026-12-10T14:40:00Z", reason: "idle for 15m" },
+      resuming: true,
+    })),
+    "[resuming] [remote] w",
+    "the in-flight wake names which way the state is moving",
+  );
+  assert.equal(
+    pausedDetail(
+      sess({ paused: { since: "2026-12-10T14:40:00Z", reason: "idle for 15m" } }),
+      now,
+    ),
+    "paused 20m ago · idle for 15m",
+  );
+  assert.equal(
+    pausedDetail(
+      sess({ paused: { since: "2026-12-10T14:40:00Z" }, resuming: true }),
+      now,
+    ),
+    "resuming paused sandbox",
+    "the transition detail never shows the stale reason",
+  );
+  assert.equal(pausedDetail(sess({}), now), "");
+  assert.equal(
+    pausedDetail(sess({ paused: { since: "bad" } }), now),
+    "",
+    "an unparseable since renders nothing rather than half a claim",
+  );
+});
+
 // The Go renderer reads the same issue fixtures: changing either surface's
 // prefix semantics alone fails its tests.
 const titleFixtures: (Partial<SessionData> & { name: string; expected: string })[] = JSON.parse(
@@ -314,10 +361,10 @@ for (const [liveness, titles] of [
         assert.equal(
           rowTitle(sess({
             title: "alpha", liveness, in_flight_op, backend_type,
-            root_recreate_context: "fresh", archive_warning: "retained source",
+            archive_warning: "retained source",
             model_change: { before: "old", after: "new" },
           })),
-          `[model changed] [archive incomplete] [fresh context] ${expected}`,
+          `[model changed] [archive incomplete] ${expected}`,
         );
       });
     }
@@ -411,34 +458,25 @@ test("the persistent banner includes a setup-hook failure with the other notices
   );
 });
 
-test("[fresh context] note mirrors session.RootRecreateContext.Note (#2629)", () => {
-  // The whole complaint: a root that came back without its history rendered
-  // identically to one that resumed. It must not any more.
-  assert.equal(rowTitle(sess({ title: "root", root_recreate_context: "fresh" })), "[fresh context] root");
-  // The honest middle case — af cannot tell whether the agent continued.
+test("the broker's account-refresh verdict renders under the shared prefix (#8340)", () => {
+  assert.equal(ACCOUNT_REFRESH_PREFIX, "af account ");
   assert.equal(
-    rowTitle(sess({ title: "root", root_recreate_context: "unknown" })),
-    "[context unknown] root",
+    accountRefreshText(sess({ account_refresh: "login required: log in again with af accounts login claude work" })),
+    "af account login required: log in again with af accounts login claude work",
   );
-  // Silent for every ordinary row, and for a root that resumed cleanly.
-  assert.equal(rowTitle(sess({ title: "root" })), "root");
-  // A value only a newer daemon knows renders no note rather than a guessed one.
+  assert.equal(accountRefreshText(sess({ account_refresh: "  " })), "");
+  assert.equal(accountRefreshText(sess({})), "");
   assert.equal(
-    rowTitle(sess({ title: "root", root_recreate_context: "something-later" as never })),
-    "root",
-  );
-  // The model diagnostic stays outermost, matching render.go's ordering.
-  assert.equal(
-    rowTitle(
+    sessionWarningText(
       sess({
-        title: "root",
-        root_recreate_context: "fresh",
-        model_change: { before: "gpt-5.6-sol max", after: "gpt-5.6-luna low" },
+        setup_hook_failed: "entry 1 failed: exit status 3",
+        account_refresh: "refresh failed: the token endpoint did not answer",
       }),
     ),
-    "[model changed] [fresh context] root",
+    "af setup hook failed: entry 1 failed: exit status 3 · af account refresh failed: the token endpoint did not answer",
   );
 });
+
 
 test("[limit] badge shows the reset time like render.go's limitBadgePrefix", () => {
   const noReset = rowTitle(sess({ title: "w", liveness: Liveness.LimitReached }));
@@ -761,4 +799,45 @@ test("attentionWords states the count in words (#6405)", () => {
   assert.equal(attentionWords(0), "");
   assert.equal(attentionWords(1), "1 session needs attention");
   assert.equal(attentionWords(3), "3 sessions need attention");
+});
+
+test("a pending kill shows its own state, not the liveness it outdates (#8381)", () => {
+  const now = new Date("2026-12-12T12:00:00Z");
+  for (const liveness of [Liveness.Ready, Liveness.Lost, Liveness.LimitReached]) {
+    const s = sess({
+      liveness,
+      user_killed: true,
+      unreachable: { since: "2026-12-12T00:00:00Z", error: "down" },
+    });
+    assert.equal(rowTitle(s), "[kill pending] s");
+    assert.equal(rowStatus(s).kind, "dead");
+    assert.equal(operatorKind(s), "broken");
+    assert.notEqual(rowDot(s)?.icon, "loader-circle", "a pending kill is not progress");
+  }
+  // An archived row stays in its section, and an op on the row is newer news.
+  assert.equal(rowStatus(sess({ liveness: Liveness.Archived, user_killed: true })).kind, "archived");
+  const retrying = sess({ liveness: Liveness.Lost, user_killed: true, in_flight_op: InFlightOp.Killing });
+  assert.equal(rowStatus(retrying).kind, "working");
+  assert.equal(killPendingDetail(retrying, now), "");
+});
+
+test("pending-kill detail says how the retries go and names the way out (#8381)", () => {
+  const now = new Date("2026-12-12T12:00:00Z");
+  const since = "2026-12-12T00:00:00Z";
+  const detail = (kill_pending?: SessionData["kill_pending"]): string =>
+    killPendingDetail(sess({ user_killed: true, kill_pending }), now);
+  assert.equal(detail({ since, state: "recorded", failures: 0 }), "kill pending for 12h");
+  assert.equal(
+    detail({ since, state: "retrying", failures: 1, last_cause: "timed out" }),
+    "kill retrying · 1 failed attempt in 12h · timed out",
+  );
+  assert.equal(
+    detail({ since, state: "failing", failures: 118, last_cause: "timed out", remedy: "run `af x`" }),
+    "kill keeps failing · 118 failed attempts in 12h · run `af x` · timed out",
+  );
+  assert.equal(detail({ state: "stopped", failures: 2 }), "kill stopped · 2 failed attempts");
+  // An older daemon sends only the tombstone; a newer one may add a state.
+  assert.equal(detail(), "kill pending");
+  assert.equal(detail({ state: "someday", failures: 2 }), "kill retrying · 2 failed attempts");
+  assert.equal(killPendingDetail(sess({}), now), "");
 });

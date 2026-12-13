@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"strings"
 
@@ -148,12 +149,6 @@ Tasks (deliver a prompt on a cron schedule, or whenever a long-running watch scr
   af tasks trigger <id-or-name>                        Run a cron task immediately
   af tasks remove <id-or-name>
 Without --target-session each run creates a fresh session; {{line}} in a watch prompt is replaced by the emitted stdout line. On update, setting one trigger clears the other, --target-session "" reverts to session-per-run, and --project-path moves the task to another project (--repo still scopes its current project). A task is bound to one project at creation and "tasks add" echoes the binding as project_path — check it matches the project you meant, and never create a task from a scratch clone of a repo, which binds the automation to the clone instead of the real project. The background daemon runs all schedules; "af daemon install" / "af daemon uninstall" manage its login autostart.
-
-Root-agent configuration (global unless --project <id-or-path> selects a personal project override):
-  af config set root_agent <compact-json>             Merge the enabled/program profile as one table
-  af config set root_agent.enabled <bool>             Enable or disable the singleton profile
-  af config set root_agent.program <command>          Set the command while preserving enabled
-Root-agent configuration is frozen at daemon start. An already-running root session is adopted as-is; after changing its program, disabling it, or removing its enabling entry, restart the daemon first and then kill that session.
 
 Creating or prompting a session: the prompt is the entire contract, because the receiving agent inherits no context from your conversation. State everything it needs, including the expected output shape, e.g. "Open a PR titled X, link it back, do not merge" or "Write a report to <file> and stop; no code changes".`
 
@@ -435,9 +430,36 @@ func injectSystemPromptWithEnv(resolved string, target skillTarget, caps guidanc
 		// rejection of a repeated flag — is shared with the config-agent launch path
 		// through tmux.EnsureDevinWorkspaceTrustSuppressed, one place so the two
 		// launch paths cannot drift (#2435; the #729/#2097/#2416 drift class).
-		return tmux.EnsureDevinWorkspaceTrustSuppressed(resolved)
+		command := tmux.EnsureDevinWorkspaceTrustSuppressed(resolved)
+		if devinLaunchAccountScoped(target) {
+			command = tmux.EnsureDevinInProcess(command)
+		}
+		return command
 	}
 	return resolved
+}
+
+// devinLaunchAccountScoped reports whether a devin launch runs under an af
+// account scope, which runs it in-process (tmux.EnsureDevinInProcess says why).
+// The launch is built on either side of the boundary, and each side has its
+// own evidence:
+//
+//   - On the daemon, a scoped launch's skill target is the account directory.
+//     af follows no config root for an UNSCOPED devin — tmux.ConfigRootFromCommand
+//     has no devin entry — so a resolved root can only be the session's account.
+//   - In a docker container, the agent-server's data home is the account
+//     directory af mounted from the host (errMountedAccountRoot).
+//   - In an ssh or hook sandbox, the identity file names the scope's agent to
+//     the agent-server (AccountScopeAgentEnv).
+//
+// The daemon side matters to the account boundary as well as to devin: the
+// flag is appended before accountLaunchProof compares the command with its
+// base, so it is declared as a generated argument like the trust flag.
+func devinLaunchAccountScoped(target skillTarget) bool {
+	if target.root != "" || errors.Is(target.why, errMountedAccountRoot) {
+		return true
+	}
+	return os.Getenv(AccountScopeAgentEnv) == tmux.ProgramDevin
 }
 
 // opencodeExportedConfigReachesPane reports whether a user's EXPORTED

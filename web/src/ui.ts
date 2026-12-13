@@ -52,10 +52,11 @@ import {
   canProposal,
   compareSessionsForRail,
   isArchived,
-  hasInFlightOp,
   isCreating,
   isRestoringLiveSession,
   idleReasonDetail,
+  pausedDetail,
+  killPendingDetail,
   unreachableDetail,
   isLimitReached,
   hasLimitWallLiveness,
@@ -173,13 +174,10 @@ export function isActionableSession(s: SessionData): s is ActionableSession {
 }
 
 /** Whether a row may be opened (selected into a pane, attached, walked by j/k).
- *  Every lifecycle-actionable row can. The reserved root agent can too, though the
- *  daemon withholds archive/restore from it by design (#5406), so lifecycle_action
- *  alone would leave a healthy root unclickable. Opening is deliberately
- *  separate from the lifecycle verbs: those stay keyed to isActionableSession, so
- *  root never grows an Archive or Restore control.
+ *  Every lifecycle-actionable row can. Opening is deliberately separate from the
+ *  lifecycle verbs: those stay keyed to isActionableSession.
  *
- *  Two kinds of rows open despite carrying no verb, and both still fail closed
+ *  One kind of row opens despite carrying no verb, and it still fails closed
  *  on the same durable causes that make any other row inert (#4394):
  *
  *   - a live session under its own RESTORE (#8053): OpRestoring withholds
@@ -190,12 +188,7 @@ export function isActionableSession(s: SessionData): s is ActionableSession {
  *     this predicate, so dropping the row here is what tore a live shell pane
  *     down mid-keystroke and swallowed the input typed into it. Every OTHER op
  *     either has no live pane yet or is ending the one it has (#6104), so it
- *     still fences the row.
- *
- *   - the reserved root agent (#5406): "openable unless an op is in flight or
- *     it is gone" (#6104): the optimistic kill/archive projection sets
- *     in_flight_op but not user_killed, and it clears the verbs that keep
- *     ordinary rows inert, so root must read the op itself. */
+ *     still fences the row. */
 export function isOpenableSession(s: SessionData): s is SessionData & { id: string } {
   if (isActionableSession(s)) {
     return true;
@@ -210,10 +203,7 @@ export function isOpenableSession(s: SessionData): s is SessionData & { id: stri
   ) {
     return false;
   }
-  if (isRestoringLiveSession(s)) {
-    return true;
-  }
-  return s.is_root === true && !hasInFlightOp(s);
+  return isRestoringLiveSession(s);
 }
 
 export type RetryActionPresentation = {
@@ -529,6 +519,10 @@ export interface Actions {
    *  close. The config pane only reports the intent; the shell owns the token and the
    *  modal host. */
   openConfigAssistant(): void;
+  /** Opens the keys overlay (#8270): the `?` legend generated from the same
+   *  KEY_BINDINGS table decideKey dispatches on. The appbar's Keys button is the
+   *  mouse-side discovery path — the keyboard side is the `?` binding itself. */
+  openKeys(): void;
   /** Resolves one config key's provenance through POST /v1/ExplainConfig (#4803)
    *  — the same config.ResolvedValue `af config get --explain` renders, computed
    *  daemon-side so the view formats a trace it could not diverge from. Always
@@ -1060,6 +1054,27 @@ function expiredTokenlessView(state: AppState, actions: Actions): HTMLElement {
  * pane and is only reparented when the selected session changes — so live events
  * that rebuild the rail never disturb the focused terminal.
  */
+/** The "Keys" appbar button (#8270): the pointer path into the `?` keys overlay.
+ *  It is desktop-only — on a phone the keybar is the input surface and there is
+ *  no `?` to press — so `hidden` tracks the appbar's phone breakpoint. `hidden`
+ *  is what appbarControls' emptiness check (hasContent) reads, which keeps the ⋯
+ *  disclosure empty and its trigger away at phone widths, rather than stranding
+ *  a menu whose only item is an invisible button. The caller constructs this
+ *  before appbarControls registers its own listener on the same query, so a
+ *  breakpoint flip updates the flag before the disclosure re-checks content. */
+export function keysOpenButton(phone: MediaQueryList, onPress: () => void) {
+  // The glyph is the binding itself — a `?` keycap, not an .af-icon: the #3681
+  // icon audit pins every .af-icon outside the rail/filter containers.
+  const el = h("button", { type: "button", class: "af-keys-open" }, h("kbd", { class: "af-keys-kbd" }, "?"), "Keys");
+  el.title = "Keyboard shortcuts (?)";
+  el.setAttribute("aria-label", "Keyboard shortcuts");
+  el.addEventListener("click", onPress);
+  const syncHidden = () => { el.hidden = phone.matches; };
+  phone.addEventListener("change", syncHidden);
+  syncHidden();
+  return { el, dispose: () => phone.removeEventListener("change", syncHidden) };
+}
+
 export class AppShell {
   readonly el: HTMLElement;
   private readonly railCount: HTMLElement;
@@ -1115,6 +1130,7 @@ export class AppShell {
     this.actions.layoutChanged();
   }
   private readonly appControls: ReturnType<typeof appbarControls>;
+  private readonly keysButton: ReturnType<typeof keysOpenButton>;
   private readonly sessionsBody: HTMLElement;
   private readonly tasksPane: TasksPane;
   private readonly configPane: ConfigPane;
@@ -1334,10 +1350,21 @@ export class AppShell {
     this.navBadge.hidden = true;
     this.navToggle.append(this.navBadge);
 
+    // The Keys button (#8270): the mouse-side discovery path into the `?` keys
+    // overlay — a GUI never shows its keyboard model. Desktop-only: on a phone
+    // the keybar is the input surface, so keysOpenButton hides it at the appbar's
+    // breakpoint and the ⋯ disclosure stays empty there. Constructed before
+    // appControls so its breakpoint listener is registered first.
+    this.keysButton = keysOpenButton(this.phone, () => {
+      this.appControls.dismiss();
+      this.actions.openKeys();
+    });
+
     // Share one MediaQueryList so app-controls closes its old layout before
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
+      this.keysButton.el,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
       // retires that state, unlike layout-driven programmatic closes.
@@ -1504,6 +1531,7 @@ export class AppShell {
     this.terminalChrome?.dispose();
     this.phone.removeEventListener("change", this.schedulePhoneSync);
     this.sessionFirst?.setActive(false);
+    this.keysButton.dispose();
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
     applyProjectColor(this.el, null, themeSurfaces);
@@ -3459,7 +3487,6 @@ export class AppShell {
       managed.title,
       managed.lifecycle_action ?? null,
       managed.can_kill === true,
-      managed.is_root === true,
       this.pendingRestores?.has(managed.id) === true,
     ]);
     if (sig !== this.headActionSig) {
@@ -3896,14 +3923,26 @@ export function sessionRow(
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
   // The outage detail outranks the idle reason: it explains why every other
   // fact on the row may be stale, so it renders even on unselected rows — the
-  // TUI keeps it for the same reason (#5571 W1.3).
-  const outageDetail = unreachableDetail(s);
+  // TUI keeps it for the same reason (#5571 W1.3). The pause detail sits in
+  // the same slot (#5571 W11): a suspended row's stillness is its story.
+  // A pending kill outranks both (#8381): the session is going away whichever
+  // way the sandbox is.
+  const killDetailText = killPendingDetail(s);
+  const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
+  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
   if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (outageDetail !== "" && s.unreachable) {
+    if (killDetailText !== "") {
+      // Repaint hook: refreshIdleReasonAges re-ages the kill like the outage.
+      idle.dataset.killPending = JSON.stringify(s.kill_pending ?? {});
+    } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+      // Repaint hook: refreshIdleReasonAges re-ages the pause like the outage.
+      idle.dataset.pausedSince = s.paused.since;
+      idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (outageDetail !== "" && s.unreachable) {
       // Repaint hook: refreshIdleReasonAges re-ages the outage without a
       // session event, exactly like the pane-churn arm below.
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
@@ -3927,7 +3966,9 @@ export function sessionRow(
     placed.title = placementDetail(s);
     branchParts.push(" · ", placed);
   }
-  const branch = h("div", { class: "af-row-branch" }, ...branchParts);
+  // The way out is a command to copy, so the line it sits on wraps.
+  const wraps = killDetailText !== "" && !!s.kill_pending?.remedy;
+  const branch = h("div", { class: `af-row-branch${wraps ? " af-row-branch-wrap" : ""}` }, ...branchParts);
   // The glyph is aria-hidden and the rail shows no state words, so the option's
   // accessible name carries the state in visually hidden text.
   const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
@@ -4010,6 +4051,21 @@ export function sessionRow(
 /** Patch relative pane ages without waiting for a session event or rebuilding
  * the rail. The row's branch, controls, selection, and scroll position survive. */
 export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()): void {
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-kill-pending]")) {
+    const pending = JSON.parse(idle.dataset.killPending ?? "{}") as SessionData["kill_pending"];
+    repaintIdleDetail(idle, killPendingDetail({ user_killed: true, kill_pending: pending } as SessionData, now));
+  }
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-paused-since]")) {
+    const detail = pausedDetail(
+      {
+        paused: { since: idle.dataset.pausedSince, reason: idle.dataset.pausedReason },
+      } as SessionData,
+      now,
+    );
+    if (detail !== "") {
+      idle.textContent = detail;
+    }
+  }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
       {
@@ -4017,15 +4073,7 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
       } as SessionData,
       now,
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row") as HTMLElement | null;
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
-      );
-    }
+    repaintIdleDetail(idle, detail);
   }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
@@ -4035,15 +4083,19 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
       } as SessionData,
       now,
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row") as HTMLElement | null;
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
-      );
-    }
+    repaintIdleDetail(idle, detail);
+  }
+}
+
+function repaintIdleDetail(idle: HTMLElement, detail: string): void {
+  idle.textContent = detail;
+  const row = idle.closest(".af-row") as HTMLElement | null;
+  if (row) {
+    const reason = detail ? `; ${detail}` : "";
+    row.setAttribute(
+      "title",
+      `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
+    );
   }
 }
 

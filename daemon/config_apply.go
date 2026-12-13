@@ -16,8 +16,8 @@ import (
 // swap and observe two config generations, producing an inconsistent result (a
 // branch derived from one generation, a worktree path from the next). The frozen
 // startup config m.cfg is deliberately separate — it backs only the keys that do
-// NOT hot-reload: root_agents/root_agent and branch_prefix (title-reservation
-// helpers). The network listener keys used to read m.cfg too; #2480 PR2 made them
+// NOT hot-reload: branch_prefix (title-reservation helpers). The network
+// listener keys used to read m.cfg too; #2480 PR2 made them
 // applied-live (livePosture per request; network.listen_addr/network.preview_listen_addr rebind in
 // place), so they no longer do.
 func (m *Manager) Config() *config.Config {
@@ -107,12 +107,9 @@ type ApplyConfigResult struct {
 	// session loss.
 	Applied []string
 	// Pending names changed keys this daemon build reads only at startup, so they
-	// take effect on the next daemon start: root_agents / root_agent (their
-	// next-daemon-start contract, carved out pending #2216) and branch_prefix (read
-	// from the FROZEN startup config in the title-reservation helpers). Save
-	// surfaces append the root-only half of that contract: an already-running root
-	// is adopted as-is, so changing its program, disabling it, or removing its
-	// enabling entry also requires killing it.
+	// take effect on the next daemon start: branch_prefix (read from the FROZEN
+	// startup config in the title-reservation helpers) and the other
+	// EffectNextDaemonStart keys.
 	Pending []string
 	// Warnings are operator/user-facing notices produced while applying (#2480 PR2):
 	// the tokenless-network exposure notice (fired only under the explicit opt-in
@@ -156,6 +153,12 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"session_env_passthrough": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.SessionEnvPassthrough, b.SessionEnvPassthrough)
 	},
+	// The injected-env table (#8236) resolves at each off-box provision from
+	// the live config, so a save is in force for the next session create —
+	// applied live (config/effect.go classifies it EffectAppliedLive).
+	"remote_env": func(a, b *config.Config) bool {
+		return !reflect.DeepEqual(a.RemoteEnv, b.RemoteEnv)
+	},
 	"on_archive_command":   func(a, b *config.Config) bool { return a.OnArchiveCommand != b.OnArchiveCommand },
 	"move_cmd":             func(a, b *config.Config) bool { return a.MoveCmd != b.MoveCmd },
 	"sandbox_agent_config": func(a, b *config.Config) bool { return !reflect.DeepEqual(a.SandboxAgentConfig, b.SandboxAgentConfig) },
@@ -177,6 +180,7 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"ssh.host_key_verification":      func(a, b *config.Config) bool { return a.SSHHostKeyVerification != b.SSHHostKeyVerification },
 	"sandbox.ssh":                    func(a, b *config.Config) bool { return a.SandboxSSH != b.SandboxSSH },
 	"sandbox.binary":                 func(a, b *config.Config) bool { return a.SandboxBinary != b.SandboxBinary },
+	"sandbox.push_credentials":       func(a, b *config.Config) bool { return a.SandboxPushCredentials != b.SandboxPushCredentials },
 	"hosts":                          func(a, b *config.Config) bool { return !reflect.DeepEqual(a.Hosts, b.Hosts) },
 	"default_host":                   func(a, b *config.Config) bool { return a.DefaultHost != b.DefaultHost },
 	// Network listener keys — applied-live since #2480 PR2: the auth/CORS keys are
@@ -209,9 +213,17 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"account_handoff": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.AccountHandoff, b.AccountHandoff)
 	},
+	// hook_credentials is consulted at three live moments: the create path
+	// checks the resolved value before a hook session is staged with an
+	// account (refuseAgentCredentialedHookCreate), hookAccountSendLicence
+	// re-reads the project's config on every account send, and the
+	// push-credential gate re-resolves it on every credential request (#5571
+	// hook slices). None caches a copy, so a changed table is applied —
+	// EffectAppliedLive (config/effect.go).
+	"hook_credentials": func(a, b *config.Config) bool {
+		return !reflect.DeepEqual(a.HookCredentials, b.HookCredentials)
+	},
 	// EffectNextDaemonStart keys — read once at startup.
-	"root_agents":   func(a, b *config.Config) bool { return !reflect.DeepEqual(a.RootAgents, b.RootAgents) },
-	"root_agent":    func(a, b *config.Config) bool { return !reflect.DeepEqual(a.RootAgent, b.RootAgent) },
 	"branch_prefix": func(a, b *config.Config) bool { return a.BranchPrefix != b.BranchPrefix },
 	// The watcher supervisor snapshots this cap when the daemon constructs it
 	// (daemon.go) and is not rebuilt by ApplyConfig, so a change waits for the next
@@ -343,7 +355,9 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 	// branch_prefix rides along in the swapped config, but its runtime consumers
 	// read frozen m.cfg so an unrelated apply cannot advance that generation behind
 	// the next-start notice.
-	m.applyLiveConfigAndInvalidateRootProgramDrift(newCfg)
+	m.mu.Lock()
+	m.storeLivePosture(newCfg)
+	m.mu.Unlock()
 
 	// limit_patterns snapshots at construction, so the swap alone would be a silent
 	// no-op — rebuild the detector in place.

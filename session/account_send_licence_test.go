@@ -58,6 +58,7 @@ func TestAdoptionSendsNoAccountToAHostEntryThatWasReAddressed(t *testing.T) {
 // A change that does not move the machine does not refuse: the same address,
 // user and port under a new identity file and host-key posture still syncs.
 func TestAdoptionStillSyncsWhenOnlyTheIdentityFileOrPostureChanged(t *testing.T) {
+	wholeCopySync(t)
 	hosts := twoListedHosts(t.TempDir())
 	f := newListedFixture(t, hosts)
 	writeInRepoConfig(t, f.repo, map[string]any{"backend": "ssh"})
@@ -104,6 +105,7 @@ func accountWrites(scripts []string) []string {
 // account handoff (manual or limit failover) must not send the INCOMING account
 // to the machine the session is on.
 func TestAccountHandoffSendsNothingAfterItsHostEntryIsRemovedOrReAddressed(t *testing.T) {
+	wholeCopySync(t)
 	for name, edit := range map[string]func(map[string]config.HostConfig) map[string]config.HostConfig{
 		"the entry is removed":      func(map[string]config.HostConfig) map[string]config.HostConfig { return nil },
 		"the entry is re-addressed": reAddressed,
@@ -129,6 +131,7 @@ func TestAccountHandoffSendsNothingAfterItsHostEntryIsRemovedOrReAddressed(t *te
 
 // Control for shape 2: with the entry unchanged the handoff runs.
 func TestAccountHandoffStillRunsWhenItsHostEntryIsUnchanged(t *testing.T) {
+	wholeCopySync(t)
 	f := newSwapFixture(t)
 	inst := restartedFrom(t, f, "box1")
 	scripts := recordHostCommands(inst)
@@ -144,6 +147,7 @@ func TestAccountHandoffStillRunsWhenItsHostEntryIsUnchanged(t *testing.T) {
 // has since removed from the list must still be readable back and removable:
 // teardown reaches the recorded machine and takes them off it.
 func TestTeardownStillRemovesTheAccountFromAHostThatLeftTheHostList(t *testing.T) {
+	wholeCopySync(t)
 	for name, edit := range map[string]func(map[string]config.HostConfig) map[string]config.HostConfig{
 		"the entry is removed":      func(map[string]config.HostConfig) map[string]config.HostConfig { return nil },
 		"the entry is re-addressed": reAddressed,
@@ -280,6 +284,7 @@ func TestAccountSendLicenceIsTheHostListAtTheSend(t *testing.T) {
 // The other senders ask the same question at their own send: the handoff's
 // staging (after admission already passed) and the operator's agent config.
 func TestEverySenderIsLicensedAtItsOwnSend(t *testing.T) {
+	wholeCopySync(t)
 	t.Run("staging the incoming account", func(t *testing.T) {
 		f := newSwapFixture(t)
 		require.NoError(t, f.inst.ValidateOffBoxAccountSwap("alt"), "premise: admission passes while the entry is unchanged")
@@ -437,4 +442,64 @@ func TestAccountSyncTargetKeepsATrailingDot(t *testing.T) {
 	} {
 		assert.NotEqual(t, target(pair[0]), target(pair[1]), "%q and %q are not one destination", pair[0], pair[1])
 	}
+}
+
+// The creator rule's caller-side half asks the SAME question as a send — not
+// "does the name still resolve" but "does it still name the machine this
+// session's transport is recorded dialling". An ssh caller whose [hosts]
+// entry was repointed away from its workspace is not holdable (Codex P1 on
+// the hook lane).
+func TestAccountPlacementSendLicenceIsTheCallersOwnDestinationCompare(t *testing.T) {
+	box1 := oneListedHost["box1"]
+	caller := func(t *testing.T, host string) *Instance {
+		t.Helper()
+		p := &sandboxProvisioner{spec: ProvisionSpec{Title: "caller", AccountSyncTarget: box1Target}}
+		return &Instance{Title: "caller", Host: host,
+			backend: &sshBackend{provisioner: p, cleanup: &SSHRuntimeCleanupData{}}}
+	}
+
+	t.Run("unchanged entry", func(t *testing.T) {
+		saveBox1(t, box1)
+		require.NoError(t, caller(t, "box1").AccountPlacementSendLicence())
+	})
+	t.Run("re-addressed", func(t *testing.T) {
+		e := box1
+		e.Host = "other-machine.example"
+		saveBox1(t, e)
+		err := caller(t, "box1").AccountPlacementSendLicence()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "[hosts.box1] now names dev@other-machine.example")
+	})
+	t.Run("removed", func(t *testing.T) {
+		saveDefaultHost(t, map[string]config.HostConfig{"box2": {Host: "box2.example", User: "dev"}}, "")
+		assert.ErrorContains(t, caller(t, "box1").AccountPlacementSendLicence(),
+			`host "box1" is no longer in the global host list`)
+	})
+	t.Run("no recorded destination", func(t *testing.T) {
+		saveBox1(t, box1)
+		inst := &Instance{Title: "caller", Host: "box1",
+			backend: &sshBackend{provisioner: &sandboxProvisioner{}}}
+		assert.ErrorContains(t, inst.AccountPlacementSendLicence(),
+			"did not record where its transport connects")
+	})
+	t.Run("no listed host", func(t *testing.T) {
+		saveBox1(t, box1)
+		assert.ErrorContains(t, caller(t, "").AccountPlacementSendLicence(), "names no listed host")
+	})
+
+	// A restored row whose spec never carried the target still answers from the
+	// persisted ssh cleanup handle — the same record the reap keeps.
+	t.Run("restored from the cleanup handle", func(t *testing.T) {
+		saveBox1(t, box1)
+		p := &sandboxProvisioner{spec: ProvisionSpec{Title: "caller"}}
+		inst := &Instance{Title: "caller", Host: "box1",
+			backend: &sshBackend{provisioner: p, cleanup: &SSHRuntimeCleanupData{
+				Config: config.SSHConfig{Host: "box1.example", User: "dev"}}}}
+		require.NoError(t, inst.AccountPlacementSendLicence())
+
+		e := box1
+		e.Host = "other-machine.example"
+		saveBox1(t, e)
+		assert.ErrorContains(t, inst.AccountPlacementSendLicence(), "[hosts.box1] now names")
+	})
 }

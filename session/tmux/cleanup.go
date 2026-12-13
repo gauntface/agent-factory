@@ -93,9 +93,9 @@ func sessionExistsReportingAnswer(cmdExec cmd.Executor, name string) (existsOrUn
 // affirmative evidence got fooled anyway. Callers that treat "alive" as EVIDENCE
 // must take this form; callers that merely need a bool keep the lie, knowingly.
 //
-// Its caller kind is probeNewName (Start's pre-spawn gate) — socket-ENOENT is
-// plain absence. Existing-session callers use ProbeSessionLiveness or Restore's
-// probeRestore instead (see probeKind).
+// It is Start's pre-spawn gate — socket-ENOENT is plain absence. Existing-
+// session callers use ProbeSessionLiveness or Restore's probeRestore instead
+// (see probeKind).
 func (t *TmuxSession) ProbeSession() (exists bool, known bool) {
 	return probeSession(t.cmdExec, t.sanitizedName)
 }
@@ -712,8 +712,8 @@ func recoverVanishedSessionProcesses(recovery vanishedSessionRecovery, ownHome s
 // reporting it.
 //
 // trustLiveGeneration (#3413) lets a caller that holds this session's exclusive
-// lifecycle lock for its ENTIRE sweep — archive, kill and the root-agent reap,
-// via closeTabForDestructiveTeardown; see Instance.KillTrustingOwnLifecycleLock
+// lifecycle lock for its ENTIRE sweep — archive and kill, via
+// closeTabForDestructiveTeardown; see Instance.KillTrustingOwnLifecycleLock
 // for the roster — seed the generation cohort from whatever the live marker
 // scan finds, instead of failing closed on an empty one. Every other caller
 // (this package's own background CleanupSessions sweep included) passes

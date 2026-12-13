@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // killTombstonePersist is the durable write persistKillTombstone runs. A package
@@ -77,6 +79,16 @@ func (m *Manager) persistKillTombstone(repoID string, instance *session.Instance
 	// true). A commit point another writer can silently roll back is not one.
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
+	// The row-write lock joins the hold: the pause/resume checkpoints
+	// (#5571 W11) snapshot and persist under it WITHOUT the start lock, so a
+	// tombstone written only under the start lock could be overtaken by a
+	// pause callback that snapshotted userKilled=false — erasing the commit
+	// point on disk. Row-write is the innermost leaf, so taking it inside
+	// the start lock is the documented direction; the snapshot, the write,
+	// AND the in-memory mark all live inside it now, so a serialized pause
+	// write either lands before (and this write wins) or reads the mark.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	// The SNAPSHOT is taken under the lock too, not just the mark. Reading it
 	// outside would leave the same window one step earlier: a poll could persist
 	// between the read and this acquire, and our write would clobber its record with
@@ -90,10 +102,18 @@ func (m *Manager) persistKillTombstone(repoID string, instance *session.Instance
 		d = *data
 	}
 	d.UserKilled = true
+	if d.KillPending == nil {
+		d.KillPending = session.NewKillPendingData(nowFunc())
+	}
 	err := killTombstonePersist(repoID, d)
 	if err == nil && instance != nil {
+		instance.StampKillPending(d.KillPending.Since)
 		instance.MarkUserKilled()
+	} else if err == nil {
+		// A ghost's later writes come from data, so the age has to ride on it.
+		data.KillPending = d.KillPending
 	}
+	rowLock.Unlock()
 	repoStartLock.Unlock()
 	if err != nil {
 		m.warn().Printf("failed to persist kill tombstone for %q: %v", d.Title, err)
@@ -104,47 +124,117 @@ func (m *Manager) persistKillTombstone(repoID string, instance *session.Instance
 
 // forgetKillRetry drops a session's retry state. The schedule describes ONE
 // tombstone, so it must not outlive it: the key is repo+title, and a later
-// session reusing that title — a recreated root agent especially — would
-// otherwise inherit a retired entry and never be finished at all.
+// session reusing that title would otherwise inherit a retired entry and
+// never be finished at all.
 func (m *Manager) forgetKillRetry(key string) {
 	m.mu.Lock()
 	delete(m.killRetries, key)
 	m.mu.Unlock()
 }
 
+// restartKillRetry makes a session's kill due now, after something changed what
+// its attempts were failing on.
+func (m *Manager) restartKillRetry(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if retry := m.killRetries[key]; retry != nil {
+		retry.Restart()
+	}
+}
+
 // noteKillRetryFailure books a failed tombstone cleanup against its retry
-// schedule and reports it at the right volume.
+// schedule and on the row, and logs each distinct cause once.
 //
 // A cause that may heal backs off and keeps trying, so an outage that ends still
 // recovers without a daemon restart (#1122). A cause that cannot heal by
-// retrying — a cleanup handle missing something no attempt can supply — is
-// retired: it is reported ONCE with what the operator can do, and then left
-// alone instead of relitigating it every poll (#2737). The record is retained
-// either way; retiring stops the retrying, not the retention.
-func (m *Manager) noteKillRetryFailure(key, title string, err error) {
+// retrying — a cleanup handle missing something no attempt can supply, or an
+// occupant that is not provably this session's — is retired AND marked
+// needs-operator on the durable row: it is reported ONCE with what the operator
+// can do, then left alone instead of relitigating it every poll (#2737, #8265).
+// The record is retained either way; retiring stops the retrying, not the
+// retention.
+func (m *Manager) noteKillRetryFailure(repoID, key string, instance *session.Instance, err error) {
+	// The durable row's stable id belonging to a different instance is as
+	// permanent as the refusals the classifier already retires — no retry
+	// supplies an id that was never this instance's — so a persist or delete
+	// refusal carrying errStorageIdentityChanged books the needs-operator
+	// class too, wherever in the finish the swap surfaced (#8265 review).
+	if errors.Is(err, errStorageIdentityChanged) {
+		err = fmt.Errorf("%w: %v", session.ErrCleanupHandleUnusable, err)
+	}
+	title := instance.Title
 	m.mu.Lock()
 	retry := m.killRetries[key]
 	if retry == nil {
 		retry = &session.CleanupRetry{}
 		m.killRetries[key] = retry
 	}
-	escalate := retry.RecordFailure(nowFunc(), err)
+	escalate, report := retry.RecordFailure(nowFunc(), err)
 	retired, failures := retry.Retired(), retry.Failures()
 	m.mu.Unlock()
 
+	// The mark goes first: the way out on the row depends on it. A failure outside
+	// the needs-operator class supersedes an older mark — the operator may have
+	// resolved the refusal, and a transient cause now owns the retry.
+	if !session.KillCleanupNeedsOperator(err) {
+		instance.ClearKillNeedsOperator()
+	} else if escalate {
+		instance.SetKillNeedsOperator(session.NewKillNeedsOperatorData(err, instance.GetWorktreePath(), nowFunc()))
+	}
+	// The row is written BEFORE the report, so the log's claim and the row agree.
+	// A write that fails for the reason already being reported is not worth a
+	// second line on every attempt.
+	pending, perr := m.recordKillFailure(repoID, instance, err)
+	if perr != nil && (escalate || report) {
+		m.warn().Printf("session %q: could not persist the state of its pending kill (the row shows it in memory, and the next attempt writes it again): %v",
+			title, perr)
+	}
+
+	wayOut := ""
+	if pending != nil {
+		failures = pending.Failures
+		// An unreachable host's error already names both ways out.
+		var host *killHostError
+		if pending.Remedy != "" && !errors.As(err, &host) {
+			wayOut = ". To end it, " + pending.Remedy
+		}
+	}
 	switch {
-	case retired && escalate:
-		m.err().Printf("finishing kill of %q: this cleanup cannot be completed by retrying it, so af has stopped trying "+
-			"after %d attempt(s). The record is KEPT so nothing is silently orphaned — resolve the cause and restart the daemon, "+
-			"or kill the session again to retry: %v", title, failures, err)
 	case retired:
-		// Already reported; stay silent rather than repeat it.
+		if escalate {
+			m.err().Printf("finishing kill of %q: this cleanup cannot be completed by retrying it, so af has stopped trying "+
+				"after %d attempt(s). The record is KEPT so nothing is silently orphaned, and the session is marked "+
+				"needs-operator — resolve the cause and restart the daemon, or kill the session again to retry: %v%s",
+				title, failures, err, wayOut)
+		}
+		// Otherwise already reported; stay silent rather than repeat it.
 	case escalate:
 		m.err().Printf("finishing kill of %q failed %d consecutive times; the cause looks persistent — "+
-			"retrying every %s: %v", title, failures, session.CleanupRetrySettledInterval(), err)
-	default:
-		m.warn().Printf("finishing kill of %q: not deleting the record yet (retrying): %v", title, err)
+			"retrying every %s: %v%s", title, failures, session.CleanupRetrySettledInterval(), err, wayOut)
+	case report:
+		m.warn().Printf("finishing kill of %q: not deleting the record yet (retrying): %v%s", title, err, wayOut)
 	}
+}
+
+// recordKillFailure puts one failed teardown attempt on the tombstoned row, makes
+// it durable, and tells event-driven clients. The returned state is what the row
+// now shows, whether or not the write landed. The caller holds the session's kill
+// claim.
+func (m *Manager) recordKillFailure(repoID string, instance *session.Instance, cause error) (*session.KillPendingData, error) {
+	var host *killHostError
+	if errors.As(cause, &host) {
+		cause = host.facts()
+	}
+	pending := instance.NoteKillFailure(cause)
+	err := m.persistInstanceErr(repoID, instance)
+	// Under m.mu with the registry check, as every row publish is: a session
+	// dropped meanwhile must not be put back by a late session.updated (#5723).
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.instances[daemonInstanceKey(repoID, instance.Title)] == instance {
+		m.publishEvent(agentproto.EventSessionUpdated, instance.ToInstanceData())
+	}
+	return pending, err
 }
 
 // finishUserKill completes the teardown of a session whose record carries the
@@ -167,7 +257,12 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 	// completed by retrying is not retried at all. This used to run on every
 	// status poll — once a second, forever, for a cause that could not heal
 	// (#2737).
-	if retry := m.killRetries[key]; retry != nil && !retry.Due(nowFunc()) {
+	retry := m.killRetries[key]
+	if retry != nil && !retry.Due(nowFunc()) {
+		m.mu.Unlock()
+		return
+	}
+	if m.killHostWakeRunningLocked(repoID, instance) {
 		m.mu.Unlock()
 		return
 	}
@@ -207,12 +302,16 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		// Paced like the record-delete failure below: a persistent editor cleanup
 		// failure is the same once-per-poll hot loop this scheduler exists to bound
 		// (#2737), just reached by a different return.
-		m.noteKillRetryFailure(key, instance.Title,
+		m.noteKillRetryFailure(repoID, key, instance,
 			fmt.Errorf("VS Code editor teardown remains unknown: %w", err))
 		return
 	}
 
-	m.warn().Printf("finishing interrupted kill of session %q (tombstoned record survived its teardown)", instance.Title)
+	if retry == nil {
+		// The first attempt only. The row counts the later ones, and a cause that
+		// changes is logged as it is booked (#8381).
+		m.warn().Printf("finishing interrupted kill of session %q (tombstoned record survived its teardown)", instance.Title)
+	}
 	// Re-establish missing repo-gone cleanup authorization before retrying the
 	// teardown (#3278 review). The tombstone may have committed while the
 	// origin was present and the origin deleted before this retry; the
@@ -221,7 +320,7 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 	// and this retry loop can never converge. A no-op for everything but an
 	// archived, local, record-free instance.
 	if err := m.prepareDirectRepoGoneKillCleanup(repoID, instance.Title, instance); err != nil {
-		m.noteKillRetryFailure(key, instance.Title,
+		m.noteKillRetryFailure(repoID, key, instance,
 			fmt.Errorf("could not re-establish repo-gone cleanup authorization: %w", err))
 		return
 	}
@@ -256,14 +355,25 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		// editor/delete tail, matching explicit KillSession; otherwise a daemon exit
 		// after either tail failure reloads the stale record against an absent archive.
 		if err := m.persistInstanceErr(repoID, instance); err != nil {
-			m.noteKillRetryFailure(key, instance.Title,
+			m.noteKillRetryFailure(repoID, key, instance,
 				fmt.Errorf("could not persist the settled live teardown: %w", err))
 			return
 		}
+	} else {
+		teardownErr = explainKillWake(instance, teardownErr)
+		// Deferred so it starts after the failure below is booked: a wake that
+		// succeeds clears that schedule, and the next poll retries at once.
+		defer m.wakeKilledHost(repoID, key, instance, teardownErr)
 	}
 	if err := m.stopVSCodeForInstance(key, instance.ID); err != nil {
-		m.noteKillRetryFailure(key, instance.Title,
+		m.noteKillRetryFailure(repoID, key, instance,
 			fmt.Errorf("could not confirm the VS Code editor stopped: %w", err))
+		return
+	}
+	if session.TeardownStateUnknown(teardownErr) {
+		// deleteSessionRecord below would refuse on this too (#1917). Booking the
+		// teardown's own error instead keeps its preamble off the row.
+		m.noteKillRetryFailure(repoID, key, instance, teardownErr)
 		return
 	}
 	// Through the one choke point (#1917): it refuses while the teardown's outcome
@@ -272,11 +382,16 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 	deleted, err := m.deleteSessionRecord(repoID, instance.Title, instance.ID, teardownErr,
 		instance.ToInstanceData())
 	if err != nil {
-		m.noteKillRetryFailure(key, instance.Title, err)
+		m.noteKillRetryFailure(repoID, key, instance, err)
 		return
 	}
 	if !deleted {
-		m.info().Printf("finishing kill of %q skipped storage delete: current record has a different instance identity", instance.Title)
+		// The identity refusal is the record's way of saying this row no longer
+		// belongs to this instance: the on-disk row's id can never equal the
+		// tombstoned instance's again, so the refusal cannot heal — book it
+		// through the needs-operator class rather than retrying it every poll
+		// (#8265).
+		m.noteKillRetryFailure(repoID, key, instance, differentInstanceIdentityRefusal())
 		return
 	}
 	m.forgetKillRetry(key)
@@ -287,18 +402,6 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		m.forgetSessionRuntimeStateLocked(repoID, instance)
 		removed = true
 	}
-	if session.IsReservedTitle(instance.Title) {
-		// Arm the grace window the interrupted KillSession never reached
-		// (#1844). Without this the ensure loop sees no rootKilledAt and
-		// re-creates the root on the next tick, so a kill that happened to be
-		// interrupted is honored for zero seconds while an uninterrupted one is
-		// honored for rootKillHealDelay. Timed from the finish, not the
-		// original kill: the tombstone records intent, not when it was formed,
-		// and re-arming here is what the surviving intent is owed. Still only a
-		// delay — the loop self-heals a configured root afterwards (#1223).
-		m.rootKilledAt[repoID] = nowFunc()
-		m.info().Printf("root agent for repo %s: finished an interrupted user kill; the ensure loop will re-create it in ~%s unless the repo is removed from root_agents", repoID, rootKillHealDelay)
-	}
 	m.mu.Unlock()
 	if removed {
 		// Explicit RPC kills publish this from control_server after their
@@ -308,6 +411,19 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		// removing a replacement that reused the title.
 		m.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: instance.ID, Title: instance.Title})
 	}
+}
+
+// differentInstanceIdentityRefusal is booked when the durable row for a
+// tombstoned title names a different instance id than the instance that was
+// killed — the record this teardown can act on is not this instance's, and no
+// retry makes it so: the id on disk cannot change back. It carries
+// ErrCleanupHandleUnusable so the paced retry retires the row as
+// needs-operator instead of relitigating identical inputs forever (#8265).
+func differentInstanceIdentityRefusal() error {
+	return fmt.Errorf(
+		"%w: current record has a different instance identity; not deleting it",
+		session.ErrCleanupHandleUnusable,
+	)
 }
 
 // retainedKillTeardownError renders the committed-error text for a teardown
@@ -322,6 +438,10 @@ func (m *Manager) retainedKillTeardownError(title string, teardownErr error) *mu
 	if session.CleanupHandleUnusable(teardownErr) {
 		m.warn().Printf("kill of session %q could not complete its teardown; the record is kept, the daemon tries it once more on the next poll, and its cleanup handle cannot be repaired by retrying it: %v", title, teardownErr)
 		return &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; the daemon makes one more attempt on its next poll and then stops — its cleanup handle cannot be repaired by retrying: %w", title, teardownErr)}
+	}
+	if git.IsWorktreeIdentityMismatch(teardownErr) {
+		m.warn().Printf("kill of session %q could not complete its teardown; the occupant at its worktree path is not provably this session's, the record is kept, and the daemon tries it once more before marking it needs-operator: %v", title, teardownErr)
+		return &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely: the occupant at its recorded worktree path is not provably this session's, so af will not delete it. Its record is kept; the daemon makes one more attempt on its next poll and then marks the session needs-operator — inspect the path, then kill the session again once af can prove it: %w", title, teardownErr)}
 	}
 	m.warn().Printf("kill of session %q could not complete its teardown; the record is kept and the daemon will retry it: %v", title, teardownErr)
 	return &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact; the kill is recorded and will be retried automatically: %w", title, teardownErr)}

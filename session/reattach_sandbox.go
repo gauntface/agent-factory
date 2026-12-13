@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
 // ErrReattachIneligible reports a row reattach does not apply to: not a live
-// ssh/sandbox row, archived or tombstoned, already bound, or written before the
+// ssh/sandbox/hook row, archived or tombstoned, already bound, or written before the
 // runtime identity (#5571 W1.1) existed. Such rows keep today's inert path.
 var ErrReattachIneligible = errors.New("session has no reattachable runtime identity")
 
-// reattachProvisioner returns the provisioner of an ssh/sandbox backend that
-// persisted a complete runtime identity, or nil.
+// reattachProvisioner returns the provisioner of an ssh/sandbox/hook backend
+// that persisted a complete runtime identity, or nil.
 func reattachProvisioner(b Backend) *sandboxProvisioner {
 	var p *sandboxProvisioner
 	switch be := b.(type) {
@@ -23,6 +24,12 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 		p = be.provisioner
 	case *sshBackend:
 		p = be.provisioner
+	case *HookBackend:
+		// The provision_cmd lane's transport (#5571 W11): any record that
+		// persisted the machine + session dir restores this — account rows
+		// and accountless ones alike, the latter so a paused row's resume
+		// can re-dial. A launch_cmd or pre-field record answers nil.
+		p = be.sandbox
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {
 		return nil
@@ -41,7 +48,37 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 // On any failure the transport is dropped and the row is left exactly as the
 // loader produced it (inert, Lost), so a later attempt or the existing
 // restore path still works. ErrReattachIneligible means nothing was tried.
+//
+// A launch_cmd hook row persisted no transport of af's own, only the URL and
+// token its script printed. If that endpoint still answers it is bound again
+// (#8339).
 func (i *Instance) ReattachSandbox() error {
+	i.mu.Lock()
+	paused := i.paused != nil || i.pausing || i.resuming
+	i.mu.Unlock()
+	if paused {
+		// A paused row is NOT an unbound one that needs a transport — its
+		// transport was cut deliberately, and only an op-driven resume
+		// (EnsureRemoteAwake → rebindHookTransport → reattachSandbox) may
+		// rebuild it. Letting the restart sweep dial a suspended host would
+		// stall on ssh's connect timeout AND could bind a live client over
+		// the pause marker if an external actor woke it.
+		return ErrReattachIneligible
+	}
+	if i.hookTransportProvisioner() == nil && i.HookRuntimeUnbound() {
+		if err := i.rebindHookTransport(nil); err != nil {
+			return fmt.Errorf("reattach %q: %w", i.Title, err)
+		}
+		return nil
+	}
+	return i.reattachSandbox()
+}
+
+// reattachSandbox is the shared reattach body: the startup sweep reaches it
+// through ReattachSandbox's eligibility check, and the idle-pause resume
+// reaches it directly — a paused row is BY DEFINITION unbound with its
+// teardown retained, which is what the eligibility check below requires.
+func (i *Instance) reattachSandbox() error {
 	i.mu.Lock()
 	b := i.backend
 	// A startup-unknown row is inert and ineligible — except when it carries an
@@ -174,6 +211,48 @@ func (i *Instance) ReattachSandbox() error {
 		}
 		adopt = true
 	}
+	// The agent-server that answered may still be an OLDER build than the
+	// daemon: the row's runtime outlives the daemon that provisioned it, so an
+	// `af upgrade` leaves a skew the version gate would never have launched.
+	// The same restart path replaces it in place (#5571 W1.4) — the workspace,
+	// the tmux server and the agent's own process are the surviving side's,
+	// not the process's being swapped.
+	if aliveErr == nil {
+		if h, herr := rc.health(); agentServerVersionSkewed(h, herr) {
+			uerr := p.upgradeAgentServer(token, persistIdentity)
+			if p.adoptPending {
+				_ = persistIdentity() // a process may have been spawned, whether or not the upgrade completed
+			}
+			switch {
+			case uerr == nil:
+				log.InfoLog.Printf("sandbox runtime: session %q: upgraded its agent-server in place to %s (pid %s, %s)", i.Title, DaemonVersion(), p.remotePID, p.remoteAddr)
+				// The probe's tunnel forwards to the killed server's port —
+				// dead. dial() opens a fresh generation, which overwrites
+				// p.tunnel without stopping it, so the old ssh child is dropped
+				// here rather than leaked for the daemon's remaining lifetime.
+				p.abandonUnadoptedTunnel()
+				// Nothing has asked the fresh server to touch the workspace yet,
+				// so one this attempt cannot even reach is stopped rather than
+				// left to answer a later probe.
+				if endpoint, rc, aliveErr, err = dial(); err != nil || aliveErr != nil {
+					p.stopUnadoptedServer()
+					_ = persistIdentity()
+					return fmt.Errorf("reattach %q: the upgraded agent-server did not answer: %w", i.Title, errors.Join(err, aliveErr))
+				}
+				adopt = true
+			case errors.Is(uerr, errAgentServerUpgradeSkipped):
+				// The old server was never stopped, so the row binds the build
+				// it already runs — a working agent on an older build beats a
+				// dead one, and the next reattach retries the upgrade.
+				log.WarningLog.Printf("sandbox runtime: session %q: the agent-server stays on its older build: %v", i.Title, uerr)
+			default:
+				// The live server was stopped and the replacement did not take:
+				// bind nothing — the next probe's crash path owns the recovery.
+				p.abandonUnadoptedTunnel()
+				return fmt.Errorf("reattach %q: the in-place agent-server upgrade failed: %w", i.Title, uerr)
+			}
+		}
+	}
 	// Staged shell/process rows (a daemon restart leaves only these) join the
 	// roster the restarted server is handed; idempotent, so a retry is a no-op.
 	i.materializeRestorableTabs()
@@ -252,17 +331,28 @@ func (i *Instance) ReattachSandbox() error {
 	priorCallbackReason := i.callbackUnavailable
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
 	priorSetupHookFailed := i.setupHookFailed
+	loaderTeardown := i.runtimeTeardown
+	priorRemoteEnv := append([]remoteenv.Entry(nil), i.remoteEnvEntries...)
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
 		return ErrReattachIneligible
 	}
-	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: p.reap, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
+	teardown := p.reap
+	if _, isHook := b.(*HookBackend); isHook && loaderTeardown != nil {
+		// A hook row's teardown is the COMPOSITE the loader installed — the
+		// workspace reaper first, then delete_cmd and the known-hosts pin
+		// removal. Binding p.reap alone would drop the machine teardown: a
+		// reattached session killed later would reap its scope and leak the
+		// provisioned machine forever.
+		teardown = loaderTeardown
+	}
+	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed, RemoteEnv: priorRemoteEnv}); err != nil {
 		p.abandonUnadoptedTunnel()
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}
 	if p.startTunnelFn == nil {
-		go p.superviseTunnel()
+		p.startSupervisor()
 	}
 	i.mu.Lock()
 	if !i.started {
@@ -389,6 +479,13 @@ func (i *Instance) restoreCallbackForReattach(p *sandboxProvisioner) string {
 	if err := restorer.RestoreCallback(ref); err != nil {
 		log.WarningLog.Printf("sandbox runtime: session %q: callback not restored on reattach: %v", i.Title, err)
 		return "the callback credential could not be restored after the restart: " + err.Error()
+	}
+	// A kill marks the row and then revokes. One that did both before the restore
+	// above would leave a killed session holding a live credential; one that marks
+	// the row after this check revokes after it too.
+	if i.UserKilled() {
+		creds.Revoke()
+		return "the session was killed while its callback credential was being restored"
 	}
 	return ""
 }

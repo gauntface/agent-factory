@@ -100,12 +100,34 @@ export interface LostRestoreWait {
 
 export type PromptDeliveryStatus = "delivered" | "not-delivered" | "sent-unverified" | "could-not-confirm";
 
+/** Mirrors session.KillPendingData. A `state` this client does not know reads as a
+ *  plain retry. */
+export interface KillPendingData {
+  /** RFC3339; absent when the kill predates the field. */
+  since?: string;
+  state?: "recorded" | "retrying" | "failing" | "stopped" | (string & {});
+  /** Consecutive failed teardown attempts. */
+  failures?: number;
+  last_cause?: string;
+  /** What the operator can do, set only when af would accept the command in it. */
+  remedy?: string;
+}
+
 /** Live remote-probe outage projection (#5571 W1.3): `since` (RFC3339) anchors
  *  the first unanswered probe of the episode, `error` is the last transport
  *  failure — already collapsed, bounded, and token-redacted by the daemon. */
 export interface UnreachableData {
   since?: string;
   error?: string;
+}
+
+/** Durable idle-pause marker (#5571 W11): the hook-provisioned sandbox was
+ *  deliberately suspended at `since`, `reason` the one-line cause. Unlike
+ *  `unreachable` it is persisted — only the marker separates a suspended host
+ *  from a dead one across a daemon restart. */
+export interface PausedData {
+  since?: string;
+  reason?: string;
 }
 
 /** Durable identity transaction retained until its replacement mission settles. */
@@ -195,11 +217,6 @@ export interface SessionData {
    *  silently, and a UI reporting an identity the session does not have is the
    *  exact failure the feature exists to prevent. */
   account?: string;
-  /** Daemon-owned reserved-root decision (#2513): true for the always-on root
-   *  agent. The web pins root to the top of the rail and draws the demarcation rule
-   *  by CONSUMING this decision (session.IsReservedTitle, projected) rather than
-   *  re-matching the title in the browser; absence/false fails closed (not root). */
-  is_root?: boolean;
   /** Live, projection-only model diagnostic; never restored from instances.json. */
   model_change?: AgentModelChange;
   /** Bounded warning for an archive whose complete retained report is storage-only.
@@ -226,6 +243,13 @@ export interface SessionData {
    *  failed:" prefix; absent means the hook ran clean (or the session has
    *  none). */
   setup_hook_failed?: string;
+  /** The daemon credential broker's verdict on the session's synced claude or
+   *  codex account when it needs attention (#8340): "refresh failed: …",
+   *  "login required: …" or "refresh unsupported: …". Re-derived by the daemon
+   *  every minute; surfaces render it under the "af account " prefix. Absent
+   *  while the account refreshes cleanly, or when the session is not an
+   *  off-box scope of a claude or codex account. */
+  account_refresh?: string;
   /** Daemon-derived explanation for a non-working row. Every value is established
    *  from lifecycle/delivery/churn facts; absence means af cannot say why. */
   idle_reason?: IdleReason;
@@ -240,19 +264,19 @@ export interface SessionData {
    *  this row cannot currently be re-confirmed. The daemon already bounds and
    *  token-redacts `error`; clients render it verbatim. */
   unreachable?: UnreachableData;
+  /** Daemon-projected idle-pause marker (#5571 W11). A suspended remote-hook
+   *  session: it answers nothing BY INTENT, never an outage. Static state —
+   *  no liveness change; surfaces render it as a marker, not a status. */
+  paused?: PausedData;
+  /** Transition state only: an op is running resume_cmd for a paused session.
+   *  Present while the wake is in flight; rides the snapshot, never persisted. */
+  resuming?: boolean;
   /** RFC3339 time of the most recent actual prompt send attempt. */
   last_prompt_attempt_at?: string;
   /** Closed delivery observation. Both unverified values are uncertainty, not failure. */
   last_prompt_delivery_status?: PromptDeliveryStatus;
   /** RFC3339 time when the daemon most recently observed pane bytes change. */
   last_pane_churn_at?: string;
-  /** One-shot note on a re-created root agent that did not demonstrably come back
-   *  on its prior conversation (#2629): "fresh" when its context is provably gone,
-   *  "unknown" when the resolved command selects its own conversation so af cannot
-   *  say. The daemon clears it the first time any client opens the session's pane.
-   *  An unrecognized value renders no note — a newer daemon must never make this
-   *  rail invent one. */
-  root_recreate_context?: "fresh" | "unknown";
   /** Usage-limit reset time (RFC3339), present only for a LimitReached row. */
   limit_reset_at?: string;
   /** Present while a committed identity change still owes its replacement mission. */
@@ -265,6 +289,10 @@ export interface SessionData {
   startup_state_unknown?: boolean;
   /** Durable kill intent; surviving rows must expose no runtime retry actions. */
   user_killed?: boolean;
+  /** How that kill is going (#8381): present exactly while user_killed is set, and
+   *  absent on a daemon from before the field. The daemon bounds and redacts the
+   *  text; clients render it verbatim. */
+  kill_pending?: KillPendingData;
   /** Backend discriminator; "remote" marks a remote-hook session (→ [remote]). */
   backend_type?: string;
   /** The daemon's OWN answer, per tab kind, to "may this session gain one of

@@ -102,7 +102,7 @@ func checkPendingAccountSwaps(ctx *scanContext, report *Report, health daemon.He
 		}
 		report.Warn(sectionDaemon, "pending account swap",
 			fmt.Sprintf("session %q at %s has a %s account swap to %q pending for at least %s%s",
-				inst.Title, rootSessionDisplayPath(inst), kind, pending.To, now.Sub(pendingSince).Round(time.Second), gone),
+				inst.Title, sessionDisplayPath(inst), kind, pending.To, now.Sub(pendingSince).Round(time.Second), gone),
 			strings.Join(pendingSwapRemedies(inst), ", or "), false)
 	}
 }
@@ -200,6 +200,13 @@ func pendingSwapRemedies(inst session.InstanceData) []string {
 		} else {
 			retry := shellsuggest.PositionalCommand("af", scoped([]string{"sessions", "handoff", "--account", inst.PendingAccountSwap.To}), inst.Title)
 			remedies = append(remedies, fmt.Sprintf("retry the committed swap with `%s`", retry))
+		}
+		// Only the operator's own transaction has the abandon door (#8145):
+		// a handoff to a different agent or account. A delivered verdict
+		// belongs to the confirm path, never the abandon.
+		if inst.PendingAccountSwap.Manual &&
+			inst.PendingAccountSwap.MissionDeliveryStatus != session.PromptDelivered {
+			remedies = append(remedies, "hand off to a different agent or account to abandon it")
 		}
 	}
 	kill := shellsuggest.PositionalCommand("af", scoped([]string{"sessions", "kill"}), inst.Title)

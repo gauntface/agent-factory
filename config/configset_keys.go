@@ -53,8 +53,8 @@ type settableKeySpec struct {
 	// while program_overrides.<agent> keeps its convenient scalar leaf writer.
 	structured bool
 	// subkeys admits a fixed set of scalar leaves below a structured table. It is
-	// distinct from dynamic: root_agent.enabled and root_agent.program are real
-	// schema fields, while an arbitrary root_agent.<name> must still be rejected.
+	// distinct from dynamic: web.terminal_font_size_phone is a real schema field,
+	// while an arbitrary web.<name> must still be rejected.
 	subkeys map[string]settableLeafSpec
 	// parent is populated only on a resolved fixed subkey. It carries the
 	// manifest/scoping key through the shared scalar writer without pretending
@@ -142,7 +142,8 @@ var settableKeySpecs = map[string]settableKeySpec{
 	// checked at create time (BackendConfigError), like ssh.host — not here.
 	"sandbox.ssh": {kind: cfgString, section: "sandbox"},
 	// Daemon-local path streamed to remote hosts; a bad file surfaces at create.
-	"sandbox.binary": {kind: cfgString, section: "sandbox"},
+	"sandbox.binary":           {kind: cfgString, section: "sandbox"},
+	"sandbox.push_credentials": {kind: cfgBool, section: "sandbox"},
 	"limit_retry_interval": {kind: cfgString, validate: func(_, v string) error {
 		return validateLimitRetryIntervalValue(v)
 	}},
@@ -205,10 +206,13 @@ var settableKeySpecs = map[string]settableKeySpec{
 	}},
 	"session_env_passthrough": {structured: true},
 	"sandbox_agent_config":    {structured: true},
-	"root_agents":             {structured: true},
-	"root_agent": {structured: true, subkeys: map[string]settableLeafSpec{
-		"enabled": {kind: cfgBool},
-		"program": {kind: cfgString},
+	// The operator's off-box injection set (#8236): names is a POSIX-name list
+	// (comma-separated on the CLI like every list leaf), file a daemon-local
+	// path to the operator env file. Values never enter config — a leaf write
+	// can only ever name a variable or point at the file that holds it.
+	"remote_env": {structured: true, subkeys: map[string]settableLeafSpec{
+		"names": {kind: cfgStringList, validate: validateRemoteEnvNamesValue},
+		"file":  {kind: cfgString},
 	}},
 	// The browser client's display preferences (#5500). The leaf form —
 	// `af config set web.terminal_font_size_phone 8` — is what the web terminal's
@@ -242,6 +246,14 @@ var settableKeySpecs = map[string]settableKeySpec{
 		"refused_backoff":      {kind: cfgString, validate: validateAccountHandoffLeaf},
 		"on_failure":           {kind: cfgString, validate: validateAccountHandoffLeaf},
 		"report_to":            {kind: cfgString},
+	}},
+	// The [hook_credentials] table (#5571) — the credential opt-ins for
+	// provision_cmd hook sandboxes: `agent` lends the session's registered
+	// account (checked per send), `push` lends the daemon's GitHub authority
+	// (read per credential request).
+	"hook_credentials": {structured: true, subkeys: map[string]settableLeafSpec{
+		"agent": {kind: cfgBool},
+		"push":  {kind: cfgBool},
 	}},
 }
 

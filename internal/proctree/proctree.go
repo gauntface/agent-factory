@@ -442,6 +442,40 @@ func dropExempted(procs []Process, exempt func(Process) bool) []Process {
 // and only one of them means the caller may stop looking.
 var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this process")
 
+// ProcClock is one read of a process's lifetime identity and cumulative
+// CPU: StartID is the stable half of the (pid, StartID) pair — a pid
+// recycled between samples cannot impersonate the process that was
+// measured — and CPU is the cumulative user+system time plus the CPU of
+// children already reaped (the kernel's cutime+cstime, folded in at wait(),
+// and so immune to a worker vanishing between samples). Kids is the
+// reaped-children component
+// alone (Linux cutime+cstime): it jumps exactly at wait(), which is how a
+// departed member's contribution is PROVEN folded into a parent's counted
+// reading rather than assumed. Platforms with no children counters leave
+// it zero — a fold there is never provable, and an unproven fold is never
+// suppressed. On Linux a zombie still answers: its stat persists and its
+// clock is final, which is exactly how "exited but not yet reaped" is
+// told apart from "gone" — the former's CPU has not folded into its
+// parent.
+type ProcClock struct {
+	StartID uint64
+	CPU     time.Duration
+	Kids    time.Duration
+}
+
+// CPUClock reads pid's identity and including-children CPU in one shot —
+// the idle-pause probe's per-member clock AND its zombie check. On
+// platforms whose identity read refuses a zombie the zombie answers
+// unknown: the caller treats it as already reaped, never as invented work.
+// ErrCPUUnknown marks the unmeasurable answer, same as CPUFraction.
+func CPUClock(p Process) (ProcClock, error) {
+	c, err := readCPUClock(p.PID)
+	if err != nil {
+		return ProcClock{}, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
+	}
+	return c, nil
+}
+
 // CPUFraction returns the process's lifetime-average CPU usage as a fraction
 // of one core (1.0 = a full core since it started), plus its age in seconds.
 // A brand new process (age < 1s) reports 0 to avoid a noisy division.

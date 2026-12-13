@@ -36,7 +36,7 @@ func (p *sandboxProvisioner) startTunnel(remoteAddr string) (*AgentServerEndpoin
 	// ssh that cannot establish at all is a provision failure (reaped as one),
 	// not an outage to retry — the re-dial loop exists for transports that die
 	// AFTER they once worked.
-	go p.superviseTunnel()
+	p.startSupervisor()
 	return p.tunnelEndpoint(""), nil
 }
 
@@ -140,7 +140,10 @@ func (p *sandboxProvisioner) openTunnel(remoteAddr string) (string, error) {
 	// a StopAllSandboxTunnels stop can never interleave between a born child
 	// and its publication — and a child born after that stop already ran is
 	// killed by its own spawner rather than left registered to nothing.
-	child, err := p.provisionTunnelChild()
+	p.reapMu.Lock()
+	pausedCh := p.pausedChanLocked()
+	p.reapMu.Unlock()
+	child, err := p.provisionTunnelChild(pausedCh)
 	if err != nil {
 		return "", fmt.Errorf("backend=%s: starting the ssh tunnel failed: %w", p.label(), err)
 	}
@@ -234,6 +237,14 @@ func waitForSandboxTunnelWithin(p *sandboxProvisioner, timeout, poll time.Durati
 				return fmt.Errorf("backend=%s: the ssh tunnel endpoint %s answers but is not provably af's own "+
 					"ssh child — %v. af refuses to use an endpoint it cannot prove is its own",
 					p.label(), sockPath, peerErr)
+			}
+			if note := p.hostWakeFailureNote(); note != "" {
+				// resume_cmd already answered the likelier question (#8339), so it
+				// leads and the ssh checklist follows for a host that is up.
+				return fmt.Errorf("backend=%s: %s. The ssh tunnel to %s never started listening within %s. If the host "+
+					"is running, check that the transport af runs for %s accepts a UNIX-socket -L forward (OpenSSH 6.7+) "+
+					"and that the remote permits port forwarding%s",
+					p.label(), note, sockPath, timeout, sandboxTransportConfigKey(p.label()), tunnelOwnLoginNote(p.label()))
 			}
 			return fmt.Errorf("backend=%s: the ssh tunnel to %s never started listening within %s — "+
 				"af needs the transport's ssh to bind a UNIX-socket -L forward (OpenSSH 6.7+); testing "+

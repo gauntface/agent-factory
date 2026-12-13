@@ -27,6 +27,7 @@ var configKeyAliases = []configKeyAlias{
 	{canonical: "docker.mount_agent_credentials", legacy: "docker_mount_agent_credentials", section: "docker", leaf: "mount_agent_credentials"},
 	{canonical: "sandbox.ssh", legacy: "sandbox_ssh", section: "sandbox", leaf: "ssh"},
 	{canonical: "sandbox.binary", legacy: "sandbox_binary", section: "sandbox", leaf: "binary"},
+	{canonical: "sandbox.push_credentials", legacy: "sandbox_push_credentials", section: "sandbox", leaf: "push_credentials"},
 	{canonical: "network.listen_addr", legacy: "listen_addr", section: "network", leaf: "listen_addr"},
 	{canonical: "network.preview_listen_addr", legacy: "preview_listen_addr", section: "network", leaf: "preview_listen_addr"},
 	{canonical: "network.editor_origin_ports", legacy: "editor_origin_ports", section: "network", leaf: "editor_origin_ports"},
@@ -48,8 +49,9 @@ type globalSettingsTables struct {
 		MountAgentCredentials bool `toml:"mount_agent_credentials"`
 	} `toml:"docker"`
 	Sandbox struct {
-		SSH    string `toml:"ssh"`
-		Binary string `toml:"binary"`
+		SSH             string `toml:"ssh"`
+		Binary          string `toml:"binary"`
+		PushCredentials bool   `toml:"push_credentials"`
 	} `toml:"sandbox"`
 	Network struct {
 		ListenAddr                  string   `toml:"listen_addr"`
@@ -204,9 +206,8 @@ func warnLegacyConfigAliases(shape map[string]any, prettyPath string, format Con
 	for _, deprecation := range configDeprecations() {
 		alias := deprecation.alias
 		if alias == nil {
-			// root_agents has its own warning, with its own presence test (an
-			// empty map is not a configured legacy entry). warnLegacyRootAgents
-			// reads the same table for its remedy.
+			// A key with no in-file spelling move carries a manual step instead;
+			// its own warning machinery names it.
 			continue
 		}
 		if _, present := shape[alias.legacy]; !present {

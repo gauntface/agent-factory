@@ -95,6 +95,13 @@ accumulate silently on a machine running agent-factory:
     daemon runs the probe, doctor does not dial the host. The probe is the
     one thing a default run can write: under accept-new host-key
     verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
@@ -114,10 +121,9 @@ exit code: 1 means unresolved actionable issues remain or a check did not finish
 looking. Advisory warnings alone do not fail the run.
 
 Rows can also carry INFO: a deliberate unknown — something visible but not
-comparable, like a root session the daemon adopted rather than launched, whose
-resolved runtime command therefore was never recorded. An INFO row is neither a
-problem nor an unfinished check; it appears in the report and in summary.info
-in --json output, and never contributes to the exit code.
+comparable. An INFO row is neither a problem nor an unfinished check; it
+appears in the report and in summary.info in --json output, and never
+contributes to the exit code.
 
 A check that stops early — for example, the temp-home sweep hits a candidate
 budget on a machine with a very large temp dir — now exits 1 even if it found

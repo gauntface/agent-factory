@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -57,6 +56,15 @@ type sandboxWorkspace struct {
 	// only — a process with no baseline writes nothing back.
 	syncedVersion map[string]string
 
+	// skipWarned rate-limits the reconcile's per-file skip warnings: one warn
+	// per file per distinct digest, so a permanently-refused file warns once
+	// and a churning file warns per rotation it never committed — never once
+	// per tick.
+	skipWarned map[string]string
+	// reconcileWarnedAt throttles the pass-level warnings (remote errors, a
+	// stuck push) the same way on a time basis.
+	reconcileWarnedAt time.Time
+
 	// restored marks a workspace rebuilt from the session row by
 	// restoreAccountWorkspace after a daemon restart rather than provisioned
 	// this process's life: its spec carries only the durable fields the row
@@ -96,6 +104,26 @@ type sandboxWorkspace struct {
 
 	// adoptedWorktree is the linked worktree an adopting launch binds (W8.6).
 	adoptedWorktree string
+
+	// seedPath is the adopted pre-seeded checkout (#5571 W11), set by
+	// adoptWorkspaceSeed once verification and the branch checkout succeed.
+	// It lives OUTSIDE SessionDir — the provisioner's snapshot owns it — and
+	// takes over as WorkspacePath so the agent-server and every later step
+	// run against it instead of a SessionDir clone.
+	seedPath string
+
+	// seedLeaseHeld records whether THIS provision attempt claimed the
+	// seed's adoption lease — false when the claim was refused, so the reap
+	// never releases a lease another session holds.
+	seedLeaseHeld bool
+
+	// cloneCredential is the provision-time GitHub credential this workspace's
+	// remote git operations may use (#5571), filled once before the clone and
+	// held only in memory — the steps hand it to their scripts' environments
+	// through stdin; nothing on the remote stores it. Empty for every
+	// transport that has no provision-time source (only a provision_cmd hook
+	// sandbox can have one).
+	cloneCredential string
 }
 
 // bannerJSON is the one JSON line `af agent-server` prints on startup — addr,
@@ -228,13 +256,29 @@ func (w *sandboxWorkspace) configureGit(timeout time.Duration) error {
 // remote, persists value-free GitHub credentials, and — on a restore — fetches
 // the archived branch as a local ref.
 func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Duration) error {
-	script := gitCloneCommand(w.spec.CloneURL, w.WorkspacePath(), false)
-	out, err := w.shell.Run(cloneTimeout, script, nil, true)
+	w.provisionCredential()
+	clone := gitCloneCommand(w.spec.CloneURL, w.WorkspacePath(), false)
+	if w.cloneCredential != "" {
+		// The clone predates the repo config the persist step writes, so its
+		// helper arrives on git's -c flag instead — the same value-free shape
+		// the env helper uses, reading the credential af feeds this step's
+		// stdin. The empty helper entry resets the inherited list first:
+		// without it a global credential.helper=store on the host also
+		// receives the token git fills and persists it in ~/.git-credentials,
+		// a copy callback revocation cannot reach (#5571).
+		key, _, ok := githubCredentialContext(w.spec.CloneURL)
+		if kv, helperOK := hookCloneCredentialPair(w.spec.CloneURL); ok && helperOK {
+			clone = "git -c " + shellQuote(key+"=") + " -c " + shellQuote(kv) +
+				" " + strings.TrimPrefix(clone, "git ")
+		}
+	}
+	script, stdin := w.credentialedGitScript(clone)
+	out, err := w.shell.Run(cloneTimeout, script, stdin, true)
 	if err != nil {
 		return fmt.Errorf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s: %w",
 			w.spec.CloneURL, strings.TrimSpace(string(out)), err)
 	}
-	if credentialCommand := gitPersistCredentialCommand(w.spec.CloneURL, w.WorkspacePath()); credentialCommand != "" {
+	if credentialCommand := w.persistCredentialCommand(); credentialCommand != "" {
 		out, err = w.shell.Run(shortTimeout, credentialCommand, nil, true)
 		if err != nil {
 			return fmt.Errorf("configuring value-free GitHub credentials in the remote clone failed: %s: %w",
@@ -246,69 +290,6 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	return w.seedFromBundle(cloneTimeout)
 }
-
-// seedFromBundle streams spec.SeedBundlePath into the session dir and fetches
-// spec.SeedRefs from it as local refs of the cloned workspace (W7.9). A no-op
-// when no bundle was given, so every ordinary create is unchanged.
-func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
-	if w.spec.SeedBundlePath == "" {
-		return nil
-	}
-	if len(w.spec.SeedRefs) == 0 {
-		return fmt.Errorf("seeding the remote workspace: a bundle was given with no refs to fetch")
-	}
-	f, err := os.Open(w.spec.SeedBundlePath)
-	if err != nil {
-		return fmt.Errorf("seeding the remote workspace: %w", err)
-	}
-	defer f.Close()
-	dst := w.SeedBundlePath()
-	if out, err := w.shell.Run(timeout, "cat > "+shellQuote(dst), f, true); err != nil {
-		return fmt.Errorf("streaming the seed bundle to the remote failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	args := make([]string, 0, len(w.spec.SeedRefs))
-	for _, ref := range w.spec.SeedRefs {
-		args = append(args, shellQuote(ref+":"+ref))
-	}
-	// git refuses to fetch into the branch a non-bare repo has checked out, and
-	// the clone has the origin's default branch checked out — the very branch a
-	// session working on it brings (#5685). When the clone's HEAD is born, detach
-	// HEAD first: the clone was made a moment ago and is clean, so this moves
-	// nothing on disk, and the session's worktree is created later by the
-	// agent-server on its own branch.
-	//
-	// An unborn HEAD (empty origin) needs the --update-head-ok spelling: git
-	// treats an unborn branch as occupied, so a plain fetch into it is refused
-	// outright. But that is NOT the "no checkout to protect" case an earlier
-	// comment claimed — if the seed brings the very branch HEAD is unborn on
-	// (the #5685 case), the fetch "borns" it: HEAD comes to point at the seeded
-	// commit while the index and worktree still reflect the empty pre-seed
-	// state, and the branch is left checked out in the clone's own tree. The
-	// downstream `git worktree add <branch>` (session/git/worktree_ops.go) is
-	// then refused with "'<branch>' is already used by worktree at
-	// '.../workspace'", and the staged deletions the stale index shows mean a
-	// later commit in the clone silently empties the branch. So after that
-	// fetch, apply the same detach + reset cleanup the born arm gets — but ONLY
-	// once HEAD is actually born: seeding a non-matching branch leaves HEAD
-	// unborn, where `checkout --detach` fails ("You are on a branch yet to be
-	// born") and the pre-seed state is already correct. `reset --hard` resyncs
-	// the index/worktree to the seeded commit, clearing the phantom staged
-	// deletions, and detaching frees the branch for the agent-server's later
-	// `worktree add`.
-	ws := shellQuote(w.WorkspacePath())
-	script := fmt.Sprintf(
-		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch %[2]s %[3]s; "+
-			"else git -C %[1]s fetch --update-head-ok %[2]s %[3]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
-			"fi && rm -f %[2]s",
-		ws, shellQuote(dst), strings.Join(args, " "))
-	if out, err := w.shell.Run(timeout, script, nil, true); err != nil {
-		return fmt.Errorf("seeding the remote workspace from the move bundle failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// SeedBundlePath is where the seed bundle is staged inside the session dir.
-func (w *sandboxWorkspace) SeedBundlePath() string { return w.SessionDir + "/seed.bundle" }
 
 // fetchRestoreBranch materializes the archived session branch (pushed to origin
 // at archive time) as a LOCAL ref in the fresh clone, WITHOUT checking it out
@@ -339,7 +320,8 @@ func (w *sandboxWorkspace) fetchRestoreBranch(branch string, timeout time.Durati
 			"else git -C %[1]s fetch --update-head-ok origin %[2]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
 			"fi",
 		ws, refspec)
-	out, err := w.shell.Run(timeout, script, nil, true)
+	script, stdin := w.credentialedGitScript(script)
+	out, err := w.shell.Run(timeout, script, stdin, true)
 	if err != nil {
 		return fmt.Errorf("restoring archived branch %q on the remote failed (was it pushed to origin?): %s: %w",
 			branch, strings.TrimSpace(string(out)), err)
@@ -384,6 +366,11 @@ func (w *sandboxWorkspace) writeRuntimeIdentity(timeout time.Duration) error {
 		// Tells the in-sandbox agent-server it is account-scoped, so it proves
 		// executable attribution before starting (RequireAttributedAccountProgram).
 		envBody += AccountScopeAgentEnv + "=" + shellQuote(w.spec.Account.Agent) + "\n"
+		// The pane-facing name for the same scope dir: the agent pane's exec
+		// shim reads it to seed the agent's first-run acceptance into the scope
+		// (claude's, #8296; codex's folder trust, #8341) — the one place the
+		// remote worktree path exists.
+		envBody += sessionenv.AccountScopeDirEnv + "=" + shellQuote(value) + "\n"
 	}
 	envScript := "umask 077 && cat > " + shellQuote(w.IdentityEnvPath())
 	out, err = w.shell.Run(timeout, envScript, strings.NewReader(envBody), false)
@@ -522,11 +509,31 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
+	if len(w.spec.InjectedEnv) > 0 {
+		// #8236 + W14: the injected env file is sourced INSIDE the detached
+		// child's own command — never the launching script's environment. A
+		// `systemd-run --user --scope` unit does not reliably inherit the
+		// caller's environment, and whatever it does carry is serialized
+		// into the unit's Environment properties (readable over the user's
+		// D-Bus): an outer-script source either misses the scope arm or
+		// publishes the credentials. Inside the child's command the file
+		// reaches the agent-server identically under BOTH arms — and the
+		// launcher script itself never holds the values. The identity file
+		// is re-sourced AFTER it inside the child, so af's identity/account
+		// pins still win a name collision exactly as the outer sourcing
+		// ordered them. `|| exit 1` stays fail-closed: a missing env file
+		// fails the child before the agent-server ever runs.
+		filteredInner = "sh -c " +
+			shellQuote("set -a && . "+shellQuote(w.RemoteEnvPath())+" && set +a || exit 1; "+
+				"set -a && . "+shellQuote(w.IdentityEnvPath())+" && set +a || exit 1; exec \"$@\"") +
+			" sh " + filteredInner
+	}
 	// Put the session dir — which holds the `af` symlink — on the
 	// agent-server's PATH so the agent pane inherits `af` through the env
 	// filter (PATH rides the allowlist) and in-sandbox `af` commands work
-	// (#5571 W2.2, AR-02 PATH half). The VAR=val prefix sits inside the launch
-	// command, left of nohup, so the `& echo $!` tail is undisturbed.
+	// (#5571 W2.2, AR-02 PATH half). The VAR=val prefix sits inside each
+	// launch arm's command, so the detach scaffolding around them is
+	// undisturbed.
 	//
 	// The entry is panePathDir — ensurePanePathDir's colon-free spelling, the
 	// session dir itself or the af-owned indirection outside it. A ':' inside
@@ -546,22 +553,132 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 	if !strings.HasPrefix(pathDir, "/") || strings.Contains(pathDir, ":") {
 		return fmt.Errorf("the session's PATH dir %q is unusable: a PATH entry must be an absolute path without ':'", pathDir)
 	}
-	// setsid, when the host has it, moves the agent-server into its own session
-	// (#5571 W1.4): it then outlives the provisioning ssh session's teardown,
-	// whose SIGHUP/session-kill nohup alone does not survive under
-	// KillUserProcesses=yes. It is a plain background child of this
-	// non-interactive shell — never a process-group leader — so setsid execs in
-	// place rather than forking, and `$!` below is still the agent-server's own
-	// PID, which the reap-side argv[0] identity check depends on. Hosts without
-	// setsid (macOS) keep the nohup-only launch.
-	launch := fmt.Sprintf("d=; if command -v setsid >/dev/null 2>&1; then d=setsid; fi; PATH=%s:\"$PATH\" %s=%s nohup $d %s >%s 2>%s </dev/null & echo $!",
-		shellQuote(pathDir), SessionPathDirEnv, shellQuote(pathDir), filteredInner, shellQuote(w.BannerPath()), shellQuote(w.LogPath()))
+	// The detached launch (#5571 W1.4). The provisioning ssh session's teardown
+	// — SIGHUP, and the session-scope kill KillUserProcesses=yes adds — must not
+	// take the agent-server with it, so the launch prefers a systemd user scope
+	// where a PERSISTENT user manager answers: a scope lives under user.slice
+	// inside user@UID.service, and logind stops that service UserStopDelaySec
+	// after the uid's LAST session closes unless the user lingers — the ssh
+	// session that provisioned is a logind session, so a non-lingering manager
+	// would answer the probe now and take the agent-server down ~10s later,
+	// the very loss this detach exists to prevent. The proof is the linger
+	// marker or `loginctl show-user -p Linger` — the same evidence
+	// pane_path_dir's XDG-runtime candidate requires, since both die at last
+	// logout without it; hosts with neither fall through to setsid.
+	// systemd-run --scope cannot report the child's pid via `$!` (it forks the
+	// command itself and only waits), so the scope child writes its own pid
+	// through a tmp+mv pidfile this script then reads: pid $$ is recorded
+	// BEFORE the exec so it names the exec'd af, and the rename publishes it
+	// complete or not at all. The --expand-environment=no probe mirrors
+	// internal/systemdunit.ScopePreamble's — expansion was added in systemd
+	// 254 and defaults ON for scopes in 258, where it would rewrite the
+	// payload's `$$` to a literal `$` before sh ever ran it; the option is
+	// omitted only where `systemd-run --help` proves it unknown. A scope that
+	// never reports is not silently bound — if its systemd-run is still
+	// alive, or a partial pidfile exists, the launch refuses rather than fall
+	// through beside an untracked child; a systemd-run that exited on its own
+	// wrote nothing and is a clean refusal, so the setsid arm still runs.
+	//
+	// The refusal's teardown has to reach the child systemd-run FORKED, not
+	// just the client: killing systemd-run does not propagate into the scope
+	// (that is the property the scope is for), so a forked-but-unscheduled
+	// child would publish and exec anyway — a detached agent-server no record
+	// names. Two covers close that: the child re-checks a cancel sentinel
+	// after the mv and before the exec (every child that has not yet run its
+	// payload exits on it), and the teardown re-reads BOTH publications after
+	// dropping the sentinel, SIGKILLing any pid they name that owns() proves
+	// session — never a bare kill on a number a file happened to hold. owns()
+	// matches the session's af path as a whole argv ELEMENT, true pre-exec
+	// (the reporter's positional args carry it) and post (argv[0] is it), so
+	// a reused pid can never satisfy it. The sentinel keeps its $$-unique
+	// name even after a refusal — a straggler from THIS attempt must still
+	// find it on whatever later run it finally wakes for.
+	//
+	// The setsid/nohup arm is the fallback for hosts with no persistent
+	// systemd user manager (containers, macOS, non-lingering users — W9.8
+	// owns refusing the rest): setsid execs the agent-server in place, moving
+	// it into its own session and out of this shell's process group, so `$!`
+	// stays the agent-server's own pid — the value the reap-side argv[0]
+	// identity check depends on. The poll's sd_live helper is a zombie-aware
+	// kill -0: systemd-run remains this shell's child until `wait` reaps it,
+	// and kill -0 answers true for a zombie.
+	launchPid := shellQuote(w.launchPIDPath())
+	// The cancel sentinel's name is unique to THIS launch attempt ($$ is the
+	// script's own pid), so a straggler child from a refused attempt can
+	// never confuse it with a later attempt's — and a later attempt's own
+	// rm never clears a predecessor's sentinel out from under a straggler.
+	cancel := shellQuote(w.launchPIDPath()+"-cancel.") + "$$"
+	// Every scratch variable in this script lives in the _af* namespace
+	// remoteenv.DeniedName reserves from injection (#8236): no `set -a`
+	// source runs in this launching shell (the injected env file is sourced
+	// inside the detached child's command), but the launcher still delivers
+	// its environment to a setsid child — keeping every assignment a name
+	// the operator can never inject removes the whole collision class for
+	// good. Function names (sd_live, owns) are not variables — nothing can
+	// inject them.
+	launch := "_af_pid=\n" +
+		"sd_live() { kill -0 \"$1\" 2>/dev/null || return 1; _af_s=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 0; _af_s=${_af_s##*) }; case \"$_af_s\" in \"Z \"*) return 1 ;; esac; return 0; }\n" +
+		"_af_expected=" + shellQuote(w.SessionDir+"/"+sshAfBinaryName) + "\n" +
+		"owns() { [ -r \"/proc/$1/cmdline\" ] || return 2; tr '\\000' '\\n' < \"/proc/$1/cmdline\" 2>/dev/null | grep -qxF -- \"$_af_expected\"; }\n" +
+		"_af_uid=$(id -u 2>/dev/null); _af_rt=\"${XDG_RUNTIME_DIR:-/run/user/$_af_uid}\"\n" +
+		"[ -S \"$_af_rt/systemd/private\" ] || _af_rt=\"/run/user/$_af_uid\"\n" +
+		"if [ -S \"$_af_rt/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1; then\n" +
+		"  _af_linger=${AF_LINGER_FILE:-/var/lib/systemd/linger/$(id -un 2>/dev/null)}\n" +
+		"  if [ -f \"$_af_linger\" ] || [ \"$(loginctl show-user -p Linger 2>/dev/null)\" = \"Linger=yes\" ]; then\n" +
+		"    _af_nx=--expand-environment=no\n" +
+		"    if _af_h=$(systemd-run --help 2>/dev/null); then case \"$_af_h\" in *--expand-environment=*) ;; *) _af_nx=;; esac; fi\n" +
+		"    rm -f " + launchPid + " " + launchPid + ".tmp " + cancel + "\n" +
+		"    XDG_RUNTIME_DIR=\"$_af_rt\" PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) +
+		" systemd-run --user --scope --quiet $_af_nx --unit=" + systemdUnitPart(w.SessionDir) + "-$$" +
+		" -- sh -c 'echo \"$$\" > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\" && shift && [ ! -f \"$1\" ] && shift && exec nohup \"$@\"' sh " + launchPid + " " + cancel + " " + filteredInner +
+		" >" + shellQuote(w.BannerPath()) + " 2>" + shellQuote(w.LogPath()) + " </dev/null &\n" +
+		"    _af_sd=$!\n" +
+		"    _af_n=0\n" +
+		"    while [ ! -s " + launchPid + " ] && sd_live \"$_af_sd\"; do _af_n=$((_af_n+1)); [ \"$_af_n\" -gt \"${AF_LAUNCH_PID_POLL:-100}\" ] && break; sleep 0.1; done\n" +
+		"    if [ -s " + launchPid + " ]; then _af_pid=$(cat " + launchPid + "); rm -f " + launchPid + " " + launchPid + ".tmp; fi\n" +
+		"    if [ -z \"$_af_pid\" ]; then\n" +
+		"      if [ -s " + launchPid + ".tmp ] || sd_live \"$_af_sd\"; then\n" +
+		// Sentinel first: a child still pre-check exits on it; one already
+		// past it published its pid and the re-read below reaches it.
+		"        : > " + cancel + "; kill -9 \"$_af_sd\" 2>/dev/null\n" +
+		"        _af_i=0\n" +
+		"        while [ \"$_af_i\" -lt 20 ]; do _af_left=\n" +
+		"          for _af_f in " + launchPid + " " + launchPid + ".tmp; do\n" +
+		"            _af_tp=$(cat \"$_af_f\" 2>/dev/null)\n" +
+		"            case \"$_af_tp\" in ''|*[!0-9]*|0*) ;; *)\n" +
+		"              if kill -0 \"$_af_tp\" 2>/dev/null; then owns \"$_af_tp\" && kill -9 \"$_af_tp\" 2>/dev/null || _af_left=1; fi ;; esac\n" +
+		"          done\n" +
+		"          [ -z \"$_af_left\" ] && break\n" +
+		"          sleep 0.1; _af_i=$((_af_i+1))\n" +
+		"        done\n" +
+		"        rm -f " + launchPid + " " + launchPid + ".tmp\n" +
+		"        echo \"af: the agent-server's systemd user scope was accepted but its pid could not be proven — the scope and its child were torn down\"\n" +
+		"        exit 1\n" +
+		"      fi\n" +
+		"      wait \"$_af_sd\" 2>/dev/null\n" +
+		"    fi\n" +
+		"  fi\n" +
+		"fi\n" +
+		"if [ -z \"$_af_pid\" ]; then\n" +
+		"  _af_d=; if command -v setsid >/dev/null 2>&1; then _af_d=setsid; fi\n" +
+		"  PATH=" + shellQuote(pathDir) + ":\"$PATH\" " + SessionPathDirEnv + "=" + shellQuote(pathDir) + " nohup $_af_d " + filteredInner +
+		" >" + shellQuote(w.BannerPath()) + " 2>>" + shellQuote(w.LogPath()) + " </dev/null & _af_pid=$!\n" +
+		"fi\n" +
+		"echo \"$_af_pid\""
+
 	// The runtime-identity env is unconditional — every W1.1 provision writes
 	// af-identity.env before this point. AF_TOKEN_REF must land in the
 	// agent-server's exec-time environment so the persisted identity's host-side
 	// /proc/<pid>/environ probe can bind the live process to the row. Same
 	// `set -a`/`;`/`|| exit 1` contract the callback source below documents.
 	launch = "set -a && . " + shellQuote(w.IdentityEnvPath()) + " && set +a || exit 1; " + w.accountLaunchGuard() + launch
+	// #8236: the operator's env file is sourced INSIDE the detached child's
+	// command (the filteredInner wrap above), never here — see that comment
+	// for why an outer-script source cannot reach a scope child and must not
+	// sit in systemd-run's serialized environment either. The merged
+	// SessionEnvPassthrough list still names the injected set to
+	// --session-env and the wrap's extras, so the pane and tab environments
+	// inherit them from the exec'd agent-server.
 	if w.spec.CallbackToken != "" {
 		// Sourced into the shell that launches the agent-server, so the variables
 		// are in its ENVIRONMENT rather than its argv. AF_DAEMON_URL and
@@ -569,10 +686,11 @@ func (w *sandboxWorkspace) startAgentServer(timeout time.Duration) error {
 		// the filtered re-exec carries them through to the agent.
 		//
 		// SEPARATED BY ";" AND NOT "&&", which is load-bearing (#3012 review).
-		// `launch` ends in "... & echo $!", and `&` is a list separator that
-		// backgrounds everything to its LEFT in the AND-list — so chaining the setup
-		// with && made the whole chain one asynchronous job and `$!` reported the
-		// subshell instead of the agent-server. Teardown then compares that PID's
+		// `launch` reports its background pid on the last line, and `&` is a
+		// list separator that backgrounds everything to its LEFT in the AND-list
+		// — so chaining the setup with && made the whole chain one asynchronous
+		// job and the report named the subshell instead of the agent-server.
+		// Teardown then compares that PID's
 		// argv against the session's af path, sees a shell (or a process already
 		// gone), treats it as reused/absent, removes the session directory, and
 		// leaves the real agent-server running. Measured: under bash the reported
@@ -614,6 +732,14 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 	if w.adoptedWorktree != "" {
 		args = append(args, "--adopt-worktree", w.adoptedWorktree)
 	}
+	// An adopted seed binds the same path as the session's worktree — not only
+	// the repo the agent-server worktrees from — so the in-sandbox backend
+	// attaches to it instead of `git worktree add`-ing a second checkout that
+	// would sit empty of the build outputs the seed exists to keep
+	// (session/git.NewGitWorktreeSeeded).
+	if w.seedPath != "" {
+		args = append(args, "--seed-worktree", w.seedPath)
+	}
 	if len(w.spec.AgentPolicy) > 0 {
 		args = append(args, "--policy-file", w.PolicyPath())
 	}
@@ -653,6 +779,12 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 		// To the agent-server's own environment only — not --session-env, so the
 		// pane never inherits it.
 		extras = append(extras, AccountScopeAgentEnv)
+		// The scope dir rides BOTH channels: --session-env admits it into the
+		// pane's environment (the pane's exec shim uses it to seed the agent's
+		// first-run acceptance, #8296 #8341), and extras carries it through the
+		// agent-server's own re-exec filter so the name has a value to forward.
+		args = append(args, "--session-env", sessionenv.AccountScopeDirEnv)
+		extras = append(extras, sessionenv.AccountScopeDirEnv)
 	}
 	// The marker re-execs the staged binary it is already running, so a symlinked
 	// session directory changes no launch-side identity comparison: there is none
@@ -721,83 +853,13 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 		if liveness == remoteProcDead {
 			logOut, _ := w.shell.Run(stepTimeout, "cat "+shellQuote(w.LogPath()), nil, true)
 			return bannerJSON{}, fmt.Errorf("af agent-server (pid %s) exited before reporting a startup banner; remote log:\n%s",
-				w.RemotePID, strings.TrimSpace(string(logOut)))
+				w.RemotePID, strings.TrimSpace(w.diagOut(logOut)))
 		}
 		if time.Now().After(deadline) {
 			logOut, _ := w.shell.Run(stepTimeout, "cat "+shellQuote(w.LogPath()), nil, true)
 			return bannerJSON{}, fmt.Errorf("af agent-server did not report a startup banner within %s; remote log:\n%s",
-				pollTimeout, strings.TrimSpace(string(logOut)))
+				pollTimeout, strings.TrimSpace(w.diagOut(logOut)))
 		}
 		time.Sleep(pollInterval)
 	}
 }
-
-func (w *sandboxWorkspace) WorkspacePath() string { return w.SessionDir + "/" + sshWorkspaceSubdir }
-func (w *sandboxWorkspace) AfPath() string        { return w.SessionDir + "/" + sshAfBinaryName }
-func (w *sandboxWorkspace) BannerPath() string    { return w.SessionDir + "/" + sshBannerName }
-
-// CallbackEnvPath is the 0600 file holding AF_DAEMON_URL/AF_DAEMON_TOKEN. It sits
-// under SessionDir so the existing one-`rm -rf` teardown reaps the credential
-// with the rest of the session.
-func (w *sandboxWorkspace) CallbackEnvPath() string { return w.SessionDir + "/" + sshCallbackEnvName }
-
-const sshCallbackEnvName = "af-callback.env"
-
-// PolicyPath is the 0600 file holding the daemon-resolved operator policy the
-// agent-server reads instead of this host's config (#5571 W2.5).
-func (w *sandboxWorkspace) PolicyPath() string { return w.SessionDir + "/" + sshPolicyName }
-
-const sshPolicyName = "af-policy.json"
-
-// IdentityEnvPath is the 0600 env file holding only AF_TOKEN_REF — the launch
-// sources it unconditionally so the token reference lands in the agent-server's
-// exec-time environment (#5571 W1.1).
-func (w *sandboxWorkspace) IdentityEnvPath() string { return w.SessionDir + "/" + sshIdentityEnvName }
-
-// warnDiscardedAccountEnvNames reads the names-only report the identity
-// file's detection block wrote from the remote login environment and names
-// each remotely-set name the account boundary discarded, once, with the
-// same remedy the credential-mount path prints (#7668). The report lives
-// where the sandbox can write, so the read-back is bounded (4 KB cap) and
-// only a name in the set af computed for THIS launch may reach the log —
-// a planted file can echo nothing else; the env file's `rm -f` already
-// made the report reflect this launch alone.
-func (w *sandboxWorkspace) warnDiscardedAccountEnvNames(timeout time.Duration) {
-	agent := w.spec.Account.Agent
-	discarded := discardSetForWarning(agent, w.spec.SessionEnvPassthrough)
-	if _, _, ok := w.accountEnv(); !ok || len(discarded) == 0 {
-		return
-	}
-	out, err := w.shell.Run(timeout,
-		"head -c 4096 "+shellQuote(w.DiscardedEnvReportPath())+" 2>/dev/null", nil, false)
-	if err != nil {
-		return
-	}
-	var names []string
-	for _, name := range strings.Fields(string(out)) {
-		if _, member := discarded[name]; member {
-			names = append(names, name)
-		}
-	}
-	logDiscardedAccountEnvNames("sandbox", agent, "the remote login environment", names)
-}
-
-// DiscardedEnvReportPath is the names-only report accountScrubEnv's
-// detection block writes from the remote shell — the once-per-session
-// record of remotely-set names the account boundary discarded (#7668).
-func (w *sandboxWorkspace) DiscardedEnvReportPath() string {
-	return w.SessionDir + "/" + discardedEnvReportName
-}
-
-const discardedEnvReportName = "af-discarded-env.names"
-
-const sshIdentityEnvName = "af-identity.env"
-
-// ServerTokenPath is the 0600 file `af agent-server` reads its expected bearer
-// token from: it sits beside the streamed binary because the remote process
-// locates it as <dirname(os.Executable)>/<TokenFileName> (#5571 W1.1).
-func (w *sandboxWorkspace) ServerTokenPath() string {
-	return w.SessionDir + "/" + runtimetoken.TokenFileName
-}
-
-func (w *sandboxWorkspace) LogPath() string { return w.SessionDir + "/" + sshLogName }

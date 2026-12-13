@@ -257,7 +257,10 @@ func (w *sandboxWorkspace) stageAccountNext(timeout time.Duration, acct sessione
 	if _, scoped := scopeDiscoveredSkillRel(acct.Agent); scoped {
 		consent, consentErr = w.swapSkillConsent(timeout)
 	}
-	archive, versions, err := buildAccountArchive(acct.Dir, accountCredentialRel[acct.Agent], accountStageSeed(acct.Agent, consent))
+	// The incoming login is refreshed first if it is near expiry, then reduced
+	// to its access-only copy like every other send (#8340).
+	refreshBeforeOffBoxSend(acct)
+	archive, versions, err := buildAccountArchive(acct.Agent, acct.Dir, accountCredentialRel[acct.Agent], accountStageSeed(acct.Agent, consent))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -463,7 +466,11 @@ func (i *Instance) admitOffBoxAccountSwap(p *sandboxProvisioner, name string) (*
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: its program cannot be checked against the account: %w", i.Title, name, err)
 	}
 	spec := check.spec
-	if err := validateRemoteAccountProgram(rc, &spec); err != nil {
+	swapKind := BackendSSH
+	if spec.AccountSyncHook {
+		swapKind = BackendHook
+	}
+	if err := validateRemoteAccountProgram(rc, &spec, swapKind); err != nil {
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: %w", i.Title, name, err)
 	}
 	next.TrustedExecutable, next.GeneratedArgs = spec.Account.TrustedExecutable, spec.Account.GeneratedArgs
@@ -561,7 +568,11 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool, notice string)
 	// freshly provisioned workspace's provision-time selection untouched — even
 	// an explicitly empty one, so enabling the global setting later never pushes
 	// new files onto an old host (Codex P2 on this PR).
-	if w.restored && len(w.spec.AgentConfigFiles) == 0 && strings.TrimSpace(w.spec.AccountSyncHost) != "" {
+	if w.restored && len(w.spec.AgentConfigFiles) == 0 &&
+		(strings.TrimSpace(w.spec.AccountSyncHost) != "" || w.spec.AccountSyncHook) {
+		// Either licence is the durable record that provision set the selection
+		// under — the listed name, or the hook opt-in — so the same re-derived
+		// files go with the incoming account's scope.
 		w.spec.AgentConfigFiles = append([]string(nil), agentConfigFiles...)
 	}
 	res := OffBoxAccountSwap{From: w.spec.Account.Name, To: next.Name}
@@ -696,6 +707,9 @@ func (i *Instance) recordOffBoxAccount(name, agent string, automatic bool, progr
 	i.Account = name
 	i.accountAgent = agent
 	i.accountAutoSelected = automatic
+	// The broker's verdict is about the account the row just left (#8340); the
+	// next broker pass says what it knows about the incoming one.
+	i.setAccountRefreshLocked("")
 	// A usage-limit wall belongs to the account that hit it, and this is the
 	// moment the row stops being that account (#7799): the record-clear
 	// checkpoint that follows writes the incoming account durably, so nothing

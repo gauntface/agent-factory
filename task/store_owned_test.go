@@ -22,8 +22,9 @@ var createDefinitionFields = []string{
 // any of them.
 var storeOwnedTaskFields = []string{
 	// History and provenance, persisted.
-	"repo_id", "sandbox_owner", "created_at", "last_run_at", "last_run_status",
-	"last_run_target", "last_run_id", "last_run_started_at", "dropped_events", "audit",
+	"repo_id", "sandbox_owner", "added_by", "created_at", "last_run_at", "last_run_status",
+	"last_run_target", "last_run_id", "last_run_started_at", "last_failed_run_at",
+	"last_failed_run_status", "dropped_events", "target_lost_refusals", "audit",
 	// Derived at read time, never persisted (stripDerived).
 	"overdue", "missed_occurrences", "missed_occurrences_capped", "unschedulable",
 	"unschedulable_reason", "unassessable", "next_run_at", "next_run_far", "arming",
@@ -82,18 +83,19 @@ func TestAddTask_ResetsEveryStoreOwnedField(t *testing.T) {
 		ID: "kitchen1", Name: "Everything at once", Prompt: "p", CronExpr: "20 * * * *",
 		ProjectPath: dir, Program: "claude", Enabled: true,
 
-		RepoID: "forged-repo-id", SandboxOwner: "forged-session-id",
+		RepoID: "forged-repo-id", SandboxOwner: "forged-session-id", AddedBy: "forged-session-id",
 		CreatedAt: future, LastRunAt: &future, LastRunStatus: "started",
 		LastRunTarget: "someone-elses-session", LastRunID: "forged-run-id", LastRunStartedAt: &future,
-		DroppedEvents: 99,
-		Audit:         []AuditEntry{{At: future, Actor: ActorCLI, Action: AuditEnabled}},
+		LastFailedRunAt: &future, LastFailedRunStatus: "errored: forged",
+		DroppedEvents: 99, TargetLostRefusals: 7,
+		Audit: []AuditEntry{{At: future, Actor: ActorCLI, Action: AuditEnabled}},
 
 		Overdue: true, MissedOccurrences: 99, MissedOccurrencesCapped: true,
 		Unschedulable: true, UnschedulableReason: "forged", Unassessable: true,
 		NextRunAt: &next, NextRunFar: true, Arming: ArmingArmed,
 		Ordinal: 99, StoreGeneration: "forged-generation",
 	}
-	created, err := AddTaskChecked(forged, ActorAPI, nil, "")
+	created, err := AddTaskChecked(forged, ActorAPI, nil, "", "")
 	require.NoError(t, err)
 	stored, err := GetTask("kitchen1")
 	require.NoError(t, err)
@@ -112,6 +114,7 @@ func TestAddTask_ResetsEveryStoreOwnedField(t *testing.T) {
 	require.Len(t, created.Audit, 1, "only the store's own create entry")
 	assert.Equal(t, AuditCreated, created.Audit[0].Action)
 	assert.Empty(t, stored.SandboxOwner, "an operator create (empty sandboxOwner) has no sandbox provenance")
+	assert.Empty(t, stored.AddedBy, "an operator create (empty addedBy) has no adding-session provenance")
 	assert.Empty(t, stored.RepoID, "re-derived from a project path that is not a repo")
 	assert.Empty(t, stored.LastRunTarget, "a task that has never run has no delivery target")
 }

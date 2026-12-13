@@ -721,10 +721,9 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 
 	// Start task automation only after the control server is up and restore has
 	// finished: a task firing immediately loops back through our own socket and
-	// needs a ready manager. Revalidate every persisted target first. In
-	// particular, root-agent policy takes effect on this daemon start, so a root
-	// task accepted under the previous config must not be armed when the new
-	// policy can no longer materialize it. One preflight owns both cron and watch:
+	// needs a ready manager. Revalidate every persisted target first: a task
+	// accepted under a previous config or daemon generation must not be armed
+	// when its target can no longer materialize. One preflight owns both cron and watch:
 	// on failure neither starts, and one actionable log replaces a permanent
 	// per-fire retry loop (#2646).
 	var taskArmErr error
@@ -756,6 +755,14 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	// The shadow decision engine runs on its own ~45s ticker for the same
 	// reason; it only reads the status snapshot the poll already produced.
 	startAccountHandoffEngineLoop(manager, stopCh, wg)
+	// The synced-account reconcile is what makes a refresh reach every live
+	// session on the account between teardowns (#3103): one bounded remote
+	// fan-out per tick, off the poll goroutine like every other remote pass.
+	startAccountReconcileLoop(manager, stopCh, wg)
+	// The credential broker is the single refresher for every claude or codex
+	// account backing an off-box scope, so no two copies of one rotating login
+	// ever spend its refresh token (#8340).
+	startAccountBrokerLoop(manager, stopCh, wg)
 	// The report_to worker owns prompt delivery so sends never block the
 	// decision ticker (R15).
 	startHandoffReportLoop(manager, stopCh, wg)
@@ -790,7 +797,6 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	if err := manager.lifecycle.markReady(); err != nil {
 		close(stopCh)
 		wg.Wait()
-		manager.waitRootAgentCreatesForShutdown()
 		return fmt.Errorf("failed to mark daemon ready: %w", err)
 	}
 	log.InfoLog.Printf("daemon ready")

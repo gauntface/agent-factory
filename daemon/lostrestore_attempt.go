@@ -16,8 +16,7 @@ import (
 // shared failure accounting every path ends in.
 
 // restoreLostSession attempts recovery of one session when it is eligible:
-// Lost, Recover-capable, not tombstoned, not the reserved root
-// (EnsureRootAgents owns that), and no kill in flight. Recover runs under the
+// Lost, Recover-capable, not tombstoned, and no kill in flight. Recover runs under the
 // per-session operation lock KillSession takes, so a kill arriving mid-attempt
 // waits for the attempt and then tears down — the two operations never
 // interleave. This side only TryLocks: the poll goroutine must never stall
@@ -29,6 +28,14 @@ import (
 // recovering it (#1794); see the gate below.
 func (m *Manager) restoreLostSession(key, repoID string, inst *session.Instance) {
 	if inst == nil || !lostSessionWantsRestore(inst.LifecycleView()) {
+		return
+	}
+	// A paused — or mid-pause/resume — row's Lost verdict is not a restore
+	// door: af cut its transport deliberately, and the probe that read that
+	// deliberate absence cannot license a re-provision over the suspended
+	// workspace (#5571 W11). The pause machinery owns the row; only an op's
+	// EnsureRemoteAwake wakes it, and a kill's teardown ends it.
+	if inst.PauseTransitioning() || inst.IsPaused() {
 		return
 	}
 	// A row that still owes a preserved workspace (#5571 W8.6) is restored only by

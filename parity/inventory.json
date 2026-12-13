@@ -481,15 +481,15 @@
         "pointer": "keys/keys.go:275 (?) help overlay"
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "web/src/keys_overlay.ts (?) overlay + appbar Keys button, generated from web/src/nav.ts KEY_BINDINGS"
       },
       "cli": {
         "status": "yes",
         "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
-      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web has neither, since a GUI's affordances are the help. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
+      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
     },
     {
       "id": "meta.internal",
@@ -507,7 +507,7 @@
         "pointer": "commands/docs_gen.go:29 (hidden); commands/docs_gen.go:61 (--plugin-root); commands/agentservercmd.go:34; commands/legacy_tmuxguardcmd.go"
       },
       "verdict": "deliberate",
-      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
+      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal git-credential and af internal gh-shim are hidden for the same reason (#5571 W7.8): git runs the first as the credential helper a sandbox workspace's repo-local config names, and the gh shim on the session's PATH runs the second; each asks the daemon for the session's own push credential over its own callback, so no person invokes them. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
     },
     {
       "id": "task.path-validate",
@@ -545,7 +545,7 @@
       },
       "verdict": "parity",
       "issue": "#2456",
-      "notes": "#2456 adds the daemon RegisterProject RPC (POST /v1/RegisterProject); all three surfaces route through it — `af projects add` (register is a deprecated alias) over the gob control socket, the TUI's picker '+ Add project' via apiclient (registerProjectThroughDaemon), and the web switcher's '+ Add project' via af() — so the checkout is resolved on the daemon's filesystem and the single writer (#960) owns the registry. The web add is the coherent zero-projects empty state (the switcher is always openable and hosts the action). Parity now that the TUI add writes the durable registry instead of the legacy in-process root_agents entry, and all three switchers union the registry into their project lists (project.list)."
+      "notes": "#2456 adds the daemon RegisterProject RPC (POST /v1/RegisterProject); all three surfaces route through it — `af projects add` (register is a deprecated alias) over the gob control socket, the TUI's picker '+ Add project' via apiclient (registerProjectThroughDaemon), and the web switcher's '+ Add project' via af() — so the checkout is resolved on the daemon's filesystem and the single writer (#960) owns the registry. The web add is the coherent zero-projects empty state (the switcher is always openable and hosts the action). Parity now that the TUI add writes the durable registry instead of the legacy in-process root_agents entry, and all three switchers union the registry into their project lists (project.list); the root_agents union leg was removed with the root agent in #8247."
     },
     {
       "id": "project.add.url",
@@ -608,7 +608,7 @@
       "title": "See the list of durable projects",
       "tui": {
         "status": "yes",
-        "pointer": "app/switch_project.go buildProjectListFrom unions config.ListProjects() (registry) with derived sessions + root_agents"
+        "pointer": "app/switch_project.go buildProjectListFrom unions config.ListProjects() (registry) with derived sessions"
       },
       "web": {
         "status": "yes",
@@ -620,7 +620,7 @@
       },
       "verdict": "parity",
       "issue": "#2478",
-      "notes": "The CLI, TUI, and web all now surface the durable registry (#2216 identity slice, read via config.ListProjects / the daemon's ListProjects RPC). #2456 added the read half (ListProjects RPC, POST /v1/ListProjects) and unioned it into both switchers: derived (live sessions + tasks) ∪ registry ∪ root_agents, so a registered-but-sessionless project appears everywhere and is creatable-into. This closes the #2478 gap (the TUI/web switchers previously derived only from sessions + legacy root_agents). The web reads over HTTP; the two Go surfaces read config.ListProjects() in-process (a read of on-disk config the daemon writes needs no round trip)."
+      "notes": "The CLI, TUI, and web all now surface the durable registry (#2216 identity slice, read via config.ListProjects / the daemon's ListProjects RPC). #2456 added the read half (ListProjects RPC, POST /v1/ListProjects) and unioned it into both switchers: derived (live sessions + tasks) ∪ registry (the root_agents union leg was removed in #8247), so a registered-but-sessionless project appears everywhere and is creatable-into. This closes the #2478 gap (the TUI/web switchers previously derived only from sessions + legacy root_agents). The web reads over HTTP; the two Go surfaces read config.ListProjects() in-process (a read of on-disk config the daemon writes needs no round trip). The root_agents union leg was removed with the root agent in #8247."
     },
     {
       "id": "project.rebind",
@@ -882,6 +882,24 @@
       "notes": "CLI-only. Plausibly deliberate: --here is a scripting affordance for 'run an agent right here in my checkout', and the TUI/web are worktree-oriented session managers. Needs an owner call before filing."
     },
     {
+      "id": "session.create.opt.parent",
+      "title": "Name the new session's parent explicitly at create time",
+      "tui": {
+        "status": "no",
+        "pointer": "app/session_control.go sessionStartRequest never names a parent"
+      },
+      "web": {
+        "status": "no",
+        "pointer": "web/src/api.ts createSession never sends parent"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_parent.go --parent <title>|none -> daemon.CreateSessionRequest.Parent"
+      },
+      "verdict": "deliberate",
+      "notes": "PR 3 of the agent-mailbox epic. --parent OVERRIDES the daemon's creator-identity stamp, and overriding an identity the daemon already resolves is inherently a scripting affordance — a session created inside a pane gets that pane's session as its parent on every surface without a picker. The TUI and web create sessions surface-side, not from inside a session's pane, so their creates are top-level and a parent control there would name an override the default stamping never produces; the epic's design docs scope no UI control for it."
+    },
+    {
       "id": "session.create.opt.program",
       "title": "Choose the agent program at create time",
       "tui": {
@@ -936,6 +954,24 @@
       "verdict": "parity",
       "issue": "#5291",
       "notes": "The TUI uses explicit backend selection, including hook; the legacy New remote shortcut and force_remote emission are retired (#4017). Configured new_remote bindings open the creation form with its backend field focused. The wire force_remote field remains accepted for older clients; explicit backend wins over it. The web reaches hook through that same explicit field — its picker never emits force_remote, which field_coverage now declares `ok` rather than a gap, because the stronger backend spelling already covers the capability (same reason the CLI's force_remote cell is `ok`). The web cell was `partial` on the strength of #1968's unproven remote provisioning; TestWebCreateSessionOnHookBackend closes that with an end-to-end pass over the browser's exact endpoints — create, events rail, stream attach + echo, kill, delete_cmd reap — green on a PR Validation probe. The browser-level proof then surfaced and pinned the real web defect: remote sessions carried an empty Worktree.RepoPath on the settled projection, so the rail's project scope hid them and cleared selection — #1933's symptom; fixed at session/instance_data.go. A second latent bug (remote readiness falls back to the program NAME when the override resolves to a non-agent command) is filed as #5108 — it hits all three surfaces alike, so it is a product bug rather than a parity gap."
+    },
+    {
+      "id": "session.create.opt.report_to",
+      "title": "Override the session's report_to mail address at create time",
+      "tui": {
+        "status": "no",
+        "pointer": "app/session_control.go sessionStartRequest never names report_to"
+      },
+      "web": {
+        "status": "no",
+        "pointer": "web/src/api.ts createSession never sends report_to"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_parent.go --report-to <addr> -> daemon.CreateSessionRequest.ReportTo"
+      },
+      "verdict": "deliberate",
+      "notes": "PR 3 of the agent-mailbox epic. report_to defaults to the resolved parent title, else human; the flag only overrides that default, and an override of a derived value is a scripting affordance. The default applies on every surface uniformly because it is stamped daemon-side from the request the surface sent."
     },
     {
       "id": "session.create.opt.title",
@@ -1243,7 +1279,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:811-813 --all/--all-repos/--include-root"
+        "pointer": "api/api.go:811-813 --all/--all-repos (--include-root is a deprecated no-op since #8247)"
       },
       "verdict": "deliberate",
       "notes": "A fan-out scripting verb with no interactive analogue: broadcasting to every live session is a batch operation, and both UIs are single-selection by construction."
@@ -1709,7 +1745,7 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/nav.ts:110-238 (its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w)"
+        "pointer": "web/src/nav.ts:179-358 (KEY_BINDINGS — its own j/k, [/], 1-9, Enter, Esc, Alt+j/k/w, ?)"
       },
       "cli": {
         "status": "n/a",
@@ -1847,6 +1883,44 @@
       "verdict": "deliberate",
       "issue": "#5848",
       "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view — the surface's designed analogue, not a missing editor."
+    },
+    {
+      "id": "mail.mailbox",
+      "title": "Send to and read the agent mailbox",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/mail.go mailSendCmd/mailCheckCmd/mailListCmd/mailShowCmd → POST /v1/{Send,Check,List,Get}Mail (daemon/mail.go); the gob control socket carries the same methods via daemon.CallMail"
+      },
+      "verdict": "deliberate",
+      "issue": "#8235",
+      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
+    },
+    {
+      "id": "mail.completion",
+      "title": "Report a session's completion to its dispatcher",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/mail.go mailFinishCmd → POST /v1/FinishDispatch (daemon/mail_dispatch.go); the gob control socket carries the same method via daemon.CallMail"
+      },
+      "verdict": "deliberate",
+      "issue": "#8235",
+      "notes": "PR 4 of the agent-mailbox epic: af mail done/failed/blocked close the calling session's open dispatch and mail its finish to the effective report_to — a session-only verb (a sessionless caller has no report_to and is refused naming `af mail send --to`). PR 7 admitted FinishDispatch to the sandbox callback scope with the mailbox routes: a bound credential reports and closes only its own session's dispatch. The web cell is 'no' for the same reason mail.mailbox's is — a browser caller reaches it only after the epic's web milestone binds the caller identity."
     }
   ],
   "ledger": {
@@ -1888,6 +1962,8 @@
       "af help": "meta.discovery",
       "af hook-guard-tmux": "meta.internal",
       "af internal plan-tap": "meta.internal",
+      "af internal git-credential": "meta.internal",
+      "af internal gh-shim": "meta.internal",
       "af keys": "meta.discovery",
       "af projects add": "project.add",
       "af projects delete": "project.delete",
@@ -1945,13 +2021,21 @@
       "af hosts check": "host.manage",
       "af hosts list": "host.manage",
       "af hosts remove": "host.manage",
+      "af hosts reset-trust": "host.manage",
       "af target clear": "daemon.client-target",
       "af target set": "daemon.client-target",
       "af target show": "daemon.client-target",
       "af token rotate": "daemon.token",
       "af token show": "daemon.token",
       "af upgrade": "install.upgrade",
-      "af version": "meta.discovery"
+      "af version": "meta.discovery",
+      "af mail send": "mail.mailbox",
+      "af mail check": "mail.mailbox",
+      "af mail list": "mail.mailbox",
+      "af mail show": "mail.mailbox",
+      "af mail done": "mail.completion",
+      "af mail failed": "mail.completion",
+      "af mail blocked": "mail.completion"
     },
     "routes": {
       "GET /v1/health": "-",
@@ -1978,12 +2062,14 @@
       "POST /v1/DeliverPrompt": "-",
       "POST /v1/GetConfig": "config.read",
       "POST /v1/ExplainConfig": "config.explain",
+      "POST /v1/ForgetSessionRecord": "session.kill",
       "POST /v1/HandoffReset": "handoff.mover-rails",
       "POST /v1/HandoffSession": "session.handoff",
       "POST /v1/HandoffStatus": "handoff.mover-rails",
       "POST /v1/KillSession": "session.kill",
       "POST /v1/ListAccounts": "session.accounts",
       "POST /v1/CheckHost": "host.check",
+      "POST /v1/ResetPushTrust": "host.manage",
       "POST /v1/ListBackends": "backend.list",
       "POST /v1/ListDirectory": "project.browse",
       "POST /v1/ListProjects": "project.list",
@@ -1992,6 +2078,7 @@
       "POST /v1/ListTasks": "task.list",
       "POST /v1/PreviewSession": "session.preview",
       "POST /v1/PruneSessions": "session.prune",
+      "POST /v1/PruneSessionsForgetRecord": "session.prune",
       "POST /v1/QuotaReport": "quota.usage-report",
       "POST /v1/RegisterAccount": "session.accounts",
       "POST /v1/RegisterProject": "project.add",
@@ -2013,7 +2100,12 @@
       "POST /v1/SuggestSessionName": "-",
       "POST /v1/TriggerTask": "task.trigger",
       "POST /v1/UnsetConfigValue": "config.unset-global-alias",
-      "POST /v1/UpdateTask": "task.edit"
+      "POST /v1/UpdateTask": "task.edit",
+      "POST /v1/SendMail": "mail.mailbox",
+      "POST /v1/CheckMail": "mail.mailbox",
+      "POST /v1/ListMail": "mail.mailbox",
+      "POST /v1/GetMail": "mail.mailbox",
+      "POST /v1/FinishDispatch": "mail.completion"
     },
     "tui_bindings": {
       "archive": "session.archive",
@@ -2152,6 +2244,7 @@
       "af agent-server --program": "meta.internal",
       "af agent-server --program-resolved": "meta.internal",
       "af agent-server --repo": "meta.internal",
+      "af agent-server --seed-worktree": "meta.internal",
       "af agent-server --session-env": "meta.internal",
       "af agent-server --session-env-empty": "meta.internal",
       "af agent-server --title": "meta.internal",
@@ -2210,6 +2303,11 @@
       "af gen-docs --plugin-root": "meta.internal",
       "af help --help": "meta.discovery",
       "af hook-guard-tmux --help": "meta.internal",
+      "af internal --help": "meta.internal",
+      "af internal git-credential --help": "meta.internal",
+      "af internal git-credential --session-dir": "meta.internal",
+      "af internal gh-shim --help": "meta.internal",
+      "af internal gh-shim --session-dir": "meta.internal",
       "af keys --help": "meta.discovery",
       "af keys --json": "cli.json-envelope",
       "af projects --help": "meta.discovery",
@@ -2265,15 +2363,19 @@
       "af sessions create --host": "session.create.opt.host",
       "af sessions create --in-place": "session.create.opt.inplace",
       "af sessions create --name": "session.create.opt.title",
+      "af sessions create --parent": "session.create.opt.parent",
       "af sessions create --program": "session.create.opt.program",
       "af sessions create --prompt": "session.create.opt.prompt",
+      "af sessions create --report-to": "session.create.opt.report_to",
       "af sessions get --help": "meta.discovery",
       "af sessions handoff --account": "session.handoff",
       "af sessions handoff --brief": "session.handoff",
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
       "af sessions kill --force": "session.kill",
+      "af sessions kill --forget-record": "session.kill",
       "af sessions kill --help": "meta.discovery",
+      "af sessions kill --id": "session.kill",
       "af sessions list --all": "session.list",
       "af sessions list --help": "meta.discovery",
       "af sessions list --limit": "session.list.filters",
@@ -2288,6 +2390,7 @@
       "af sessions preview --tab-name": "session.preview-tab",
       "af sessions prune --all": "session.prune",
       "af sessions prune --apply": "session.prune",
+      "af sessions prune --forget-record": "session.prune",
       "af sessions prune --yes": "session.prune",
       "af sessions prune --help": "meta.discovery",
       "af sessions prune --older-than": "session.prune",
@@ -2387,12 +2490,16 @@
       "af hosts add --host-key-verification": "host.manage",
       "af hosts add --identity-file": "host.manage",
       "af hosts add --no-check": "host.manage",
+      "af hosts add --push-credentials": "host.manage",
       "af hosts add --workspace-root": "host.manage",
       "af hosts add --help": "meta.discovery",
       "af hosts check --help": "meta.discovery",
       "af hosts list --help": "meta.discovery",
       "af hosts remove --clear-default": "host.manage",
       "af hosts remove --help": "meta.discovery",
+      "af hosts reset-trust --all": "host.manage",
+      "af hosts reset-trust --entry": "host.manage",
+      "af hosts reset-trust --help": "meta.discovery",
       "af target show --help": "meta.discovery",
       "af token --help": "meta.discovery",
       "af token rotate --help": "meta.discovery",
@@ -2405,8 +2512,43 @@
       "af upgrade --ignore-active-upgrade": "install.upgrade",
       "af upgrade --no-restart": "install.upgrade",
       "af version --help": "meta.discovery",
-      "af internal --help": "meta.internal",
-      "af internal plan-tap --help": "meta.internal"
+      "af internal plan-tap --help": "meta.internal",
+      "af mail --help": "meta.discovery",
+      "af mail --json": "cli.json-envelope",
+      "af mail --repo": "project.switch",
+      "af mail check --from": "mail.mailbox",
+      "af mail check --help": "meta.discovery",
+      "af mail check --limit": "mail.mailbox",
+      "af mail check --peek": "mail.mailbox",
+      "af mail check --type": "mail.mailbox",
+      "af mail check --wait": "mail.mailbox",
+      "af mail list --from": "mail.mailbox",
+      "af mail list --help": "meta.discovery",
+      "af mail list --limit": "mail.mailbox",
+      "af mail list --since": "mail.mailbox",
+      "af mail list --to": "mail.mailbox",
+      "af mail list --unhandled": "mail.mailbox",
+      "af mail send --body": "mail.mailbox",
+      "af mail send --body-file": "mail.mailbox",
+      "af mail send --help": "meta.discovery",
+      "af mail send --payload": "mail.mailbox",
+      "af mail send --reply-to": "mail.mailbox",
+      "af mail send --subject": "mail.mailbox",
+      "af mail send --to": "mail.mailbox",
+      "af mail send --type": "mail.mailbox",
+      "af mail show --help": "meta.discovery",
+      "af mail done --help": "meta.discovery",
+      "af mail done --summary": "mail.completion",
+      "af mail done --summary-file": "mail.completion",
+      "af mail done --payload": "mail.completion",
+      "af mail failed --help": "meta.discovery",
+      "af mail failed --summary": "mail.completion",
+      "af mail failed --summary-file": "mail.completion",
+      "af mail failed --payload": "mail.completion",
+      "af mail blocked --help": "meta.discovery",
+      "af mail blocked --summary": "mail.completion",
+      "af mail blocked --summary-file": "mail.completion",
+      "af mail blocked --payload": "mail.completion"
     }
   },
   "field_coverage": {
@@ -2436,7 +2578,16 @@
           }
         }
       },
-      "SetConfigValueRequest": {},
+      "SetConfigValueRequest": {
+        "tui": {
+          "hosts_edit.host.remote_env": {
+            "ok": "The `,` config overlay's host add-form edits connectivity fields only — the remote_env leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both of which ride the same daemon hosts_edit write path."
+          },
+          "hosts_edit.host.push_credentials": {
+            "ok": "The TUI host editor (ui/config_pane_hosts.go commitHostAdd) assigns every HostConfig field it exposes by name, and it deliberately has no push-credentials control: the opt-in is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle the TUI offers."
+          }
+        }
+      },
       "RebindProjectRequest": {
         "cli": {
           "expected_root": {
@@ -2535,6 +2686,15 @@
           }
         },
         "tui": {
+          "parent": {
+            "ok": "An override of the daemon's creator-identity stamp, deliberately CLI-only (`sessions create --parent`): the TUI creates surface-side so its sessions are top-level, and a parent control there would name an override the default stamping never produces. See session.create.opt.parent."
+          },
+          "report_to": {
+            "ok": "An override of the daemon's derived default (parent title, else human), deliberately CLI-only (`sessions create --report-to`). See session.create.opt.report_to."
+          },
+          "session_id": {
+            "ok": "Caller-identity claim the daemon uses to stamp parent_id (#8235 PR 3): the CLI fills it from the pane it runs inside; the TUI is a management surface, not a session pane, so it has no caller session to claim and its creates are correctly top-level."
+          },
           "force_remote": {
             "ok": "Compatibility-only wire selector; the TUI uses the creation form backend field instead (#4017)."
           },
@@ -2612,13 +2772,6 @@
           }
         }
       },
-      "KillSessionRequest": {
-        "cli": {
-          "id": {
-            "ok": "The CLI resolves one session by title under --repo scoping and dispatches it in the same call — a one-shot command has no retained intent boundary for a stable id to protect, the same contract RestoreSession/ResumeFromLimit/HandoffSession already declare `ok`. `sessions archive --self` is the exception that does send the resolved row's id: the caller's own identity cannot come from the arguments."
-          }
-        }
-      },
       "RestoreSessionRequest": {
         "cli": {
           "expected_daemon_boot_id": {
@@ -2647,6 +2800,9 @@
       },
       "AddTaskRequest": {
         "cli": {
+          "task.added_by": {
+            "ok": "Daemon-owned provenance (#8235 PR 3): the daemon stamps which session added the task — resolved from AddTaskRequest.session_id or the sandbox owner — and task.AddTaskChecked treats the field as store-owned. A client-supplied value would forge the attribution a task-created session's parent is stamped from."
+          },
           "validate_path": {
             "ok": "The local socket is the same host as the CLI, which validates the path itself; a remote target goes through apiclient, whose AddTask sets validate_path for every remote client."
           },
@@ -2701,8 +2857,17 @@
           "task.last_run_started_at": {
             "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
           },
+          "task.last_failed_run_at": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
+          "task.last_failed_run_status": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
+          },
+          "task.target_lost_refusals": {
+            "ok": "Daemon-owned delivery history (#8150): the delivery path advances it only on a Lost/Dead target refusal, stamps last_run_status \"target-lost\" at the threshold, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge the backoff state."
           },
           "task.sandbox_owner": {
             "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
@@ -2712,6 +2877,12 @@
           }
         },
         "tui": {
+          "session_id": {
+            "ok": "Caller-identity claim the daemon resolves into task.added_by (#8235 PR 3): the CLI fills it from the pane it runs inside; the TUI adds tasks surface-side, not from inside a session pane, so it has no caller session to claim."
+          },
+          "task.added_by": {
+            "ok": "Daemon-owned provenance (#8235 PR 3): the daemon stamps which session added the task, and task.AddTaskChecked treats the field as store-owned. A client-supplied value would forge the attribution a task-created session's parent is stamped from."
+          },
           "task.store_generation": {
             "ok": "Derived at READ time and never a client input (#3684): it is a digest of the tasks.json bytes the load decoded, stamped beside the ordinal by the same helper and stripped by saveTasks with it. It says WHICH VERSION of the store a row number refers to, so two reads can tell whether they saw the same file; a surface that sent one would be naming a generation it did not read, and the next load would overwrite it."
           },
@@ -2763,8 +2934,17 @@
           "task.last_run_started_at": {
             "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
           },
+          "task.last_failed_run_at": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
+          "task.last_failed_run_status": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
+          },
+          "task.target_lost_refusals": {
+            "ok": "Daemon-owned delivery history (#8150): the delivery path advances it only on a Lost/Dead target refusal, stamps last_run_status \"target-lost\" at the threshold, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge the backoff state."
           },
           "task.sandbox_owner": {
             "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
@@ -2957,7 +3137,18 @@
           }
         }
       },
-      "PruneSessionsRequest": {}
+      "PruneSessionsRequest": {},
+      "SendMailRequest": {
+        "cli": {
+          "from": {
+            "ok": "From is never honored — the daemon stamps the sender from the resolved caller identity, a bound session's title or human (daemon/mail.go resolveMailCaller). The wire field exists so a sandbox-bound caller can be refused for naming a sender at all; the operator CLI never sends it."
+          }
+        }
+      },
+      "CheckMailRequest": {},
+      "ListMailRequest": {},
+      "GetMailRequest": {},
+      "FinishDispatchRequest": {}
     },
     "web_rpcs": {
       "SetAttention": {
@@ -2992,6 +3183,12 @@
         },
         "hosts_edit.host.use_ssh_config": {
           "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.remote_env": {
+          "ok": "The web host add-form does not render a remote_env field — HostEntry in web/src/types.ts carries connectivity fields only. The leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both riding the same hosts_edit write path."
+        },
+        "hosts_edit.host.push_credentials": {
+          "ok": "The web's HostEntry type (web/src/types.ts) has no push_credentials member, so no object it builds can name the field — the add form has no opt-in control by design: the licence is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle. The same is true of the TUI host editor."
         }
       },
       "ListAccounts": {
@@ -3022,6 +3219,15 @@
       "CreateSession": {
         "title": {
           "ok": "The web sends title_base so the daemon auto-suffixes a collision and returns the resolved title (web/src/api.ts:236-238) — the browser modal has no pre-submit collision check, so it takes the resolved name back from the daemon. See session.create.opt.title."
+        },
+        "parent": {
+          "ok": "An override of the daemon's creator-identity stamp, deliberately CLI-only (`sessions create --parent`): the web creates surface-side so its sessions are top-level, and a parent control there would name an override the default stamping never produces. See session.create.opt.parent."
+        },
+        "report_to": {
+          "ok": "An override of the daemon's derived default (parent title, else human), deliberately CLI-only (`sessions create --report-to`). See session.create.opt.report_to."
+        },
+        "session_id": {
+          "ok": "Caller-identity claim the daemon uses to stamp parent_id (#8235 PR 3): only the CLI can run inside a session's pane, so only it has a caller session to claim; the web's creates are correctly top-level."
         },
         "in_place": {
           "gap": "session.create.opt.inplace"
@@ -3067,6 +3273,12 @@
       "AddTask": {
         "actor": {
           "ok": "The web client IS the API surface, and the daemon resolves an undeclared actor from the transport (daemon/task_health.go taskActor), so an HTTP caller that sends nothing is already recorded as \"api\". The TUI declares \"tui\" because it reaches the daemon over these same HTTP routes and the transport alone cannot tell the two apart."
+        },
+        "session_id": {
+          "ok": "Caller-identity claim the daemon resolves into task.added_by (#8235 PR 3): only the CLI can run inside a session's pane, so only it has a caller session to claim; the web adds tasks surface-side."
+        },
+        "task.added_by": {
+          "ok": "Daemon-owned provenance (#8235 PR 3): the daemon stamps which session added the task, and task.AddTaskChecked treats the field as store-owned. A client-supplied value would forge the attribution a task-created session's parent is stamped from."
         },
         "task.store_generation": {
           "ok": "Derived at READ time and never a client input (#3684): it is a digest of the tasks.json bytes the load decoded, stamped beside the ordinal by the same helper and stripped by saveTasks with it. It says WHICH VERSION of the store a row number refers to, so two reads can tell whether they saw the same file; a surface that sent one would be naming a generation it did not read, and the next load would overwrite it."
@@ -3119,8 +3331,17 @@
         "task.last_run_started_at": {
           "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
         },
+        "task.last_failed_run_at": {
+          "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+        },
+        "task.last_failed_run_status": {
+          "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+        },
         "task.dropped_events": {
           "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
+        },
+        "task.target_lost_refusals": {
+          "ok": "Daemon-owned delivery history (#8150): the delivery path advances it only on a Lost/Dead target refusal, stamps last_run_status \"target-lost\" at the threshold, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge the backoff state."
         },
         "task.sandbox_owner": {
           "ok": "Daemon-owned provenance (#5571 W3.5): the daemon stamps the sandbox session that created a task, and task.AddTaskChecked clears any client-supplied value. No client surface sets it; a client that could would forge which credential a task's deliveries are held to."
@@ -3213,6 +3434,10 @@
     "synonyms": {
       "af sessions create name": "title"
     },
-    "declared": {}
+    "declared": {
+      "af sessions id": {
+        "ok": "The operands are different kinds: `set-conversation <id>` is the conversation id the verb SETS (its payload — a positional, like send-prompt's message), while `kill --id` selects WHICH session to act on, an alternative spelling of the <title> operand kill already has. Kill cannot take a second positional without ambiguity; set-conversation's id is the value, not the selector."
+      }
+    }
   }
 }

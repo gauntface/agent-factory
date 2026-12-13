@@ -20,6 +20,7 @@ import (
 
 // checkListedHosts reports each listed host's probe result.
 func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, health daemon.HealthStatus) {
+	reportHookCredentialOptIn(report, cfg)
 	if cfg == nil || len(cfg.Hosts) == 0 {
 		return
 	}
@@ -72,6 +73,40 @@ func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, heal
 			}
 			report.Pass(sectionRemote, name, detail)
 		}
+		reportPushCredentialBlockers(report, name, h.PushCredentialBlockers)
+	}
+	reportPushCredentialBlockers(report, "sandbox.ssh target", resp.SandboxPushCredentialBlockers)
+}
+
+// reportHookCredentialOptIn shows the global [hook_credentials] opt-in and its
+// scope (#5571): while it is on, a provision_cmd hook sandbox in a licensed
+// project carries the session's registered account in a per-session synced
+// scope — synced in at provision, kept in step with the registry while the
+// session lives, removed at teardown — or is lent the daemon's GitHub
+// authority for that session's own origin (push). A personal project value
+// narrows or widens each per project (`af config get --project <path>
+// hook_credentials.<leaf>`).
+func reportHookCredentialOptIn(report *Report, cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	if cfg.HookCredentials.Agent {
+		report.Info(sectionRemote, "hook_credentials.agent",
+			"on: provision_cmd hook sandboxes in a licensed project carry the session's account in a per-session synced scope (refreshes write back to the registry; the scope is removed at teardown); a project may override it (`af config get --project <path> hook_credentials.agent`)")
+	}
+	if cfg.HookCredentials.Push {
+		report.Info(sectionRemote, "hook_credentials.push",
+			"on: provision_cmd hook sandboxes in a licensed project are lent the daemon's GitHub login for the session's own origin (the provision-time clone, git push, gh); a project may override it (`af config get --project <path> hook_credentials.push`)")
+	}
+}
+
+// reportPushCredentialBlockers names each session that keeps a push-licensed
+// target from getting push credentials (#5571 W7.8): while it runs there, no
+// session on that machine is answered.
+func reportPushCredentialBlockers(report *Report, target string, blockers []string) {
+	for _, b := range blockers {
+		report.Warn(sectionRemote, target+" push credentials", "withheld: "+b,
+			"remove that session (`af sessions kill <id>`), then rerun `af doctor`", false)
 	}
 }
 

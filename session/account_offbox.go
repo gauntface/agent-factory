@@ -4,6 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/credbroker"
+	"github.com/sachiniyer/agent-factory/log"
 )
 
 // Off-box accounts on listed hosts (#5571 W7.4).
@@ -42,6 +46,27 @@ func listedAccountHost(kind BackendKind, repoRoot, pick string) (string, bool, e
 	return name, true, nil
 }
 
+// hookAccountCarried reports whether a hook session in the project owning
+// repoRoot may carry an account: the project opted in via
+// [hook_credentials] agent — the licence that stands in for a listed host
+// here, resolved live the same way — AND the project is on the provision_cmd
+// contract, the one mode af itself provisions on the hook's behalf (#2847).
+// A launch_cmd-only project has no synced scope to put the account in, so it
+// is not carried whatever the opt-in says.
+//
+// The pick is unused: a hook session names no host — provision_cmd decides
+// where it runs. A non-nil error is the same "licence undeterminable" as
+// listedAccountHost's, and must likewise be surfaced rather than read as a
+// determined refusal (#7078).
+func hookAccountCarried(repoRoot string) (bool, error) {
+	cfg, err := resolveRepoConfig(repoRoot)
+	if err != nil {
+		return false, err
+	}
+	return cfg.HookCredentials.Agent &&
+		cfg.RemoteHooks != nil && cfg.RemoteHooks.UsesProvisionCmd(), nil
+}
+
 // accountCarried reports whether a session of this kind placed by pick can carry
 // its account: docker (a mount, #3082) or ssh on a listed host (a synced scope,
 // W7.3). A non-nil error means the answer could not be determined because the
@@ -74,7 +99,26 @@ func accountCarriedHost(kind BackendKind, repoRoot, pick string) (host string, c
 	if kind.CarriesAccount() {
 		return "", true, nil
 	}
+	if kind == BackendHook {
+		carried, err := hookAccountCarried(repoRoot)
+		return "", carried, err
+	}
 	return listedAccountHost(kind, repoRoot, pick)
+}
+
+// AccountCarriedForType is accountCarried keyed the way the daemon keeps its
+// sessions — by the persisted backend discriminator (sandboxBackendKindForType:
+// "ssh", "sandbox", "docker", "remote"). The daemon's creator-eligibility rules
+// ask it whether a caller's own placement could carry an account under the live
+// licence (accountHoldable); a type that maps to no off-box runtime — local —
+// is not answered here at all (false, nil): the box the operator's own code
+// runs on is the callers' early case, not this function's concern.
+func AccountCarriedForType(t, repoRoot, pick string) (bool, error) {
+	kind, ok := sandboxBackendKindForType(t)
+	if !ok {
+		return false, nil
+	}
+	return accountCarried(kind, repoRoot, pick)
 }
 
 // pinAccountHost holds an account-bearing ssh provision to the host its account
@@ -188,4 +232,118 @@ func recordedAccountHost(opts InstanceOptions, resolvedListedHost string) string
 		return opts.Host
 	}
 	return resolvedListedHost
+}
+
+// ReconcileSyncedAccount runs one write-back/fan-out pass on the session's
+// synced account scope — the periodic middle of W7.3's refresh loop, so a
+// refresh any session commits reaches every other live session on the account.
+// It is a no-op for a session without a synced account, and safe at any
+// cadence: the pass re-asks the send licence before it pushes, and reads and
+// removes stay licensed by the recorded host alone.
+//
+// The pass runs under the provisioner's reapMu, the same lock the teardown and
+// the off-box swap hold, so it can never interleave with either. It declines —
+// rather than queues for — the moments when the account's identity is not
+// settled: an in-flight operation, the liveness-unknown recovery window, and
+// the durable in-flight swap record (its indeterminate arm is when the host's
+// live scope can no longer be proven to belong to the recorded account). A
+// paused host declines too: it is unreachable by construction, and a refresh
+// committed while it slept still lands on the first tick after its resume — for
+// a claude or codex login, whose scope holds no refresh token while the
+// daemon's broker keeps refreshing it, the resume pushes it before the waking
+// operation proceeds (pushSyncedAccountOnWake, #8340).
+// A skipped tick loses nothing: the next one re-derives everything.
+func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
+	p := i.sandboxProvisioner()
+	if p == nil {
+		return nil
+	}
+	if !i.Started() || i.UserKilled() || i.StartupStateUnknown() ||
+		i.GetInFlightOp() != OpNone || i.InFlightOffBoxSwap() != nil || i.IsPaused() {
+		return nil
+	}
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	// The fence is re-read under the lock: a swap that fenced between the first
+	// check and this hold may have left the host's live scope unproven — and a
+	// swap that COMMITTED before this hold made the new account's scope the live
+	// one, which the pass then reads off spec exactly like any other tick.
+	if p.reaped || i.InFlightOffBoxSwap() != nil {
+		return nil
+	}
+	w := p.account
+	if w == nil || w.spec.Account.Dir == "" {
+		return nil
+	}
+	res, err := w.reconcileAccount(sshShortStepTimeout, stop)
+	if err != nil {
+		w.warnReconcile("reconciling synced account %q on %q failed: %v", w.spec.Account.Name, i.Title, err)
+		return err
+	}
+	if res.Written > 0 || len(res.Adopted) > 0 || len(res.Pushed) > 0 {
+		// Real movement always reports — a committed refresh, a re-armed
+		// baseline, a converged file is the news the loop exists to make.
+		log.InfoLog.Printf("reconciled synced account %q on %q: wrote back %d, adopted %v, pushed %v, skipped %v, push-skipped %v, push error %v",
+			w.spec.Account.Name, i.Title, res.Written, res.Adopted, res.Pushed, res.Skipped, res.PushSkipped, res.PushErr)
+	} else if len(res.Skipped) > 0 || len(res.PushSkipped) > 0 || res.PushErr != nil {
+		// A stuck or refused pass is worth surfacing, but not once per tick.
+		w.warnReconcile("reconcile on synced account %q on %q could not move everything: skipped %v, push-skipped %v, push error %v",
+			w.spec.Account.Name, i.Title, res.Skipped, res.PushSkipped, res.PushErr)
+	}
+	return nil
+}
+
+// BrokeredAccount reports the rotating account (claude or codex) this session's
+// off-box synced scope carries, for the daemon's credential broker (#8340): an
+// account backing at least one live off-box scope is refreshed by the daemon
+// ahead of expiry, because every off-box copy of a rotating login is another
+// refresher holding the same refresh token.
+//
+// A paused or asleep scope still counts — its copy is still out there, and the
+// registry must be fresh when it resumes. A session without a synced scope, one
+// whose provisioner was reaped, or one carrying a non-rotating account reports
+// false. The read never waits: when the provisioner's reapMu is busy (a
+// reconcile, a swap or a teardown in flight) it reports false for this call,
+// and the broker's next tick asks again.
+func (i *Instance) BrokeredAccount() (credbroker.Account, bool) {
+	acct, ok, _ := i.BrokeredAccountProbe()
+	return acct, ok
+}
+
+// BrokeredAccountProbe is BrokeredAccount that also says when it could not
+// look: busy is true when the provisioner's reapMu was held, so a caller
+// keeping per-row state (the broker's verdict on the row) keeps what it knew
+// rather than read a miss as "no longer brokered".
+func (i *Instance) BrokeredAccountProbe() (acct credbroker.Account, ok, busy bool) {
+	p := i.sandboxProvisioner()
+	if p == nil {
+		return credbroker.Account{}, false, false
+	}
+	if !p.reapMu.TryLock() {
+		return credbroker.Account{}, false, true
+	}
+	defer p.reapMu.Unlock()
+	if p.reaped || p.account == nil {
+		return credbroker.Account{}, false, false
+	}
+	spec := p.account.spec.Account
+	if spec.Dir == "" || !credbroker.Rotating(spec.Agent) {
+		return credbroker.Account{}, false, false
+	}
+	return credbroker.Account{Agent: spec.Agent, Name: spec.Name, Dir: spec.Dir}, true, false
+}
+
+// reconcileWarnQuiet is the throttle on the pass-level reconcile warnings: a
+// session whose host is unreachable, delisted or stuck warns at most this
+// often rather than once per reconcile interval.
+const reconcileWarnQuiet = 10 * time.Minute
+
+// warnReconcile rate-limits the pass-level warnings to one per quiet window.
+// w is the session's workspace, so the throttle is per session, not global.
+func (w *sandboxWorkspace) warnReconcile(format string, args ...any) {
+	if time.Since(w.reconcileWarnedAt) < reconcileWarnQuiet {
+		return
+	}
+	w.reconcileWarnedAt = time.Now()
+	log.WarningLog.Printf(format, args...)
 }

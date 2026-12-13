@@ -3,6 +3,7 @@ package session
 import (
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/session/git"
 )
 
@@ -42,10 +43,39 @@ type InstanceData struct {
 	// BacklogItem is the backlog item the removed Backlog feature (#6662)
 	// started this session for. Kept so records written by it still load and
 	// round-trip; nothing reads it now. omitempty + additive as always.
-	BacklogItem int    `json:"backlog_item,omitempty"`
-	Title       string `json:"title"`
-	Path        string `json:"path"`
-	Branch      string `json:"branch"`
+	BacklogItem int `json:"backlog_item,omitempty"`
+	// CreatedBySandbox is the id of the session whose sandbox callback credential
+	// created this one (#5571 W7.8), empty for a session the operator created. It
+	// is durable provenance: such a session never receives push credentials,
+	// because eligibility comes only from an operator decision, never from an
+	// action a sandbox initiated. omitempty + additive.
+	CreatedBySandbox string `json:"created_by_sandbox,omitempty"`
+	// CreatedByOperator is the positive half of that provenance: set when the
+	// operator's own authority created the session — every create no sandbox
+	// credential asked for, since the daemon stamps CreatedBySandbox at the one
+	// route a sandbox can create through (createSessionScoped) and a
+	// sandbox-created task never spawns a session. A row with neither set has
+	// UNKNOWN provenance (written before af recorded it, or by a release that
+	// drops these fields) and is treated like a sandbox-created one, failing
+	// closed: an operator re-creates it to make it eligible (security review of
+	// #6433, N1). omitempty + additive.
+	CreatedByOperator bool `json:"created_by_operator,omitempty"`
+	// CreatorAccountEligible is the create-time verdict on a sandbox creator's
+	// account eligibility (#8272 credential review, P2-1): stamped at EVERY
+	// sandbox hook create — whatever the licence read then — so a lane
+	// dispatched while hook_credentials.agent was off cannot gain the account
+	// when it is turned on. Only ever set with CreatedBySandbox; a record
+	// without it fails closed alongside the licence. omitempty + additive.
+	CreatorAccountEligible bool `json:"creator_account_eligible,omitempty"`
+	// CreatorPushEligible is the create-time verdict on a sandbox creator's
+	// push eligibility (#8267 review, P2-1): stamped at EVERY sandbox hook
+	// create — whatever the licence read then — so a lane dispatched while
+	// hook_credentials.push was off cannot gain credentials when it is turned
+	// on. Only ever set with CreatedBySandbox. omitempty + additive.
+	CreatorPushEligible bool   `json:"creator_push_eligible,omitempty"`
+	Title               string `json:"title"`
+	Path                string `json:"path"`
+	Branch              string `json:"branch"`
 	// Status is the legacy single-axis status int (#1195). Still written for one
 	// release for rollback safety and read as the fallback source for records
 	// that predate the `liveness` field. New code should read Liveness.
@@ -90,13 +120,10 @@ type InstanceData struct {
 	// does (session/handoff.go) — filtering on Program instead would drift from the
 	// guard on a wrapper-script session. Derived live and scrubbed before disk.
 	CurrentAgent string `json:"current_agent,omitempty"`
-	// IsRoot is the projection-only reserved-root decision shared by the TUI and web
-	// (#2513): the daemon's own session.IsReservedTitle applied to the title. It is
-	// projected so the web pins root to the top of the rail (and draws the
-	// demarcation rule) by CONSUMING the daemon's decision rather than
-	// re-implementing IsReservedTitle in TypeScript against a duplicated title
-	// constant — the exact one-concept-two-representations drift #2513 called out.
-	// Derived live by ToInstanceData and scrubbed before disk like CanKill/CanHandoff.
+	// IsRoot was the reserved-root decision (#2513, removed with the root agent
+	// in #8247). The field stays in the record type so an older instances.json's
+	// `is_root` decodes somewhere explicit instead of as an unexamined unknown
+	// key; nothing derives or reads it, and ForStorage keeps scrubbing it.
 	IsRoot bool `json:"is_root,omitempty"`
 	// ModelChange is the projection-only agent diagnostic carried to the CLI,
 	// TUI, and web row. It is derived from the live runtime's Observation and
@@ -141,6 +168,18 @@ type InstanceData struct {
 	// a restarted daemon re-derives the claim from its own probes rather than
 	// inheriting an outage it never observed.
 	Unreachable *UnreachableData `json:"unreachable,omitempty"`
+	// Paused projects the durable idle-pause marker (#5571 W11): this remote
+	// hook session's sandbox was deliberately suspended at Since, Reason is the
+	// one-line cause, and its transport was quiesced — the row answers nothing
+	// and must never be read as an outage or reported lost. Unlike Unreachable
+	// it IS persisted: the pause is durable state, and only the marker
+	// separates a suspended host from a dead one after a daemon restart.
+	Paused *PausedData `json:"paused,omitempty"`
+	// Resuming projects an in-flight resume of a paused session (#5571 W11) —
+	// the state surfaces show while an operation waits out a cold worker.
+	// Transition state, projection-only: ForStorage scrubs it, so a restarted
+	// daemon reloads the row paused (waiting for its first op to resume it).
+	Resuming bool `json:"resuming,omitempty"`
 
 	// LastPromptAttemptAt orders the most recent actual prompt send against later
 	// pane churn. Callers capture it before sending so churn racing the delivery is
@@ -150,6 +189,12 @@ type InstanceData struct {
 	// path. sent-unverified and could-not-confirm remain uncertainty (#3162), never
 	// failed delivery.
 	LastPromptDeliveryStatus PromptDeliveryStatus `json:"last_prompt_delivery_status,omitempty"`
+	// LastPromptDeliveryNote says what the caller should do about a verdict the
+	// daemon settled after the send returned (#8417): today only a prompt sent
+	// while its remote host was unreachable whose turn never began once the host
+	// reconnected, which reads not-delivered with a request to send it again.
+	// Empty for every verdict the send itself produced. Cleared by the next send.
+	LastPromptDeliveryNote string `json:"last_prompt_delivery_note,omitempty"`
 	// LastPaneChurnAt is when the daemon most recently observed Observation.Updated.
 	// It proves bytes changed, not who produced them or what they meant.
 	LastPaneChurnAt time.Time `json:"last_pane_churn_at,omitzero"`
@@ -262,6 +307,38 @@ type InstanceData struct {
 	// evidence still exists — the same load-time re-derivation the other
 	// rollback fences perform (RestoreRuntimeCleanupRollbackFence et al.).
 	TaskTargetSession bool `json:"task_target_session,omitempty"`
+	// ParentID is the stable session id of the session whose identity created
+	// this one — the tree half of the dispatch record (#8235 PR 3). The daemon
+	// stamps it at create: the claimed session for a create run inside an af
+	// pane, the task's added_by for a task-spawned session, the credential's
+	// owning session for a sandbox create, or the --parent override's resolved
+	// title — always another session in the same project. Empty makes the
+	// session top-level (an operator's own create). Stored by id rather than
+	// title because titles are reused after a kill: the read-time `parent`
+	// projection resolves it and reports empty once the parent is gone.
+	// omitempty + additive: a record written before the field decodes to
+	// top-level, exactly the pre-field reading; a binary that predates it
+	// ignores the key and erases it on its next durable write, which the
+	// tree's read-time resolution absorbs (the row reads parentless until a
+	// newer daemon re-stamps on a future write — there is no re-derivation,
+	// the stamp is provenance, not derivable fact).
+	ParentID string `json:"parent_id,omitempty"`
+	// ReportTo is the concrete mail address this session's completion traffic
+	// reports to — the report half of the dispatch record (#8235 PR 3): the
+	// --report-to override, else the parent's title, else "human" for a
+	// top-level session. Written once at create under PR 2's recipient rules
+	// (mail.ValidateRecipient); a send into a title that has since died waits
+	// for a recipient that may return, and re-pointing an orphaned report_to
+	// is a later PR (hierarchy.md "When a parent ends"). omitempty +
+	// additive: a pre-field record decodes empty, which the completion
+	// contract reads as "no address recorded".
+	ReportTo string `json:"report_to,omitempty"`
+	// Parent is ParentID resolved to the parent's TITLE at read time — what
+	// `af sessions get`/`list` show — empty when the parent is gone (killed,
+	// or its row unreadable). Projection-only like IsRoot: derived on each
+	// read against the same sibling row set and scrubbed by ForStorage so a
+	// stale title can never persist and be mistaken for the truth.
+	Parent string `json:"parent,omitempty"`
 	// PendingOnComplete records an on_complete teardown owed to this session's
 	// finished task run (#4162). The daemon files it BEFORE waiting on
 	// post-worktree hooks, so a shutdown that drops the in-flight lifecycle
@@ -501,20 +578,11 @@ type InstanceData struct {
 	// AgentConversation mirrors the Agent tab's provider conversation id for
 	// API/CLI consumers. The per-tab source of truth is TabData.Conversation.
 	AgentConversation *AgentConversationData `json:"agent_conversation,omitempty"`
-	// RootRecreateContext is the one-shot note a re-created root agent carries
-	// when it did not demonstrably come back on its prior conversation (#2629):
-	// the rails render it on the row so a root that lost its history is
-	// discoverable in `af`, not only in the application log.
-	//
-	// PERSISTED, unlike the projection-only diagnostics above — ForStorage
-	// deliberately leaves it alone. A root that came back amnesiac is still
-	// amnesiac after a daemon restart, and the restart is a likely part of the
-	// same outage; scrubbing it would erase the notice in exactly the situation
-	// that produced it. It is cleared instead by acknowledgement — the first
-	// time a client opens the session's pane. Additive + omitempty on the
-	// TaskRunActive rollforward precedent: a record written before this field
-	// decodes to no note.
-	RootRecreateContext RootRecreateContext `json:"root_recreate_context,omitempty"`
+	// RootRecreateContext was the re-created root's one-shot note (#2629,
+	// removed with the root agent in #8247). It stays in the record type so an
+	// older instances.json's `root_recreate_context` decodes somewhere explicit;
+	// nothing derives or reads it.
+	RootRecreateContext string `json:"root_recreate_context,omitempty"`
 	// Attention is the agent's own request for the user (`af sessions
 	// attention`). Persisted: a restart does not answer the question the agent
 	// asked.
@@ -609,6 +677,20 @@ type InstanceData struct {
 	// private staging field below is never serialized.
 	OriginalRuntimeCleanupStateUnknown *bool `json:"original_runtime_cleanup_state_unknown,omitempty"`
 	runtimeCleanup                     *RuntimeCleanupData
+	// KillNeedsOperator is the durable mark left when an interrupted kill's
+	// cleanup refuses in a way that cannot complete without operator action
+	// (#8265): the occupant at the recorded worktree path is not provably this
+	// session's, or its cleanup handle cannot be rebuilt at all. Persisted like
+	// the LostRestoreFailure durability class — the refusal is still true after
+	// a restart, so the row keeps saying so until a successful finish deletes
+	// the row or a transient-failure retry clears it. The daemon stops
+	// auto-retrying a marked row; an explicit `af sessions kill` or a daemon
+	// restart retries it once. `af doctor` lists marked rows.
+	KillNeedsOperator *KillNeedsOperatorData `json:"kill_needs_operator,omitempty"`
+	// KillPending is how a tombstoned row's kill is going (#8381): its age, the
+	// failed attempts, the last cause, and the way out once retrying looks
+	// hopeless. Present exactly while UserKilled is set, and persisted with it.
+	KillPending *KillPendingData `json:"kill_pending,omitempty"`
 	// KilledWithoutLiveRuntime is the inert-at-kill admission marker for a
 	// sandbox kill tombstone (docker/ssh/hook/remote) whose commit found no live
 	// off-box runtime to reap: the kill ran against an inert rebuild (nil
@@ -662,6 +744,22 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// AccountRefresh is the daemon credential broker's verdict on the
+	// session's synced claude or codex account when it needs attention
+	// (#8340) — "refresh failed: …", "login required: …" or "refresh
+	// unsupported: …" — and empty while the account refreshes cleanly, or the
+	// session is not an off-box scope of a rotating account. Projection-only
+	// like Parent: derived by the broker loop every minute and scrubbed by
+	// ForStorage, so a verdict the account has since recovered from can never
+	// persist and read back as current. Additive + omitempty.
+	AccountRefresh string `json:"account_refresh,omitempty"`
+	// RemoteEnv is the name+source record of the operator env variables this
+	// session's provision injected (#8236) — `af sessions get` and `af doctor`
+	// show exactly this: a name and whether its value came from the daemon's
+	// environment or the env file. The Entry type has no value field at all,
+	// so persisting and serializing it can never leak a value. Refreshed by
+	// every reprovision like AgentConfigSkipped.
+	RemoteEnv []remoteenv.Entry `json:"remote_env,omitempty"`
 	// ArchiveReport makes a deliberately incomplete archive discoverable across
 	// daemon restarts and at restore time. It lives beside the session record,
 	// never inside the copied tree where a user path could collide with it. Live

@@ -86,6 +86,7 @@ var auditedRequests = map[string]reflect.Type{
 	"DeleteProjectRequest":          reflect.TypeOf(daemon.DeleteProjectRequest{}),
 	"DeliverPromptRequest":          reflect.TypeOf(daemon.DeliverPromptRequest{}),
 	"ExplainConfigRequest":          reflect.TypeOf(daemon.ExplainConfigRequest{}),
+	"ForgetSessionRecordRequest":    reflect.TypeOf(daemon.ForgetSessionRecordRequest{}),
 	"GetConfigRequest":              reflect.TypeOf(daemon.GetConfigRequest{}),
 	"HandoffResetRequest":           reflect.TypeOf(daemon.HandoffResetRequest{}),
 	"HandoffSessionRequest":         reflect.TypeOf(daemon.HandoffSessionRequest{}),
@@ -120,6 +121,11 @@ var auditedRequests = map[string]reflect.Type{
 	"SetProjectColorRequest":        reflect.TypeOf(daemon.SetProjectColorRequest{}),
 	"SetAttentionRequest":           reflect.TypeOf(daemon.SetAttentionRequest{}),
 	"SetConversationRequest":        reflect.TypeOf(daemon.SetConversationRequest{}),
+	"SendMailRequest":               reflect.TypeOf(daemon.SendMailRequest{}),
+	"CheckMailRequest":              reflect.TypeOf(daemon.CheckMailRequest{}),
+	"ListMailRequest":               reflect.TypeOf(daemon.ListMailRequest{}),
+	"GetMailRequest":                reflect.TypeOf(daemon.GetMailRequest{}),
+	"FinishDispatchRequest":         reflect.TypeOf(daemon.FinishDispatchRequest{}),
 }
 
 // minGoLiterals guards against a vacuous pass: if the surfaces are refactored to

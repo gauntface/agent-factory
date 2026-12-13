@@ -193,7 +193,7 @@ type Config struct {
 	SchemaVersion int `json:"schema_version" toml:"schema_version"`
 	// DefaultProgram is the default agent program name. Must be one of
 	// tmux.SupportedPrograms (e.g. "claude", "codex", "aider", "gemini", "amp",
-	// "opencode").
+	// "opencode", "devin").
 	DefaultProgram string `json:"default_program" toml:"default_program"`
 	// ProgramOverrides maps an agent name (key) to the full command string
 	// (value) used when invoking that agent under tmux. Keys must be in
@@ -239,6 +239,20 @@ type Config struct {
 	// .claude.json, config.toml, AGENTS.md). Global-only, like sandbox.ssh: a
 	// repository must never choose what af copies off the daemon box or where.
 	SandboxAgentConfig []string `json:"sandbox_agent_config,omitempty" toml:"sandbox_agent_config,omitempty"`
+	// RemoteEnv is the operator-owned injection set for off-box sessions
+	// (#8236): exact environment variable names the daemon resolves at
+	// provisioning time — from its own process environment first, then the
+	// operator env file — and delivers to the session's remote side through
+	// channels that never put a value in argv, logs, errors, or API rows
+	// (an ssh-fed 0600 file in the session dir, docker's bare `-e NAME`
+	// client-env lookup, or launch_cmd's environment).
+	//
+	// Global-only like SessionEnvPassthrough, and for the sharper reason:
+	// these names ARE credential requests. A repository must never name them —
+	// a checked-in [remote_env] table or [hosts.x] entry is a load error.
+	// Values are never written to config; the table holds names and a file
+	// path only.
+	RemoteEnv RemoteEnvConfig `json:"remote_env,omitempty" toml:"remote_env,omitempty"`
 	// DockerMountAgentCredentials, when true, lets a docker-backend session
 	// bind-mount the daemon user's on-disk credential file for THAT session's
 	// agent (only) read-only into the container, so a containerised agent can
@@ -291,6 +305,14 @@ type Config struct {
 	// repo-settable value would let a cloned repository exfiltrate an arbitrary
 	// local path or install an arbitrary binary on every sandbox host.
 	SandboxBinary string `json:"sandbox_binary,omitempty" toml:"sandbox_binary,omitempty"`
+	// SandboxPushCredentials opts the free-form sandbox.ssh target into push
+	// credentials (#5571 W7.8), the counterpart of a listed host's
+	// push_credentials: a sandbox session can `git push` its origin and run `gh`
+	// as the operator, with the daemon box's own GitHub login fetched over the
+	// session's scoped af callback and never stored on the host. Off by default.
+	// Global-only, like sandbox.ssh: only the operator decides that a target af
+	// cannot list may receive their GitHub authority.
+	SandboxPushCredentials bool `json:"sandbox_push_credentials,omitempty" toml:"sandbox_push_credentials,omitempty"`
 	// MoveCmd is the operator-written script af runs on the daemon box when it
 	// moves a live local session to a sandbox (`af sessions move`, W7.9): JSON spec
 	// on stdin, AF_SSH / AF_SSH_DEST / AF_SSH_FULL in the environment. It is
@@ -368,23 +390,15 @@ type Config struct {
 	// only for the same reason as Appearance — a cloned repository must not
 	// choose the operator's display settings.
 	Web WebConfig `json:"web,omitempty" toml:"web,omitempty"`
-	// RootAgents opts specific repositories into an always-ensured "root"
-	// session (#1106): for each entry the daemon creates a reserved session
-	// titled "root" in-place at the repo root (the `af sessions create
-	// --here` shape — no worktree or branch is created, and killing it never
-	// touches the working tree) and re-creates it if its tmux vanishes.
-	// Keys are repository paths (a leading ~ is expanded); values configure
-	// the agent profile. Deliberately GLOBAL-ONLY and default-empty: an
-	// in-repo config must never be able to opt a machine into an always-on
-	// agent just by being cloned.
+	// RootAgents held the removed always-ensured root agent's per-repo opt-ins
+	// (#1106, removed in #8247). The field remains so a config that still
+	// declares the map keeps loading; nothing reads it. `af config migrate`
+	// drops the key.
 	RootAgents map[string]RootAgentConfig `json:"root_agents,omitempty" toml:"root_agents,omitempty"`
-	// RootAgent is the canonical singleton root-agent profile (#2216 Phase 6),
-	// the successor to the path-keyed RootAgents map. As a GLOBAL default it
-	// applies to registered projects only (never by scanning disk for repos);
-	// the built-in Enabled=false keeps root agents opt-in. A per-project personal
-	// override (ProjectConfig.RootAgent) and the legacy RootAgents entries layer
-	// with it in config.ResolveRootAgent. Its structured value is accepted as
-	// compact JSON by `af config set root_agent`.
+	// RootAgent held the removed singleton root-agent profile (#2216 Phase 6,
+	// removed in #8247). The field remains so a config that still declares
+	// [root_agent] keeps loading; nothing reads it. `af config migrate` drops
+	// the table.
 	RootAgent RootAgent `json:"root_agent,omitempty" toml:"root_agent,omitempty"`
 	// LimitPatterns optionally overrides, per agent, the built-in usage-limit
 	// banner-detection regex (#1146) so drifting vendor banners can be patched
@@ -456,6 +470,15 @@ type Config struct {
 	// it), like the TOML-only [keys] table: a repo can never opt a clone's
 	// machine into spending different accounts.
 	AccountHandoff AccountHandoffConfig `json:"-" toml:"account_handoff,omitempty"`
+	// HookCredentials is the [hook_credentials] table (#5571): the opt-in that
+	// lets a session provisioned by remote_hooks provision_cmd borrow
+	// credentials it could not otherwise hold: `agent` carries the session's
+	// registered account — W7.3's synced scope on the host provision_cmd
+	// returns — and `push` lends the daemon's GitHub push credentials to the
+	// provision-time clone and the live session's git push/gh alike. Global +
+	// personal-project only, TOML-only, like [account_handoff]: a repo can
+	// never opt a clone's machine into borrowing the operator's credentials.
+	HookCredentials HookCredentialsConfig `json:"-" toml:"hook_credentials,omitempty"`
 	// VSCodeServerBinary overrides the binary a VS Code tab (--kind vscode) is
 	// served by. Empty (the default) DETECTS one on PATH: code-server first, then
 	// openvscode-server. af never bundles or installs either — when neither is
@@ -678,14 +701,21 @@ func (c *Config) KeymapOverrides() map[string][]string {
 	return c.keyOverrides
 }
 
-// RootAgentConfig is the per-repo agent profile for an always-ensured root
-// session (#1106).
+// RootAgentConfig is the per-repo agent profile of the removed always-ensured
+// root agent (#1106, removed in #8247). The type remains only so a config file
+// that still carries a [root_agents] entry keeps loading; nothing reads it.
 type RootAgentConfig struct {
-	// Program is the command the root session runs. Unlike default_program
-	// it may be a full command string; a bare agent enum name (e.g.
-	// "claude") still resolves through program_overrides like any session
-	// program. Empty selects the default root profile: the repo's resolved
-	// "claude" command with --dangerously-skip-permissions ensured.
+	// Program is the command the root session ran. Inert since #8247.
+	Program string `json:"program,omitempty" toml:"program,omitempty"`
+}
+
+// RootAgent is the singleton root-agent profile of the removed [root_agent]
+// table (#2216 Phase 6, removed in #8247). The type remains only so a global or
+// personal-project config that still declares the table keeps loading; nothing
+// reads it. Enabled deliberately lacks omitempty — it always had, so an old
+// file's `enabled = false` round-trips exactly.
+type RootAgent struct {
+	Enabled bool   `json:"enabled" toml:"enabled"`
 	Program string `json:"program,omitempty" toml:"program,omitempty"`
 }
 
@@ -823,6 +853,7 @@ func staticDefaultConfig() *Config {
 			TerminalFontSizePhone:   defaultWebTerminalFontSizePhone,
 			TerminalFontSizeDesktop: defaultWebTerminalFontSizeDesktop,
 		},
-		AccountHandoff: defaultAccountHandoffConfig(),
+		AccountHandoff:  defaultAccountHandoffConfig(),
+		HookCredentials: defaultHookCredentialsConfig(),
 	}
 }

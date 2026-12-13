@@ -55,6 +55,14 @@ type hookProvisionRecord struct {
 	// ("ssh-ed25519 AAAA…"). REQUIRED, and the heart of the contract — see
 	// hookProvisionKnownHosts.
 	HostKey string `json:"host_key"`
+	// WorkspaceSeed names an existing git checkout ON THE PROVISIONED HOST
+	// (#5571 W11): af adopts it as the session's workspace instead of
+	// cold-cloning origin — the point of a snapshot that already has the
+	// project and its build outputs. Optional; empty is the ordinary clone.
+	// Verification before it is used lives in session/sandbox_seed.go and
+	// refuses a path that is missing, relative, unwritable, not a work tree,
+	// on a different origin, or carrying uncommitted changes.
+	WorkspaceSeed string `json:"workspace_seed,omitempty"`
 }
 
 // parseHookProvisionRecord reads provision_cmd's stdout, which by contract holds
@@ -197,12 +205,21 @@ func hookProvisionSSHCommand(knownHostsPath string, record *hookProvisionRecord)
 		// and the whole transport ceasing to run.
 		//
 		// All-upside, unlike the other config-injected directives this command leaves
-		// unpinned (SendEnv, ForwardAgent): RemoteCommand=none is the documented
+		// unpinned (SendEnv, which stays unpinned deliberately: -o cannot clear it —
+		// list options accumulate, and only -F none would exclude it — and it needs
+		// AcceptEnv on the remote sshd to take effect at all, while accountScrubEnv
+		// re-scopes the account identity vars inside the launch env regardless):
+		// RemoteCommand=none is the documented
 		// default (no command), the transport never wants a config-injected one, and
 		// no hook workflow depends on it — af's commands are one-shot scripts, not
 		// interactive sessions. It arrived in OpenSSH 7.6, beneath the 8.5 floor
 		// KnownHostsCommand=none above already requires, so it costs no version.
 		"-o", "RemoteCommand=none",
+		// ForwardAgent=yes under a broad Host block would hand the operator's
+		// ssh-agent signing oracle to whatever machine the repo's provision_cmd
+		// chose to return — a trust shape listed hosts never carry, since the
+		// operator names those. af's remote scripts never need agent forwarding.
+		"-o", "ForwardAgent=no",
 		"-o", "StrictHostKeyChecking=yes",
 		// The script vouches for the key, so there is nobody to ask. Refuse
 		// rather than hang forever on a prompt no unattended provision can answer.
@@ -297,6 +314,27 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: provision_cmd returned an unusable address: %w", err)
 	}
+	// The machine this session's transport logs in to, recorded the way a listed
+	// host's target is (accountSendLicence, #7342): there is no listed name to
+	// re-resolve — provision_cmd made this machine for this session — so the
+	// record's own host/port/user is the whole identity. The live licence check
+	// below asks the OTHER half of the ssh question: does the project still opt
+	// in (hook_credentials.agent). Asked before the transport exists, so a
+	// refused send never runs a remote command — the same refuse-before-contact
+	// ordering sshProvisionHost keeps.
+	if port == 0 {
+		port = sshDefaultPort
+	}
+	p.spec.AccountSyncTarget = accountSyncTarget{
+		Host: strings.ToLower(host),
+		Port: port,
+		User: strings.TrimSpace(record.User),
+	}
+	if p.spec.Account.Dir != "" {
+		if lerr := accountSendLicence(p.spec); lerr != nil {
+			return ProvisionResult{}, fmt.Errorf("backend=hook: %w", lerr)
+		}
+	}
 	dir, err := hookProvisionSessionDir(p.slug)
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: %w", err)
@@ -328,6 +366,7 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// provisioning from transport.
 	sp := newHookSandboxProvisioner(p.spec, hookProvisionSSHCommand(knownHosts, &pinned), afBin, p.program)
 	sp.sandboxBinary = p.sandboxBinary
+	sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
 	res, err := sp.provision()
 	if err != nil {
 		// sp owns LOCAL state the hook cleanup cannot touch: a tunnel child whose
@@ -361,7 +400,56 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		return errors.Join(sandboxErr, hookErr)
 	}
 	res.Teardown = teardown
-	res.Backend = p.provisionedBackend()
+	// provisionedBackend retains the inner provisioner on the backend
+	// (#5571 W11): the idle-pause suspend drops its tunnel and the resume
+	// re-dials it — and it snapshots the identity into the persisted
+	// cleanup handle for a daemon restart.
+	res.Backend = p.provisionedBackend(sp)
+	if hb, ok := res.Backend.(*HookBackend); ok && sp != nil {
+		// The provision_cmd transport survives a daemon restart only if its
+		// identity does (#5571 W11): the record's machine, the remote session
+		// dir and the W1.1 reattach identity let a reloaded row re-dial the
+		// still-running agent-server — and let a PAUSED row re-dial it on
+		// resume (a paused accountless row has no endpoint to rebind instead,
+		// so without this record its wake fails forever). The transport
+		// fields are the record's OWN spelling — what hookProvisionSSHCommand
+		// dialled — not spec.AccountSyncTarget's normalized form: a
+		// case-sensitive Host block in the operator's ssh_config resolves
+		// user/identity on the verbatim name, and restoring the lowercased
+		// target would lose it (#8272 review). The licence's comparison
+		// target is re-derived from these fields on restore.
+		hb.cleanup.Host, hb.cleanup.Port, hb.cleanup.User = pinned.Host, pinned.Port, pinned.User
+		hb.cleanup.SessionDir = sp.sessionDir
+		hb.cleanup.RemoteAddr = sp.remoteAddr
+		hb.cleanup.AgentServerVersion = sp.agentServerVersion
+		hb.cleanup.TokenRef = sp.tokenRef
+		hb.cleanup.LaunchScript = sp.launchScript
+		hb.cleanup.RemotePID = sp.remotePID
+		hb.cleanup.LaunchUnconfirmed = sp.launchAttempted
+		hb.cleanup.AdoptPending = sp.adoptPending
+		hb.cleanup.PanePathDir = sp.panePathDir
+		// The adopted-seed lease triple (#8262 + W11): the release lives in
+		// the reap's remote script, so a restarted daemon must rebuild it —
+		// without these the restored provisioner reaps the workspace and
+		// leaves the SEED's lease declining every later session forever.
+		hb.cleanup.WorkspaceSeed = sp.spec.WorkspaceSeed
+		hb.cleanup.SeedLeaseHeld = sp.seedLeaseHeld
+		hb.cleanup.SeedLeaseBranch = sp.seedLeaseBranch
+		if sp.account != nil {
+			// The account workspace's half of the same record (#5571 hook
+			// lane): restore rebuilds the write-back channel and re-reads
+			// the licence's repo root on every send, and the creator
+			// verdict is durable provenance the rebuilt spec must keep —
+			// without it a restart would rearm an ineligible lane's sends
+			// (#8272 credential review, P2-1). The callback pair
+			// provisionedBackend persists under the same guard is the
+			// rest of that identity.
+			hb.cleanup.AccountSync = true
+			hb.cleanup.RepoRoot = sp.spec.RepoRoot
+			hb.cleanup.OperatorCreated = sp.spec.OperatorCreated
+			hb.cleanup.CreatorAccountEligible = sp.spec.CreatorAccountEligible
+		}
+	}
 	removeKnownHostsOnFailure = false
 	return res, nil
 }
@@ -438,7 +526,14 @@ func restoredHookProvisionTeardown(reap func() error, slug, title string) func()
 // Split out so a test drives the real constructor rather than a restatement of
 // it: asserting on a hand-built HookBackend would pass even if provisionHost
 // returned the sandbox one.
-func (p *hookProvisioner) provisionedBackend() Backend {
+//
+// sp is the sandboxProvisioner the transport was provisioned through — the
+// session's account workspace, tunnel and remote directory live on it. The
+// backend retains it so the reconcile sweep, the account handoff, the archive's
+// credential release and the teardown all reach the same workspace the
+// provision synced into (Instance.sandboxProvisioner). launch_cmd sessions
+// have none — a nil sp is the unprovisioned-hook answer.
+func (p *hookProvisioner) provisionedBackend(sp *sandboxProvisioner) Backend {
 	cleanup := p.cleanupData()
 	// The one place this claim is made, and the only path entitled to make it:
 	// provisionHost reaches here solely after hookProvisionKnownHosts wrote the
@@ -451,6 +546,15 @@ func (p *hookProvisioner) provisionedBackend() Backend {
 	// recycled slug that claim deletes a live provision_cmd session's pin,
 	// breaking the very teardown this field exists to complete.
 	cleanup.HasKnownHostsDir = true
+	if sp != nil {
+		// The callback half of the runtime identity — the same pair the ssh and
+		// sandbox backends persist (#5571 W3.6) — so the daemon's placement read
+		// sees the ref this session's callback derives from, and a tombstone
+		// built after a restart still carries it. Empty when no callback was
+		// granted; the mint's refusal is what the row reports then.
+		cleanup.CallbackRef = sp.callbackRef
+		cleanup.CallbackReverse = sp.callbackReverse()
+	}
 	return &HookBackend{
 		// The command the agent-server af started on the provisioned host was
 		// bound to launch (#5108) — recorded as runtime evidence when the
@@ -458,6 +562,7 @@ func (p *hookProvisioner) provisionedBackend() Backend {
 		remoteAgentBackend: remoteAgentBackend{resolvedProgram: p.environmentProgram()},
 		provisioner:        p,
 		cleanup:            cleanup,
+		sandbox:            sp,
 	}
 }
 
@@ -478,14 +583,14 @@ func (p *hookProvisioner) runProvisionCmd() (*hookProvisionRecord, error) {
 		args = append(args, "--session-env", name)
 	}
 	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, p.hooks.ProvisionCmd,
-		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, args...)
+		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, args...)
 	p.launchStarted = cmd != nil && cmd.Process != nil
 	p.launchPgid = 0
 	if p.launchStarted {
 		p.launchPgid = cmd.Process.Pid
 	}
 	if err != nil {
-		return nil, fmt.Errorf("provision_cmd failed (%s): %w%s", p.hooks.ProvisionCmd, err, hookOutputSuffix(out.Combined()))
+		return nil, fmt.Errorf("provision_cmd failed (%s): %w%s", p.hooks.ProvisionCmd, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	// provision_cmd has EXITED 0. The stdout contract is parsed next, and the
 	// spend of the group id is deferred to the success branch below for a reason
@@ -521,17 +626,17 @@ func (p *hookProvisioner) runProvisionCmd() (*hookProvisionRecord, error) {
 		return nil, fmt.Errorf("provision_cmd (%s) printed something other than its host record on stdout: %s\n"+
 			"stdout carries the {\"host\",\"host_key\"} JSON and nothing else. Redirect every other writer off it — "+
 			"send progress to stderr — see docs/remote-hooks.md%s",
-			p.hooks.ProvisionCmd, hookStdoutExcerpt(violation.offending), hookOutputSuffix(out.Combined()))
+			p.hooks.ProvisionCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending), out.injected), hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	if !sawJSON {
 		return nil, fmt.Errorf("provision_cmd (%s) exited 0 but printed no host record on stdout "+
-			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.Combined()))
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	return nil, fmt.Errorf("provision_cmd (%s) exited 0 and printed JSON on stdout, but it is not a host record; "+
 		"it must be {\"host\":\"…\",\"host_key\":\"ssh-… AAAA…\"} with both non-empty (optional \"user\", \"port\"). "+
 		"host_key is REQUIRED: af pins it for this session so a machine created seconds ago can be VERIFIED rather "+
 		"than trusted on sight — read it from your provider's console output or guest attributes, or inject one via "+
-		"cloud-init before first boot%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.Combined()))
+		"cloud-init before first boot%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 }
 
 // HookHostsRoot is the af-home subdirectory holding the per-session pinned

@@ -226,9 +226,10 @@ var agentNames = map[string]map[string]struct{}{
 		"OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
 		"COHERE_API_KEY", "XAI_API_KEY",
 	),
-	// devin is a cloud agent: it authenticates through its config file
-	// (.config/devin/config.json, which agentCredentialMounts bind-mounts
-	// read-only into the container) rather than API-key environment variables,
+	// devin is a cloud agent: it authenticates through its credentials file
+	// ($XDG_DATA_HOME/devin/credentials.toml, which agentCredentialMounts
+	// bind-mounts read-only into the container, and which an account scope
+	// relocates — account_devin.go) rather than API-key environment variables,
 	// so its per-agent allowlist is empty.
 	//
 	// The key MUST exist even though the set is empty. The docker provisioner
@@ -601,7 +602,10 @@ func allowedNames(source []string, agent, command string, extras []string) map[s
 }
 
 func allowedNamesWithAuthSelectors(agent string, selectors, extras []string) map[string]struct{} {
-	allowed := make(map[string]struct{}, len(commonNames)+len(extras)+16)
+	// No capacity hint: sizing the map by arithmetic on caller-controlled
+	// lengths is an overflow surface (CodeQL go/allocation-size-overflow) and
+	// the set is small — growth is cheaper than a guarded size expression.
+	allowed := make(map[string]struct{})
 	for name := range commonNames {
 		allowed[name] = struct{}{}
 	}

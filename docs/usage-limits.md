@@ -8,13 +8,16 @@ or resume automatically.
 ## Accounts
 
 An **account** is one of an agent's logged-in identities, held as a directory
-the agent CLI treats as its home. `af` never reads, stores, or forwards the
-credential itself: it decides which directory a session sees, and the agent's
-own login flow puts the material there.
+the agent CLI treats as its home. `af` never logs in for you: the agent's own
+login flow puts the credential there, and `af` decides which directory a session
+sees. `af` handles the credential itself only to carry an account to a session
+on a listed host or hook sandbox, and to refresh a claude or codex account while
+such a session carries it (see "Refresh of off-box claude and codex accounts"
+below).
 
 ### Credential directories
 
-Accounts are registered separately for Claude, Codex, and Gemini. The directory
+Accounts are registered separately for Claude, Codex, Gemini, and Devin. The directory
 is under `accounts/<agent>/<name>` in the AF home; the same name for two agents
 does not share a login. `af accounts add <agent> <name>` prints the directory
 path, which has these per-agent meanings:
@@ -24,10 +27,21 @@ path, which has these per-agent meanings:
 | Claude | `CLAUDE_CONFIG_DIR` | The config directory itself |
 | Codex | `CODEX_HOME` | The config directory itself |
 | Gemini | `GEMINI_CLI_HOME` | A home-like root; Gemini appends `.gemini/` |
+| Devin | `XDG_DATA_HOME` | A data home; Devin keeps `devin/credentials.toml` under it |
 
 Point Gemini at the printed root, never its nested `.gemini` directory. af
 recognizes either `<root>/.gemini/oauth_creds.json` or
 `<root>/.gemini/gemini-credentials.json` as a credential artifact.
+
+Devin has no account variable of its own, so its account is a whole data home:
+the account keeps its own credentials and session history, and commands Devin
+runs see that directory as their `XDG_DATA_HOME` too, so tools that keep data
+there (mise, uv-managed Pythons) start empty inside an account-scoped Devin
+session. Devin's settings and skills stay in `~/.config/devin`. An
+account-scoped Devin session runs with `--process-model in-process`, which
+needs Devin 3000.13.4 or newer. Only the login travels to a listed host or
+sandbox, and its scope is removed when the session is archived, so a restored
+sandbox session starts a fresh Devin conversation, as does an account handoff.
 
 ### Log in
 
@@ -44,6 +58,7 @@ terminal.
 af accounts login claude work
 af accounts login codex work
 af accounts login gemini work
+af accounts login devin work
 af accounts list
 ```
 
@@ -56,6 +71,7 @@ are using. The flows differ:
 | Claude | `claude auth login` with `BROWSER=true`, a no-op browser opener | Open the printed URL and paste the authorization code into the pane if prompted |
 | Codex | `codex login --device-auth` | Open the verification URL and enter the device code there while the CLI polls |
 | Gemini | `gemini` with `NO_BROWSER=true` | Open the URL, sign in, then paste the authorization code at the terminal prompt |
+| Devin | `devin auth login --force-manual-token-flow` | Open the printed sign-in URL, then paste the code it gives you into the pane |
 
 Afterwards, af reports whether a credential file exists. It checks presence,
 never reads the secret; presence is not proof that a token is still valid.
@@ -94,6 +110,7 @@ The equivalent manual setup is:
 CODEX_HOME=$(af accounts add codex work) codex login --device-auth
 CLAUDE_CONFIG_DIR=$(af accounts add claude work) BROWSER=true claude auth login
 GEMINI_CLI_HOME=$(af accounts add gemini work) NO_BROWSER=true gemini
+XDG_DATA_HOME=$(af accounts add devin work) devin auth login --force-manual-token-flow
 ```
 
 Use the managed login to get af's identity environment isolation too: it
@@ -159,11 +176,10 @@ The default has these properties:
   unlisted SSH create drops a *default* account with a logged warning and runs
   on the target's own credentials rather than refusing a preference nobody
   typed (an explicit `--account` is still refused there).
-- **A project's always-on `root` agent is deliberately not scoped by it.** Its
-  command comes from `[root_agent]` rather than an agent name, and a preference
-  set about ordinary creates must not be able to stop a project's guaranteed
-  session from starting. Scoping a root belongs beside the program it already
-  names.
+- **A project's `root` session is scoped like any other.** The root agent was
+  removed in [#8247](https://github.com/sachiniyer/agent-factory/issues/8247):
+  `root` is an ordinary title, and a preference set about ordinary creates
+  applies to it.
 
 Set it globally (`af config set default_accounts.codex work`, no `--project`) for
 a default everywhere. It is rejected from a repository's checked-in
@@ -183,6 +199,71 @@ project's entry so the global default applies again; an empty value at either
 layer means "no default", and because the key merges per agent, an empty entry in
 a project's config wins for that agent and keeps its sessions on the ambient
 identity even when the global layer names an account.
+
+### Run unattended on an account
+
+An account-scoped session accepts only a few arguments of your own in the
+agent's command. An agent's flags can move a session to another identity (a
+codex `-c` or `--profile`, a claude `--settings`), so `af` refuses every
+argument except the ones below, which only decide what the agent asks you and
+how it sandboxes the commands it runs:
+
+| Agent | Argument | Values |
+|---|---|---|
+| codex | `--dangerously-bypass-approvals-and-sandbox` | none |
+| codex | `--dangerously-bypass-hook-trust` | none |
+| codex | `-a` or `--ask-for-approval` | `on-request`, `never` |
+| codex | `-s` or `--sandbox` | `read-only`, `workspace-write`, `danger-full-access` |
+| claude | `--dangerously-skip-permissions` | none |
+| claude | `--permission-mode` | `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, `plan` |
+
+Write a value as `--sandbox read-only` or `--sandbox=read-only`, and give each
+flag at most once. Anything else, including an abbreviated flag or an unlisted
+value, refuses the create and names the argument. Gemini and Devin accept no
+arguments of your own on an account yet.
+
+To run codex with no approval prompt, no codex sandbox and no hooks review, set
+its command once and create sessions as usual:
+
+```bash
+af config set program_overrides.codex "codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
+af sessions create --name nightly --program codex --account work --prompt "Run the test suite and fix what fails"
+```
+
+or, in `config.toml`:
+
+```toml
+[program_overrides]
+codex = "codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
+```
+
+- **These flags remove codex's own safety checks.** The first lets codex run any
+  command as your user without asking; the second runs the repository's codex
+  hooks without you reviewing them. Use them where that access is acceptable, such
+  as a sandbox.
+- **To keep codex's sandbox,** use
+  `codex --ask-for-approval never --sandbox workspace-write` instead. Codex
+  rejects `--ask-for-approval` together with
+  `--dangerously-bypass-approvals-and-sandbox`, so pick one.
+- **Leave out `--dangerously-bypass-hook-trust`** if the repository has no codex
+  hooks, or if you want to review them. `af` never answers that review: a session
+  that meets it waits for you.
+- **Codex's folder-trust question needs no flag.** `af` settles it for the
+  session's own workspace.
+- **Write the bare name `codex`,** not a path to it. An account-scoped session
+  does not accept a path you typed.
+
+The same command works in a sandbox. For a `provision_cmd` hook sandbox, also let
+the project carry accounts into it, then create the session there:
+
+```bash
+af config set hook_credentials.agent true --project ~/work/monorepo
+af sessions create --name nightly --program codex --account work --backend hook --prompt "Run the test suite and fix what fails"
+```
+
+A `launch_cmd` hook cannot carry an account. See
+[Session-scoped account sync](backends.md#session-scoped-account-sync-listed-hosts)
+for what reaches the sandbox.
 
 ### What the account reaches
 
@@ -464,6 +545,46 @@ master. Closing that gap — protected-name words inside commands the gate
 does not model — is #7603's job, planned against a common-command corpus
 pinned to master's verdicts.
 
+### Refresh of off-box claude and codex accounts
+
+claude and codex replace their refresh token on every refresh, and the provider
+revokes the whole login when a used one is presented again. Two copies of one
+login that can both refresh therefore log each other out, and every session on a
+listed host or a hook sandbox holds a copy (#8340). So while a claude or codex
+account backs at least one such session, paused ones included:
+
+- The off-box copy carries no refresh token of any kind: not the login's, and
+  not an MCP server's. An MCP server logged in inside the sandbox lasts one
+  token lifetime, then needs logging in again.
+- The daemon refreshes the account in the registry 30 minutes before its access
+  token expires. It sends the agent's own token request, holds claude's own
+  refresh lock while it does, and commits only if no one else wrote the file
+  in the meantime. Every off-box copy then receives the new access token within
+  seconds.
+- Nothing an off-box session writes to that login comes back to the registry.
+
+`af accounts list` adds a last column when the refresh needs attention, and
+`--json` carries the verdict under `refresh`, healthy ones included:
+
+| Column | Meaning |
+| --- | --- |
+| `refresh failed: …` | The token endpoint or the network failed. The daemon retries after 1 minute, doubling up to 10, and logs each new reason once. |
+| `login required: …` | The provider no longer accepts the refresh token. Run `af accounts login <agent> <name>`; the verdict holds until the credential file changes. |
+| `refresh unsupported: …` | The daemon cannot refresh this login: an unknown file format, claude on macOS (its live login is in the Keychain), or codex with `cli_auth_credentials_store` other than `file`. |
+
+Each off-box session on the account shows the same verdict as a warning line in
+the TUI rail and the web banner — `af account refresh failed: …`,
+`af account login required: …` — and `af sessions get --json` carries it as
+`account_refresh`. It clears within a minute of the refresh recovering.
+
+A verdict is shown only while it still describes the credential file the account
+holds. When the last off-box session on an account ends, the daemon stops
+refreshing it, with no final refresh, and local sessions refresh the login
+themselves again, exactly as they did before. Local-only accounts are never
+refreshed by the daemon. The status lives in
+`<AF_HOME>/account-broker/<agent>/<name>.json` (mode 0600) and holds no token
+material.
+
 ### Docker and backend boundaries
 
 Account selection supports local and Docker sessions, and ssh sessions on a host in
@@ -475,8 +596,8 @@ credential read-only. Account selection must establish the selected identity
 or refuse the create; it never silently uses an ambient login.
 
 On an ssh session placed on a listed host (`--host <name>`), af syncs the account's
-credential files into that session's own directory on the host, writes refreshes
-back, and removes them at kill and archive; see
+credential files into that session's own directory on the host, keeps them in step
+with the registry, and removes them at kill and archive; see
 [Session-scoped account sync](backends.md#session-scoped-account-sync-listed-hosts).
 A `default_accounts` entry is applied the same way, and on a target that is not a
 listed host it is not applied (the session runs on the host's own credentials)
@@ -629,7 +750,7 @@ chosen account, and an ambient session becomes pinned to that account. For an
 ambient session, `--to <agent>` without `--account` keeps the replacement ambient.
 A session already scoped to an account must specify a target account when
 changing to an agent whose resolved command supports accounts (claude, codex,
-gemini as shipped); omitting it does not bypass the pin. Handing it to a target
+gemini, devin as shipped); omitting it does not bypass the pin. Handing it to a target
 whose resolved command has no account support drops the scope instead, and the
 response reports the drop on `from_account`. Capability follows the resolved
 command rather than the enum, so `program_overrides` moves a target between the
@@ -952,7 +1073,7 @@ tried to carry the conversation and why it could not, when:
   one it resumed (af follows a Codex session to a thread it starts with `/new`
   or resumes with `/resume`, so the swap carries the thread it followed). This
   applies only in a worktree af created for the session: in your own checkout
-  (`--here`, an adopted worktree, the root agent) your own agent files
+  (`--here` or an adopted worktree) your own agent files
   conversations there too, so a newer one says nothing about the session and
   af carries the recorded one, as a restore resumes it. For a worktree reached
   through a symlink, Claude can file conversations under the path as given or

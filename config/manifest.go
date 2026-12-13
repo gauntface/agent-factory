@@ -79,7 +79,7 @@ type ManifestEntry struct {
 	// Settable reports whether the current global `af config set` accepts this
 	// whole key. Dynamic families (program_overrides, limit_patterns) and selected
 	// structured tables additionally retain leaf forms, e.g. `af config set
-	// program_overrides.claude …` and `af config set root_agent.enabled …`.
+	// program_overrides.claude …` and `af config set web.terminal_font_size_desktop …`.
 	// It is pinned against the real allowlist by TestManifestAgreesWithSettableKeys,
 	// so it can never become a claim the CLI does not honor. Global entries are
 	// uniformly true; false is reserved for repo-only keys outside these panes.
@@ -118,6 +118,12 @@ var manifestSkippedKeys = map[string]string{
 	// the number, and briefing an agent on it would invite setting a field that
 	// must only ever be moved by a migration.
 	"schema_version": "machine-managed migration bookkeeping, never user-set",
+	// The removed root agent's fields (#8247). They stay decodable so stale
+	// configs keep loading, but they set nothing: `af config set` refuses them
+	// and `af config migrate` removes them, so no editor or config agent should
+	// ever write them.
+	"root_agents": "removed feature kept decode-only for stale configs (#8247); refuse, never brief",
+	"root_agent":  "removed feature kept decode-only for stale configs (#8247); refuse, never brief",
 }
 
 // configManifest is the curated union table, in tier order (and, within a tier,
@@ -472,6 +478,18 @@ var configManifest = []ManifestEntry{
 		Formats:    formatTOMLJSON,
 	},
 	{
+		Key:        "remote_env",
+		Type:       "table",
+		Default:    "no table · nothing is injected",
+		Purpose:    "Environment variables the daemon injects into every off-box (ssh/sandbox/docker/hook) session: names are exact POSIX names in the [remote_env] names list — plus a per-host additive remote_env list on a [hosts.<name>] entry — resolved at provisioning from the daemon's environment or the operator env file named by file · values never live in config, argv, logs or API rows; the file must be a regular file owned by the daemon's user, mode 0600 or stricter, and is refused as a symlink · a named variable found in neither source fails the create by name · global-only: a repository must never name a credential the daemon holds, so a checked-in table or host leaf is a load error.",
+		Tier:       TierAdvanced,
+		Settable:   true,
+		Sources:    sourceGlobalOnly,
+		Precedence: precedenceGlobal,
+		Merge:      MergeReplace,
+		Formats:    formatTOMLJSON,
+	},
+	{
 		Key:        "limit_patterns",
 		Type:       "table",
 		Default:    "none · the built-in patterns are used",
@@ -582,10 +600,34 @@ var configManifest = []ManifestEntry{
 		Formats:    formatTOMLJSON,
 	},
 	{
+		Key:        "sandbox.push_credentials",
+		Type:       "bool",
+		Default:    "false",
+		Purpose:    "Let sessions on the free-form sandbox.ssh target `git push` their origin and run gh as you, with the daemon box's GitHub login fetched over the session's own af callback each time and never stored on the host (a listed host opts in with its own push_credentials) · global-only: only the operator decides that a target af cannot list may receive their GitHub authority.",
+		Tier:       TierAdvanced,
+		Settable:   true,
+		Sources:    sourceGlobalOnly,
+		Precedence: precedenceGlobal,
+		Merge:      MergeReplace,
+		Formats:    formatTOMLJSON,
+	},
+	{
+		Key:        "hook_credentials",
+		Type:       "table",
+		Default:    "no table · nothing is lent",
+		Purpose:    "Credential opt-ins for remote_hooks provision_cmd sandboxes (#5571): agent syncs the session's registered account into the per-session scope on the host provision_cmd returns — the same W7.3 write-back/reconcile/teardown mechanism a listed host gets; push lets them clone a private https origin at provision, git push and run gh as you, each fetched over the session's scoped callback and never stored on the machine · global or personal per-project, never checked in: whose credentials a machine may borrow is identity policy, the #3174 boundary.",
+		Tier:       TierAdvanced,
+		Settable:   true,
+		Sources:    sourceGlobalPersonal,
+		Precedence: precedenceGlobalPersonal,
+		Merge:      MergeTableByField,
+		Formats:    formatTOMLOnly,
+	},
+	{
 		Key:        "hosts",
 		Type:       "table",
 		Default:    "none",
-		Purpose:    "Named hosts sessions can run on · one entry per name with host (the ssh destination), and optional user, port, identity_file, workspace_root, host_key_verification and use_ssh_config (opt that host into your ssh_config) · set the whole table with compact JSON · global-only: af executes against these hosts and sends credentials to them, so no repo can set or extend the list.",
+		Purpose:    "Named hosts sessions can run on · one entry per name with host (the ssh destination), and optional user, port, identity_file, workspace_root, host_key_verification, use_ssh_config (opt that host into your ssh_config), remote_env (this host's additive set of injected environment names, #8236) and push_credentials (let its sessions push and run gh as you, off by default) · set the whole table with compact JSON · global-only: af executes against these hosts and sends credentials to them, so no repo can set or extend the list.",
 		Tier:       TierAdvanced,
 		Settable:   true,
 		Sources:    sourceGlobalOnly,
@@ -639,30 +681,6 @@ var configManifest = []ManifestEntry{
 		Sources:    sourceGlobalOnly,
 		Precedence: precedenceGlobal,
 		Merge:      MergeListReplace,
-		Formats:    formatTOMLJSON,
-	},
-	{
-		Key:        "root_agents",
-		Type:       "table",
-		Default:    "none",
-		Purpose:    "Legacy path map: repositories that always keep a session named root running · accepted forever for compatibility; use the current root_agent project profile for new configuration.",
-		Tier:       TierAdvanced,
-		Settable:   true,
-		Sources:    sourceGlobalOnly,
-		Precedence: precedenceGlobal,
-		Merge:      MergeMapByKey,
-		Formats:    formatTOMLJSON,
-	},
-	{
-		Key:        "root_agent",
-		Type:       "table",
-		Default:    "not enabled",
-		Purpose:    "Current project profile: whether a registered project keeps a session named root running, and the command it runs · set the whole table with compact JSON, or set enabled and program directly.",
-		Tier:       TierAdvanced,
-		Settable:   true,
-		Sources:    sourceGlobalPersonal,
-		Precedence: precedenceGlobalPersonal,
-		Merge:      MergeTableByField,
 		Formats:    formatTOMLJSON,
 	},
 	{

@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -88,6 +89,7 @@ type Instance struct {
 	// (#6662) started this session for, 0 for any other session. Kept so records
 	// written by that feature still load and round-trip; nothing reads it now.
 	BacklogItem int
+	provenance  // who created the session (push_credential_placement.go)
 	// Title is the title of the instance.
 	Title string
 	// Path is the path to the workspace.
@@ -119,6 +121,13 @@ type Instance struct {
 	// It gates only the automatic retry loop; an explicit restore may replace the
 	// runtime and clear it at the live boundary.
 	lostRestoreFailure LostRestoreFailure
+	// killNeedsOperator is the durable mark for an interrupted kill whose
+	// cleanup refusal cannot complete without operator action (#8265). It
+	// surfaces in snapshots and `af doctor`; the in-memory kill retry retires
+	// the row while it stands. Guarded by mu.
+	killNeedsOperator *KillNeedsOperatorData
+	// killPending is the pending kill behind a tombstone (#8381). Guarded by mu.
+	killPending *KillPendingData
 	// rebuildTeardownPending records that a recovery rebuilt the worktree at a
 	// new identity but did not finish tearing down the sessions that survived
 	// the deletion. `rebuilt` inside respawnWithConversation is re-derived per
@@ -444,6 +453,21 @@ type Instance struct {
 	// onto client projections by ReconcileSetupHookFailed; surfaces render it
 	// under SetupHookFailedPrefix. Mutex-protected; see setup_hook_failed.go.
 	setupHookFailed string
+	// accountRefresh is the daemon credential broker's verdict on this
+	// session's synced claude or codex account, when it needs attention
+	// (#8340): "refresh failed: …", "login required: …" or "refresh
+	// unsupported: …". Projection-only — the daemon's broker loop sets it on
+	// every off-box row it refreshes for, ForStorage drops it, and clients
+	// mirror it by ReconcileAccountRefresh; surfaces render it under
+	// AccountRefreshPrefix. Mutex-protected; see account_refresh_note.go.
+	accountRefresh string
+	// remoteEnvEntries is the name+source projection of the operator env
+	// variables provision injected (#8236) — which names af resolved and
+	// whether each came from the daemon environment or the env file. The type
+	// carries no value field by construction, so the row, `af sessions get`
+	// and every JSON surface are safe by shape. Persisted like
+	// agentConfigSkipped and refreshed by every reprovision.
+	remoteEnvEntries []remoteenv.Entry
 	// hostedRemotely marks an instance running INSIDE a sandbox, where the daemon
 	// holds the session as a remote workspace (guidance.go, #5571 W3.3).
 	hostedRemotely       bool
@@ -460,6 +484,7 @@ type Instance struct {
 	// Durable delivery and pane-churn evidence; never a semantic claim (#3168).
 	lastPromptAttemptAt      time.Time
 	lastPromptDeliveryStatus PromptDeliveryStatus
+	lastPromptDeliveryNote   string // why a settled verdict reads as it does (#8417)
 	lastPaneChurnAt          time.Time
 	// runtimeReplacedAt is when this process last retired the idle evidence
 	// for a new runtime; in memory only.
@@ -689,6 +714,14 @@ type Instance struct {
 	// setup; restored instances don't need it (the persisted
 	// external_worktree flag carries the semantics from then on).
 	inPlace bool
+	// seedWorktree is the pre-seeded checkout the provisioning daemon adopted
+	// for this session (provision_cmd's "workspace_seed", #5571 W11) — set
+	// only inside the agent-server that received it via --seed-worktree. When
+	// non-empty the worktree handle binds that path through
+	// NewGitWorktreeSeeded rather than deriving an af-created linked-worktree
+	// placement: the seed IS the session's workspace, on a branch the
+	// provision's adopt step already checked out there.
+	seedWorktree string
 	// branchPrefix is the caller-resolved snapshot for a fresh local worktree.
 	// branchPrefixResolved distinguishes an explicit empty prefix from a legacy
 	// direct constructor that should resolve the value when provisioning begins.
@@ -700,15 +733,10 @@ type Instance struct {
 
 	// carriedConversation is a conversation this instance's next launch should
 	// come up on instead of a new one, set before the agent tab holds a record.
-	// Two callers set it: the daemon's root-agent heal (#2616), through
-	// NewInstance's InstanceOptions.ResumeConversation, which reaps the vanished
-	// root's record and creates a replacement in place where every other Lost
-	// session is re-spawned on its own surviving record; and an in-sandbox
-	// agent-server handed the tab's record (SetResumeRecordedConversation:
-	// adopted and FirstTimeSetup launches). Either way it is the session's own
-	// recorded conversation, and a launch judges it as the tab's record is
-	// judged (#7209 review R2, #7222). Not consumed by a launch
-	// (root-recreate classification reads it afterwards); retired when the
+	// Its caller is an in-sandbox agent-server handed the tab's record
+	// (SetResumeRecordedConversation: adopted and FirstTimeSetup launches). It
+	// is the session's own recorded conversation, and a launch judges it as the
+	// tab's record is judged (#7209 review R2, #7222). Retired when the
 	// account changes (retireConversationsLocked, #6189). A
 	// REQUEST, not a fact: honored only when the resolved command can express it,
 	// and the session's conversation is whatever the launch committed to Tabs[0].
@@ -716,8 +744,7 @@ type Instance struct {
 	// launchStartedOnCarried records that the launch which committed Tabs[0]'s
 	// conversation started the agent ON carriedConversation's id, because no
 	// store held a transcript for it, rather than resuming it: the id survived
-	// and its history did not. Not persisted; the root heal's recreate
-	// classification reads it right after that launch (#7226 review R1).
+	// and its history did not.
 	launchStartedOnCarried bool
 
 	// reportedConversation is the last conversation a remote agent-server reported
@@ -750,35 +777,9 @@ type Instance struct {
 	// a failed write is retried on the next tick. Guarded by mu.
 	conversationUnpersisted bool
 
-	// carriedTabs is the tab roster a PREVIOUS record held, to be rebuilt onto
-	// this instance once its agent tab is live (#2628). It has the same single
-	// caller as carriedConversation — the root-agent heal, the one path that
-	// replaces the record instead of re-spawning into it — and exists for the
-	// same reason: the general Lost-restore path reconnects every persisted tab
-	// by name, so without this a root that had a terminal, a process, a web, or
-	// an editor tab comes back with only its agent tab after a tmux outage.
-	//
-	// Written once by NewInstance and consumed once by restoreCarriedTabs, which
-	// clears it under i.mu so a second launch of the same object cannot rebuild
-	// the same tabs twice.
-	carriedTabs []TabData
 	// pendingMetadataTabs stages tabs restored from a record whose workspace did not
 	// survive; see appendPendingMetadataTabsLocked for why they are staged (#3062).
 	pendingMetadataTabs []TabData
-
-	// carriedRecreateNotice is an UNACKNOWLEDGED re-create notice inherited from
-	// the record this create replaces (#2629). A root can lose its history and
-	// then have tmux die again before anyone opens its pane; the second heal
-	// classifies the second replacement, which answers a different question, so
-	// without this floor a clean second heal would erase the warning about the
-	// first. Write-once by NewInstance; read on every (re)classification.
-	carriedRecreateNotice RootRecreateContext
-
-	// rootRecreateContext is the one-shot note a re-created root carries when it
-	// did not demonstrably come back on its prior conversation (#2629). Set at
-	// first launch by noteRecreateContext, persisted, rendered on the row by
-	// every rail, and cleared the first time a client opens the session's pane.
-	rootRecreateContext RootRecreateContext
 
 	attention *Attention
 	// dialogHoldFlagged: see DialogHoldFlagged (dialog_hold.go). Persisted.
@@ -940,49 +941,10 @@ type Instance struct {
 	// the bound backend's own cleanup identity is authoritative then, and a
 	// stale refused handle must not be republished over it (#6791).
 	failedRuntimeCleanup *RuntimeCleanupData
-	// pendingTabCleanup holds the tmux cleanup handles of tabs already durably
-	// removed from Tabs whose teardown was never confirmed (#2669). Guarded by
-	// i.mu like Tabs, because a close stages both under one acquisition and a
-	// spawn must reserve against both in the same critical section. It is
-	// deliberately NOT part of the roster: nothing renders or respawns from it.
-	pendingTabCleanup []TabCleanupData
-
-	// pendingRemoteClose is pendingTabCleanup for off-box tabs: closes the
-	// sandbox never confirmed (#5957). Persisted with the session; retried by
-	// ReconcileOffBoxTabs. Guarded by i.mu.
-	pendingRemoteClose []RemoteTabCleanupData
-	// tabCreateIntents holds the minted ids of remote creates whose outcome was
-	// uncertain, keyed by request shape, so a retry reuses the id (#5958).
-	// Guarded by i.mu; in memory — a restart before the retry loses the mapping,
-	// and the sandbox's own roster then still holds the tab it started.
-	tabCreateIntents map[string]*tabCreateIntent
-	// tabTeardown serializes teardown attempts per tab id (lockTeardown).
-	tabTeardown map[string]*teardownGate
-
-	// tabSpawnClaims reserves the FULL tmux session names of sibling spawns
-	// still in flight — derived under i.mu, released once the append resolves
-	// (#5571 W4.3). uniqueTabTmuxNameReserving consults it alongside the roster
-	// and pendingTabCleanup so two concurrent creates never derive the same
-	// name: without it a loser's new-session collides inside tmux on the
-	// winner's name and Start's failed-spawn cleanup kill-sessions that name —
-	// the winner's live session. Guarded by i.mu; lazily allocated since an
-	// instance that never spawns a sibling never needs it.
-	tabSpawnClaims map[string]bool
-
-	// tabDisplayClaims is tabSpawnClaims for the roster DISPLAY name: names
-	// derived by in-flight creates but not yet on i.Tabs. Guarded by i.mu.
-	tabDisplayClaims map[string]bool
-
-	// tabCreateInFlight reserves the stable ids of supplied-id creates still
-	// in flight — claimed under i.mu at the early check, released when the
-	// owning create returns (#5571 W4.3). The roster dedupes same-id creates
-	// only AFTER they spawn, which cannot undo a duplicate command's side
-	// effects — a replayed `deploy.sh` that ran twice already deployed twice.
-	// The claim serializes same-id creates instead: a second request joins on
-	// the owner's done channel and resolves through the roster recheck, so a
-	// matching retry adopts without spawning and a mismatched one refuses
-	// before spawning. Guarded by i.mu; lazily allocated.
-	tabCreateInFlight map[string]*tabCreateClaim
+	// tabRuntimeState carries the tab-lifecycle bookkeeping — embedded, so the
+	// fields promote and every `i.field` access is unchanged (file-length lint
+	// split; see instance_tab_state.go).
+	tabRuntimeState
 
 	// unreachableSince/unreachableErr are the live-probe OUTAGE observation
 	// (#5571 W1.3): set when a remote observation goes unanswered, retired on
@@ -996,4 +958,35 @@ type Instance struct {
 	// observed. Guarded by i.mu.
 	unreachableSince time.Time
 	unreachableErr   string
+
+	// paused is the durable idle-pause marker (#5571 W11): non-nil while this
+	// session's hook-provisioned sandbox is deliberately suspended — remoteClient
+	// is nil, the transport was quiesced, and pause_cmd ran at paused.Since.
+	// Persisted (unlike unreachable) because only the marker separates a
+	// suspended host from a dead one after a daemon restart: while held, the
+	// sweep never probes the row and never reports it lost, and kill reaches
+	// delete_cmd through the dead-remote shape. Guarded by i.mu.
+	paused *PausedData
+	// pausing/resuming mark a suspend/resume transition in flight — for the
+	// sweep's skip and the surfaces' "resuming" glyph. Transition state:
+	// in-memory only, never persisted. Guarded by i.mu.
+	pausing  bool
+	resuming bool
+	// lastExternalContact is when an op or client attach last targeted this
+	// session (stamped by EnsureRemoteAwake and the attach funnels). The idle
+	// evaluator requires no such contact for the whole pause_after window.
+	// Guarded by i.mu.
+	lastExternalContact time.Time
+	// pauseGate serializes suspend and resume and coalesces concurrent resumes
+	// — non-nil exactly while a transition runs, released by closing its done
+	// channel; its err lets waiters share a failed resume (#5571 W11).
+	// Guarded by its own pauseGateMu, separate from i.mu, because waiters block
+	// on the channel for minutes while i.mu is the session's hot lock.
+	pauseGateMu sync.Mutex
+	pauseGate   *pauseTransition
+	// hostWake is the speculative resume_cmd in flight for a host af did not
+	// pause, and hostWakeFailure why the last one failed (#8339). In memory only:
+	// a restarted daemon asks the host itself. Guarded by i.mu.
+	hostWake        *hostWake
+	hostWakeFailure string
 }

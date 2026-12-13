@@ -107,6 +107,7 @@ import {
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
+import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
 import { defaultFilter, filterSessions, loadFilter, persistFilter, withKind } from "./filter.js";
 import { deleteProjectStatement, loadProjectChoice, persistProjectChoice, pickerProjects, projectSummaries, reconcileProject, sameDeleteProjectStatement, scopeToProject } from "./project.js";
@@ -1114,6 +1115,15 @@ function openModal(m: ModalHandle, focusCard = false, explicitInvoker?: ModalInv
   });
 }
 
+/** Opens the `?` keys overlay (#8270): the static legend of the keyboard model,
+ *  generated from the same KEY_BINDINGS table decideKey dispatches on. Both entry
+ *  points land here — the `?` key (a nav-mode binding) and the appbar's Keys
+ *  button. focusCard puts focus inside the dialog (there is no field to focus),
+ *  and closeModal restores it on Escape / `?` / Close. */
+function openKeysOverlay(): void {
+  openModal(keysOverlay(() => closeModal()), true);
+}
+
 /** Opens the conversational config assistant (#2467): spawn-or-reuse, stream into a
  *  chat overlay, reap on close. Needs a token (a tokenless "" client is authorized —
  *  only a null token, "not authorized yet", is refused). One at a time. */
@@ -1245,23 +1255,8 @@ function openConfirm(
   const target = { id: session.id, title: session.title };
   const dialogGeneration = ++modalGeneration;
   const immediateRestore = action === "restore" && !restoreRequiresConfirmation(session);
-  const hasRootAcknowledgment = action === "kill" && session.is_root === true;
-  const refreshRootConsent = (latest: SessionData | undefined): boolean => {
-    // Consent may get stronger while this dialog is open, never weaker. Keeping
-    // the existing acknowledgment after root → non-root is harmless.
-    if (action === "kill" && latest?.is_root === true && !hasRootAcknowledgment) {
-      openConfirm("kill", { ...session, title: latest.title, is_root: true }, invoker);
-      return true;
-    }
-    return false;
-  };
   const mountConfirmation = (m: ModalHandle) => {
     openModal(m, true, invoker);
-    // This also covers retained failed dialogs. The shared close path removes
-    // the watch before restoring focus or mounting another modal.
-    const refresh = () => { refreshRootConsent(store.get().sessions.find(s => s.id === target.id)); };
-    stopModalProjectionWatch = store.subscribe(refresh);
-    refresh();
   };
   const onConfirm = () => {
     const tok = token;
@@ -1274,10 +1269,6 @@ function openConfirm(
       modal.setError("This session is no longer available to delete.");
       return;
     }
-    // A queued submit can still come from a replaced generic form. Re-read
-    // the projection at the point of mutation even though the watch refreshes
-    // the visible dialog as soon as the root identity changes.
-    if (refreshRootConsent(latest)) return;
     if (action === "restore" && pendingRestores.has(target.id)) return;
     const m = modal;
     const requestGeneration = action === "restore" ? connectionGeneration : 0;
@@ -1391,7 +1382,6 @@ function openConfirm(
       action,
       sessionTitle: target.title,
       immediateRestore,
-      isRoot: hasRootAcknowledgment,
       archived: isArchived(session),
       offBox: isOffBoxWorkspace(session),
       externalWorktree: session.worktree?.external_worktree === true,
@@ -3745,6 +3735,7 @@ const actions = {
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
   openConfigAssistant: doOpenConfigAssistant,
+  openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
@@ -3941,8 +3932,8 @@ function onEvent(ev: WireEvent): void {
   // project" observable (openAddProject writes and closes; the echoed event surfaces
   // it). It then FALLS THROUGH to the session reducer, whose projects.changed case
   // (sessions.ts) requests a Snapshot resync so the derived-from-sessions half of the
-  // project view (and any dropped root_agents opt-in) also settles against
-  // authoritative state after a delete — without the fall-through that branch is dead.
+  // project view also settles against authoritative state after a delete — without
+  // the fall-through that branch is dead.
   if (ev.type === "projects.changed") {
     requestProjectsResync();
   }
@@ -4338,6 +4329,9 @@ function onKeydown(e: KeyboardEvent): void {
   switch (action.kind) {
     case "closeModal":
       closeModal();
+      break;
+    case "openKeys":
+      openKeysOverlay();
       break;
     case "select":
       moveSelection(action.id);

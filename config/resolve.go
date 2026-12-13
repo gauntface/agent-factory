@@ -173,8 +173,7 @@ var resolveRepoForBound = func(repo *RepoContext) (*ResolvedConfig, error) {
 // resolution itself is ordinary file I/O — global/legacy/checked-in/personal
 // TOML — that an unavailable mount can stall indefinitely. A caller that must
 // answer (the TUI's off-loop refresh) bounds the read here (#4889 review).
-// Same pattern as resolveConfigForRepoInspectionWithGlobalAndPersonalContext,
-// plus the per-repo flight above so a wedged read never multiplies workers; the
+// It adds the per-repo flight above so a wedged read never multiplies workers; the
 // observation record is kept because this is the runtime, not inspection,
 // resolve — a worker that finishes after its callers timed out recorded a
 // load that genuinely happened.
@@ -290,49 +289,6 @@ func resolveConfigForRepoInspectionWithGlobalAndPersonal(repo *RepoContext, glob
 	}
 	warnRetainedLegacyBareRepoConfig(repo)
 	return resolved, nil
-}
-
-// resolveConfigForRepoInspectionWithGlobalAndPersonalContext bounds the
-// complete read-only resolution, including filesystem-backed legacy,
-// checked-in, and personal config loads. Repository subprocesses already
-// receive their own deadlines, but an unavailable mount can stall an ordinary
-// file read too; inspection callers must be able to return an unknown result
-// when that happens.
-func resolveConfigForRepoInspectionWithGlobalAndPersonalContext(ctx context.Context, repo *RepoContext, global *Config, personal *sourceDocument) (*ResolvedConfig, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("context is required for bounded repo inspection")
-	}
-	if repo == nil {
-		return nil, fmt.Errorf("repo context is required")
-	}
-	if global == nil {
-		return nil, fmt.Errorf("global config snapshot is required for read-only repo inspection")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("inspect repository config: %w", err)
-	}
-	type result struct {
-		resolved *ResolvedConfig
-		err      error
-	}
-	done := make(chan result, 1)
-	go func() {
-		resolved, err := resolveConfigForRepoInspectionWithGlobalAndPersonal(repo, global, personal, true)
-		done <- result{resolved: resolved, err: err}
-	}()
-	select {
-	case outcome := <-done:
-		return outcome.resolved, outcome.err
-	case <-ctx.Done():
-		// A completed read is an answer even if its caller's deadline became ready
-		// at the same instant. Prefer it before classifying the observation unknown.
-		select {
-		case outcome := <-done:
-			return outcome.resolved, outcome.err
-		default:
-			return nil, fmt.Errorf("inspect repository config: %w", ctx.Err())
-		}
-	}
 }
 
 // ResolveConfigForIdentityDecisionFromGlobal resolves the same effective config
@@ -595,7 +551,7 @@ func projectPersonalDocumentForRoots(identityRoot, workspaceRoot string, strict 
 // could not answer — most often a deadline the box could not meet — is
 // UNKNOWN, never "no personal layer" (#6746): resolving the lower layers as
 // if the user had configured none silently rewrote per-project
-// default_program/program_overrides/root_agent for the rest of the process.
+// default_program/program_overrides for the rest of the process.
 // The caller's budget already bounded the asking; whatever outlives it is
 // propagated so the caller fails or narrates the resolve instead of launching
 // a session on fabricated absence.

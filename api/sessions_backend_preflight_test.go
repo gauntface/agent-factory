@@ -72,6 +72,9 @@ func stubCreate(t *testing.T) **daemon.CreateSessionRequest {
 // measuring.
 func setCreateFlags(t *testing.T, name, repo, backend string) {
 	t.Helper()
+	// See setSessionsCreateFlags: the create's session claim must not resolve
+	// a caller's pane identity when the suite runs inside an af session.
+	t.Setenv("TMUX", "")
 	prevName, prevPrompt, prevProgram, prevBackend := createNameFlag, createPromptFlag, createProgramFlag, createBackendFlag
 	prevHere, prevInPlace, prevRepo := createHereFlag, createInPlaceFlag, repoFlag
 	createNameFlag, createPromptFlag, createProgramFlag, createBackendFlag = name, "", "", backend
@@ -113,7 +116,7 @@ func TestSessionsCreatePreflightFollowsResolvedBackend(t *testing.T) {
 		{name: "--backend local overrides a docker repo", repoBackend: "docker", flagBackend: "local", wantPreflight: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			useTempConfig(t)
 			silenceStdio(t)
 
 			repoRoot := newBackendRepo(t, tc.repoBackend)
@@ -142,7 +145,7 @@ func TestSessionsCreatePreflightFollowsResolvedBackend(t *testing.T) {
 // turn into skipping it everywhere. A local create with a missing agent binary
 // is still refused before the daemon is asked to do anything.
 func TestSessionsCreateStillRefusesOnLocalPreflightFailure(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := newBackendRepo(t, "")
@@ -177,7 +180,7 @@ func TestSessionsCreateStillRefusesOnLocalPreflightFailure(t *testing.T) {
 // the same as the prerequisites failing, and it must not be reported as one:
 // the user hears about the backend value they typed, not about tmux.
 func TestSessionsCreateSurfacesUnresolvableBackend(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	silenceStdio(t)
 
 	repoRoot := newBackendRepo(t, "moonbase")
@@ -223,7 +226,7 @@ func TestSendPromptCreatePreflightFollowsResolvedBackend(t *testing.T) {
 		{name: "repo config hook", repoBackend: "hook"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			useTempConfig(t)
 			silenceStdio(t)
 			resetSendPromptState(t)
 

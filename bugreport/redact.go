@@ -295,6 +295,16 @@ func (r *redactor) noteSession(d *session.InstanceData) {
 	r.noteTmuxName(d.TmuxName)
 	r.noteTitle(d.Title)
 	r.noteTitle(d.Worktree.SessionName)
+	// The tree's two title-shaped fields (#8235 PR 3): Parent IS a resolved
+	// session title, and ReportTo is one whenever it is not a reserved
+	// literal ("human" is never user-authored; "root" is an ordinary session
+	// title since the root agent was removed in #8250). Registering them
+	// scrubs the names from the log tail even when the parent or the
+	// report target is a session whose own row is not in the bundle.
+	r.noteTitle(d.Parent)
+	if d.ReportTo != "human" {
+		r.noteTitle(d.ReportTo)
+	}
 	// A sibling worktree path carries a sanitized and possibly truncated title
 	// segment, which can differ byte-for-byte from both display-title fields. It
 	// is still user-authored title data, so register the exact representation the
@@ -387,6 +397,19 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Title != "" {
 		d.Title = redactedMarker
 	}
+	// Parent is the resolved parent TITLE (#8235 PR 3) — the same
+	// user-chosen text Title carries. ReportTo is a mail address that is
+	// either the reserved literal "human" or a session title, both
+	// of them nameable by user text, so it takes the same marker. ParentID
+	// stays verbatim: it is a minted instance id like ID above, and it is
+	// what lets a bundle still correlate the child row with its parent
+	// once the titles are gone.
+	if d.Parent != "" {
+		d.Parent = redactedMarker
+	}
+	if d.ReportTo != "" {
+		d.ReportTo = redactedMarker
+	}
 	// Program and RuntimeProgram are the session-level analogues of
 	// TabData.Command, which
 	// redactTabData drops wholesale as user-supplied — and it is user-supplied in
@@ -421,6 +444,16 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// naming the machine. An unset host stays unset.
 	if d.Host != "" {
 		d.Host = redactedHostPlaceholder(d.Host)
+	}
+	// RemoteEnv carries the operator-chosen variable NAMES injected into this
+	// session (#8236). A name is operator-picked text that can name an internal
+	// service, so it takes Account's trade — the marker keeps the count and the
+	// per-entry Source enum legible without publishing the names. The VALUE is
+	// never in the record: remoteenv.Var.Value is json:"-" and never marshals.
+	for i := range d.RemoteEnv {
+		if d.RemoteEnv[i].Name != "" {
+			d.RemoteEnv[i].Name = redactedMarker
+		}
 	}
 	// AccountAgent is the namespace Account was selected in (#4430 round 4).
 	// af only writes the credential-boundary agent enum there — the same value
@@ -553,6 +586,16 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Unreachable != nil && d.Unreachable.Error != "" {
 		d.Unreachable.Error = redactedMarker
 	}
+	// A pending kill's cause is the same transport detail, and its remedy spells
+	// out the title and the project path (#8381). State, age and count stay.
+	if d.KillPending != nil {
+		if d.KillPending.LastCause != "" {
+			d.KillPending.LastCause = redactedMarker
+		}
+		if d.KillPending.Remedy != "" {
+			d.KillPending.Remedy = redactedMarker
+		}
+	}
 	// CallbackUnavailable is a reason string minted from an error — mint
 	// refusals and revalidation failures can embed the operator's configured
 	// callback endpoint or sandbox host detail (e.g. the callback_url an
@@ -565,6 +608,19 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// command's output — user-chosen text, not a minted enum.
 	if d.SetupHookFailed != "" {
 		d.SetupHookFailed = redactedMarker
+	}
+	// AccountRefresh is the credential broker's verdict (#8340): it names the
+	// account and can quote a credential path under the AF home or the token
+	// endpoint's error text. Never token material, but user-chosen text.
+	if d.AccountRefresh != "" {
+		d.AccountRefresh = redactedMarker
+	}
+	// LastPromptDeliveryNote is a daemon-composed sentence (#8417). Today it is
+	// one of a fixed pair, but nothing pins the field to that pair, and the
+	// verdict it explains survives in LastPromptDeliveryStatus, so it takes the
+	// marker like the other free-text notes above.
+	if d.LastPromptDeliveryNote != "" {
+		d.LastPromptDeliveryNote = redactedMarker
 	}
 	// AgentConfigSkipped entries each name an operator-declared agent:file and
 	// the reason af could not place it (#6337): the reason quotes the file's
@@ -670,6 +726,15 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Worktree.RelocationRecovery != nil {
 		d.Worktree.RelocationRecovery.AlternatePath =
 			r.collapsePathField(d.Worktree.RelocationRecovery.AlternatePath)
+	}
+	// The needs-operator mark (#8265): Path is the recorded worktree path —
+	// collapsePathField like every other. Refusal is af-authored refusal text
+	// quoting the path and the observed occupant — the same class as
+	// LostRestoreFailure.Error, so scrubDiagnostic. Kind is a bounded enum and
+	// Occupant a branch ref or af-minted occupant kind — classified verbatim.
+	if d.KillNeedsOperator != nil {
+		d.KillNeedsOperator.Path = r.collapsePathField(d.KillNeedsOperator.Path)
+		d.KillNeedsOperator.Refusal = r.scrubDiagnostic(d.KillNeedsOperator.Refusal)
 	}
 	// LostRestoreFailure.Error is af-authored — daemon/lostrestore.go stores the
 	// terminal error of the automatic restore loop — but every constructor that

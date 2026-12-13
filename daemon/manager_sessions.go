@@ -306,8 +306,12 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		// acquired above, which rules out a same-name replacement appearing
 		// mid-teardown (#3413) — see Instance.KillTrustingOwnLifecycleLock.
 		teardownErr = instance.KillTrustingOwnLifecycleLock()
+		teardownErr = m.retryKillAfterWake(repoID, instance, stage, teardownErr)
 		restoreCheckpoint()
 		if session.TeardownStateUnknown(teardownErr) {
+			if _, perr := m.recordKillFailure(repoID, instance, teardownErr); perr != nil {
+				m.warn().Printf("session %q: could not persist the state of its pending kill (the daemon's next attempt writes it again): %v", req.Title, perr)
+			}
 			return resolved, m.retainedKillTeardownError(req.Title, teardownErr)
 		}
 		// Checkpoint the settled live teardown BEFORE either fallible tail step.
@@ -369,6 +373,24 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 				m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept, and no second descriptor cleanup may start in this process — restart the daemon before retrying if the first worker does not settle: %v", req.Title, teardownErr)
 				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; this one is not retried automatically — restart the daemon before retrying once the cause clears: %w", req.Title, teardownErr)}
 			}
+			// A ghost has no live instance to carry the needs-operator mark,
+			// so its durable row carries it directly: stamp the refusal class
+			// that cannot heal without the operator (#8265), and clear a stale
+			// one when a different, healable failure now owns the teardown.
+			if session.KillCleanupNeedsOperator(teardownErr) {
+				data.KillNeedsOperator = session.NewKillNeedsOperatorData(teardownErr, data.Worktree.WorktreePath, nowFunc())
+				if persistErr := m.persistGhostCleanupStall(repoID, data); persistErr != nil {
+					teardownErr = errors.Join(teardownErr, fmt.Errorf("persist the needs-operator mark: %w", persistErr))
+				}
+				m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept and marked needs-operator — run the kill again once the cause clears: %v", req.Title, teardownErr)
+				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; it is marked needs-operator — inspect the refusal, then kill the session again once af can prove it: %w", req.Title, teardownErr)}
+			}
+			if data.KillNeedsOperator != nil {
+				data.KillNeedsOperator = nil
+				if persistErr := m.persistGhostCleanupStall(repoID, data); persistErr != nil {
+					teardownErr = errors.Join(teardownErr, fmt.Errorf("clear the stale needs-operator mark: %w", persistErr))
+				}
+			}
 			m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept, but nothing will retry it automatically (a ghost has no live instance for the poll to visit) — retry the kill once the cause clears: %v", req.Title, teardownErr)
 			return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; this one is not retried automatically — run the kill again once the cause clears: %w", req.Title, teardownErr)}
 		}
@@ -419,21 +441,18 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	}
 
 	m.mu.Lock()
-	if current := m.instances[key]; current == nil || current == instance || stableIDMatchesForDaemon(current.ID, targetID) {
+	// An empty targetID is a wildcard under stableIDMatchesForDaemon — a
+	// ghost kill of a legacy no-id record must not untrack whatever live
+	// same-key entry a racing title-reuse just tracked. Mirror the
+	// --forget-record guard (#8286 review P3-2): current==nil covers the
+	// normal ghost kill (key unoccupied) and current==instance covers the
+	// live kill; a foreign same-key successor stays tracked for its own
+	// lifecycle.
+	if current := m.instances[key]; current == nil || current == instance || (targetID != "" && current.ID == targetID) {
 		delete(m.instances, key)
 		// Same critical section as the record's removal, so the runtime state
 		// cannot outlive the session it describes (#3031).
 		m.forgetSessionRuntimeStateLocked(repoID, instance)
-	}
-	if session.IsReservedTitle(req.Title) {
-		// An explicit kill is honored only briefly: the ensure loop suppresses
-		// re-creation for rootKillHealDelay, then self-heals a still-configured
-		// root (#1223). Config (root_agents) is the source of truth — removing
-		// the repo from it is the only permanent stop. Recorded even for
-		// unconfigured repos (harmless — the loop never visits them — and it
-		// keeps kill-vs-config-change ordering race-free).
-		m.rootKilledAt[repoID] = nowFunc()
-		m.info().Printf("root agent for repo %s killed by user; the ensure loop will re-create it in ~%s unless the repo is removed from root_agents", repoID, rootKillHealDelay)
 	}
 	m.mu.Unlock()
 	return resolved, nil
@@ -565,6 +584,27 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf(
 			"target session %q still owes the teardown of the runtime its rebuilt worktree replaced; prompt not delivered; its recovery retries on its own", req.Title))
 	}
+	// Resume a paused row before any byte heads for the transport (#5571 W11):
+	// the send is the op that wakes it, not the other way around. A resume
+	// failure never reached a pane — refundable like every refusal above.
+	// This must also precede the dispatch open below: a paused row cannot
+	// accept a send at all, and an early return here must not leak a dispatch
+	// that no transport ever carried.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		releaseObservationFence()
+		return session.PromptCouldNotConfirm, notAttempted(err)
+	}
+	// Every refusal above ran, so the send is about to transport: a send from
+	// another session or a task opens the target's dispatch HERE — before the
+	// byte crosses, on the resolved project and instance (never the request's
+	// optional scope, which an unscoped send leaves empty). Opening first is
+	// the ordering the completion contract needs (Codex on #8254): a finish
+	// landing mid-transport closes THIS record rather than reporting
+	// unlinked, and no post-send gap can mint an open dispatch behind a
+	// completion that already ran. If the transport then proves nothing
+	// arrived, the record this send opened is retired below — a pre-existing
+	// dispatch is never this send's to close.
+	dispatch, dispatchOpened := m.openSendDispatch(repoID, instance, req)
 	// Deliver through the agent-server (#1592 Phase 2 PR4), not the tmux-shaped
 	// Backend method — the daemon's delivery path is runtime-agnostic. SendPrompt
 	// is the reliable command path automated deliveries need. This crosses the
@@ -576,11 +616,24 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 	releaseObservationFence()
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
+	// An unproven send to a remote whose host has stopped answering wakes it
+	// now rather than after the poll's 60s probe window, and is settled once the
+	// host reconnects (#8417).
+	// A dispatch this send opened is handed along: if the settlement later
+	// proves the prompt never arrived, that dispatch is retired with it.
+	ownedDispatch := ""
+	if dispatchOpened && !dispatchUndelivered(status, err) {
+		ownedDispatch = dispatch.ID
+	}
+	m.wakeAfterUnprovenSend(repoID, instance, status, err, confirmation, attemptedAt, ownedDispatch)
 	// Delivery evidence changes the row even when liveness does not. Publish it
 	// immediately so list clients can distinguish a confirmed miss from #3162's
 	// honest could-not-confirm instead of waiting for the status poll.
 	if perr := m.persistSettlement(repoID, key, instance); perr != nil {
 		m.warn().Printf("prompt delivery evidence for %q: %v", instance.Title, perr)
+	}
+	if dispatchOpened && dispatchUndelivered(status, err) {
+		m.closeUndeliveredDispatch(repoID, dispatch.ID)
 	}
 	if err != nil {
 		// The adoption-discharge refusal is the ONE send-path error that is not

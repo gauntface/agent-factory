@@ -44,6 +44,14 @@ import (
 //     (remoteClient == nil). The daemon's handoff-recovery gate (#5634) calls
 //     it to refuse retrying a mission on a client-less row before a readiness
 //     wait would burn against the deadRemoteAgentServer sentinel.
+//   - PushCredentialPlacement — reads i.backend and its runtime handle under one
+//     i.mu.RLock (#5571 W7.8), because a teardown clears that handle under i.mu;
+//     reading the backend through currentBackend() and then the handle unlocked
+//     is exactly the race the security review of #6433 found.
+//   - RuntimeMachine — the same handle, under the same lock, for the same reason:
+//     the host-sharing rule reads every live session's machine (#5571 W7.8).
+//   - recordReprovisionPlacement — reads the backend kind under one
+//     i.mu.RLock, then records the planned placement with no lock held.
 //   - DockerStagingDirClaim — reads i.backend under i.mu.RLock so the backend
 //     lookup AND runtimeCleanupData's cleanup-pointer copy share the lock the
 //     cleanup writers (resetRemoteRuntime, clearDischargedRuntimeCleanup)
@@ -78,7 +86,28 @@ var backendReadersUnderLock = map[string]bool{
 	"FromInstanceDataWithContext":   true, // the same constructor body; FromInstanceData delegates to it (#6446)
 	"ReattachSandbox":               true,
 	"RemoteRuntimeUnbound":          true,
+	"PushCredentialPlacement":       true,
+	"RuntimeMachine":                true,
+	"recordReprovisionPlacement":    true,
 	"DockerStagingDirClaim":         true,
+	// hookRunFacts / rebindHookTransport (#5571 W11) read i.backend inside the
+	// same i.mu.RLock section that snapshots the fields beside it (the
+	// provisioner whose env the hook script needs; the teardown and flag set
+	// bindProvisionResult re-consumes), so the read and its companions stay
+	// consistent — the PushCredentialPlacement shape.
+	"hookRunFacts":        true,
+	"rebindHookTransport": true,
+	// reattachSandbox (#5571 W11) — the resume path's internal entry — reads
+	// i.backend only inside stillCurrentLocked, the row-identity re-check it
+	// calls under i.mu twice (RLock before the orphan sweep, Lock when
+	// binding): the ReattachSandbox shape, on the path that bypasses its
+	// paused-row refusal.
+	"reattachSandbox": true,
+	// HookRuntimeUnbound / setHostWakeFailureLocked (#8339) read i.backend under
+	// i.mu beside the fields they answer for: the unbound-runtime flags, and the
+	// wake failure mirrored onto that backend's transport.
+	"HookRuntimeUnbound":       true,
+	"setHostWakeFailureLocked": true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

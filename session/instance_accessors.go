@@ -213,6 +213,9 @@ func (i *Instance) MarkUserKilled() {
 		// tombstone, including when OpNone means noteStateChangeLocked is a no-op.
 		i.runtimeEvidenceGeneration.Add(1)
 		i.userKilled = true
+		if i.killPending == nil {
+			i.killPending = NewKillPendingData(time.Now())
+		}
 		// The tombstone permanently disables automatic restore, so an armed
 		// environmental wait becomes a promise nothing can keep — every client
 		// would report "waiting on the environment" while only the tombstone's
@@ -302,6 +305,22 @@ func (i *Instance) GetWorktreePath() string {
 		return ""
 	}
 	return gw.GetWorktreePath()
+}
+
+// GetResolvedWorktreePath returns the worktree path resolved against the
+// daemon's launch cwd — the spelling filesystem observers outside session/git
+// must use on a relative persisted path, since the daemon chdir'd onto the AF
+// home after launch (#8082's resolution frame, applied for the #6979
+// disk-pressure watch). Empty when the instance has no worktree.
+func (i *Instance) GetResolvedWorktreePath() string {
+	i.mu.RLock()
+	gw := i.gitWorktree
+	i.mu.RUnlock()
+
+	if gw == nil {
+		return ""
+	}
+	return gw.ResolvedWorktreePath()
 }
 
 // GetWorktreeRelocationCandidates returns both durable pathnames retained after
@@ -408,7 +427,10 @@ func (i *Instance) GetWorktreeCleanupImpact() (WorktreeCleanupImpact, bool) {
 	if gw == nil {
 		return WorktreeCleanupImpact{}, false
 	}
-	external := gw.IsExternalWorktree()
+	// A seeded workspace is af's session workspace but not af's to delete —
+	// the provisioner's snapshot owns the checkout and branch (#5571 W11) — so
+	// it reports "nothing removed" exactly like an external worktree.
+	external := gw.IsExternalWorktree() || gw.IsSeededWorkspace()
 	return WorktreeCleanupImpact{
 		Path:           gw.GetWorktreePath(),
 		Branch:         gw.GetBranchName(),
@@ -695,6 +717,14 @@ func (i *Instance) SetRebuildTeardownRuntimesStop(stop func(*Instance) error) {
 // around a ConfirmLive edge.
 func (i *Instance) MarkAgentRuntimeReplacedForTest(replaced bool) {
 	i.markAgentRuntimeReplaced(replaced)
+}
+
+// NoteAdoptedRestartForTest settles a restart-adoption exactly as a reattach
+// that adopted a restarted agent-server does. Test-only: a daemon-package test
+// cannot stage a crashed provision_cmd host, so it fires this from inside a
+// resume to model the adoption that resume's rebind performs (#8413).
+func (i *Instance) NoteAdoptedRestartForTest() {
+	i.noteAdoptedRestart()
 }
 
 // SetPendingTabCleanupForTest seeds the unconfirmed tab-teardown handles a

@@ -8,6 +8,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // currentBackend snapshots the instance's backend under i.mu (#2096). The
@@ -124,7 +125,7 @@ func (i *Instance) FailedCreateCleanupProvedClear() bool {
 
 // KillTrustingOwnLifecycleLock is Kill for the callers that hold this session's
 // exclusive lifecycle lock for their ENTIRE call: daemon's KillSession (#3413),
-// finishUserKill's tombstone retry (#3583), and reapDeadRoot's root-agent
+// finishUserKill's tombstone retry (#3583), and the archive-abort
 // teardown (#3699). What licenses the trust is the per-session op-lock held
 // unbroken across the teardown, a killsInFlight claim registered for its whole
 // duration, and the instance keeping its (repo, title) map slot until the
@@ -159,6 +160,7 @@ func (i *Instance) KillTrustingOwnLifecycleLock() error {
 // workspace-preserving stop reaches teardownTabs — none of those drops the
 // record, so none may drop the payload a rebuild can still consume.
 func (i *Instance) killAgentServer(trustLiveGeneration bool) error {
+	i.settleHostWakeBeforeTeardown()
 	err := i.AgentServer().Kill(trustLiveGeneration)
 	if !TeardownStateUnknown(err) {
 		i.discardLocalSetupPayload()
@@ -517,6 +519,42 @@ func (i *Instance) CloseAttachOnly() error {
 // CheckAndHandleTrustPrompt checks for and dismisses the trust prompt for supported programs.
 func (i *Instance) CheckAndHandleTrustPrompt() bool {
 	return i.currentBackend().CheckAndHandleTrustPrompt(i)
+}
+
+// heldDialogRefusal is the error a send reports when CheckAndHandleTrustPrompt
+// left the pane held: what the gate is waiting on, and where a person answers
+// it. The subject comes from the gate's own closed vocabulary
+// (HeldTrustSubject), never from pane text (#8296).
+func (i *Instance) heldDialogRefusal() error {
+	subject, hint := "", ""
+	i.mu.RLock()
+	ts := i.tmuxLocked()
+	i.mu.RUnlock()
+	if ts != nil {
+		subject = ts.HeldTrustSubject()
+		hint = tmux.DialogHoldSendHint(ts.HeldDialogKind())
+	}
+	if subject == "" {
+		subject = "a trust or setup screen it is holding"
+	}
+	if hint != "" {
+		hint = " (" + hint + ")"
+	}
+	return fmt.Errorf("prompt not delivered: af is holding %s — answer it in the session's agent tab, then resend%s", subject, hint)
+}
+
+// HeldDialogKind is the kind of what this session's own trust gate held on
+// its last check, "" when it held nothing or runs elsewhere. Unlike
+// DialogHold it needs no settle time: a create reads it to tell a screen only
+// the user answers from one that may still clear (#8341).
+func (i *Instance) HeldDialogKind() tmux.DialogHoldKind {
+	i.mu.RLock()
+	ts := i.tmuxLocked()
+	i.mu.RUnlock()
+	if ts == nil {
+		return ""
+	}
+	return ts.HeldDialogKind()
 }
 
 // Capabilities returns the backing runtime's capability descriptor (#1592

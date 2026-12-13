@@ -348,8 +348,8 @@ func TestDaemonRoutedTitleVerbs_CwdScopedMissNamesTheProject(t *testing.T) {
 			name: "archive",
 			install: func(t *testing.T, miss missFn) {
 				prev := archiveSessionViaDaemon
-				archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
-					return "", nil, miss(req.Title, req.RepoID)
+				archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
+					return "", nil, session.InstanceData{}, miss(req.Title, req.RepoID)
 				}
 				t.Cleanup(func() { archiveSessionViaDaemon = prev })
 			},
@@ -507,6 +507,7 @@ func TestDaemonRoutedTitleVerbs_CwdScopedMissNamesTheProject(t *testing.T) {
 // Text that only resembles the miss is left alone, and an unscoped lookup is
 // never renamed, because #6882 already explains it.
 func TestNameMiss_KeepsTheResolversClausesInPlace(t *testing.T) {
+	localTarget(t) // the local wording is under test; a remote target rewrites it
 	scope := lookupScope{RepoID: "repo-alpha", Project: "/repos/alpha", FromCwd: true}
 
 	got := scope.nameMiss("alpha", rpc.ServerError(`instance "alpha" not found; prompt not delivered`))

@@ -184,20 +184,38 @@ func KillSession(req KillSessionRequest) error {
 
 // ArchiveSession asks the daemon to archive a session (#1028) and returns the
 // relocated worktree's new path alongside where an off-box session's work lives
-// (the preserved directory on its host, or the pushed branch — #5571 W8.5). The
-// workspace is the authoritative value the daemon computed and returned; the
-// CLI threads it straight to its output instead of re-deriving it through a
-// snapshot read-back whose sandbox projection strips the field (#5804).
-func ArchiveSession(req ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+// (the preserved directory on its host, or the pushed branch — #5571 W8.5) and
+// the committed post-archive row (#8260). The workspace and the row are the
+// authoritative values the daemon computed and returned; the CLI threads them
+// straight to its output instead of re-deriving them through a snapshot
+// read-back whose sandbox projection strips fields (#5804). A daemon that
+// predates the row field leaves it zero — the caller falls back to the
+// read-back.
+func ArchiveSession(req ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 	var resp ArchiveSessionResponse
 	err := callDaemon("ArchiveSession", req, &resp)
 	// callDaemon classifies the committed outcome generically. Keep the payload
 	// on that path: the archive IS durable, and the CLI still has to report
 	// where it landed. Only a clean failure has no path to report.
 	if err != nil && !isMutationCommitted(err) {
-		return "", nil, err
+		return "", nil, session.InstanceData{}, err
 	}
-	return resp.ArchivedPath, resp.ArchivedWorkspace, err
+	return resp.ArchivedPath, resp.ArchivedWorkspace, resp.Instance, err
+}
+
+// ErrPruneForgetUnsupported is returned for a prune request carrying
+// ForgetRecord sent to a daemon that predates it: that daemon drops
+// forget_record/forget_only as unknown fields — and an apply bound only by
+// forget_only would arrive with only EMPTY, which it reads as an
+// UNRESTRICTED plan-and-apply (#8286). Refusing, with a message that names
+// the upgrade path, beats believing the record removals were honored.
+var ErrPruneForgetUnsupported = errors.New("this daemon predates prune --forget-record — upgrade it and run `af daemon restart`; nothing was deleted or forgotten")
+
+// callPruneSessionsRPC sends a prune under the method name the request's
+// flags picked. A var so tests can stand in a pre-flag daemon's "can't find
+// method" answer without a real socket.
+var callPruneSessionsRPC = func(method string, req PruneSessionsRequest, resp *PruneSessionsResponse) daemonCallAttempt {
+	return callDaemonNoEnsureAttemptUntil(method, req, resp, time.Time{})
 }
 
 // PruneSessions asks the daemon to evaluate archived sessions against a
@@ -210,10 +228,25 @@ func ArchiveSession(req ArchiveSessionRequest) (string, *session.ArchivedWorkspa
 // only; a dial that never reached the handler reports as ErrDaemonUnavailable
 // (raw dial errors would leak socket paths into user-facing output), while a
 // handler-side error — validation, readiness — stays verbatim.
+//
+// A request carrying ForgetRecord goes to PruneSessionsForgetRecord: the
+// METHOD NAME is the capability check, atomic with the mutation (#8286) —
+// the same argument as RebindProjectGuarded (#4822). A pre-flag daemon
+// answers "can't find method" — definitive proof it would have decoded the
+// request without forget_only — which maps to ErrPruneForgetUnsupported. No
+// Ping probe decides: a probe is never affine with the mutation it predicts
+// (#4888 review).
 func PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse, error) {
+	method := "PruneSessions"
+	if req.ForgetRecord {
+		method = "PruneSessionsForgetRecord"
+	}
 	var resp PruneSessionsResponse
-	attempt := callDaemonNoEnsureAttemptUntil("PruneSessions", req, &resp, time.Time{})
+	attempt := callPruneSessionsRPC(method, req, &resp)
 	if attempt.err != nil {
+		if method == "PruneSessionsForgetRecord" && isRPCMethodNotFoundErr(attempt.err) {
+			return PruneSessionsResponse{}, ErrPruneForgetUnsupported
+		}
 		if !attempt.requestStarted {
 			// Only a daemon that is absent (no socket, connection refused) is
 			// "unavailable". A socket path that cannot be formed or a permission
@@ -240,7 +273,7 @@ func RestoreSession(req RestoreSessionRequest) (string, error) {
 }
 
 // DeleteProject asks the daemon to delete a project (#1735): archive its live
-// sessions (restorable), tear down any in-place ones, and drop its root_agents
+// sessions (restorable), and tear down any in-place ones.
 // opt-in. Returns how many sessions were archived and how many were torn down.
 func DeleteProject(req DeleteProjectRequest) (DeleteProjectResponse, error) {
 	var resp DeleteProjectResponse

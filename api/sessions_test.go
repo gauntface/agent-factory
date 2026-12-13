@@ -23,6 +23,7 @@ import (
 func TestRepoHasInstanceTitleScopedToRepo(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoA := "repo-a"
 	repoB := "repo-b"
@@ -65,6 +66,7 @@ func TestRepoHasInstanceTitleScopedToRepo(t *testing.T) {
 func TestSessionsKill_UnknownTitle(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	prevKill := killSessionViaDaemon
 	killSessionViaDaemon = withoutKept(func(req daemon.KillSessionRequest) error {
 		return errors.New("instance not found: " + req.Title)
@@ -98,6 +100,7 @@ func TestSessionsKill_UnknownTitle(t *testing.T) {
 func TestSessionsKill_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -218,7 +221,7 @@ func TestSessionsKill_HonorsRepoScoping(t *testing.T) {
 // never forwards a force field to the daemon (KillSessionRequest no longer has
 // one), so no misleading "safer kill" knob reaches the API.
 func TestSessionsKill_ForceFlagAcceptedButNotForwarded(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 
 	prevRepoFlag := repoFlag
 	repoFlag = ""
@@ -268,6 +271,7 @@ func TestSessionsKill_ForceFlagAcceptedButNotForwarded(t *testing.T) {
 func TestSessionsAttach_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -367,6 +371,10 @@ func TestSessionsAttach_HonorsRepoScoping(t *testing.T) {
 func TestSessionsSendPrompt_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
+	// A send-prompt claims the calling pane's session (#8235 PR 4): run as a
+	// sessionless caller regardless of where the suite executes.
+	t.Setenv("TMUX", "")
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -464,6 +472,7 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 	// (#1940).
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -476,6 +485,9 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 	const title = "captain"
 	const prompt = "triage the new issue"
 
+	// --create claims the calling pane's session (#8235 PR 3): run it as a
+	// sessionless caller regardless of where the suite is executed.
+	t.Setenv("TMUX", "")
 	prevRepoFlag := repoFlag
 	repoFlag = repoRoot
 	prevCreate := sendPromptCreateFlag
@@ -535,6 +547,7 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 func TestSessionsTabCreate_RequiresCommand(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	prevRepoFlag, prevCmd := repoFlag, tabCreateCommandFlag
 	repoFlag = ""
@@ -574,6 +587,7 @@ func TestSessionsTabCreate_RequiresCommand(t *testing.T) {
 func TestSessionsTabCreate_HonorsRepoScopingAndReturnsName(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo-a")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -647,6 +661,7 @@ func TestSessionsTabCreate_HonorsRepoScopingAndReturnsName(t *testing.T) {
 func TestSessionsTabDelete_RequiresName(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	prevRepoFlag, prevName := repoFlag, tabDeleteNameFlag
 	repoFlag = ""
@@ -687,6 +702,7 @@ func TestSessionsTabDelete_RequiresName(t *testing.T) {
 func TestSessionsTabDelete_HonorsRepoScopingAndReturnsName(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo-a")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -758,6 +774,7 @@ func TestSessionsTabDelete_HonorsRepoScopingAndReturnsName(t *testing.T) {
 func TestSessionsTabDelete_SurfacesDaemonError(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	prevRepoFlag, prevName := repoFlag, tabDeleteNameFlag
 	repoFlag = ""
@@ -790,24 +807,24 @@ func TestSessionsTabDelete_SurfacesDaemonError(t *testing.T) {
 
 // resetBroadcastFlags clears the send-prompt broadcast flags before a test and
 // restores their prior values on cleanup, so package-level flag state never
-// leaks between tests.
+// leaks between tests. TMUX is cleared like resetSendPromptState does (#8235):
+// a broadcast claims the calling pane's session, and a suite run inside an af
+// pane must not resolve the real caller.
 func resetBroadcastFlags(t *testing.T) {
 	t.Helper()
+	t.Setenv("TMUX", "")
 	prevAll := sendPromptAllFlag
 	prevAllRepos := sendPromptAllReposFlag
-	prevRoot := sendPromptIncludeRootFlag
 	prevCreate := sendPromptCreateFlag
 	prevRepo := repoFlag
 	t.Cleanup(func() {
 		sendPromptAllFlag = prevAll
 		sendPromptAllReposFlag = prevAllRepos
-		sendPromptIncludeRootFlag = prevRoot
 		sendPromptCreateFlag = prevCreate
 		repoFlag = prevRepo
 	})
 	sendPromptAllFlag = false
 	sendPromptAllReposFlag = false
-	sendPromptIncludeRootFlag = false
 	sendPromptCreateFlag = false
 }
 
@@ -838,6 +855,7 @@ func runBroadcastCmd(t *testing.T, args []string) (broadcastResult, error) {
 func TestSessionsSendPrompt_BroadcastHonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoARoot := filepath.Join(tmp, "repo-a")
@@ -919,12 +937,13 @@ func TestSessionsSendPrompt_BroadcastHonorsRepoScoping(t *testing.T) {
 	}
 }
 
-// TestSessionsSendPrompt_BroadcastExcludesRoot verifies the broadcast excludes
-// the reserved root session by default (#1106) and includes it only when
-// --include-root is passed.
-func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
+// TestSessionsSendPrompt_BroadcastIncludesARootTitledSession pins #8247: a
+// session titled "root" is an ordinary session, so a broadcast delivers to it
+// like every other — no reserved-title exclusion, no --include-root opt-in.
+func TestSessionsSendPrompt_BroadcastIncludesARootTitledSession(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -939,7 +958,7 @@ func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
 	}
 	raw, err := json.Marshal([]session.InstanceData{
 		{Title: "alpha", Status: session.Ready},
-		{Title: session.RootSessionTitle, Status: session.Ready},
+		{Title: "root", Status: session.Ready},
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -948,72 +967,32 @@ func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 
-	// Default: root excluded.
-	t.Run("excluded by default", func(t *testing.T) {
-		resetBroadcastFlags(t)
-		repoFlag = repoRoot
-		var got []string
-		prevSend := sendPromptViaDaemon
-		sendPromptViaDaemon = func(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
-			got = append(got, req.Title)
-			return session.PromptDelivered, nil
-		}
-		defer func() { sendPromptViaDaemon = prevSend }()
+	resetBroadcastFlags(t)
+	repoFlag = repoRoot
+	var got []string
+	prevSend := sendPromptViaDaemon
+	sendPromptViaDaemon = func(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
+		got = append(got, req.Title)
+		return session.PromptDelivered, nil
+	}
+	defer func() { sendPromptViaDaemon = prevSend }()
 
-		res, err := runBroadcastCmd(t, []string{"hello"})
-		if err != nil {
-			t.Fatalf("broadcast returned error: %v", err)
+	res, err := runBroadcastCmd(t, []string{"hello"})
+	if err != nil {
+		t.Fatalf("broadcast returned error: %v", err)
+	}
+	if res.Delivered != 2 {
+		t.Fatalf("delivered = %d, want 2 (alpha + root)", res.Delivered)
+	}
+	var sawRoot bool
+	for _, title := range got {
+		if title == "root" {
+			sawRoot = true
 		}
-		if len(got) != 1 || got[0] != "alpha" {
-			t.Fatalf("delivered to %v, want only [alpha]", got)
-		}
-		if res.Delivered != 1 || res.Skipped != 1 {
-			t.Fatalf("counts = delivered %d / skipped %d, want 1/1", res.Delivered, res.Skipped)
-		}
-		var rootSkipped bool
-		for _, r := range res.Results {
-			if r.Title == session.RootSessionTitle {
-				if r.Status != "skipped" {
-					t.Fatalf("root status = %q, want skipped", r.Status)
-				}
-				rootSkipped = true
-			}
-		}
-		if !rootSkipped {
-			t.Fatalf("root session missing from results: %+v", res.Results)
-		}
-	})
-
-	// --include-root: root also gets the prompt.
-	t.Run("included with flag", func(t *testing.T) {
-		resetBroadcastFlags(t)
-		repoFlag = repoRoot
-		sendPromptIncludeRootFlag = true
-		var got []string
-		prevSend := sendPromptViaDaemon
-		sendPromptViaDaemon = func(req daemon.SendPromptRequest) (session.PromptDeliveryStatus, error) {
-			got = append(got, req.Title)
-			return session.PromptDelivered, nil
-		}
-		defer func() { sendPromptViaDaemon = prevSend }()
-
-		res, err := runBroadcastCmd(t, []string{"hello"})
-		if err != nil {
-			t.Fatalf("broadcast returned error: %v", err)
-		}
-		if res.Delivered != 2 {
-			t.Fatalf("delivered = %d, want 2 (alpha + root)", res.Delivered)
-		}
-		var sawRoot bool
-		for _, title := range got {
-			if title == session.RootSessionTitle {
-				sawRoot = true
-			}
-		}
-		if !sawRoot {
-			t.Fatalf("--include-root did not deliver to root; delivered to %v", got)
-		}
-	})
+	}
+	if !sawRoot {
+		t.Fatalf("the broadcast did not deliver to the session titled root; delivered to %v", got)
+	}
 }
 
 // TestSessionsSendPrompt_BroadcastToleratesLost verifies best-effort delivery:
@@ -1023,6 +1002,7 @@ func TestSessionsSendPrompt_BroadcastExcludesRoot(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastToleratesLost(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
@@ -1097,6 +1077,7 @@ func TestSessionsSendPrompt_BroadcastToleratesLost(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastSkipsArchived(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
@@ -1164,6 +1145,7 @@ func TestSessionsSendPrompt_BroadcastSkipsArchived(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastRequiresScope(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	// A non-repo cwd so config.CurrentRepo() fails and resolveRepoID() returns
@@ -1211,6 +1193,7 @@ func TestSessionsSendPrompt_BroadcastRequiresScope(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastAllReposSpansRepos(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	rawA, err := json.Marshal([]session.InstanceData{{Title: "a1", Status: session.Running}})
@@ -1277,20 +1260,16 @@ func TestSessionsSendPrompt_BroadcastFlagWithoutAll(t *testing.T) {
 	cases := []struct {
 		name       string
 		allRepos   bool
-		includeRT  bool
 		args       []string
 		wantSubstr []string
 	}{
-		{"all-repos, one arg", true, false, []string{"prompt"}, []string{"--all-repos", "--all"}},
-		{"all-repos, two args", true, false, []string{"title", "prompt"}, []string{"--all-repos", "--all"}},
-		{"include-root, one arg", false, true, []string{"prompt"}, []string{"--include-root", "--all"}},
-		{"both flags", true, true, []string{"prompt"}, []string{"--all-repos and --include-root", "--all"}},
+		{"all-repos, one arg", true, []string{"prompt"}, []string{"--all-repos", "--all"}},
+		{"all-repos, two args", true, []string{"title", "prompt"}, []string{"--all-repos", "--all"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resetBroadcastFlags(t)
 			sendPromptAllReposFlag = tc.allRepos
-			sendPromptIncludeRootFlag = tc.includeRT
 
 			// Exercise the command's Args validator directly — this is the hook
 			// cobra runs before RunE, and where the generic arity error would
@@ -1327,6 +1306,10 @@ func setupRepoForCmd(t *testing.T) string {
 	t.Helper()
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
+	// Tests that want a remote target set it after this; the fixture itself
+	// must not inherit an ambient AF_DAEMON_URL from the run environment.
+	localTarget(t)
 	repoRoot := filepath.Join(tmp, "repo-a")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
@@ -1362,19 +1345,20 @@ func runCmdCaptureStdout(t *testing.T, cmd *cobra.Command, args []string) ([]byt
 }
 
 // TestSessionsArchive_HonorsRepoScopingAndReturnsPath: `af sessions archive`
-// passes the resolved --repo scope to the daemon and emits the JSON contract
-// {ok, title, archived_path}.
+// passes the resolved --repo scope to the daemon and prints the archived
+// session's record plus archived_path (#8260).
 func TestSessionsArchive_HonorsRepoScopingAndReturnsPath(t *testing.T) {
 	repoID := setupRepoForCmd(t)
 
 	var gotReq daemon.ArchiveSessionRequest
 	prev := archiveSessionViaDaemon
-	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+	archiveSessionViaDaemon = func(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 		gotReq = req
 		if req.RepoID == "" {
-			return "", nil, errors.New("RepoID empty: --repo scoping was dropped")
+			return "", nil, session.InstanceData{}, errors.New("RepoID empty: --repo scoping was dropped")
 		}
-		return "/home/u/.agent-factory/archived/" + req.RepoID + "/worker", nil, nil
+		return "/home/u/.agent-factory/archived/" + req.RepoID + "/worker", nil,
+			session.InstanceData{Title: "worker", Status: session.Archived, Liveness: session.LiveArchived}, nil
 	}
 	defer func() { archiveSessionViaDaemon = prev }()
 
@@ -1391,9 +1375,6 @@ func TestSessionsArchive_HonorsRepoScopingAndReturnsPath(t *testing.T) {
 	var parsed map[string]any
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		t.Fatalf("output is not JSON (%q): %v", string(out), err)
-	}
-	if parsed["ok"] != true {
-		t.Fatalf("JSON ok = %v, want true", parsed["ok"])
 	}
 	if parsed["title"] != "worker" {
 		t.Fatalf("JSON title = %v, want worker", parsed["title"])

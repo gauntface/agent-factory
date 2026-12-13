@@ -85,6 +85,14 @@ const guardContainerLen = 9 * guardUnitLen
 var verbatimInstanceFields = map[string]string{
 	"ID":     "minted instance id, never derived from user text",
 	"TaskID": "minted task id (#1892), never derived from user text",
+	// The creating session's own minted instance id (#5571 W7.8): the same kind
+	// of value as ID above, stamped by the daemon from the admitting credential.
+	"CreatedBySandbox": "minted instance id of the creating session, never derived from user text",
+	// The parent session's minted instance id (#8235 PR 3): the same kind of
+	// value as ID and CreatedBySandbox — durable provenance, never user text.
+	// The resolved title (Parent) and the report_to address beside it ARE
+	// title-shaped user text and are redacted in redactInstanceData.
+	"ParentID": "minted instance id of the parent session, never derived from user text",
 	// The durable on_complete obligation (#4162) records WHOSE teardown is
 	// owed — the same minted task id the TaskID row above already carries
 	// verbatim — and WHEN the obligation was filed; no user text reaches it.
@@ -207,10 +215,36 @@ var verbatimInstanceFields = map[string]string{
 	// labels beside it (From/To) are user-picked and redacted in redact.go.
 	"OffBoxSwapInFlight.SwapID": "crypto-random swap id minted by session.accountSwapID (#7793), never derived from user text; the account labels beside it are redacted",
 
+	// The injected-env provenance enum (#8236): af mints it from the fixed
+	// Source* constants in internal/remoteenv (currently "env"/"file"), never
+	// user text. The variable NAME beside it is operator-chosen and redacted.
+	"RemoteEnv[].Source": "bounded provenance enum (remoteenv.SourceEnv/SourceFile), af-minted; the operator-chosen Name beside it is redacted",
+
 	"Worktree.RelocationRecovery.CleanupGeneration":  "minted cleanup-generation token",
 	"Worktree.RelocationRecovery.CleanupLifecycle":   "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.MissingFencedState": "bounded RelocationRecoveryState enum",
 	"Worktree.RelocationRecovery.State":              "bounded RelocationRecoveryState enum",
+
+	// The idle-pause marker's reason (#5571 W11) is af-minted prose —
+	// session.pauseWindowText renders the configured window ("idle for 10m"),
+	// the same class as TabKinds[].Reason's daemon-authored text. The Since
+	// timestamp beside it carries no text.
+	"Paused.Reason": "af-minted pause reason (the configured idle window rendered by pauseWindowText), never user text",
+	// The needs-operator mark (#8265). Kind is written only from session's
+	// KillNeedsOperator* constants ("identity"/"handle"); Occupant is the
+	// occupant's registered branch ref or an af-minted occupant kind
+	// ("unregistered directory", "a symlink") — the same branch-name policy as
+	// Branch above. Path is collapsed and Refusal scrubDiagnostic'd in
+	// redactInstanceData.
+	// Its LastCause and Remedy are blanked in redactInstanceData.
+	"KillPending.State":          "bounded KillPending* state written only from session's named constants (#8381)",
+	"KillNeedsOperator.Kind":     "bounded KillNeedsOperator* discriminator written only from session's named constants (#8265)",
+	"KillNeedsOperator.Occupant": "the occupant's registered branch ref or an af-minted occupant-kind word — same branch-name policy as Branch above; its Path is collapsed and its Refusal scrubDiagnostic'd in redactInstanceData",
+	// Same class as LostRestoreFailure.Error: daemon writes af's own refusal
+	// prose, which quotes the recorded path and observed occupant — sanitized
+	// by scrubDiagnostic rather than blanked because it is the only record of
+	// why the kill gave up (#8265).
+	"KillNeedsOperator.Refusal": "af-authored kill refusal text, sanitized by scrubDiagnostic in redactInstanceData (titles, tmux names, path roots, $HOME, username, credentials) rather than blanked, because it is the only record of why the kill gave up — same class as LostRestoreFailure.Error (#8265)",
 }
 
 // knownUnredactedFields are paths that DO reach a shared bundle verbatim and

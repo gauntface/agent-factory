@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
@@ -80,8 +84,23 @@ type headlessServer struct {
 	// archive collapses concurrent /v1/agent/archive requests onto one in-flight
 	// archive (#2997 finding 2). See singleFlightArchive.
 	archive singleFlightArchive
+	// cpuLedger retains the cross-sample evidence a single /v1/agent/cpu snapshot
+	// cannot carry: SIDs verified as workspace sessions (a build orphaned to init
+	// by its pane's exit keeps counting) and the last CPU read for every member
+	// (a retired pane's contribution cannot cancel a sibling's accumulating work).
+	// cpuLedgerPID/cpuLedgerStart pin it to the server it was accumulated under:
+	// a recycled tmux server invalidates the old evidence, so it resets on a
+	// mismatch. cpuLedgerMu serializes the probe across concurrent calls.
+	cpuLedgerMu    sync.Mutex
+	cpuLedger      *proctree.TreeLedger
+	cpuLedgerPID   int
+	cpuLedgerStart uint64
 	// editor is the workspace's code-server supervisor (W5.4), created on first use.
 	editor agentEditor
+	// captureStop ends the re-arming Codex conversation captures (#8341) on
+	// shutdown; nil on a server a test built by hand.
+	captureStop     chan struct{}
+	captureStopOnce sync.Once
 }
 
 // tabKeeper is the tab-roster surface the /v1/agent/tab-* routes bind to
@@ -146,6 +165,13 @@ type AgentServerOptions struct {
 	// creating one (#5571 W8.6). The provisioning daemon proved it present and on
 	// Branch before starting this process.
 	AdoptWorktree string
+	// SeedWorktree is a pre-seeded checkout the provisioning daemon adopted as
+	// the session's workspace (provision_cmd's "workspace_seed", #5571 W11):
+	// already verified, fetched, and checked out on Branch. The in-sandbox
+	// backend binds it as the session's worktree — running post_worktree_commands
+	// in it like any fresh workspace — rather than `git worktree add`-ing a
+	// second checkout empty of the build outputs the seed exists to keep.
+	SeedWorktree string
 	// PolicyFile is the daemon-resolved operator policy (config.AgentPolicy).
 	// When set, this process answers every config read from it and never reads
 	// or creates anything under its own host's af home (#5571 W2.5); a file it
@@ -308,6 +334,9 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		// like the host daemon's. NewGitWorktree must not reload a later save.
 		BranchPrefix: &branchPrefix,
 		BranchName:   opts.Branch,
+		// A seeded provision binds the checkout the daemon adopted rather than
+		// deriving a fresh worktree placement (#5571 W11).
+		SeedWorktree: opts.SeedWorktree,
 		// The in-sandbox agent-server ALWAYS runs the local runtime (tmux + git
 		// worktree against RepoPath) — it IS the sandbox (§1.2). Force it explicitly
 		// so a workspace whose repo config declares backend=docker/ssh/hook does
@@ -358,7 +387,8 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 		title:   opts.Title,
 		events:  newEventsHub(),
 		// The workspace's crash-stable editor identity (#6092): repo + title.
-		repoPath: opts.RepoPath,
+		repoPath:    opts.RepoPath,
+		captureStop: make(chan struct{}),
 	}
 
 	// A previous agent-server for this workspace may have been killed hard and left
@@ -427,6 +457,7 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	// tmux session or worktree is orphaned. Durability of in-progress work is the
 	// driving daemon's job (archive = push branch, epic §5), not the agent-server's.
 	_ = closeTCP.close()
+	hs.stopConversationCaptures()
 	if err := hs.stopEditor(); err != nil {
 		log.WarningLog.Printf("agent-server: workspace editor teardown on shutdown: %v", err)
 	}
@@ -478,6 +509,9 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/snapshot", rpcHandler(hs.Snapshot))
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
+	// Internal like the rest of /v1/agent/* — the daemon's idle-pause evaluator
+	// samples it twice over pause_after (#5571 W11).
+	mux.HandleFunc("/v1/agent/cpu", rpcHandler(hs.TreeCPU))
 	mux.HandleFunc("/v1/agent/send-prompt", rpcHandler(hs.SendPrompt))
 	// The #7545 staged-draft recheck, ferried for the daemon's watch (#7546).
 	// Internal like the rest of /v1/agent/* — daemon-to-agent-server only,
@@ -573,6 +607,10 @@ var agentServerWireFeatures = []string{
 	// "tab-restore-retry": POST /v1/agent/restore-tabs, the same rebind on a
 	// running server (#6235).
 	session.TabRestoreRetryFeature,
+	// "tree-cpu": POST /v1/agent/cpu — the workspace process tree's cumulative
+	// CPU clock, the idle-pause evaluator's "is it working" evidence (#5571
+	// W11).
+	session.TreeCPUFeature,
 }
 
 // agentHealthResponse is GET /v1/health's payload: liveness, the build version
@@ -775,6 +813,86 @@ func (hs *headlessServer) Alive(_ struct{}, resp *agentAliveResponse) error {
 		return err
 	}
 	resp.Alive = alive
+	return nil
+}
+
+// agentCPUResponse is POST /v1/agent/cpu's payload (#5571 W11) — this
+// workspace's process tree cumulative CPU clock as of AtUnix. Two samples over
+// the evaluator's window give the "is the tree working" rate; a one-shot
+// percentage would smear tab churn. Processes rides along so the daemon can
+// log what it measured.
+type agentCPUResponse struct {
+	CPUSeconds float64          `json:"cpu_seconds"`
+	AtUnix     int64            `json:"at_unix"`
+	Processes  int              `json:"processes"`
+	Members    []agentCPUMember `json:"members,omitempty"`
+}
+
+// agentCPUMember is one workspace pane process's contribution to the tree
+// sum — reported so the evaluator's debug log can name what kept a rate up
+// instead of arguing about it.
+type agentCPUMember struct {
+	PID        int     `json:"pid"`
+	Comm       string  `json:"comm"`
+	CPUSeconds float64 `json:"cpu_seconds"`
+}
+
+// TreeCPU is the evidence route the daemon's idle-pause evaluator samples over
+// pause_after. The workspace's process tree is the pane set plus the subtrees
+// this server supervises outside the panes: tmux daemonizes (its server
+// reparents to init), so the panes — every shell tab, process tab and agent —
+// hang under the workspace's tmux server, rooted by the instance's pinned
+// (pid, startID) server evidence and verified against the live snapshot so a
+// recycled pid cannot pull a foreign tree in; while code-server's subtree
+// (its language servers, debug sessions and integrated-terminal builds —
+// work that outlives a closed browser tab) hangs under this server.
+// proctree.WorkspaceTreeCPU owns the membership — the agent-server process
+// itself, the tmux server, and af's own probe execs are excluded by
+// construction, since none of them carry workspace work.
+//
+// Any unreadable process fails the whole probe: an unmeasurable subtree is not
+// a quiet one. The caller treats a failure exactly like a missing route —
+// "CPU unknown" — and an unknown reading is never eligible to pause, so the
+// honest answer is the error, not a partial sum.
+func (hs *headlessServer) TreeCPU(_ struct{}, resp *agentCPUResponse) error {
+	snap, err := proctree.Snapshot()
+	if err != nil {
+		return fmt.Errorf("cpu probe: %w", err)
+	}
+	if hs.inst == nil {
+		return fmt.Errorf("cpu probe: no workspace instance is bound")
+	}
+	serverPID, serverStartID, ok := hs.inst.RuntimeServerIdentity()
+	if !ok {
+		return fmt.Errorf("cpu probe: no tmux server identity was recorded for the workspace")
+	}
+	hs.cpuLedgerMu.Lock()
+	if hs.cpuLedger == nil || hs.cpuLedgerPID != serverPID || hs.cpuLedgerStart != serverStartID {
+		hs.cpuLedger = &proctree.TreeLedger{}
+		hs.cpuLedgerPID = serverPID
+		hs.cpuLedgerStart = serverStartID
+	}
+	total, members, err := proctree.WorkspaceTreeCPU(snap, serverPID, serverStartID, os.Getpid(), hs.cpuLedger,
+		func(pid int) (proctree.ProcClock, error) {
+			return proctree.CPUClock(proctree.Process{PID: pid})
+		})
+	hs.cpuLedgerMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("cpu probe: %w", err)
+	}
+	resp.CPUSeconds = total.Seconds()
+	resp.AtUnix = time.Now().Unix()
+	resp.Processes = len(members)
+	// The member breakdown is what the evaluator's debug log needs to NAME
+	// the process keeping a rate up — sorted by cost so the top of the list
+	// is the answer, and capped so an unbounded tree stays a bounded reply.
+	sort.Slice(members, func(i, j int) bool { return members[i].CPU > members[j].CPU })
+	for i, m := range members {
+		if i >= 24 {
+			break
+		}
+		resp.Members = append(resp.Members, agentCPUMember{PID: m.Process.PID, Comm: m.Process.Comm, CPUSeconds: m.CPU.Seconds()})
+	}
 	return nil
 }
 

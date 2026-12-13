@@ -137,6 +137,15 @@ func (d InstanceData) ForStorage() InstanceData {
 	d.IsRoot = false
 	d.ModelChange = nil
 	d.IdleReason = IdleReasonNone
+	// The same derived-at-read class as IsRoot: Parent is ParentID resolved
+	// to a title against the read's own row set, so persisting it would store
+	// a stale answer — a killed parent's title would read back as present.
+	d.Parent = ""
+	// Same class again (#8340): the broker's verdict is re-derived every
+	// minute from the account's credential file, so a persisted one would read
+	// back after a restart as a failure the account may long have recovered
+	// from.
+	d.AccountRefresh = ""
 	// Derived from the backend on every snapshot, exactly like CanKill above, so
 	// persisting them stores a stale answer that a restart would recompute anyway —
 	// and these carry long, versioned refusal PROSE, which would sit in every
@@ -150,6 +159,11 @@ func (d InstanceData) ForStorage() InstanceData {
 	// fields above are scrubbed for: re-derived by the restarted daemon's own
 	// probes, never inherited (#5571 W1.3).
 	d.Unreachable = nil
+	// Paused stays — it is the durable record of a suspension the restart must
+	// honor — but Resuming is transition state: a resume that was in flight
+	// when the daemon died reloads as "still paused, awaiting its next op"
+	// (#5571 W11).
+	d.Resuming = false
 	// The compatibility projection must capture original values before either it
 	// or the relocation fence below overwrites them. The live archiveReportSource
 	// block above already stamps the fence pre-projection; on the disk-reload path

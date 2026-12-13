@@ -38,14 +38,18 @@ func (s *controlServer) SetAttention(req SetAttentionRequest, resp *SetAttention
 }
 
 // setAttention is the ctx-aware form the HTTP route calls: a sandbox callback
-// credential may speak only for its own session, so the owner replaces every
-// selector the request carried.
+// credential names a session in its own project, and the resolved canonical
+// identity replaces every selector the request carried.
 func (s *controlServer) setAttention(ctx context.Context, req SetAttentionRequest, resp *SetAttentionResponse) error {
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
 	if owner, isSandbox := sandboxOwner(ctx); isSandbox {
-		req = SetAttentionRequest{ID: owner, Reason: req.Reason, Clear: req.Clear, SetAt: req.SetAt}
+		proj, inst, err := s.manager.authorizeSandboxSession(owner, req.ID, req.Title)
+		if err != nil {
+			return err
+		}
+		req.ID, req.Title, req.RepoID = inst.ID, inst.Title, proj.repoID
 	}
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
@@ -99,8 +103,17 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 			return "", "", fmt.Errorf("session %q is lost, dead, archived, or at a usage limit: %w", title, err)
 		}
 	}
+	// Snapshot and persist under the repo row-write lock, the innermost leaf:
+	// the pause/resume checkpoints (#5571 W11) write under that lock alone, so
+	// without it a snapshot taken before a pause commit could land after it and
+	// erase the durable marker while the provider sits suspended — a restart
+	// then reloads an unmarked Lost row nothing can resume.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err = persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		instance.RestoreAttention(previous)
 		return "", "", fmt.Errorf("save attention for session %q: %w", title, err)
 	}
@@ -183,8 +196,15 @@ func (m *Manager) clearAttentionNow(instance *session.Instance, setAt time.Time)
 	if !cleared {
 		return
 	}
+	// Same shared ordering domain as SetAttention: snapshot+persist under the
+	// row-write lock so a pause checkpoint can never be overwritten by an
+	// older whole-row payload (#5571 W11).
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
+	if err != nil {
 		instance.RestoreAttention(previous)
 		m.warn().Printf("could not clear the attention request on session %q: %v", instance.Title, err)
 		return

@@ -150,6 +150,14 @@ restart` of its unit).
 Retry the request, and it reaches the successor. Classify the refusal by its
 code, never by `error.message`, whose wording may change.
 
+`error.code: "mail_refusal"` and `error.code: "mail_unhandled_cap"` (always
+with `daemon_rejected: true`) are the mail routes' refusal categories — the
+same classes `af mail`'s exit codes map: `mail_unhandled_cap` is the
+10,000-unhandled store cap (status `507`); every other `mailError` is
+`mail_refusal`. A sandbox credential's response scrub may replace
+`error.message`, so the code — not the text — is the contract a remote
+caller classifies by.
+
 ## Status codes
 
 | Status | Meaning |
@@ -288,9 +296,25 @@ not list. They fall into three groups:
   unadvertised as public API: `POST /v1/Preview` (the TUI's render path),
   `POST /v1/PauseStatusPoll` and `POST /v1/ResumeStatusPoll` (attach coordination),
   `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff transport),
-  and `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
+  `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
   confirmations: the off-box TUI's remote measurement of what a kill destroys,
-  and the web client's local kept-branch lookup).
+  and the web client's local kept-branch lookup), and `POST /v1/GitCredential`
+  (the push credential a sandbox session's own git credential helper asks for).
+  `GitCredential` answers only a sandbox
+  session's own callback credential, only on the dedicated sandbox callback
+  endpoint, and only for that session's own origin on a host the operator opted in
+  with `push_credentials` (or, for a `provision_cmd` hook sandbox, where the
+  project opted in via `hook_credentials.push` — see
+  [backends.md](backends.md#push-credentials-provision_cmd-hook-sandboxes));
+  the operator's token, and a sandbox credential presented on the network
+  listener, get a refusal. Every route a sandbox credential may
+  call accepts it only through its own session's ssh forward to that endpoint: the
+  same credential sent through another session's forward, or to a listener with no
+  forward, is refused as unauthorized. The mail routes (`SendMail`, `CheckMail`,
+  `ListMail`, `GetMail`, `FinishDispatch`) are in that credential's scope: the
+  bound session IS the caller — `from` is always its title (a request `from` is
+  refused), the mailbox read is always its own, and the project is always its
+  own — the same rules a local session lives under, with nothing narrower.
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
@@ -311,7 +335,8 @@ not list. They fall into three groups:
 `lines` lines (default 40) of the session's agent tab as plain text. Escape sequences
 and control characters other than newline and tab are removed, and trailing blank
 rows are dropped. It is read only and sits behind the same authentication as every
-other route; it does not accept the scoped sandbox credential. `id` is the session's
+other route; a scoped sandbox credential may call it for sessions inside its own
+project, like the rest of its bounded surface. `id` is the session's
 stable id (`id` in a `Snapshot` row); a title does not resolve. An unknown id, an
 archived session, a session that is not running, and one being deleted are errors,
 never empty text. For other tabs, scrollback, or raw escapes, use
@@ -320,7 +345,7 @@ never empty text. For other tabs, scrollback, or raw escapes, use
 **Response shapes.** These are not part of the generated request-field catalog,
 so they are documented here. `CreateSession` returns `{ "instance": <session> }`;
 `Snapshot` returns `{ "instances": [<session>…] }`;
-`ArchiveSession` returns `{ "ok": true, "archived_path": "…" }`;
+`ArchiveSession` returns `{ "ok": true, "archived_path": "…", "instance": <session> }` — `instance` is the committed post-archive row (the same projection `Snapshot` serves), so `status_name`/`liveness_name` read `archived` without a second read; `archived_workspace` names where an off-box session's work went, absent for a local archive.
 `RestoreArchived` returns `{ "ok": true, "worktree_path": "…" }`;
 `SendPrompt` returns `{ "ok": true, "status": "delivered" | "not-delivered" | "sent-unverified" | "could-not-confirm" }`;
 `sent-unverified` means the paste and Enter were accepted while a readable pane
@@ -376,7 +401,7 @@ stored record — the daemon sets it before reloading schedules and, unlike
 fields (`arming`, `next_run_at`) that the next sentence attributes to every
 returned task; and a sandbox-credential `AddTask` receives a narrowed
 projection (`sandboxSafeTask`) that withholds persisted fields such as
-`project_path`, `repo_id`, `host`, and `program`. The request `task` field of
+`project_path`, `repo_id`, `sandbox_owner`, and the audit trail. The request `task` field of
 `AddTask` is a full task object — the CLI/TUI build and validate it, and the
 daemon re-validates and owns the write. `UpdateTask` instead takes a target `id`
 and a FIELD-LEVEL `update` patch carrying only the fields to change (e.g.
@@ -439,7 +464,7 @@ same value, so a payload can be read without consulting Go source:
 |---------|------|------------|
 | `status` | `status_name` | `running`, `ready`, `loading`, `deleting`, `dead`, `lost`, `archived` |
 | `liveness` | `liveness_name` | `running`, `ready`, `lost`, `dead`, `archived`, `limit-reached` |
-| `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode` |
+| `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode`, `docs` |
 
 The twins are **always present** — never omitted, even when the integer beside
 them is (`liveness` carries `omitempty`) — and they are derived by whichever
@@ -497,7 +522,6 @@ work. The vocabulary is closed:
 | `process-exited` | The agent process is gone — the row's liveness is Lost or Dead. |
 | `restore-gave-up` | The process is gone and automatic Lost-session recovery has stopped — it exhausted its failed-attempt budget, it confirmed enough restore-and-die cycles to conclude the agent cannot stay up, or a requested archive left the row fenced because the user asked for the session to stop. See `lost_restore_failure` below for the verdicts. |
 | `restore-waiting-on-environment` | The process is gone and automatic Lost-session recovery is parked on an environmental failure — a condition outside the session itself, such as a full disk, not a session defect — and retries on a capped backoff without spending the structural attempt budget. See `lost_restore_wait` below. |
-| `recreate-pending` | A recognized recreate notice is waiting, unacknowledged, on the root session. |
 | `prompt-not-delivered` | The last prompt send observed that the prompt did not arrive. |
 | `delivery-unconfirmed` | The last send ended `sent-unverified` or `could-not-confirm` (uncertainty, not failure — see `SendPrompt` above), and no pane change has been observed since. |
 | `no-pane-change-since-delivery` | The last prompt was delivered, and the pane has not changed since. |
@@ -598,8 +622,11 @@ survives a daemon restart because the obligation does. While it is present,
 competing lifecycle actions and tab spawns on the row are refused, and the
 refusal names the one admitted retry — `af sessions handoff --account <to> -- <title>`,
 which the pending-swap fence recognizes as the recorded transaction's retry
-rather than a new one. `af sessions retry-limit <title> --delivered` is a
-second admitted exit on any row whose delivery verdict is still confirmable
+rather than a new one. A committed **manual** swap whose mission was never
+delivered also admits a handoff to a *different* agent or account — that
+abandons the stranded transaction, retiring its ledger entry failed
+(never delivered). `af sessions retry-limit <title> --delivered` is another
+admitted exit on any row whose delivery verdict is still confirmable
 (ambiguous, or a recorded delivery whose settle a crash interrupted) — Running,
 Ready, LimitReached, and startup-unknown rows as well as a recorded Lost/Dead
 row — once the replacement panes have started, there is no kill tombstone, and
@@ -640,13 +667,61 @@ target account and `from` the outgoing one (omitted for the ambient
 identity); the rest is recovery bookkeeping that consumers should treat as
 opaque rather than a vocabulary.
 
+### Session pause state
+
+Two `<session>` fields report the [remote-hook idle pause](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)
+(#5571), which applies only to sessions on the `hook` backend whose repo
+configures `remote_hooks.pause_cmd`:
+
+**`paused`** (object, omitted when the session is not suspended) —
+`{ "since": "<RFC 3339>", "reason": "<why af paused it>" }`. The marker is
+durable: it survives a daemon restart, and a paused session is deliberately
+unreachable — the daemon suspended it on purpose — so it is never probed and
+never reported Lost. `reason` is a human-readable one-liner such as
+`idle for 15m`; it is diagnostic text, not a vocabulary to branch on.
+
+**`resuming`** (boolean, omitted when false) — a pause→awake transition is in
+flight: `resume_cmd` is running or the transport is rebuilding. Resuming a
+cold worker can take minutes, so clients should render this as a state, not
+a spinner wait. Process-local like `in_flight_op` — a row read off disk or
+after a daemon restart reports `paused` only.
+
+Any operation that needs the remote — attach, preview, send-prompt, tab ops,
+task or mail delivery, handoff, restore, archive — waits for a resumed row
+before proceeding; `kill` is the exception and never resumes first.
+
+### Pending kill
+
+A kill that af has recorded but not finished keeps its row, and the daemon
+retries the teardown behind it. While it does, the row's liveness is out of date:
+read these fields instead.
+
+**`user_killed`** (boolean, omitted when false) — the kill is recorded. The
+session cannot be opened, restored or archived.
+
+**`kill_pending`** (object, present exactly while `user_killed` is true) — how the
+kill is going:
+
+| Field | Meaning |
+| --- | --- |
+| `since` | When the kill was first recorded (RFC 3339). Omitted when af recorded it before it kept this. |
+| `state` | `recorded`: no attempt has failed yet. `retrying`: an attempt failed and the cause may clear on its own. `failing`: the daemon still retries, but enough attempts in a row failed that the cause looks permanent. `stopped`: retrying cannot help, so the daemon no longer does. Treat a value you do not know as `retrying`. |
+| `failures` | How many attempts have failed in a row, across daemon restarts. |
+| `last_cause` | Why the last attempt failed: one line, at most 512 characters. Diagnostic text, not a vocabulary to branch on. Omitted before the first failure. |
+| `remedy` | What you can do about it, as a sentence that contains the exact command. Only on a `failing` or `stopped` kill, and only when af would accept that command now. |
+
+The object is durable, and each failed attempt updates it and publishes
+`session.updated`. A request that carries a sandbox's own credential does not
+receive it.
+
 ### Session warnings
 
 Session objects also carry daemon-projected warnings as additive,
-omitted-when-empty fields. Three are single strings — `archive_warning` (an
+omitted-when-empty fields. Four are single strings — `archive_warning` (an
 incomplete archive's bounded notice), `callback_unavailable` (why the session
-has no af callback), and `setup_hook_failed` (why a session's non-blocking
-daemon-side setup did not fully run) — and one is a list:
+has no af callback), `setup_hook_failed` (why a session's non-blocking
+daemon-side setup did not fully run), and `account_refresh` (why the daemon
+cannot keep the session's synced account logged in) — and one is a list:
 
 **`agent_config_skipped`** (array of strings, omitted when empty) — one
 `agent:file: <reason>` entry per declared [`sandbox_agent_config`](backends.md#ssh-backend)
@@ -684,6 +759,29 @@ operator to wonder why the workspace is missing its setup. See
 [backends.md](backends.md#session-setup-hook-setup_commands) for the hook
 contract.
 
+**`account_refresh`** (string, omitted when empty) — the daemon credential
+broker's verdict on the claude or codex account an off-box session (a listed
+host or hook sandbox) carries, while it needs attention (#8340). It starts with
+its label: `refresh failed: …` (the token endpoint or the network failed; the
+daemon retries), `login required: …` (the provider no longer accepts the
+refresh token; log the account in again with `af accounts login`), or
+`refresh unsupported: …` (the daemon cannot refresh this login). Such a session
+holds no refresh token of its own, so its access token runs out within the hour
+of the last good refresh. Unlike the notes above, the field is not persisted:
+the daemon re-derives it every minute, and it clears when the refresh recovers.
+Every surface renders it under the `af account ` prefix (`af account refresh
+failed: …`). See
+[usage-limits.md](usage-limits.md#refresh-of-off-box-claude-and-codex-accounts).
+
+**`remote_env`** (array of `{"name": "…", "source": "environment"|"file"}`,
+omitted when empty) — the durable provision record of the operator's
+`[remote_env]` variables injected into this off-box session (#8236): one entry
+per injected name with the source its value resolved from. The record carries
+no value by construction — the field is the only form of a resolved variable
+any API or stored row is allowed to show, and `af sessions get` prints it
+unchanged. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Config reads
 
 `POST /v1/GetConfig` returns every user-facing config key as a `ConfigEntry`
@@ -705,8 +803,8 @@ response does not carry any of the fields below. With it:
   sessions in that project, the same values `af config get --repo` prints.
   Each row a non-global layer supplies carries two more fields:
   - **`scope`** (string, omitted on global rows) names that layer: `project` (the
-    checked-in `.agent-factory/config.toml` or the legacy per-repo file, or a
-    `root_agent` the project resolves itself), `personal` (the machine-local
+    checked-in `.agent-factory/config.toml` or the legacy per-repo file),
+    `personal` (the machine-local
     per-project layer `af config set --project` writes), `project+personal` (a
     table whose entries came from both), or `personal-ignored` (a personal value
     is stored but not applied, so `value` is still the global value — today only

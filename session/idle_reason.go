@@ -14,7 +14,6 @@ const (
 	IdleReasonProcessExited               IdleReason = "process-exited"
 	IdleReasonRestoreGaveUp               IdleReason = "restore-gave-up"
 	IdleReasonRestoreWaitingOnEnvironment IdleReason = "restore-waiting-on-environment"
-	IdleReasonRecreatePending             IdleReason = "recreate-pending"
 	IdleReasonPromptNotDelivered          IdleReason = "prompt-not-delivered"
 	IdleReasonDeliveryUnconfirmed         IdleReason = "delivery-unconfirmed"
 	IdleReasonNoPaneChangeSinceDelivery   IdleReason = "no-pane-change-since-delivery"
@@ -33,8 +32,6 @@ func (r IdleReason) Label() string {
 		return "restore gave up"
 	case IdleReasonRestoreWaitingOnEnvironment:
 		return "restore waiting on environment"
-	case IdleReasonRecreatePending:
-		return "recreate notice pending"
 	case IdleReasonPromptNotDelivered:
 		return "prompt not delivered"
 	case IdleReasonDeliveryUnconfirmed:
@@ -78,11 +75,6 @@ func IdleReasonFor(data InstanceData) IdleReason {
 		return IdleReasonNone
 	}
 
-	switch data.RootRecreateContext {
-	case RootRecreateContextFresh, RootRecreateContextUnknown:
-		return IdleReasonRecreatePending
-	}
-
 	attemptAt, status, churnAt :=
 		data.LastPromptAttemptAt, data.LastPromptDeliveryStatus, data.LastPaneChurnAt
 	if attemptAt.IsZero() {
@@ -120,6 +112,7 @@ func (d InstanceData) WithoutIdleEvidence() InstanceData {
 	d.IdleReason = IdleReasonNone
 	d.LastPromptAttemptAt = time.Time{}
 	d.LastPromptDeliveryStatus = ""
+	d.LastPromptDeliveryNote = ""
 	d.LastPaneChurnAt = time.Time{}
 	d.TaskRunPromptAttemptAt = time.Time{}
 	d.TaskRunTurnObservedAt = time.Time{}
@@ -185,6 +178,7 @@ func (i *Instance) recordPromptAttemptLocked(status PromptDeliveryStatus, attemp
 	}
 	i.lastPromptAttemptAt = attemptedAt
 	i.lastPromptDeliveryStatus = status
+	i.lastPromptDeliveryNote = ""
 	// The task run's completion gate binds to the run's own prompt boundary,
 	// not the session's latest send (#5221 review): a manual prompt after the
 	// agent already took the turn must not re-arm a window that was satisfied.
@@ -415,6 +409,7 @@ func (i *Instance) ClearIdleEvidence() bool {
 		!i.lastPaneChurnAt.IsZero()
 	i.lastPromptAttemptAt = time.Time{}
 	i.lastPromptDeliveryStatus = ""
+	i.lastPromptDeliveryNote = ""
 	i.lastPaneChurnAt = time.Time{}
 	i.runtimeReplacedAt = time.Now()
 	// The task-run boundary and turn observation are pane-relative evidence of
@@ -634,6 +629,7 @@ func (i *Instance) ResumeInterruptedTaskRunAtEpoch(observedAt time.Time, observe
 	// would re-arm taskRunAwaitingTurnLocked against the predecessor's send and
 	// wedge the run's concurrency slot when no further pane evidence arrives.
 	i.lastPromptDeliveryStatus = ""
+	i.lastPromptDeliveryNote = ""
 	i.lastPromptAttemptAt = time.Time{}
 	i.touchLocked()
 	return true
@@ -785,7 +781,6 @@ func (i *Instance) IdleReasonDetailSnapshot() (IdleReason, *LostRestoreFailure, 
 		UserKilled:               i.userKilled,
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
 		LostRestoreWait:          cloneLostRestoreWait(i.lostRestoreWait),
-		RootRecreateContext:      i.rootRecreateContext,
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
 		LastPromptDeliveryStatus: i.lastPromptDeliveryStatus,
 		LastPaneChurnAt:          i.lastPaneChurnAt,

@@ -196,6 +196,7 @@ func claimedExecInvocation(args []string, environmentOnly bool) error {
 	if err := stampPaneRootPid(); err != nil {
 		return err
 	}
+	movePaneRootIntoOwnScope()
 	if len(args) != 3 {
 		// A window started by an af that predates the capability protocol carries
 		// the old argv (account, proof and counts inline). It is not a corrupt
@@ -245,6 +246,7 @@ func execInvocation(args []string) error {
 	if err := stampPaneRootPid(); err != nil {
 		return err
 	}
+	movePaneRootIntoOwnScope()
 	if len(args) < 3 {
 		return fmt.Errorf("malformed internal session environment invocation")
 	}
@@ -300,6 +302,16 @@ func execInvocation(args []string) error {
 	// would make every git invocation fail fatally; the exec shim is the last
 	// point that can neutralize it before the agent inherits the environment.
 	environ = neutralizeGitConfigCountForExec(environ)
+	// A remote synced-account session carries only .credentials.json in its
+	// scope; seed claude's first-run acceptance here — the last Go code before
+	// exec, and the only place the pane's real worktree cwd is known for the
+	// projects[] trust key (#8296). Best-effort: a failed seed never refuses
+	// the launch, the dialog gate holds the screen instead.
+	maybeSeedClaudeScope(environ, command)
+	// The same scope for codex holds only auth.json; trust the pane's own
+	// workspace in it so codex does not stop on its folder-trust screen
+	// (#8341). Nothing approval- or hook-related is seeded.
+	maybeSeedCodexScope(environ, command)
 	// tmux runs shell-command through the system shell, not the user's login
 	// shell. Keep that POSIX contract: program overrides and injected commands
 	// commonly use assignment prefixes, redirects, and quoting that fish/tcsh
@@ -554,6 +566,7 @@ func execAgentServer(args []string, accountAgent string) error {
 	if err := stampPaneRootPid(); err != nil {
 		return err
 	}
+	movePaneRootIntoOwnScope()
 	if len(args) < 2 {
 		return fmt.Errorf("malformed internal agent-server environment invocation")
 	}

@@ -48,7 +48,7 @@ func spawnTestTunnel(t *testing.T, p *sandboxProvisioner) *tunnelChild {
 	if p.forward == "" {
 		p.forward = "/s/d0-t0/s1-t.sock:127.0.0.1:40001"
 	}
-	child, err := p.provisionTunnelChild()
+	child, err := p.provisionTunnelChild(nil)
 	require.NoError(t, err)
 	require.NotNil(t, child)
 	t.Cleanup(func() {
@@ -213,7 +213,7 @@ func TestTunnelSpawnAfterStopKillsItself(t *testing.T) {
 	p.reapMu.Unlock()
 
 	p.forward = "/s/d0-t0/s9-x.sock:127.0.0.1:45556"
-	child, err := p.provisionTunnelChild()
+	child, err := p.provisionTunnelChild(nil)
 	require.ErrorIs(t, err, errTunnelOwnerStopped, "a spent provisioner must refuse the spawn")
 	assert.Nil(t, child)
 
@@ -510,6 +510,118 @@ func TestSuperviseTunnelStopsWithOwner(t *testing.T) {
 	requireSupervisorExit(t, done2, 5*time.Second)
 }
 
+// TestSuperviseTunnelSuspendResumeRetiresTheIncumbent covers the pause race
+// the flag alone cannot: a supervisor parked in re-dial backoff when the
+// suspend lands must exit on its generation token even after resume lifted
+// the flag — otherwise it wakes to paused=false and re-dials against the
+// fresh supervisor the reattach started (#5571 W11).
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: the backoff timer fires into a lifted
+// flag, the incumbent spawns a generation the successor does not track, and
+// done never closes.
+func TestSuperviseTunnelSuspendResumeRetiresTheIncumbent(t *testing.T) {
+	p := &sandboxProvisioner{sshCmd: tunnelTestSleep}
+	child, done := startSupervisedTestTunnel(t, p, func(*sandboxProvisioner, time.Duration, time.Duration) error {
+		return errors.New("the forward never answers")
+	})
+	t.Cleanup(func() {
+		p.reapMu.Lock()
+		p.stopTunnel()
+		p.reapMu.Unlock()
+	})
+	killTunnelGeneration(t, child)
+	// The supervisor is parked in its re-dial backoff once the death path has
+	// cleared the generation.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		p.reapMu.Lock()
+		none := p.tunnel == nil
+		p.reapMu.Unlock()
+		if none {
+			break
+		}
+		require.Less(t, time.Now(), deadline, "supervisor never cleared the dead generation")
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Suspend and resume land back-to-back inside the backoff sleep: paused
+	// reads false again before the timer fires, so only the generation token
+	// retires this loop.
+	p.suspendTransport()
+	p.resumeTransport()
+
+	requireSupervisorExit(t, done, 5*time.Second)
+
+	// The retired loop must not have published an orphan: suspend cleared the
+	// slot and no successor ran here, so it stays nil.
+	p.reapMu.Lock()
+	assert.Nil(t, p.tunnel)
+	p.reapMu.Unlock()
+}
+
+// TestResumeTransportJoinsTheRetiredSupervisor covers the half the generation
+// token cannot (#8333): a retired supervisor already PAST its gates — here
+// inside the re-dial's readiness probe — is still running when a quick resume
+// arrives. resumeTransport must wait for it to return before lifting paused,
+// so its in-flight step never lands on the resumed host beside the
+// successor's supervisor.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: resumeTransport lifted paused at once
+// while the retired loop was still inside its probe.
+func TestResumeTransportJoinsTheRetiredSupervisor(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseProbe := func() { releaseOnce.Do(func() { close(release) }) }
+	p := &sandboxProvisioner{sshCmd: tunnelTestSleep}
+	child, done := startSupervisedTestTunnel(t, p, func(*sandboxProvisioner, time.Duration, time.Duration) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	})
+	t.Cleanup(func() {
+		releaseProbe()
+		p.reapMu.Lock()
+		p.stopTunnel()
+		p.reapMu.Unlock()
+	})
+	killTunnelGeneration(t, child)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the supervisor never reached the re-dial's readiness probe")
+	}
+
+	// Suspend while the loop is mid-probe, then resume at once.
+	p.suspendTransport()
+	resumed := make(chan struct{})
+	go func() { p.resumeTransport(); close(resumed) }()
+
+	select {
+	case <-resumed:
+		t.Fatal("resumeTransport lifted the pause latch while the retired supervisor was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	p.reapMu.Lock()
+	assert.True(t, p.paused, "the latch stays up until the retired supervisor is joined")
+	p.reapMu.Unlock()
+
+	releaseProbe()
+	requireSupervisorExit(t, done, 5*time.Second)
+	select {
+	case <-resumed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resumeTransport never returned after the retired supervisor exited")
+	}
+	p.reapMu.Lock()
+	assert.False(t, p.paused)
+	assert.Nil(t, p.tunnel, "the retired loop published nothing over the resume")
+	p.reapMu.Unlock()
+}
+
 // TestSuperviseTunnelNoRedialOnTeardown pins the other half of "any exit other
 // than teardown": a child killed BY the stop path is never re-established —
 // the supervisor sees the latch, not an outage.
@@ -602,7 +714,7 @@ func TestTunnelSpawnsReverseForwardSlot(t *testing.T) {
 	p.forward = "/s/d0-t0/s1-t.sock:127.0.0.1:40001"
 	p.reverseFwds = []string{"127.0.0.1:9000:127.0.0.1:7070", "0:127.0.0.1:8080"}
 	registerSandboxTunnel(p)
-	child, err := p.provisionTunnelChild()
+	child, err := p.provisionTunnelChild(nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		p.reapMu.Lock()
@@ -660,7 +772,7 @@ func newAdoptionProvisioner(t *testing.T) *sandboxProvisioner {
 	}
 	p.forward = "127.0.0.1:40000:127.0.0.1:40001"
 	registerSandboxTunnel(p)
-	child, err := p.provisionTunnelChild()
+	child, err := p.provisionTunnelChild(nil)
 	require.NoError(t, err)
 	require.NotNil(t, child)
 	require.False(t, p.stopped, "a fresh provisioner's latch is unset, the race window the lock closes")
@@ -743,7 +855,7 @@ func TestAbandonAdoptionReleasesReapMuBeforeRemoteKill(t *testing.T) {
 	}
 	p.forward = "127.0.0.1:40001:127.0.0.1:40002"
 	registerSandboxTunnel(p)
-	_, err := p.provisionTunnelChild()
+	_, err := p.provisionTunnelChild(nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		p.reapMu.Lock()

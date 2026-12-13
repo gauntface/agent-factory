@@ -58,6 +58,15 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileUnreachable(d.Unreachable) {
 		changed = true
 	}
+	// The pause marker is the same projection class (#5571 W11): durable on the
+	// daemon's row, mirrored here so an already-open rail shows the pause the
+	// moment it lands — and the resuming edge while an op waits out the wake.
+	if inst.ReconcilePaused(d.Paused) {
+		changed = true
+	}
+	if inst.ReconcileResuming(d.Resuming) {
+		changed = true
+	}
 	// Mirror the daemon's authoritative LIVENESS onto the row (#960 PR 5, #1195):
 	// the daemon poll computes Running/Ready/Lost/Archived/LimitReached (the #935
 	// liveness) and the TUI renders it. Applied UNCONDITIONALLY — daemon liveness
@@ -104,6 +113,11 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	// a same-session row cannot briefly project a killed handoff as Loading. An
 	// older snapshot with UserKilled=false cannot roll an adopted tombstone back.
 	if inst.ReconcileUserKilledSnapshot(d.UserKilled) {
+		changed = true
+	}
+	// How that kill is going moves with every failed attempt (#8381). A snapshot
+	// from before the kill has nothing to say about it.
+	if d.UserKilled && inst.ReconcileKillPending(d.KillPending) {
 		changed = true
 	}
 	snapshotOp := d.InFlightOp
@@ -165,6 +179,12 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileSetupHookFailed(d.SetupHookFailed) {
 		changed = true
 	}
+	// The credential broker's verdict on the session's synced account (#8340)
+	// is the same class, re-derived by the daemon every minute while liveness
+	// stays Ready/Running.
+	if inst.ReconcileAccountRefresh(d.AccountRefresh) {
+		changed = true
+	}
 	// Automatic restore can exhaust its attempts while liveness stays Lost. Mirror
 	// that durable terminal axis independently so an already-open TUI surfaces the
 	// reason immediately rather than only after cold-start materialization.
@@ -184,14 +204,6 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 		wait = nil
 	}
 	if inst.ReconcileLostRestoreWait(wait) {
-		changed = true
-	}
-	// Same shape for the re-created-root notice (#2629): it appears when the
-	// daemon heals a root and clears when any client opens that session's pane,
-	// both while the liveness sits at Ready. Reconciling it here is what makes an
-	// already-open rail drop the note once the user has actually looked, instead
-	// of showing it until the next restart.
-	if inst.ReconcileRootRecreateContext(d.RootRecreateContext) {
 		changed = true
 	}
 	// Backends without user-managed tabs (the off-box docker/ssh/sandbox/hook

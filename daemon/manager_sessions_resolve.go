@@ -80,6 +80,39 @@ func (m *Manager) resolveAgentServerForTarget(target streamTarget, attach bool) 
 	if killing {
 		return nil, nil, fmt.Errorf("session %q is being deleted", title)
 	}
+	// Resume a paused row before the caller's first byte reaches the transport
+	// (#5571 W11): attach, stream-info, preview and workspace-facts all funnel
+	// through here, and each is an op that wakes the session rather than one
+	// that may ride a suspended one.
+	//
+	// The wake itself is a MUTATION — provider scripts, a transport rebuild,
+	// a row checkpoint — riding paths that read-admission otherwise lets in:
+	// Preview/WorkspaceFacts/attach pass requireManagerReady during upgrade
+	// probation, so gate the wake on mutation admission. An already-awake
+	// row's read stays a read; a probationary candidate answers the probation
+	// refusal rather than mutating sandbox and durable state its supervisor
+	// has not yet approved.
+	if instance.PauseTransitioning() && m.lifecycle != nil {
+		if aerr := m.lifecycle.mutationAdmissionError(); aerr != nil {
+			return nil, nil, aerr
+		}
+	}
+	if attach && instance.PauseTransitioning() {
+		// The attach paths (WS stream upgrade, stream-info) run inside the
+		// client's ~10s handshake budget (remoteWSHandshakeTimeout) while a
+		// cold resume may take minutes — blocking the upgrade on the wake
+		// turns every attach to a paused row into a transport timeout even
+		// though the wake lands. So the daemon owns the wake instead: kick it
+		// on the background-mutation budget and refuse fast with a retry hint;
+		// the resume singleflight coalesces the kicks and a retry lands on a
+		// live row. A pausing or resuming transition parks the kick on the
+		// same gate it would have blocked on.
+		m.kickRemoteAwake(resolvedRepoID, instance)
+		return nil, nil, fmt.Errorf("session %q is resuming its paused sandbox — retry the attach shortly", title)
+	}
+	if err := m.ensureRemoteAwake(resolvedRepoID, instance); err != nil {
+		return nil, nil, err
+	}
 	return instance.AgentServer(), instance, nil
 }
 
@@ -411,7 +444,26 @@ func (m *Manager) findSessionByStableID(stableID, title, repoID string) (*sessio
 		}
 		return tracked, rid, data, nil
 	}
+	// Run the #7880 rollback fence on the freshly built instance BEFORE
+	// publishing it to m.instances, mirroring refreshLocked's fence-before-
+	// publish order. findSessionByStableID's disk-restore fallback is the
+	// third materialization-and-registration site for session rows (the
+	// other two are restoreInstances and refreshLocked); without the fence
+	// here, a row absent from m.instances during refresh whose disk record
+	// carries an erased TaskTargetSession flag is published unfenced, and
+	// refreshDaemonInstances's pointer reuse (prior == inst) then excludes
+	// it from the refresh-path fence for the rest of the generation — so the
+	// owed on_complete drain later reaps the durable, reusable target the
+	// fence exists to protect. The fence runs under m.mu, the same lock
+	// refreshLocked holds when it calls the fence, so the pre-publish write
+	// is visible to every post-publish reader of the otherwise immutable-
+	// after-construct TaskTargetSession field. armOwedTaskLifecyclesLocked
+	// re-parks any restored owed lifecycle so the drain sees the restored
+	// flag, the same order refreshLocked uses (fence, publish, arm — all
+	// under m.mu).
+	m.restoreTaskTargetSessionFence(map[string]*session.Instance{key: instance})
 	m.instances[key] = instance
+	m.armOwedTaskLifecyclesLocked()
 	m.mu.Unlock()
 	return instance, rid, data, nil
 }

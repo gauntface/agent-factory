@@ -27,10 +27,9 @@ const (
 	// EffectNotice downgrades the message to the next daemon start.
 	EffectAppliedLive
 	// EffectNextDaemonStart: the daemon reads the key, but only at startup, so a
-	// change waits for the next daemon start. root_agents / root_agent (their
-	// next-daemon-start contract, #2216) and branch_prefix (read from the FROZEN
+	// change waits for the next daemon start. branch_prefix (read from the FROZEN
 	// startup config in the title-reservation helpers — deliberately not threaded
-	// live, so it is reported here rather than falsely claimed applied) are these.
+	// live, so it is reported here rather than falsely claimed applied) is one.
 	// (The network listener keys used to be here; #2480 PR2 made them applied-live.)
 	EffectNextDaemonStart
 	// EffectNextAfLaunch: nothing a running daemon does with the key changes what
@@ -65,8 +64,11 @@ var keyEffectClasses = map[string]EffectClass{
 	// default_accounts is read per create, from the daemon's live config snapshot
 	// and the per-repo resolution beside it, so a change reaches the next session
 	// with no restart (#3386).
-	"default_accounts":               EffectAppliedLive,
-	"session_env_passthrough":        EffectAppliedLive,
+	"default_accounts":        EffectAppliedLive,
+	"session_env_passthrough": EffectAppliedLive,
+	// remote_env resolves per provision from the daemon's live config — the
+	// next off-box session a running daemon creates injects the new set.
+	"remote_env":                     EffectAppliedLive,
 	"on_archive_command":             EffectAppliedLive,
 	"move_cmd":                       EffectAppliedLive,
 	"sandbox_agent_config":           EffectAppliedLive,
@@ -86,6 +88,7 @@ var keyEffectClasses = map[string]EffectClass{
 	"ssh.host_key_verification":      EffectAppliedLive,
 	"sandbox.ssh":                    EffectAppliedLive,
 	"sandbox.binary":                 EffectAppliedLive,
+	"sandbox.push_credentials":       EffectAppliedLive,
 	"hosts":                          EffectAppliedLive,
 	"default_host":                   EffectAppliedLive,
 	// The network listener keys apply live since #2480 PR2: require_token /
@@ -119,9 +122,12 @@ var keyEffectClasses = map[string]EffectClass{
 	// --project write never reaches the daemon, and its notice says what happens
 	// instead (projectConfigEffectNotice in commands/configcmd.go).
 	"account_handoff": EffectAppliedLive,
+	// The hook credential licences re-resolve the session's own project config
+	// live — the account-sync licence at every send, the push-credential gate
+	// on every credential request (#5571) — so a save is in force for the very
+	// next send or ask — same live posture as the hosts opt-ins beside it.
+	"hook_credentials": EffectAppliedLive,
 	// Next daemon start — the daemon reads these once, at startup.
-	"root_agents":   EffectNextDaemonStart,
-	"root_agent":    EffectNextDaemonStart,
 	"branch_prefix": EffectNextDaemonStart,
 	// The watcher supervisor snapshots this cap when the daemon constructs it;
 	// existing supervisors are not rebuilt by ApplyConfig.
@@ -360,9 +366,7 @@ var saveRules = []saveRule{
 	{
 		applies: classIs(EffectNextDaemonStart),
 		status:  ApplyStatusDeferred,
-		notice: func(key string) string {
-			return WithRootAgentAdoptionNotice(key, "Saved — this setting takes effect on the next daemon start.")
-		},
+		notice:  staticNotice("Saved — this setting takes effect on the next daemon start."),
 	},
 	{
 		applies: classIs(EffectNextAfLaunch),
@@ -481,16 +485,6 @@ func (o ApplyOutcome) ListenerRebindFailed(key string) bool {
 func EffectNotice(key string, outcome ApplyOutcome) string {
 	key, rule := matchSaveRule(key, outcome)
 	return rule.notice(key)
-}
-
-// WithRootAgentAdoptionNotice appends the half of restart guidance unique to
-// always-ensured roots. Global and per-project save surfaces use this one copy.
-func WithRootAgentAdoptionNotice(key, notice string) string {
-	key = canonicalConfigKey(key)
-	if key != "root_agent" && !strings.HasPrefix(key, "root_agent.") && key != "root_agents" {
-		return notice
-	}
-	return notice + " · An already-running root session is adopted as-is, so after changing its program, disabling it, or removing its enabling entry, restart the daemon first and then kill that session."
 }
 
 // listenerRebindDeferredNotice is the honest notice when a network.listen_addr /

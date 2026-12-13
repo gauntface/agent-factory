@@ -15,6 +15,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/autoupdate"
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // remotePlatform is the OS/arch pair a sandbox host reports through uname —
@@ -57,7 +58,7 @@ func (w *sandboxWorkspace) probeRemotePlatform(timeout time.Duration) (remotePla
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) < 2 {
-		return remotePlatform{}, fmt.Errorf("uname on the remote returned %q, expected a system line and a machine line", strings.TrimSpace(string(out)))
+		return remotePlatform{}, fmt.Errorf("uname on the remote returned %q, expected a system line and a machine line", w.diagOut(out))
 	}
 	plat, ok := remotePlatformForUname(lines[0], lines[1])
 	if !ok {
@@ -233,7 +234,7 @@ func (p *sandboxProvisioner) remoteBinaryCandidates(ctx context.Context, plat re
 // cache for a session (#5571 W2.2).
 // Shared means concurrent creates may both install; the tmp+mv publish inside
 // installRemoteBinary is what keeps either from ever serving a partial file.
-const remoteBinDir = ".af-bin"
+const remoteBinDir = git.RuntimeBinDirName
 
 // remoteSHA256Script reports the sha256 of a remote file, portably across the
 // three hash tools a bare host might have. Empty output means the file is
@@ -311,11 +312,18 @@ func (w *sandboxWorkspace) linkSessionBinary(timeout time.Duration, quotedCacheP
 
 // afVersionOutput parses `af version` output for the version token — the
 // remote verify gate reads exactly what install.sh's post-install check runs.
+// The marker is searched per line, not at byte 0: the verify read merges stderr
+// (for exec-failure detail), and ssh writes its own lines there — "Warning:
+// Permanently added ..." on an accept-new first connect, and on EVERY connect
+// under host_key_verification=insecure. Requiring position 0 made those
+// postures unprovisionable.
 func afVersionOutput(out string) (string, bool) {
-	fields := strings.Fields(out)
-	// "agent-factory version <v>"
-	if len(fields) >= 3 && fields[0] == "agent-factory" && fields[1] == "version" {
-		return fields[2], true
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		// "agent-factory version <v>"
+		if len(fields) >= 3 && fields[0] == "agent-factory" && fields[1] == "version" {
+			return fields[2], true
+		}
 	}
 	return "", false
 }
@@ -332,7 +340,7 @@ func (w *sandboxWorkspace) verifyRemoteBinary(timeout time.Duration, cand remote
 	}
 	got, ok := afVersionOutput(strings.TrimSpace(string(out)))
 	if !ok {
-		return fmt.Errorf("%s at %s printed no recognizable version: %q", cand.label, w.AfPath(), strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s at %s printed no recognizable version: %q", cand.label, w.AfPath(), w.diagOut(out))
 	}
 	if want := DaemonVersion(); want != "" && got != want {
 		return fmt.Errorf("%s at %s reports version %s but the daemon is %s — refusing to launch a mismatched agent-server", cand.label, w.AfPath(), got, want)

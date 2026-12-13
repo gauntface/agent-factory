@@ -55,6 +55,12 @@ type daemonCalls struct {
 // list/get fall back to the disk the tests seed; read-path tests override it.
 func stubDaemon(t *testing.T) *daemonCalls {
 	t.Helper()
+	// See useTempConfig: an af-pane test run carries a resolvable caller.
+	t.Setenv("TMUX", "")
+	// The stubs intercept the LOCAL control-socket indirections only; a remote
+	// target bypasses them, so an ambient AF_DAEMON_URL would silently change
+	// the route under test.
+	localTarget(t)
 	calls := &daemonCalls{}
 
 	origAdd := daemonAddTask
@@ -64,7 +70,7 @@ func stubDaemon(t *testing.T) *daemonCalls {
 	origTrigger := daemonTriggerTask
 	origList := daemonListTasksNoSpawn
 
-	daemonAddTask = func(tk task.Task, _ task.Actor) error {
+	daemonAddTask = func(tk task.Task, _ task.Actor, _ string) error {
 		if calls.addErr != nil {
 			return calls.addErr
 		}
@@ -123,10 +129,18 @@ func stubDaemon(t *testing.T) *daemonCalls {
 }
 
 // useTempConfig redirects AGENT_FACTORY_HOME to a temp dir so task
-// persistence is isolated per-test.
+// persistence is isolated per-test. TMUX is cleared too: a test run inside
+// an af pane would otherwise carry the caller's pane identity, and the
+// session claim `tasks add` now sends (#8235 PR 3) resolves it — or refuses
+// — against the test's empty daemon home.
 func useTempConfig(t *testing.T) {
 	t.Helper()
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	t.Setenv("TMUX", "")
+	// The temp home isolates the saved target; the flag/env spellings need an
+	// explicit pin or an ambient AF_DAEMON_URL turns the local-socket tests
+	// into remote dials.
+	localTarget(t)
 }
 
 // resetUpdateFlags clears the package-level update flag variables so
@@ -293,7 +307,7 @@ func TestTasksAdd_CommittedReloadFailureIsNotRetryable(t *testing.T) {
 	stubDaemon(t)
 	repo := setupAddRepo(t)
 
-	daemonAddTask = func(tk task.Task, _ task.Actor) error {
+	daemonAddTask = func(tk task.Task, _ task.Actor, _ string) error {
 		require.NoError(t, task.AddTask(tk))
 		return committedTaskMutationTestError{}
 	}

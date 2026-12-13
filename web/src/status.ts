@@ -142,6 +142,55 @@ export function unreachableDetail(s: SessionData, now: Date = new Date()): strin
   return `unreachable ${formatPaneChurnAge(since, now)} ago · ${u.error}`;
 }
 
+/** Row detail for a deliberately suspended remote-hook session (#5571 W11):
+ *  static text like the outage detail, mirroring the TUI's "paused <age> ago ·
+ *  <reason>" / "resuming paused sandbox" (render.go). It outranks the idle
+ *  detail — the pause is why nothing on the row moves. Returns "" when the
+ *  marker is absent or its timestamp malformed, so a half-projection renders
+ *  nothing rather than a claim. */
+export function pausedDetail(s: SessionData, now: Date = new Date()): string {
+  const p = s.paused;
+  if (!p) {
+    return "";
+  }
+  if (s.resuming) {
+    return "resuming paused sandbox";
+  }
+  const since = p.since ? new Date(p.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const reason = p.reason?.trim() ?? "";
+  return reason === ""
+    ? `paused ${formatPaneChurnAge(since, now)} ago`
+    : `paused ${formatPaneChurnAge(since, now)} ago · ${reason}`;
+}
+
+/** True for a committed kill that has not finished and has no op running on it. Its
+ *  own state stands in for the liveness it outdates (#8381), as in render.go. */
+export function isKillPending(s: SessionData): boolean {
+  return s.user_killed === true && !hasInFlightOp(s);
+}
+
+/** Row detail for a pending kill: how it is going, the way out, the last cause.
+ *  Mirrors session.KillPendingData.Summary and the TUI's killPendingDetail. */
+export function killPendingDetail(s: SessionData, now: Date = new Date()): string {
+  if (!isKillPending(s)) {
+    return "";
+  }
+  const k = s.kill_pending ?? {};
+  const since = k.since ? new Date(k.since) : null;
+  const age = since && !Number.isNaN(since.getTime()) ? formatPaneChurnAge(since, now) : "";
+  const failures = k.failures ?? 0;
+  if (failures <= 0) {
+    return age === "" ? "kill pending" : `kill pending for ${age}`;
+  }
+  const lead =
+    k.state === "failing" ? "kill keeps failing" : k.state === "stopped" ? "kill stopped" : "kill retrying";
+  const attempts = `${failures} failed ${failures === 1 ? "attempt" : "attempts"}${age === "" ? "" : ` in ${age}`}`;
+  return [lead, attempts, k.remedy ?? "", k.last_cause ?? ""].filter((part) => part !== "").join(" · ");
+}
+
 function formatPaneChurnAge(churn: Date, now: Date): string {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -164,6 +213,9 @@ export function rowStatus(s: SessionData): RowStatus {
   // The [deleting] title prefix (rowTitle) distinguishes kill/archive.
   if (op !== InFlightOp.None) {
     return WORKING;
+  }
+  if (isKillPending(s) && !isArchived(s)) {
+    return { icon: DEAD_ICON, kind: "dead", label: "Kill pending" };
   }
   return dotForLiveness(livenessOf(s));
 }
@@ -552,22 +604,10 @@ export function canProposal(s: SessionData): boolean {
 
 
 /**
- * Whether a session is the reserved root agent (#2513). The web CONSUMES the
- * daemon-projected `is_root` decision (InstanceData.IsRoot — the daemon's own
- * session.IsReservedTitle, scrubbed by ForStorage) rather than re-deriving the
- * reserved-title rule in the browser, the same "consume the decision, don't
- * re-implement it" discipline as can_kill/can_handoff/lifecycle_action. Absence or
- * false fails closed (treated as not root).
- */
-export function isRootSession(s: SessionData): boolean {
-  return s.is_root === true;
-}
-
-/**
  * The rail's session comparator, a line-for-line mirror of the TUI sidebar
  * (ui/sidebar_model.go partitionByArchived, #1605; ui/store/order.go
- * LessInstanceOrder, #1144): the reserved root agent pins to the top, then live
- * rows, then the archived group last. The two dated groups order OPPOSITELY —
+ * LessInstanceOrder, #1144): live rows first, then the archived group last.
+ * The two dated groups order OPPOSITELY —
  * live rows are oldest-created first (the projection's stable order), while
  * archived rows are NEWEST-created first, so the archive reads as a
  * most-recent-on-top history, the inverse of the live tree (#1605). Title breaks
@@ -582,15 +622,6 @@ export function compareSessionsForRail(a: SessionData, b: SessionData): number {
   const bb = isArchived(b) ? 1 : 0;
   if (aa !== bb) {
     return aa - bb;
-  }
-  // Root pins to the top of its group by IDENTITY, before created_at — mirroring
-  // the TUI's LessInstanceOrder (a root re-ensure with a fresh created_at after a
-  // tmux death still leads). Root is live in practice, so this leaves it first of
-  // the live rows (#1144/#2513).
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
   }
   const at = a.created_at ?? "";
   const bt = b.created_at ?? "";
@@ -630,30 +661,35 @@ export function isOffBoxWorkspace(s: Pick<SessionData, "backend_type">): boolean
 export function rowTitle(s: SessionData): string {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
+  const killPending = isKillPending(s);
   let title = s.title;
   if (isOffBoxWorkspace(s)) {
     title = "[remote] " + title;
   }
-  if (lv === Liveness.Lost) {
+  if (lv === Liveness.Lost && !killPending) {
     title = "[lost] " + title;
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
     title = "[deleting] " + title;
   }
-  if (lv === Liveness.LimitReached) {
+  if (lv === Liveness.LimitReached && !killPending) {
     title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
   }
   if (archiveWarningText(s) !== "") {
     title = "[archive incomplete] " + title;
   }
   // Mirroring render.go: the outage marker is static text and sits just inside
   // [model changed]; only a complete since/error pair earns it.
-  if (s.unreachable?.since && s.unreachable?.error) {
+  if (s.unreachable?.since && s.unreachable?.error && !killPending) {
     title = "[unreachable] " + title;
+  }
+  // Same slot, same static-text rule (#5571 W11): [resuming] wins while the
+  // wake is in flight so the row says which way the state is moving.
+  if (s.paused && !killPending) {
+    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+  }
+  if (killPending) {
+    title = "[kill pending] " + title;
   }
   if (s.model_change) {
     title = "[model changed] " + title;
@@ -710,36 +746,37 @@ export function setupHookFailedText(s: SessionData): string {
   return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
 }
 
+/** The cross-surface phrase every surface renders before the credential
+ *  broker's verdict on a session's synced account (#8340). The verdict starts
+ *  with its own label, so the line reads "af account refresh failed: …".
+ *  Mirrors session.AccountRefreshPrefix. */
+export const ACCOUNT_REFRESH_PREFIX = "af account ";
+
+/** The daemon-projected broker verdict, rendered under the shared prefix. ""
+ *  means the account refreshes cleanly (or the session has none the daemon
+ *  refreshes). */
+export function accountRefreshText(s: SessionData): string {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
+
 /** Every session-level notice the persistent pane banner carries — the
  *  incomplete-archive warning, the callback-absence advisory, the skipped
- *  agent-config list, and the setup-hook failure note — joined so a row
- *  carrying several cannot drop one. "" means there is nothing to show. */
+ *  agent-config list, the setup-hook failure note, and the account-refresh
+ *  verdict — joined so a row carrying several cannot drop one. "" means there
+ *  is nothing to show. */
 export function sessionWarningText(s: SessionData): string {
   return [
     archiveWarningText(s),
     callbackUnavailableText(s),
     agentConfigSkippedText(s),
     setupHookFailedText(s),
+    accountRefreshText(s),
   ]
     .filter((t) => t !== "")
     .join(" · ");
 }
 
-/** Mirrors session.RootRecreateContext.Note (session/root_recreate.go): the short
- *  note a re-created root carries when it did not demonstrably come back on its
- *  prior conversation (#2629). The switch is exhaustive over the values af writes
- *  and returns "" for anything else, so a value a newer daemon adds renders no
- *  note rather than a guessed one. */
-export function rootRecreateNote(s: SessionData): string {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
-}
 
 /** Mirrors ui/tree/render.go:limitBadgePrefix: "[limit] resets <t> " when a reset
  *  time is known, else a bare "[limit] ". */

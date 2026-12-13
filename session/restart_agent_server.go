@@ -160,9 +160,14 @@ func (p *sandboxProvisioner) restartAgentServer(expectedToken string, persist fu
 	w := &sandboxWorkspace{shell: p, SessionDir: p.sessionDir}
 	// The previous run's log is kept for diagnosis, and its banner removed so the
 	// poll below cannot read the dead server's address. The wrapper records the
-	// new PID on the host before reporting it.
+	// new PID on the host before reporting it — and validates it BEFORE the
+	// write: a garbage-but-nonempty launch output stored durably would make
+	// every later launch-record read (agentServerProvenDead, the recorded-pid
+	// kill scripts) fail on the same torn record, permanently refusing both
+	// recovery paths.
 	script := "mv -f " + shellQuote(w.LogPath()) + " " + shellQuote(w.LogPath()+".prev") + " 2>/dev/null; rm -f " +
 		shellQuote(w.BannerPath()) + "; pid=$(" + p.launchScript + ") || exit 1; " +
+		"case \"$pid\" in ''|*[!0-9]*|0) exit 1 ;; esac; " +
 		"printf '%s\n' \"$pid\" > " + shellQuote(p.agentServerPIDPath()) + "; echo \"$pid\""
 	out, err := p.Run(sshShortStepTimeout, script, nil, false)
 	if err != nil {
@@ -275,6 +280,13 @@ func (i *Instance) retireLaunchScript() {
 		if be.provisioner != nil {
 			be.provisioner.launchScript = ""
 		}
+	case *HookBackend:
+		if be.cleanup != nil {
+			be.cleanup.LaunchScript = ""
+		}
+		if be.sandbox != nil {
+			be.sandbox.launchScript = ""
+		}
 	}
 }
 
@@ -294,6 +306,12 @@ func refreshRuntimeIdentity(b Backend, p *sandboxProvisioner) {
 			be.cleanup.PanePathDir, be.cleanup.LaunchScript = p.panePathDir, p.launchScript
 		}
 	case *sshBackend:
+		if be.cleanup != nil {
+			be.cleanup.RemotePID, be.cleanup.RemoteAddr, be.cleanup.AgentServerVersion = p.remotePID, p.remoteAddr, p.agentServerVersion
+			be.cleanup.AdoptPending = p.adoptPending
+			be.cleanup.PanePathDir, be.cleanup.LaunchScript = p.panePathDir, p.launchScript
+		}
+	case *HookBackend:
 		if be.cleanup != nil {
 			be.cleanup.RemotePID, be.cleanup.RemoteAddr, be.cleanup.AgentServerVersion = p.remotePID, p.remoteAddr, p.agentServerVersion
 			be.cleanup.AdoptPending = p.adoptPending

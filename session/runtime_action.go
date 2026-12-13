@@ -53,7 +53,6 @@ const (
 	runtimeActionNotStarted
 	runtimeActionNotLimitReached
 	runtimeActionBusy
-	runtimeActionRootHandoff
 	runtimeActionPendingHandoffMission
 	runtimeActionRebuildTeardownPending
 	runtimeActionHandoffNotRunning
@@ -180,25 +179,6 @@ func (v LifecycleView) refuseRuntimeAction(action RuntimeAction) runtimeActionRe
 			return runtimeActionBusy
 		}
 	case RuntimeActionHandoff:
-		// The reserved root agent is the daemon's own singleton: it is re-ensured
-		// when it dies, so swapping its agent out from under the daemon is not a
-		// thing that can be committed to. This is checked FIRST, and here rather
-		// than at a caller, for two different reasons.
-		//
-		// First over the others because it is permanent. A busy row says "try again
-		// in a moment"; root will never become eligible, and sending the user back
-		// to retry a thing that cannot work is the worse of the two answers.
-		//
-		// Here rather than at a caller because the daemon used to hold this rule
-		// alone, next to its own call into this function. The TUI asks this
-		// predicate and nothing else before opening the handoff picker, so it
-		// believed root was eligible and only surfaced the refusal after the user
-		// had picked an agent and confirmed the swap (#2436). A rule each caller has
-		// to remember separately is one a caller will forget; this is the question
-		// they already share.
-		if IsReservedTitle(v.Title) {
-			return runtimeActionRootHandoff
-		}
 		// An unresolved mission from the LAST handoff (#4429). Its replacement
 		// fence settles on the incoming runtime's liveness, so the op axis below
 		// is OpNone and cannot speak for this obligation — and a second handoff
@@ -221,8 +201,15 @@ func (v LifecycleView) refuseRuntimeAction(action RuntimeAction) runtimeActionRe
 		}
 		switch v.Liveness {
 		case LiveRunning, LiveReady, LiveLimitReached:
-			// A live, idle, or limit-parked agent has a runtime to replace.
-			if !v.Started {
+			// A live, idle, or limit-parked agent has a runtime to replace —
+			// and so does a PAUSED row: its runtime is suspended on the host,
+			// not absent, and the caller's ensureRemoteAwake wake rebinds it
+			// before the swap reaches the remote (#5571 W11). A restart-
+			// restored paused row reads started=false for exactly this
+			// reason — the reattach pass skips suspended rows on purpose —
+			// so gating on Started alone would refuse the only row shape a
+			// pause-aware handoff was built to move.
+			if !v.Started && !v.Paused {
 				return runtimeActionHandoffNotRunning
 			}
 		case LiveArchived:
@@ -266,8 +253,9 @@ func (r runtimeActionRefusal) Error() string {
 		}
 		return fmt.Sprintf("session %q has an unknown startup state; inspect its workspace and runtime before explicitly removing it", v.Title)
 	case runtimeActionPendingAccountSwap:
-		return fmt.Sprintf("session %q has %s awaiting its replacement notice and task; retry it with %s before another lifecycle action",
-			v.Title, accountSwapSpan(v.PendingAccountSwapFrom, v.PendingAccountSwapTo), accountSwapRetryCommand(v.Title, v.PendingAccountSwapTo))
+		return fmt.Sprintf("session %q has %s awaiting its replacement notice and task; retry it with %s%s before another lifecycle action",
+			v.Title, accountSwapSpan(v.PendingAccountSwapFrom, v.PendingAccountSwapTo),
+			accountSwapRetryCommand(v.Title, v.PendingAccountSwapTo), accountSwapRedirectHint(v.PendingAccountSwapManual))
 	case runtimeActionNotArchived:
 		return fmt.Sprintf("session %q is not archived", v.Title)
 	case runtimeActionNotRestoreFenced:
@@ -282,8 +270,6 @@ func (r runtimeActionRefusal) Error() string {
 		return fmt.Sprintf("session %q is not blocked on a usage limit", v.Title)
 	case runtimeActionBusy:
 		return fmt.Sprintf("session %q is busy (%v); try again in a moment", v.Title, v.Status)
-	case runtimeActionRootHandoff:
-		return fmt.Sprintf("session %q is the daemon-managed root agent and cannot be handed off", v.Title)
 	case runtimeActionPendingHandoffMission:
 		// The remedies come from the same predicates the daemon routes on,
 		// shared with the off-box swap refusal (pendingHandoffMissionRemedy),
@@ -340,4 +326,17 @@ func accountSwapSpan(from, to string) string {
 // pflag, and a spaced one still needs its quotes (#6773 review).
 func accountSwapRetryCommand(title, to string) string {
 	return "`" + shellsuggest.PositionalCommand("af", []string{"sessions", "handoff", "--account", to}, title) + "`"
+}
+
+// accountSwapRedirectHint names the second door a stranded committed MANUAL
+// swap admits (#8145): a handoff to a different agent or account is the
+// abandon the pending record still accepts. It is conditional on the swap's
+// kind because an automatic swap's record owns its own recovery — and has no
+// ledger entry to retire as failed — so the hint is printed only where the
+// redirect arm actually admits it.
+func accountSwapRedirectHint(manual bool) string {
+	if !manual {
+		return ""
+	}
+	return ", or hand off to a different agent or account to abandon it"
 }

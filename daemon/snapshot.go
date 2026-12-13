@@ -374,6 +374,21 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 		pending  session.InstanceData
 	}
 	entries := make([]snapshotEntry, 0, len(keys))
+	// The id→title index the read-time `parent` projection resolves against
+	// (#8235 PR 3): every materialized row plus the pending creates, so a
+	// parent on any of them names its title — and one already gone stays
+	// empty, which is the honest answer for a killed parent.
+	idToTitle := make(map[string]string, len(m.instances)+len(m.pendingCreates))
+	for _, inst := range m.instances {
+		if inst != nil && inst.ID != "" {
+			idToTitle[inst.ID] = inst.Title
+		}
+	}
+	for _, p := range m.pendingCreates {
+		if p.ID != "" {
+			idToTitle[p.ID] = p.Title
+		}
+	}
 	for _, key := range keys {
 		if inst := m.instances[key]; inst != nil {
 			entries = append(entries, snapshotEntry{key: key, instance: inst})
@@ -413,6 +428,10 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 		}
 		data = append(data, projected)
 	}
+	// Post-projection so a pending row (projected without ToInstanceData) and
+	// an instance row both fill it: parent is the id's title resolved against
+	// this read's own row set (#8235 PR 3).
+	session.FillTreeFields(data, idToTitle)
 	return data, skipped
 }
 
@@ -608,15 +627,11 @@ func (s *controlServer) snapshot(ctx context.Context, req SnapshotRequest, resp 
 		// Project only what the sandbox scope HONORS, not the operator's full
 		// triple: every bit here is a promise that the daemon honors that wire
 		// field for this credential, and the client's preflight refuses a pick
-		// when the bit is absent (#5571 W6.3). The scope's AddTask path clears
-		// Task.Host (stampSandboxTask), and /v1/DeliverPrompt — the sole bearer
-		// of DeliverPromptRequest.Host — is not admitted to the scope at all
-		// (no sandboxAllowed), so advertising those two would be a false claim
-		// the preflight would trust. HostPick is honored: a sandbox create
-		// requires --host and the create path keeps it. Advertising the other
-		// two would let `af tasks add --host` pass preflight and be silently
-		// dropped, exactly the fail-closed protection the bit exists to produce.
-		resp.Capabilities = &SnapshotCapabilities{HostPick: true}
+		// when the bit is absent (#5571 W6.3). At local-agent parity every
+		// surface the bits gate is admitted and the field passes through:
+		// HostPick on create, Task.Host on AddTask, and DeliverPromptRequest.Host
+		// on the admitted /v1/DeliverPrompt, so the full triple is advertised.
+		resp.Capabilities = &SnapshotCapabilities{HostPick: true, DeliverHostPick: true, TaskHost: true}
 		alarms = nil
 		// A repo ID is operator identity a sandbox must not learn — the
 		// sandboxSafeInstanceData projection already withholds Path/Worktree/

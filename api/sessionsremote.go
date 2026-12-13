@@ -60,17 +60,30 @@ func routedKillSession(req daemon.KillSessionRequest) (session.KeptBranch, error
 	return kept, remoteMutationError("kill", err)
 }
 
-func routedArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, error) {
+func routedKillSessionForget(req daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
+	if !apiclient.IsRemoteTarget() {
+		return daemon.KillSessionForget(req)
+	}
+	c, err := remoteSessionClient()
+	if err != nil {
+		return nil, err
+	}
+	defer c.CloseIdleConnections()
+	info, err := c.KillSessionForget(context.Background(), req)
+	return info, remoteMutationError("kill --forget-record", err)
+}
+
+func routedArchiveSession(req daemon.ArchiveSessionRequest) (string, *session.ArchivedWorkspaceData, session.InstanceData, error) {
 	if !apiclient.IsRemoteTarget() {
 		return daemon.ArchiveSession(req)
 	}
 	c, err := remoteSessionClient()
 	if err != nil {
-		return "", nil, err
+		return "", nil, session.InstanceData{}, err
 	}
 	defer c.CloseIdleConnections()
-	p, w, err := c.ArchiveSession(req)
-	return p, w, remoteMutationError("archive", err)
+	p, w, inst, err := c.ArchiveSession(req)
+	return p, w, inst, remoteMutationError("archive", err)
 }
 
 func routedRestoreSession(req daemon.RestoreSessionRequest) (string, error) {

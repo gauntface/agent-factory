@@ -363,13 +363,21 @@ func TestAccountsAddJSONRegistrationOnlyAgreesWithList(t *testing.T) {
 		t.Fatalf("add and list disagree on registration_only for the same account: add=%v list=%v\nadd: %q\nlist: %q",
 			addEntry.RegistrationOnly, listEntries[0].RegistrationOnly, addOut, listOut)
 	}
+	// The refresh verdict must also agree: with no broker status set, both
+	// surfaces omit it (omitzero) via the shared builder. This guards the
+	// next field added to AccountEntry from escaping the way Refresh did
+	// (#8340).
+	if addEntry.Refresh != listEntries[0].Refresh {
+		t.Fatalf("add and list disagree on refresh for the same account: add=%+v list=%+v\nadd: %q\nlist: %q",
+			addEntry.Refresh, listEntries[0].Refresh, addOut, listOut)
+	}
 }
 
 // TestAccountsAddJSONReportsRegistrationOnlyForUnprovenAgent is the case that
 // catches the bug: an agent on the roster without a launch proof is
 // registration-only, so `add --json` must report registration_only:true — not
 // the uncomputed false the add path once emitted. No real agent is in that
-// state today (claude, codex, and gemini are all launch-proven), so the test
+// state today (claude, codex, gemini, and devin are all launch-proven), so the test
 // rosters a throwaway agent the way internal/sessionenv's own tests do.
 func TestAccountsAddJSONReportsRegistrationOnlyForUnprovenAgent(t *testing.T) {
 	restore := sessionenv.RosterUnprovenAgentForTest("probeagent", "PROBEAGENT_HOME",

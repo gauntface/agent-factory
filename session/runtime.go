@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
 
@@ -132,6 +133,16 @@ type ProvisionSpec struct {
 	// Only off-box runtimes (docker/ssh/hook) honor it; the in-process local
 	// runtime never clones, so it is a no-op there.
 	RestoreBranch string
+	// WorkspaceSeed, when set, names an existing git checkout on the target the
+	// provision adopts INSTEAD of cloning (#5571 W11): after the seed is
+	// verified (absolute path, a git work tree, origin URL matching CloneURL
+	// after normalization, ssh-user writable, and no uncommitted changes), af
+	// fetches origin in it, checks out the session's branch — created from the
+	// default-branch head on a fresh create, the archived branch on restore —
+	// and updates submodules, leaving untracked build outputs in place. Only
+	// the hook runtime sets it, from provision_cmd's "workspace_seed" field;
+	// see docs/remote-hooks.md and session/sandbox_seed.go.
+	WorkspaceSeed string
 	// GitUserName and GitUserEmail are the operator's committer identity on the
 	// daemon host, written into the off-box workspace's repo-local git config
 	// (#5571 W2.7). Empty falls back to a placeholder identity.
@@ -191,6 +202,62 @@ type ProvisionSpec struct {
 	// Required with a non-empty Account on the ssh kind; empty otherwise (docker
 	// carries an account by mount and has no host).
 	AccountHost string
+	// AccountSyncHook is the OTHER account-sync licence (#5571 hook lane): a
+	// provision_cmd hook sandbox has no listed host, so its licence is the
+	// session's own project opting in — hook_credentials.agent, recorded on the
+	// spec when the runtime resolved it under the provision_cmd contract (the
+	// one path af provisions on the hook's behalf; launch_cmd is never
+	// licensed). Like AccountSyncHost it only records that the licence was
+	// seen: every send re-asks the live opt-in (accountSendLicence), while a
+	// revoked opt-in still leaves read-back and removal licensed, so the
+	// credentials it synced can leave the machine.
+	AccountSyncHook bool
+	// PushCredentials is the operator's opt-in to push credentials for this
+	// provision's target (#5571 W7.8): set only by a runtime, from config —
+	// the ssh runtime from the listed host's push_credentials, the sandbox runtime
+	// from sandbox.push_credentials, and the provision_cmd hook runtime from the
+	// session's project's hook_credentials.push. It licenses WIRING only (the
+	// workspace's credential helper and the gh shim); the daemon re-checks the
+	// live licence on every credential request, so this is never what grants a
+	// token.
+	PushCredentials bool
+	// OperatorCreated marks a session whose row records that the operator
+	// created it (Instance.OperatorCreated). Only such a session is wired for push
+	// credentials on a listed host or the free-form sandbox target: a
+	// sandbox-created one and one of unknown provenance never are, whatever the
+	// host's opt-in says, because eligibility there comes only from an operator
+	// decision (#5571 W7.8, security reviews of #6433). Positive, so a spec built
+	// anywhere without it fails closed. A HookProvision spec is exempt by the
+	// same decision: its sandbox is provisioned per session by the operator's
+	// own provision_cmd and dies with it, so a session another session created
+	// is licensed like the operator's own.
+	OperatorCreated bool
+	// CreatorAccountEligible is the create-time verdict on a sandbox creator's
+	// account eligibility (#8272 credential review, P2-1): stamped at every
+	// sandbox hook create, whatever the licence read then, and carried beside
+	// OperatorCreated through the workspace spec so hookAccountSendLicence can
+	// refuse an ineligible lane's sends even after the licence turns on — the
+	// hook lane's counterpart of the push credentials' OperatorCreated rule.
+	CreatorAccountEligible bool
+	// HookProvision marks a provision that runs the remote_hooks provision_cmd
+	// contract (#5571): the only hook form whose workspace af provisions
+	// (clone, staged binary, supervised tunnel — the shared provisioner), so
+	// the only one a callback credential — and, when the project opted in,
+	// push credentials — can be carried into. launch_cmd never sets it: that
+	// contract's script owns the transport and the workspace. The hook runtime
+	// sets it once it has resolved that remote_hooks names provision_cmd.
+	HookProvision bool
+	// PushCredentialSource answers the ONE credential request that runs before
+	// its session's callback carrier exists: the provision-time clone of a
+	// hook-provisioned sandbox (#5571). The daemon installs it through
+	// mintForProvision; the call is in-process (the daemon's own provision loop
+	// on its own seam), so the route's carrier checks do not apply — the daemon
+	// is the carrier. Its other gates are the route's, re-checked live: the
+	// session row exists, the project licenses hook sandboxes, the origin is the
+	// session's own HTTPS GitHub origin, and no taint blocks it. The token
+	// reaches the clone through its stdin and environment only — never the
+	// sandbox's disk, argv, logs or the provision record.
+	PushCredentialSource PushCredentialSource
 	// AgentConfigFiles is the operator's sandbox_agent_config selection (#5571
 	// W7.7), as "<agent>:<file>" entries, copied from the global config by the ssh
 	// runtime. It is placed only where AccountSyncHost licenses a sync.
@@ -199,6 +266,13 @@ type ProvisionSpec struct {
 	// for the agent. Sandboxed runtimes pass names, never values, to their
 	// version-matched agent-server.
 	SessionEnvPassthrough []string
+	// InjectedEnv carries the operator's resolved remote_env variables —
+	// name, value and source — for an off-box provision to deliver (#8236).
+	// It is the ONLY place a resolved value lives: the row, the API, logs and
+	// argv all carry the name+source projection instead (ProvisionResult.
+	// RemoteEnv). A runtime that writes a launch-time environment reads it
+	// here; local runtimes never do, so local sessions are unchanged.
+	InjectedEnv []remoteenv.Var
 }
 
 // ProvisionResult is what a Runtime hands back: the in-process Backend that
@@ -254,6 +328,11 @@ type ProvisionResult struct {
 	// The in-sandbox overlay half reports its own failures through the launch
 	// response and joins this note on the instance.
 	SetupHookFailed string
+	// RemoteEnv is the name+source projection of the operator env variables
+	// this provision injected (#8236) — which names af resolved and whether
+	// each came from the daemon environment or the env file, never a value.
+	// Persisted and refreshed by every reprovision like AgentConfigSkipped.
+	RemoteEnv []remoteenv.Entry
 }
 
 // Runtime is the provision-and-expose seam (#1592 Phase 4 PR3): given a session
@@ -381,11 +460,16 @@ func (k BackendKind) CarriesAccount() bool {
 // delivers the #2999 callback credential into the workspace.
 //
 // Narrower than ProvisionsOffBox on purpose (#3012 review). Only the ssh and
-// sandbox provisioners call writeCallbackEnv; docker and hook do not read the
-// spec fields at all. Minting for them would have been strictly harmful — the
-// create would newly fail whenever require_token was off, and buy the agent
-// nothing when it succeeded, because nothing carries the credential in. A
-// capability nobody delivers must not impose its precondition.
+// sandbox provisioners call writeCallbackEnv; docker does not read the spec
+// fields at all. Minting for it would have been strictly harmful — the create
+// would newly fail whenever require_token was off, and buy the agent nothing
+// when it succeeded, because nothing carries the credential in. A capability
+// nobody delivers must not impose its precondition.
+//
+// The hook kind is the conditional case: only its provision_cmd form shares
+// the provisioner that injects, and whether a given create runs that form
+// depends on the repo's remote_hooks, which a kind-level answer cannot see —
+// mintForProvision makes the per-spec check (its hook arm).
 func (k BackendKind) InjectsSandboxCallback() bool {
 	return k == BackendSSH || k == BackendSandbox
 }

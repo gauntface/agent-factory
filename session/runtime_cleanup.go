@@ -1,7 +1,9 @@
 package session
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -88,6 +90,17 @@ type SandboxRuntimeCleanupData struct {
 	// the field, which teardown handles by removing nothing — the same
 	// pre-field leak posture as the reattach fields above.
 	PanePathDir string `json:"pane_path_dir,omitempty"`
+	// WorkspaceSeed, SeedLeaseHeld and SeedLeaseBranch carry the adopted
+	// seed's lease across a daemon restart (#8262 delta P3.5): the seed path
+	// the lease file lives under (re-resolved at reap), whether THIS
+	// provision actually claimed it, and the branch the lease names. The
+	// reap's release is gated on all three — without them a restarted daemon
+	// could only re-derive the branch from the spec, which a restored
+	// provisioner no longer holds, so the stale lease would refuse every
+	// later adoption. All absent on non-seeded rows and rows predating them.
+	WorkspaceSeed   string `json:"workspace_seed,omitempty"`
+	SeedLeaseHeld   bool   `json:"seed_lease_held,omitempty"`
+	SeedLeaseBranch string `json:"seed_lease_branch,omitempty"`
 }
 
 type DockerRuntimeCleanupData struct {
@@ -187,6 +200,15 @@ type HookRuntimeCleanupData struct {
 	AuthSelectors         []string `json:"auth_selectors,omitempty"`
 	AuthSelectorsResolved bool     `json:"auth_selectors_resolved,omitempty"`
 	SessionEnvPassthrough []string `json:"session_env_passthrough,omitempty"`
+	// RemoteEnvNames is the session's injected remote_env name list and
+	// RemoteEnvFile the env-file path they resolved against (#8236) — the
+	// non-secret resolution metadata a restored cleanup needs, never the
+	// values. A reap rebuilt after a daemon restart re-resolves the names
+	// against the SAME sources so delete_cmd keeps the provider auth
+	// launch_cmd had; records written before the fields restore with an
+	// empty set and reap exactly as they did before (Codex round-7).
+	RemoteEnvNames []string `json:"remote_env_names,omitempty"`
+	RemoteEnvFile  string   `json:"remote_env_file,omitempty"`
 	// HasKnownHostsDir marks a session provisioned through provision_cmd, which
 	// pins one host key per session under hook-hosts/<slug> and OWNS that
 	// directory. It is what lets a teardown rebuilt after a daemon restart drop
@@ -205,6 +227,101 @@ type HookRuntimeCleanupData struct {
 	// release without the field silently DROPS it on its next checkpoint (#3122)
 	// and lands in the same place. Nothing removes a pin it cannot prove it owns.
 	HasKnownHostsDir bool `json:"has_known_hosts_dir,omitempty"`
+	// The transport half of a provision_cmd session's identity (#5571 hook
+	// lane) — enough to rebuild the inner provisioner after a daemon restart,
+	// the same obligation SSHRuntimeCleanupData.SessionDir and its address
+	// pin meet for a listed host: the record's own machine and the remote
+	// session directory it lives under. AccountSync + RepoRoot + the creator
+	// stamps are the account workspace's half on top of it, written only
+	// when the provision carried an account; the transport fields below are
+	// written for EVERY provision_cmd row, because a PAUSED row's resume
+	// re-dials through them — and an accountless one has no launch_cmd
+	// endpoint to fall back on (#5571 W11). A launch_cmd session records
+	// none of it.
+	//
+	// omitempty again keeps both directions degrading to the pre-field leak: a
+	// record written before these fields restores no provisioner — a paused
+	// row then fails its wake exactly as before — and a rollback drops them
+	// into that same place. Nothing is sent or removed on a machine the
+	// record cannot name.
+	// Host/Port/User are the provision record's OWN spelling — the identity
+	// hookProvisionSSHCommand dialled, case included: a case-sensitive Host
+	// block in the operator's ssh_config resolves user and identity on the
+	// verbatim name, so restore must recompose with it (#8272 review). They
+	// are NOT the licence's comparison target: accountSyncTarget re-derives
+	// its normalized form (lowercased host, defaulted port, trimmed user)
+	// from these fields, exactly as provision normalized the record into
+	// spec.AccountSyncTarget. Records written before the distinction was
+	// persisted hold the normalized form here and restore under it — a
+	// Host-block resolution difference a then-written row cannot retro-fix.
+	AccountSync bool   `json:"account_sync,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Port        int    `json:"port,omitempty"`
+	User        string `json:"user,omitempty"`
+	SessionDir  string `json:"session_dir,omitempty"`
+	RepoRoot    string `json:"repo_root,omitempty"`
+	// The creator verdict is durable provenance the rebuilt workspace spec
+	// must keep (#8272 credential review, P2-1): a lane a sandbox session
+	// dispatched is licensed to SEND only when its creator passed the
+	// account-eligibility check at its create, and a record without the stamp
+	// restores CreatorAccountEligible=false beside OperatorCreated=false —
+	// the send licence fails closed on it exactly as on an unstamped row.
+	OperatorCreated        bool `json:"operator_created,omitempty"`
+	CreatorAccountEligible bool `json:"creator_account_eligible,omitempty"`
+	// The reattach identity (#5571 W1.1), the same set SSHRuntimeCleanupData
+	// carries — see its fields for the contract. Written with the transport
+	// half above on every provision_cmd row: it is what lets a reloaded row
+	// re-dial the surviving agent-server — and what lets a paused row's
+	// resume re-dial the suspended transport — instead of fencing the
+	// session forever.
+	RemoteAddr         string `json:"remote_addr,omitempty"`
+	AgentServerVersion string `json:"agent_server_version,omitempty"`
+	TokenRef           string `json:"token_ref,omitempty"`
+	LaunchScript       string `json:"launch_script,omitempty"`
+	RemotePID          string `json:"remote_pid,omitempty"`
+	LaunchUnconfirmed  bool   `json:"launch_unconfirmed,omitempty"`
+	AdoptPending       bool   `json:"adopt_pending,omitempty"`
+	PanePathDir        string `json:"pane_path_dir,omitempty"`
+	// The seed-lease half of an adopted workspace (#8262 + #5571 W11), the
+	// same triple SandboxRuntimeCleanupData carries: a provision_cmd row that
+	// adopted a workspace seed and survives a daemon restart must still
+	// release the seed's lease on reap — it lives in the SEED's git dir, not
+	// the session dir — or the snapshot declines every later session
+	// forever. Rows that provisioned no seed write nothing.
+	WorkspaceSeed   string `json:"workspace_seed,omitempty"`
+	SeedLeaseHeld   bool   `json:"seed_lease_held,omitempty"`
+	SeedLeaseBranch string `json:"seed_lease_branch,omitempty"`
+	// Endpoint is the {url,token} a launch_cmd session's launch printed
+	// (W11): persisted so a resume after a suspend — or a daemon restart —
+	// can rebind the same transport. The token is operator-private like the
+	// rest of this handle: bug reports drop the whole RuntimeCleanupData
+	// rather than redact inside it. Absent on provision_cmd rows and on rows
+	// written before W11 — those cannot rebind a launch_cmd transport after
+	// a restart (unchanged from today).
+	Endpoint *HookEndpointData `json:"endpoint,omitempty"`
+	// CallbackRef and CallbackReverse are the callback half of the runtime
+	// identity (#5571 W3.6), as SandboxRuntimeCleanupData carries it: the
+	// reference the sandbox's callback credential derives from and the `-R`
+	// spec its forward uses. Only a provision_cmd session holds either — the
+	// launch_cmd contract is never granted a callback — and both are absent on
+	// rows with no grant or written before the fields.
+	CallbackRef     string `json:"callback_ref,omitempty"`
+	CallbackReverse string `json:"callback_reverse,omitempty"`
+}
+
+// HookEndpointData is the persisted form of the endpoint launch_cmd echoes
+// for its agent-server (#5571 W11).
+type HookEndpointData struct {
+	URL   string `json:"url"`
+	Token string `json:"token"`
+}
+
+// hookEndpointData snapshots an endpoint for the cleanup handle; nil-safe.
+func hookEndpointData(ep *AgentServerEndpoint) *HookEndpointData {
+	if ep == nil {
+		return nil
+	}
+	return &HookEndpointData{URL: ep.URL, Token: ep.Token}
 }
 
 type runtimeCleanupProvider interface {
@@ -243,12 +360,22 @@ func (d *RuntimeCleanupData) clone() *RuntimeCleanupData {
 		out.SSH = &v
 	}
 	if d.Hook != nil {
-		v := *d.Hook
-		v.AuthSelectors = append([]string(nil), d.Hook.AuthSelectors...)
-		v.SessionEnvPassthrough = append([]string(nil), d.Hook.SessionEnvPassthrough...)
-		out.Hook = &v
+		out.Hook = cloneHookCleanupData(d.Hook)
 	}
 	return out
+}
+
+// cloneHookCleanupData deep-copies a hook cleanup handle — including its
+// endpoint, which a flat struct copy would alias.
+func cloneHookCleanupData(d *HookRuntimeCleanupData) *HookRuntimeCleanupData {
+	v := *d
+	v.AuthSelectors = append([]string(nil), d.AuthSelectors...)
+	v.SessionEnvPassthrough = append([]string(nil), d.SessionEnvPassthrough...)
+	if d.Endpoint != nil {
+		e := *d.Endpoint
+		v.Endpoint = &e
+	}
+	return &v
 }
 
 func positivePID(raw string) bool {
@@ -302,10 +429,7 @@ func (b *HookBackend) runtimeCleanupData() *RuntimeCleanupData {
 	if b == nil || b.cleanup == nil || b.cleanup.DeleteCmd == "" || b.cleanup.Slug == "" {
 		return nil
 	}
-	v := *b.cleanup
-	v.AuthSelectors = append([]string(nil), b.cleanup.AuthSelectors...)
-	v.SessionEnvPassthrough = append([]string(nil), b.cleanup.SessionEnvPassthrough...)
-	return &RuntimeCleanupData{Hook: &v}
+	return &RuntimeCleanupData{Hook: cloneHookCleanupData(b.cleanup)}
 }
 
 func (b *HookBackend) clearRuntimeCleanupData() {
@@ -443,24 +567,7 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			return nil, nil, fmt.Errorf("sandbox cleanup handle has invalid remote pid %q", data.Sandbox.RemotePID)
 		}
 		cleanup := *data.Sandbox
-		p := &sandboxProvisioner{
-			spec:               ProvisionSpec{Title: title},
-			sshCmd:             data.Sandbox.SSHCommand,
-			sessionDir:         data.Sandbox.SessionDir,
-			remotePID:          data.Sandbox.RemotePID,
-			remoteAddr:         data.Sandbox.RemoteAddr,
-			agentServerVersion: data.Sandbox.AgentServerVersion,
-			tokenRef:           data.Sandbox.TokenRef,
-			launchScript:       data.Sandbox.LaunchScript,
-			adoptPending:       data.Sandbox.AdoptPending,
-			panePathDir:        data.Sandbox.PanePathDir,
-		}
-		p.restoreCallbackIdentity(data.Sandbox.CallbackRef, data.Sandbox.CallbackReverse)
-		p.launchAttempted = data.Sandbox.LaunchUnconfirmed
-		// A sandbox command names no listed entry's machine, so there is no target
-		// a send could be checked against: the workspace can be read back and
-		// removed, and nothing more is sent to it.
-		p.restoreAccountWorkspace(account, data.Sandbox.AccountSyncHost, accountSyncTarget{})
+		p := restoredSandboxProvisioner(title, data.Sandbox, account)
 		teardown := p.reap
 		return &sandboxBackend{
 			provisioner: p,
@@ -482,6 +589,9 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 		if len(data.Hook.AuthSelectors) != 0 && !data.Hook.AuthSelectorsResolved {
 			return nil, nil, fmt.Errorf("hook cleanup handle has authentication selectors without a resolved policy marker")
 		}
+		if data.Hook.RemotePID != "" && !positivePID(data.Hook.RemotePID) {
+			return nil, nil, fmt.Errorf("hook cleanup handle has invalid remote pid %q", data.Hook.RemotePID)
+		}
 		authSelectors, err := sessionenv.NormalizeAuthSelectors(agent, data.Hook.AuthSelectors)
 		if err != nil {
 			return nil, nil, fmt.Errorf("hook cleanup handle has invalid authentication selector names: %w", err)
@@ -496,6 +606,13 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 		}
 		cleanup.SessionEnvPassthrough = append([]string(nil), passthrough...)
 		cleanup.AuthSelectors = append([]string(nil), authSelectors...)
+		// Carry the session's injected remote_env names + env-file path — the
+		// values were never persisted — so the reap can re-resolve the same
+		// sources launch_cmd used (#8236, Codex round-7). Resolution is
+		// DEFERRED to each reap attempt, not the restore: a name or env file
+		// temporarily missing at restart must stay retryable rather than
+		// condemn the handle to unavailableRuntimeCleanup, and it fails the
+		// attempt as unknown-state so the record is retained (Codex round-8).
 		p := &hookProvisioner{
 			hooks: config.RemoteHooks{DeleteCmd: data.Hook.DeleteCmd},
 			spec: ProvisionSpec{
@@ -506,9 +623,68 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			program:               program,
 			authSelectors:         authSelectors,
 			authSelectorsResolved: data.Hook.AuthSelectorsResolved,
+			remoteEnvNames:        append([]string(nil), data.Hook.RemoteEnvNames...),
+			remoteEnvFile:         data.Hook.RemoteEnvFile,
 			launchStarted:         true,
 		}
+		if data.Hook.Endpoint != nil && strings.TrimSpace(data.Hook.Endpoint.URL) != "" {
+			// The launch_cmd transport survives a restart (#5571 W11): a resume
+			// rebinds through this endpoint after suspend quiesced the client.
+			ep := *data.Hook.Endpoint
+			p.endpoint = &AgentServerEndpoint{URL: ep.URL, Token: ep.Token}
+		}
 		teardown := p.reap
+		var sp *sandboxProvisioner
+		if strings.TrimSpace(data.Hook.Host) != "" && strings.TrimSpace(data.Hook.SessionDir) != "" {
+			// A provision_cmd session whose record carried the transport
+			// identity (#5571 W11): the machine, its remote session dir and
+			// the reattach fields rebuild the inner provisioner — account
+			// rows so the workspace's write-back channel returns, and
+			// ACCOUNTLess rows too, so a paused row's resume can re-dial
+			// the same tunnel after a restart instead of being declared
+			// dead. The transport recomposes from the same constructor the
+			// provision used: the per-session pin under hook-hosts/<slug>
+			// outlives the restart (the record owns it), so the rebuilt
+			// ssh command keeps verifying the SAME key.
+			dir, derr := hookProvisionSessionDir(data.Hook.Slug)
+			if derr != nil {
+				return nil, nil, fmt.Errorf("hook cleanup handle's per-session host-key store could not be resolved: %w", derr)
+			}
+			record := &hookProvisionRecord{Host: data.Hook.Host, Port: data.Hook.Port, User: data.Hook.User}
+			sp = &sandboxProvisioner{
+				spec: ProvisionSpec{Title: title, RepoRoot: data.Hook.RepoRoot,
+					OperatorCreated:        data.Hook.OperatorCreated,
+					CreatorAccountEligible: data.Hook.CreatorAccountEligible},
+				sshCmd:             hookProvisionSSHCommand(filepath.Join(dir, HookHostsPinFileName), record),
+				sessionDir:         data.Hook.SessionDir,
+				remotePID:          data.Hook.RemotePID,
+				remoteAddr:         data.Hook.RemoteAddr,
+				agentServerVersion: data.Hook.AgentServerVersion,
+				tokenRef:           data.Hook.TokenRef,
+				launchScript:       data.Hook.LaunchScript,
+				adoptPending:       data.Hook.AdoptPending,
+				panePathDir:        data.Hook.PanePathDir,
+				seedLeaseHeld:      data.Hook.SeedLeaseHeld,
+				seedLeaseBranch:    data.Hook.SeedLeaseBranch,
+				backendLabel:       string(BackendHook),
+			}
+			sp.spec.WorkspaceSeed = data.Hook.WorkspaceSeed
+			sp.restoreCallbackIdentity(data.Hook.CallbackRef, data.Hook.CallbackReverse)
+			sp.launchAttempted = data.Hook.LaunchUnconfirmed
+			if data.Hook.AccountSync {
+				// The record owns the transport's verbatim spelling; the
+				// licence's comparison target re-derives its normalized form
+				// here exactly as provision normalized the record into
+				// spec.AccountSyncTarget (#8272 review): case folded, the
+				// unset port defaulted, the user trimmed.
+				targetPort := data.Hook.Port
+				if targetPort == 0 {
+					targetPort = sshDefaultPort
+				}
+				sp.restoreHookAccountWorkspace(account, accountSyncTarget{
+					Host: strings.ToLower(data.Hook.Host), Port: targetPort, User: strings.TrimSpace(data.Hook.User)})
+			}
+		}
 		if data.Hook.HasKnownHostsDir {
 			// A provision_cmd session, which pinned one host key under
 			// hook-hosts/<slug>. Finish that half of the teardown too, or a kill that
@@ -517,13 +693,60 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 			// resolved per attempt rather than here.
 			teardown = restoredHookProvisionTeardown(p.reap, p.slug, title)
 		}
+		if sp != nil {
+			// The live composition's order: the workspace first — its
+			// teardownAccount writes the credentials back before the scope
+			// is removed — then the machine. delete_cmd success stays
+			// conclusive: once the machine is gone, the workspace state is
+			// moot, so a confirmed reap drops the workspace error exactly as
+			// the provision-time teardown does.
+			machineTeardown := teardown
+			teardown = func() error {
+				sandboxErr := sp.reap()
+				hookErr := machineTeardown()
+				if hookErr == nil {
+					return nil
+				}
+				return errors.Join(sandboxErr, hookErr)
+			}
+		}
 		return &HookBackend{
 			provisioner: p,
 			cleanup:     &cleanup,
+			sandbox:     sp,
 		}, teardown, nil
 	default:
 		return nil, nil, fmt.Errorf("backend %q has no restorable remote cleanup handle", backendType)
 	}
+}
+
+// restoredSandboxProvisioner rebuilds the transport-half provisioner from a
+// persisted sandbox cleanup identity — shared by the "sandbox" restore case
+// and by the "remote" case's nested provision_cmd transport (#5571 W11),
+// whose inner provisioner holds exactly this identity.
+func restoredSandboxProvisioner(title string, sd *SandboxRuntimeCleanupData, account restoredAccount) *sandboxProvisioner {
+	p := &sandboxProvisioner{
+		spec:               ProvisionSpec{Title: title},
+		sshCmd:             sd.SSHCommand,
+		sessionDir:         sd.SessionDir,
+		remotePID:          sd.RemotePID,
+		remoteAddr:         sd.RemoteAddr,
+		agentServerVersion: sd.AgentServerVersion,
+		tokenRef:           sd.TokenRef,
+		launchScript:       sd.LaunchScript,
+		adoptPending:       sd.AdoptPending,
+		panePathDir:        sd.PanePathDir,
+		seedLeaseHeld:      sd.SeedLeaseHeld,
+		seedLeaseBranch:    sd.SeedLeaseBranch,
+	}
+	p.spec.WorkspaceSeed = sd.WorkspaceSeed
+	p.restoreCallbackIdentity(sd.CallbackRef, sd.CallbackReverse)
+	p.launchAttempted = sd.LaunchUnconfirmed
+	// A sandbox command names no listed entry's machine, so there is no target
+	// a send could be checked against: the workspace can be read back and
+	// removed, and nothing more is sent to it.
+	p.restoreAccountWorkspace(account, sd.AccountSyncHost, accountSyncTarget{})
+	return p
 }
 
 // unavailableRuntimeCleanup is the teardown a reload installs when the row's
@@ -567,7 +790,7 @@ func unavailableRuntimeCleanup(instance *Instance, data InstanceData, cause erro
 			lead = fmt.Sprintf("session %q's recorded cleanup handle for backend %q could not be rebuilt (%v), so af cannot prove its runtime's state; not proceeding on a guess. ",
 				title, backendType, cause)
 		}
-		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed)}
+		return &unusableCleanupRefusal{msg: lead + cleanupRecordManualWayOut(id, title, ws, handle, committed), cause: cause}
 	}
 }
 

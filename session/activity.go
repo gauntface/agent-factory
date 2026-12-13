@@ -201,6 +201,12 @@ type LifecycleView struct {
 	// this snapshot must be scoped to it so newer lifecycle truth wins.
 	StateEpoch uint64
 	Started    bool
+	// Paused is the durable idle-pause marker's presence or a pause/resume
+	// transition in flight (#5571 W11): the row's runtime is suspended on the
+	// host, not absent. A handoff-grade action may admit it — the caller's
+	// ensureRemoteAwake wake re-establishes the runtime before the remote op
+	// runs — where an unstarted UNPAUSED row has nothing to replace.
+	Paused     bool
 	UserKilled bool
 	// PendingAccountSwap is a committed identity move whose replacement notice
 	// and task still have to land. Only the limit-resume action may consume it;
@@ -213,6 +219,11 @@ type LifecycleView struct {
 	// is also empty for the ambient identity.
 	PendingAccountSwapFrom string
 	PendingAccountSwapTo   string
+	// PendingAccountSwapManual is whether the committed swap is the operator's
+	// own transaction — the only kind a redirect may abandon (#8145), so the
+	// refusal's abandon hint is printed only where that door exists. An
+	// automatic swap's record owns its own recovery.
+	PendingAccountSwapManual bool
 	// PendingHandoffMission is an agent handoff whose takeover brief has not been
 	// confirmed delivered. The swap itself is complete — its fence settles on the
 	// incoming runtime's liveness (#4429) — so this obligation, not the op axis,
@@ -289,6 +300,7 @@ func (i *Instance) lifecycleViewLocked() LifecycleView {
 		Status:                 i.statusLocked(),
 		StateEpoch:             i.stateEpoch,
 		Started:                i.started,
+		Paused:                 i.paused != nil || i.pausing || i.resuming,
 		UserKilled:             i.userKilled,
 		PendingAccountSwap:     i.pendingAccountSwap != nil,
 		PendingHandoffMission:  i.pendingHandoffMission != "",
@@ -311,6 +323,7 @@ func (i *Instance) lifecycleViewLocked() LifecycleView {
 	if i.pendingAccountSwap != nil {
 		view.PendingAccountSwapFrom = i.pendingAccountSwap.From
 		view.PendingAccountSwapTo = i.pendingAccountSwap.To
+		view.PendingAccountSwapManual = i.pendingAccountSwap.Manual
 	}
 	return view
 }

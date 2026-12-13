@@ -354,6 +354,13 @@ func (s *controlServer) SetConfigValue(req SetConfigValueRequest, resp *SetConfi
 	if err := s.requireMutationAdmission(); err != nil {
 		return err
 	}
+	// A tainted machine can't be opted into push credentials (#5571 W7.8): refused
+	// before anything is written.
+	if s.manager != nil {
+		if err := s.manager.refuseLicensingTainted(req); err != nil {
+			return err
+		}
+	}
 	result, wroteDigest, err := writeGlobalConfig(req)
 	if err != nil {
 		return err
@@ -516,8 +523,8 @@ func (s *controlServer) createSession(ctx context.Context, req CreateSessionRequ
 	// Reject a program that runs no recognized agent BEFORE the create proceeds —
 	// the one boundary a raw RPC caller can reach without the upstream enum
 	// validation every shipped client applies (see validateCreateProgram for why
-	// this gate is at the RPC boundary, not Manager.CreateSession, which the
-	// root-agent ensure loop calls with command strings that must NOT be trimmed).
+	// this gate is at the RPC boundary, not Manager.CreateSession, which callers
+	// may invoke with command strings that must NOT be trimmed).
 	// trimProgramEnumIfBare normalizes only a bare enum with surrounding whitespace
 	// into Instance.Program (the form the opaque same-target guard and
 	// ResolveProgram's exact program_overrides lookup care about); it preserves
@@ -719,6 +726,35 @@ func (s *controlServer) killSession(ctx context.Context, req *KillSessionRequest
 	if err == nil {
 		s.manager.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: killed.ID, Title: killed.Title})
 	}
+	return nil
+}
+
+// ForgetSessionRecord is `af sessions kill --forget-record` (#8265): the
+// record-only drop for rows af cannot otherwise kill. It is a DISTINCT method
+// — not a flag on KillSession — because the method name is the capability
+// check: a daemon that predates it answers method-not-found, so a caller
+// asking for "nothing on disk" can never end up running the real kill an
+// ignored flag would have unleashed (#8286 Codex).
+//
+// No teardown-requester tracking applies: no teardown runs, so no HEAD
+// pre-read (keptBranchBeforeKill) and nothing the editor/sandbox fences own
+// is touched — the verdict and the record drop are the whole operation.
+func (s *controlServer) ForgetSessionRecord(req ForgetSessionRecordRequest, resp *ForgetSessionRecordResponse) error {
+	if err := s.requireStateMutationAdmission(); err != nil {
+		return err
+	}
+	if err := validateRPCRepoID(req.RepoID); err != nil {
+		return err
+	}
+	forgotten, info, err := s.manager.ForgetSessionRecord(req)
+	if !resp.record(err) {
+		return err
+	}
+	resp.OK = true
+	resp.ForgetRecord = info
+	// session.killed means the durable row and the authoritative map entry
+	// disappeared — exactly what the forget did.
+	s.manager.publishEvent(agentproto.EventSessionKilled, session.InstanceData{ID: forgotten.ID, Title: forgotten.Title})
 	return nil
 }
 

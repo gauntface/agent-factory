@@ -444,6 +444,22 @@ func (m *Manager) settleRemoteProbeFailure(
 		// an unexplained local error is not evidence of death. Leave it be.
 		return
 	}
+	// A probe ADMITTED before the pause boundary can land after the client
+	// was dropped: the paused row's deadRemoteAgentServer answers every call
+	// with the not-provisioned sentinel, which this function otherwise reads
+	// as conclusive absence — feeding the debounce, then Lost, then a
+	// re-provision over a deliberately suspended host. Re-check the pause
+	// boundary at SETTLEMENT, not just admission: the pause machinery owns
+	// the row's state from here, and only an op's EnsureRemoteAwake (or a
+	// kill's teardown) moves it again. Clearing the episode mirrors the
+	// sweep's own PauseTransitioning arm.
+	if instance.PauseTransitioning() || instance.IsPaused() {
+		m.clearRemoteLoss(key)
+		if !instance.WakingUnreachableHost() {
+			instance.ClearUnreachable()
+		}
+		return
+	}
 	// Record the outage on the row FIRST (#5571 W1.3): the flag is an
 	// observation, not a verdict, so it belongs to every unanswered remote
 	// probe — including the Lost row's below (Lost+unreachable is the honest
@@ -454,7 +470,7 @@ func (m *Manager) settleRemoteProbeFailure(
 	// because it is definitive absence — af KNOWS there is no runtime to reach,
 	// and flagging it "unreachable" would invert the word's meaning.
 	if instance.AgentObservationCurrent(generation) && !errors.Is(probeErr, session.ErrRemoteSandboxNotProvisioned) {
-		instance.SetUnreachable(probeErr)
+		instance.SetUnreachable(instance.ExplainUnreachable(probeErr))
 	}
 	if before == session.LiveLost {
 		// Already settled where a failing probe would put it. There is nothing to
@@ -501,6 +517,8 @@ func (m *Manager) settleRemoteProbeFailure(
 			return
 		}
 		m.warn().Printf("remote session %q: agent-server unreachable and still unanswerable after %s — leaving its last-known status unchanged; unreachable is not evidence that this sandbox is gone", instance.Title, remoteLostGracePeriod)
+		// It may only be asleep, paused by something other than af (#8339).
+		m.wakeUnreachableHost(repoID, instance)
 		return
 	}
 	_ = instance.Transition(session.ObserveLiveness(session.LiveLost).AtEpoch(epoch))

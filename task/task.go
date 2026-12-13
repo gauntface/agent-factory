@@ -126,7 +126,16 @@ type Task struct {
 	// in the owner's project, and the delivery never auto-creates. Empty for every
 	// operator-created task. UpdateTask is refused to a sandbox credential, so it
 	// cannot be edited away by the agent it constrains.
-	SandboxOwner  string     `json:"sandbox_owner,omitempty"`
+	SandboxOwner string `json:"sandbox_owner,omitempty"`
+	// AddedBy is the stable session id of the af session that added this task
+	// (#8235 PR 3), empty when the operator (or a binary that predates the
+	// field) added it. Daemon-stamped provenance like SandboxOwner:
+	// resetStoreOwnedFields clears any client-supplied value and AddTaskChecked
+	// re-stamps the id its addedBy parameter carries — the caller's resolved
+	// session claim, never the client's own bytes. A task-spawned session hangs
+	// its parent_id from this record, so the tree's task-created sessions sit
+	// under the session that asked for the task.
+	AddedBy       string     `json:"added_by,omitempty"`
 	Program       string     `json:"program"`
 	Enabled       bool       `json:"enabled"`
 	CreatedAt     time.Time  `json:"created_at"`
@@ -146,11 +155,26 @@ type Task struct {
 	// rows written before they existed — a row without a key accepts any writer.
 	LastRunID        string     `json:"last_run_id,omitempty"`
 	LastRunStartedAt *time.Time `json:"last_run_started_at,omitempty"`
+	// LastFailedRunAt / LastFailedRunStatus are the most recent run that failed
+	// (#8342): the instant and the "errored: …" status it recorded. Unlike
+	// LastRunAt/LastRunStatus they are not overwritten by a later run — only by
+	// a newer failure — so a lost fire stays visible in `af tasks get`/`list`
+	// after the next tick reports "started". Daemon-owned, never patchable, and
+	// cleared on create (resetStoreOwnedFields).
+	LastFailedRunAt     *time.Time `json:"last_failed_run_at,omitempty"`
+	LastFailedRunStatus string     `json:"last_failed_run_status,omitempty"`
 	// DroppedEvents is the cumulative count of watch-source events discarded by
 	// the per-minute delivery cap. It is daemon-owned history, not a task
 	// definition field: create clears a client-supplied value and updates cannot
 	// patch it. Queue overflow/expiry has separate semantics and is not included.
 	DroppedEvents int `json:"dropped_events,omitempty"`
+	// TargetLostRefusals counts the CONSECUTIVE deliveries refused because the
+	// target session was Lost or Dead (#8150). Daemon-owned like DroppedEvents:
+	// create clears a client-supplied value, updates cannot patch it — a
+	// retarget resets it — and a delivery that reaches the target clears it via
+	// ClearTargetLostRefusals. At TargetLostRefusalThreshold the daemon stamps
+	// last_run_status "target-lost" and paces retries at TargetLostBackoff.
+	TargetLostRefusals int `json:"target_lost_refusals,omitempty"`
 	// Audit is the bounded trail of mutations to this task — the one field here
 	// that is a HISTORY rather than a current value, and the only way to answer
 	// "did someone turn this off?" (#3623). Written by the store inside the same
@@ -364,7 +388,7 @@ func RenderWatchPrompt(prompt, line string) string {
 // calls AddTaskChecked with the surface the request came from; this wrapper
 // exists for callers that genuinely have no surface to name.
 func AddTask(t Task) error {
-	_, err := AddTaskChecked(t, ActorUnknown, nil, "")
+	_, err := AddTaskChecked(t, ActorUnknown, nil, "", "")
 	return err
 }
 
@@ -391,7 +415,13 @@ var ErrTaskIDExists = errors.New("a task with this id already exists")
 // the daemon's own value from the credential after the reset, so a client cannot
 // forge which credential a task's deliveries are held to. The daemon's addTask
 // passes the owner from the authenticated context; direct callers pass empty.
-func AddTaskChecked(t Task, actor Actor, validate func(Task) error, sandboxOwner string) (Task, error) {
+//
+// addedBy is the stable id of the session that asked for this task — the
+// daemon's resolution of the caller's session claim (#8235 PR 3), or empty
+// for an operator add. Same trust shape as sandboxOwner: re-stamped after the
+// reset, so a client cannot forge whose session a task-spawned session
+// parents under.
+func AddTaskChecked(t Task, actor Actor, validate func(Task) error, sandboxOwner, addedBy string) (Task, error) {
 	if err := ValidateTaskID(t.ID); err != nil {
 		return Task{}, err
 	}
@@ -402,6 +432,7 @@ func AddTaskChecked(t Task, actor Actor, validate func(Task) error, sandboxOwner
 	// value. The daemon stamps the owner from the credential; an empty value is
 	// an operator-created task.
 	t.SandboxOwner = sandboxOwner
+	t.AddedBy = addedBy
 	// Canonicalize before validating so validation judges exactly what will be
 	// stored — a whitespace-only target session must not validate as "no target
 	// session" and then behave as one at delivery time (#1892).
@@ -567,7 +598,7 @@ func DeleteAllTasks() error {
 		// Unlinks the PATH, including when it is a symlink — unchanged by #3672,
 		// which moved the write side to follow. The asymmetry is deliberate and
 		// mild here: a wipe that removed the target instead would leave the link
-		// dangling and the next `af task add` refusing it, and one that removed
+		// dangling and the next `af tasks add` refusing it, and one that removed
 		// both would delete a file in the user's dotfiles. Unlinking the link
 		// loses no data (the target keeps its content, and af stops reading it),
 		// so the conservative answer stands until #3672 says otherwise.
@@ -745,6 +776,9 @@ func updateTaskStatusLocked(taskID string, lastRunAt *time.Time, lastRunStatus s
 				if mutate != nil {
 					mutate(&tasks[i])
 				}
+				// A failed run outcome is also kept as the task's last
+				// failed run, which later runs do not overwrite (#8342).
+				noteFailedRun(&tasks[i], lastRunAt, lastRunStatus)
 				row = i
 				found = true
 				break

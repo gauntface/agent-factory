@@ -140,6 +140,7 @@ func TestHookProvisionSSHCommandEmitsOnlyKnownOptions(t *testing.T) {
 		"RemoteCommand":         "7.6",
 		"StrictHostKeyChecking": "1.2",
 		"BatchMode":             "1.2",
+		"ForwardAgent":          "1.2",
 	}
 
 	// BOTH shapes: a full record emits `-p` and `user@host`; a minimal one emits
@@ -238,7 +239,7 @@ func TestProvisionedSessionKeepsTheHookBackendIdentity(t *testing.T) {
 	p.hooks.DeleteCmd = "/bin/echo"
 	p.hooks.ProvisionCmd = "/bin/echo"
 
-	backend := p.provisionedBackend()
+	backend := p.provisionedBackend(nil)
 	assert.Equal(t, "remote", backend.Type(),
 		"a provision_cmd session must persist as a hook session, or restore looks for sandbox_ssh")
 

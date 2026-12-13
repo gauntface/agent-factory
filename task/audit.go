@@ -195,7 +195,7 @@ func auditUpdate(before, after *Task, actor Actor, at time.Time) bool {
 //
 // It mirrors DiffTask's field list deliberately: those are exactly the fields a
 // surface can patch, so a field that gains an editor must be added to both. The
-// daemon-owned LastRunAt/LastRunStatus/DroppedEvents are absent because they are
+// daemon-owned LastRunAt/LastRunStatus/DroppedEvents/TargetLostRefusals are absent because they are
 // not mutations anyone made — auditing every delivery outcome would push the
 // enable/disable entries this exists for straight out of the bounded window.
 // RepoID is absent for the same reason: it is derived from ProjectPath, which is
@@ -232,6 +232,9 @@ func changedFields(before, after Task) []string {
 	add(before.Host != after.Host, "host")
 	add(before.Program != after.Program, "program")
 	add(before.Enabled != after.Enabled, "enabled")
+	// Not a wire field — the daemon's scoped update path re-stamps it when an
+	// executable edit rewrites what a run launches (TaskUpdate.SandboxOwner).
+	add(before.SandboxOwner != after.SandboxOwner, "sandbox_owner")
 	return fields
 }
 
@@ -256,14 +259,24 @@ func changedFields(before, after Task) []string {
 //   - LastRunTarget: the session a delivery's verdict was stamped against (#6590).
 //     A restarted daemon re-arms an unproven send's re-verification on it, so a
 //     forged title could credit another session's turn to this task (#7059).
+//   - LastFailedRunAt / LastFailedRunStatus: the most recent failed run (#8342).
+//     A forged value would report a failure that never happened.
 //   - DroppedEvents: watcher-owned delivery history. A forged value would claim
 //     af discarded source events that it never observed.
+//   - TargetLostRefusals: delivery-owned refusal history (#8150). A forged value
+//     at the threshold would open the task already backed off to a dead target
+//     — and worse, a forged sub-threshold count would mark a healthy target
+//     lost early.
 //   - SandboxOwner: daemon-stamped provenance (#5571 W3.5). A client-supplied
 //     value would forge which credential a task's deliveries are held to: the
 //     run path refuses a sandbox-created task with no target session forever, and
 //     every delivery is re-authorized against the stored owner. AddTaskChecked
 //     re-stamps the field from its sandboxOwner parameter after this reset, so
 //     only the daemon's credential can supply it.
+//   - AddedBy: daemon-stamped provenance of the same class (#8235 PR 3): the
+//     session a task-spawned session parents under. AddTaskChecked re-stamps
+//     it from its addedBy parameter — the caller's resolved claim — after
+//     this reset, exactly like SandboxOwner above.
 //   - RepoID: resolved by the daemon at bind time (Task.RepoID). AddTaskChecked
 //     re-derives it from ProjectPath after this reset.
 //   - CreatedAt: the fallback reference for a task that has never run. Absent, no
@@ -288,8 +301,11 @@ func (t *Task) resetStoreOwnedFields(now time.Time) {
 	t.LastRunStatus = ""
 	t.LastRunTarget = ""
 	t.LastRunID, t.LastRunStartedAt = "", nil
+	t.LastFailedRunAt, t.LastFailedRunStatus = nil, ""
 	t.DroppedEvents = 0
+	t.TargetLostRefusals = 0
 	t.SandboxOwner = ""
+	t.AddedBy = ""
 	t.RepoID = ""
 	if t.CreatedAt.IsZero() || t.CreatedAt.After(now) {
 		t.CreatedAt = now
