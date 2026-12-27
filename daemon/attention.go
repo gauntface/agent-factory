@@ -74,9 +74,24 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 		return "", "", fmt.Errorf("session %q is not loaded by the daemon", title)
 	}
 	var setAt time.Time
-	if req.Clear && req.SetAt != "" {
+	if req.Clear {
+		// Keyed clears only: the clearer names the request it observed, so a
+		// client that saw an older request cannot erase a newer one — the
+		// contract the web's chip ×, the TUI `!`, and `af sessions attention
+		// --clear` share. An empty set_at reaches ClearAttention as the zero
+		// time, the session layer's "clear anything" primitive (clearing
+		// whatever is on the row), and a zero-valued RFC 3339 parses back to
+		// that same zero time; either would dismiss a newer request the user
+		// never saw, or a daemon-owned dialog-hold notice. Every legitimate
+		// production caller sends a real key; reject the rest at the boundary.
+		if req.SetAt == "" {
+			return "", "", fmt.Errorf("clearing requires set_at naming the request to clear")
+		}
 		if setAt, err = time.Parse(time.RFC3339Nano, req.SetAt); err != nil {
 			return "", "", fmt.Errorf("set_at %q is not an RFC 3339 time: %w", req.SetAt, err)
+		}
+		if setAt.IsZero() {
+			return "", "", fmt.Errorf("clearing requires set_at naming the request to clear")
 		}
 	}
 
@@ -256,10 +271,6 @@ func isTypedInput(p []byte) bool {
 	return len(p) > 0 && p[0] != 0x1b
 }
 
-// isSubmittedInput reports whether one frame, judged alone, ends a line. A real
-// connection uses a submitDetector, which carries paste state between frames.
-func isSubmittedInput(p []byte) bool { return (&submitDetector{}).Submitted(p) }
-
 // submitDetector decides, frame by frame, whether the user submitted a line. A
 // newline inside a bracketed paste is part of the pasted text, and a paste can
 // span frames (the CLI attach reads stdin 32 bytes at a time) with its markers
@@ -278,7 +289,7 @@ func (d *submitDetector) Submitted(p []byte) bool {
 		d = &submitDetector{}
 	}
 	idle := !d.inPaste && len(d.carry) == 0
-	startsPaste := len(p) < len(bracketedPasteStart) && bytes.HasPrefix(bracketedPasteStart, p)
+	startsPaste := bytes.HasPrefix(bracketedPasteStart, p)
 	if idle && !startsPaste && !isTypedInput(p) {
 		return false // a terminal's own reply (focus, cursor, device query), not the user
 	}

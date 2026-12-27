@@ -9,96 +9,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
-	"github.com/sachiniyer/agent-factory/task"
 )
-
-// resolveIdleLiveness settles a session whose pane DID NOT CHANGE this tick
-// (#1146): it sets LimitReached when the captured content shows a usage-limit
-// banner for the resolved agent (claude/codex/devin have matchers), else Running when
-// the agent is visibly still mid-turn, else the plain Ready liveness. A limit
-// session must never render Ready, which is why the detector runs before the
-// Ready fallback. Self-recovery (the banner scrolls away) or resumed work (the
-// `updated` branch → Running) clears the limit liveness on its own later tick, so
-// no explicit clear is needed here. Split from refreshInstanceStatus so control.go
-// stays under its length ceiling (#1145).
-//
-// "Did not change" is NOT the same as "is idle", which is the whole reason the
-// working check sits here. The caller reaches this branch on pane STILLNESS, and
-// stillness is only evidence of idleness for agents that repaint while they work
-// (codex animates a spinner + elapsed timer; amp holds a static frame through
-// every quiet gap in a turn; claude animates one but was still seen holding a
-// still pane mid-turn). So before settling Ready, ask
-// the agent: a pane that says it is working IS working, and stays Running. See
-// task.IsWorkingContent for why a debounce cannot stand in for this.
-//
-// epoch is the instance's state epoch captured BEFORE the pane capture `content`
-// came from, and every write below is scoped to it (#2135). This whole function
-// is a conclusion about a session as it was when its pane was read, and between
-// that read and here an authoritative transition can land — above all a resume
-// (the manual `c` retry or the auto-resume scheduler) clearing the usage-limit
-// block, re-delivering the prompt and persisting LiveRunning. Applying the
-// detector's hit on top of that re-parked a session that was in fact working, and
-// the persist gate then wrote the reverted state to disk. So the applies here
-// carry the epoch: the state moved ⇒ this decision is about a state the session
-// has already left, and it is dropped rather than clobbering the newer one. The
-// next tick re-decides from content captured after the transition, which is why
-// nothing is lost — see session/state_epoch.go.
-func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string, epoch uint64) {
-	agent := instance.ResolvedAgent()
-	// The detector resolves the reset phrase against nowFunc (the daemon's
-	// injected clock) and also returns the phrase itself: an unchanged banner
-	// re-parses to the same phrase every tick, so the session keeps its stored
-	// reset rather than letting a time-only or relative form drift forward
-	// forever (#6765). The sighting's banner anchor rides along so a parked row
-	// can tell a clipped re-read of its recorded banner from a wall the pane
-	// shows afterward (#6823) — the claim alone cannot make that distinction.
-	if s := m.limitDetector.Load().Sight(content, agent, nowFunc()); s.Hit {
-		// A Claude session's own transcript is the authoritative reset source
-		// (#6944): its refusal record carries the wall's instant in epoch
-		// seconds, so a banner whose pane parse resolved the wrong zone — or
-		// could not parse at all — still records the wall's real instant. The
-		// pane's evidence phrase is untouched: it is the wall's identity on
-		// both sources, which is what keeps this sighting the same wall the
-		// send-path park or a previous pane read recorded (#6959/#6960/#6972).
-		// The authoritative flag rides beside it so a row already parked on
-		// this wall takes the record's instant as a correction — the dedupe
-		// that keeps a pane re-parse from moving the stored reset must not
-		// also keep the record from fixing it.
-		authoritative := false
-		if agent == tmux.ProgramClaude {
-			if resetAt, ok := instance.ClaudeActiveLimitReset(nowFunc(), s.BannerText); ok {
-				s.ResetAt, authoritative = resetAt, true
-			}
-		}
-		// The unchanged emission of a wall this row already recorded — reset
-		// spent, resume send landed — is residue, not a wall (#6959 review):
-		// a cleared row falls through to the ordinary liveness reads below
-		// instead of stalling on the stale banner until it scrolls off the
-		// capture. A still-parked row keeps the early return — the scheduler's
-		// resume owns that transition.
-		if instance.LimitReached() ||
-			!instance.RecordedLimitWallExpired(s.BannerPrefix, s.BannerCount, s.Evidence, false) {
-			// Returns false when the decision was superseded; nothing to do about
-			// it here — the next tick observes the session as it is now.
-			_ = m.setLimitReachedAtEpoch(instance, s.ResetAt, s.Evidence,
-				session.LimitBanner{Prefix: s.BannerPrefix, Count: s.BannerCount}, epoch, authoritative)
-			return
-		}
-	}
-	if task.IsWorkingContent(content, agent) {
-		// Still mid-turn behind a still pane: hold Running so the #1766 status dot
-		// stays dark. Settling Ready here is the green flash (#1766 says green ==
-		// waiting for you), and it is not merely cosmetic — a Ready session is what
-		// `af sessions watch` unblocks on and what tells a user their turn is done.
-		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning).AtEpoch(epoch))
-		return
-	}
-	// Plain idle: settle to Ready. On the two-axis model (#1195) SetLiveness
-	// writes only the liveness axis and never clobbers an in-flight op, so it
-	// needs no "if not deleting" guard — this is exactly what the poll's Ready
-	// fallback does inline in refreshInstanceStatus.
-	_ = instance.Transition(session.ObserveLiveness(session.LiveReady).AtEpoch(epoch))
-}
 
 // testHookPollBeforePublish runs immediately before persistPollChange announces
 // its session.updated, inside the repo start lock it persisted under. Tests
@@ -258,6 +169,14 @@ func (m *Manager) resumeFromLimitLockedWithAccount(repoID, key string, instance 
 // so an accepted kill's intent reads set here even though the caller never
 // released the lock.
 func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *session.Instance, requestedTitle string, accountSwap *autoAccountSwap, operatorInitiated bool, ownsClaim bool) (outcome resumeFromLimitOutcome, conversation session.HandoffConversation, resultErr error) {
+	if swap := accountSwap; handoffMoveResume(instance, swap) { // admission fills *swap in; accountSwap may be cleared
+		defer func() {
+			m.recordHandoffMoveOutcome(repoID, instance, resultErr, swap.counted)
+			if resultErr == nil && outcome == resumePerformed && swap.engine {
+				m.verifyHandoffMove(repoID, instance, swap, conversation) // #6776 PR 6
+			}
+		}()
+	}
 	// Set by the respawn arm's settlement below and reported at the very end, so a
 	// failed durable write neither aborts the resume nor disappears from it.
 	var settleErr error
@@ -381,11 +300,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	// Registered AFTER the EndLimitResume defer above so it runs while
 	// OpRespawning is still held — RestoreLivenessUnderResumeFence refuses
 	// otherwise (#8022 N2: the strand-guard's own comment explains the shape).
+	goneProven := false // proved the recorded death; no confirmed replacement yet (#8498)
 	defer func() {
-		m.unstrandDeadOriginSwapRetry(repoID, key, instance, requestedTitle, accountSwap, originalLiveness, resultErr)
+		m.settleDeadOriginSwapRetry(repoID, key, instance, requestedTitle, accountSwap, originalLiveness, goneProven, &resultErr)
 	}()
 
 	forceRespawn := false
+	// carryReverted is set when a swap that requires carry went back to its
+	// own account and conversation (#6776): the respawn below relaunches that
+	// conversation there and re-parks the wall, then the resume reports it.
+	var carryReverted error
 	configFenceHeld := false
 	accountLimitFenceHeld := false
 	releaseAccountSwapFences := func() {
@@ -466,10 +390,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			return resumeNotPerformed, conversation, nil
 		}
 
-		root := instance.GetRepoPath()
-		if root == "" {
-			root = instance.Path
-		}
+		root := instanceConfigRoot(instance)
 		fallbackEligible := true
 		var precheckErr error
 		if accountSwap.manual {
@@ -523,7 +444,9 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			}
 		}
 		if swapErr != nil {
-			if !fallbackEligible || !fallBackFromUncommittedAccountSwap(requestedTitle, accountSwap, swapErr) {
+			if errors.As(swapErr, new(*carryRevertedError)) {
+				carryReverted, forceRespawn = swapErr, true
+			} else if !fallbackEligible || !fallBackFromUncommittedAccountSwap(requestedTitle, accountSwap, swapErr) {
 				return resumeNotPerformed, conversation, swapErr
 			}
 			accountSwap = nil
@@ -602,12 +525,22 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	case probeAbsent:
 		if accountSwap != nil && !forceRespawn {
 			if accountSwap.alreadySet {
+				goneProven = true
 				revalidateErr := revalidateGoneAccountSwap(instance, accountSwap.to)
 				// A carried replacement that never proved itself is demoted
 				// to a stated fresh start inside the revalidation; answer
 				// with the record as it now stands (#6768).
 				conversation = instance.PendingAccountSwapConversation()
-				if revalidateErr != nil {
+				if errors.As(revalidateErr, new(*session.CarriedConversationGrewError)) {
+					// Charged in resumeGrownCarry, so the deferred settle must not charge again.
+					goneProven = false
+					revalidateErr = m.resumeGrownCarry(repoID, key, requestedTitle, instance, accountSwap, revalidateErr)
+				}
+				if reverted, err := m.revertRequiredCarry(repoID, key, instance, revalidateErr); err != nil {
+					return resumeNotPerformed, conversation, err
+				} else if reverted {
+					carryReverted, accountSwap = &carryRevertedError{err: revalidateErr}, nil
+				} else if revalidateErr != nil {
 					return resumeNotPerformed, conversation, revalidateErr
 				}
 			}
@@ -619,6 +552,18 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			}
 		}
 		shouldRespawn = true
+	}
+	// The one place af is about to send a resume to a live runtime — a plain
+	// resume, or a swap refused before its commit that fell back to one (#8753).
+	// The scheduler's resume yields to a Claude that resumes by itself; an
+	// operator's retry is their decision and sends.
+	if !shouldRespawn && accountSwap == nil && probe == probeAlive && !operatorInitiated {
+		switch m.selfResumeCheck(repoID, instance, nowFunc()) {
+		case selfResumeSettle:
+			return resumeSelfResumed, conversation, nil
+		case selfResumeWait:
+			return resumeSelfResumeWait, conversation, nil
+		}
 	}
 	var accountConversationCapture session.ConversationCaptureSnapshot
 	captureAccountConversationAfterDelivery := false
@@ -642,7 +587,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// sibling still produces an untouched refusal; the scheduler TryLocks so
 		// a contended repo is a skipped pass, not a stall.
 		var releaseAdmission func()
-		if operatorInitiated {
+		if operatorInitiated || carryReverted != nil {
 			lock, admissionErr := m.lockLocalWorktreeAdmissionWithin(repoID, requestedTitle, "resume", instance)
 			if admissionErr != nil {
 				return resumeNotPerformed, conversation, admissionErr
@@ -662,9 +607,12 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// take the start lock (#6874). A wall published for the selected account
 		// in that window must stop this launch; the park on refusal keeps the
 		// mission durable while limitedAccountsForSwap keeps that identity
-		// excluded for the wall's whole window (#6880).
+		// excluded for the wall's whole window (#6880). A wall without a
+		// reset time holds this launch for one retry interval, and never an
+		// operator's retry (#8878, untimedWallStands).
 		if accountSwap != nil {
-			wallReset, wallSighted, wallEvidence, walled, wallErr := m.committedSwapAccountWall(accountSwap, loadAccountLimitEvidenceForSwap)
+			wallReset, wallSighted, wallEvidence, walled, wallErr := m.committedSwapAccountWall(
+				accountSwap, loadAccountLimitEvidenceForSwap, m.Config().LimitRetryIntervalDuration(), operatorInitiated)
 			if wallErr != nil {
 				return resumeNotPerformed, conversation, wallErr
 			}
@@ -698,6 +646,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			// the launched plan's, read after it.
 			accountConversationCapture, rerr = instance.RespawnForAccountSwapWithLiveBoundary(beforeLive)
 			conversation = instance.PendingAccountSwapConversation()
+			reverted, err := m.revertRequiredCarry(repoID, key, instance, rerr)
+			if reverted {
+				carryReverted, accountSwap = &carryRevertedError{err: rerr}, nil
+			}
+			if err != nil {
+				rerr = err
+			} else if reverted {
+				conversation = instance.ResumeConversationOutcome()
+				rerr = instance.RespawnWithLiveBoundary(beforeLive)
+			}
 		} else if instance.Capabilities().Workspace == session.WorkspaceRemote {
 			// A sandbox's relaunch-vs-re-provision decision is made inside the
 			// respawn, and the in-place relaunch reports its own resume verdict
@@ -768,9 +726,9 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			}
 			return resumeNotPerformed, conversation, fmt.Errorf("failed to re-spawn agent for %q: %w", requestedTitle, rerr)
 		}
-		// The runtime this session's failure history was about is gone; the fresh
-		// sandbox must not inherit it (#1794).
+		// The fresh sandbox must not inherit the gone runtime's history (#1794).
 		m.noteRuntimeReplaced(repoID, instance)
+		goneProven = false // confirmed live: a later failure is not a dead replacement
 		// SendPromptWithEvidence below resolves the agent-server only after Respawn;
 		// the `as` captured above belongs to the remote sandbox just torn down (#1786).
 		// Re-apply the limit block Respawn's ConfirmLive just cleared. A re-spawned
@@ -835,6 +793,11 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// The agent kept the runtime it was already in — and so the
 		// conversation; only its prompt needed re-delivering.
 		conversation = session.HandoffConversation{Carried: true}
+	}
+	if carryReverted != nil {
+		// Relaunched on its own account and re-parked at its wall: nothing to
+		// deliver, and the move did not happen.
+		return resumeNotPerformed, conversation, fmt.Errorf("account swap for %q did not move: %w", requestedTitle, carryReverted)
 	}
 	if accountSwap != nil {
 		// The launch and readiness work above can demote a committed carry —

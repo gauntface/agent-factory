@@ -99,6 +99,18 @@ var pluginReleaseDigests = []string{
 	"41dc5104bd1db20dac0d12c41586969ccee1931118d1c4c0ea5c2a1ea3b1e63d", // 3.34 — shell/process tabs work on remote sessions when the agent-server advertises tab-api; fix the stale local-session claim in the plugin skills (#6760)
 	"64076051f2a30463f44496225385672ab56b47aa24f86c1963d37266dccd4bc3", // 3.35 — af reset warning names the real scope: every worktree and branch af created for its sessions, not all linked ones (#7758)
 	"c0028a4cd17b2e9360f0bb996a3a784e0d18474505c065b86d03be112f08f5e9", // 3.36 — remove the root agent; "root" is an ordinary session title (#8247)
+	"b42953200d4e6c9825bede926496fea2cc63042cfb3f068b5051efb91ffb2837", // 3.37 — af ask: carry the questions sessions asked to the user, never answer for them (#8448)
+	"36c8f9e2c9dc7bd34c293a767421690960089a0d9ae0cb0bc553becbeef43131", // 3.38 — af tasks --deliver mail: a task's prompt arrives as af mail (#8235)
+	"6d7d9330310c95f6bd41ab29fd12995bc6318e2f19f7efae1be2fd46a34c0578", // 3.39 — watch commands re-run on every daemon start; print only new events (#8274)
+	"ff017d12b3a288d433e1b880e9066c5a3ecbcab68c9e87a8031ed46c0085f0a9", // 3.40 — af sessions handoff --backend hook: move a local session to a sandbox (#8656)
+	"95fa36b5477db11aa3bfd82345507b2814b7f8607983d62013b7a78bf80a3bd2", // 3.41 — handoff --backend hook carries a claude or codex conversation (#8656)
+	"1e33a6e9f3118269cbeb0aa31a1c77012cddda49dd818c239f78573094c4178a", // 3.42 — af sessions watch never reports idle when no daemon is running (#6976)
+	"f2b359b2e61e1dd514263f1cb082bc18a375f8377ae09e0c4db4ef29c81d3fbd", // 3.43 — handoff --backend local (#8656)
+	"2a3b51726952c5011b00b54135ab4997c8fed5a8fa1a3a58352aa7c415cfe66c", // 3.44 — targeted tasks default to af mail for claude and codex targets that can call back; --deliver prompt is the way back (#8235)
+	"4714a5945b01a058ea216ba76c8e72d1d1df6575e9a7628c859728f5645f710e", // 3.45 — the mail default reaches only existing targets; a missing target is created with the prompt (#8685 review)
+	"b0da4d3548b5dadb8246b573ac6011ee3542a3efcc1326857f4a414da1f5d42b", // 3.46 — the mail default is for existing claude sessions on this machine; codex and off-box targets stay typed (#8685 item 2)
+	"d418b331f1149c6f116107c46cf822f2542281f77467883a953af4774f764e61", // 3.47 — direct agent mail wakes an idle claude recipient; af mail send --no-wake opts out (#8235)
+	"15a9b514ceda914d9f184858960963b8e569dc10b0aea88a552da3e95c0d02ba", // 3.48 — the mail default and the wake reach claude sessions in sandboxes whose agent-server reports its input box (#8235)
 }
 
 // pluginGenBanner marks a generated Markdown/shell artifact. Like genBanner it

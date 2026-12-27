@@ -29,6 +29,16 @@ import (
 // bounded either way, which is what the poll needs.
 const sandboxPushTimeout = session.AgentArchiveCallTimeout + 30*time.Second
 
+// instanceConfigRoot is the root a session's project config resolves from: the
+// worktree's repo root, else the instance path for a row whose worktree is not
+// reconstructable.
+func instanceConfigRoot(inst *session.Instance) string {
+	if root := inst.GetRepoPath(); root != "" {
+		return root
+	}
+	return inst.Path
+}
+
 // The force-reap suggestion renders the per-session escape hatch the refusals below
 // must name. A guard that blocks without naming its own release is #2917, so
 // every refusal in this file ends with this string.
@@ -45,12 +55,8 @@ func sessionRepoScope(instance *session.Instance) []string {
 	// it, an operator who ran the original command with --repo /b copies a
 	// title-only command that resolveRepoID re-resolves against their CWD — so it
 	// either misses the session or, worse, force-reaps a same-titled one in a
-	// different repo. Prefer the worktree's resolved repo root, falling back to the
-	// instance path for a row whose worktree is not reconstructable.
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	// different repo.
+	root := instanceConfigRoot(instance)
 	if root == "" {
 		return nil
 	}
@@ -87,7 +93,8 @@ func reapRefusalSuggestionFor(repoID string, instance *session.Instance) string 
 	if err := requireDurableSandboxBranch(repoID, instance); err != nil {
 		return err.Error()
 	}
-	return forceReapSuggestionFor(instance)
+	return forceReapSuggestionFor(instance) + " replaces the sandbox without pushing it, which deletes its workspace on the host " +
+		"and discards everything there that is not on origin: uncommitted and untracked files, and commits that were never pushed"
 }
 
 // preserveSandboxBeforeReap runs the push that makes a reachable sandbox's work
@@ -278,7 +285,7 @@ func requireDurableSandboxBranch(repoID string, instance *session.Instance) erro
 	// Titles are reused — an archived name can be reclaimed — so a stored row
 	// belonging to a different instance says nothing about whether this
 	// sandbox's branch is durable.
-	if !stableIDMatchesForDaemon(rec.ID, instance.ID) {
+	if !stableIDCompatible(rec.ID, instance.ID) {
 		return fmt.Errorf(
 			"cannot replace the sandbox for %q: the stored record under that title belongs to a "+
 				"different session (stored ID %q, current ID %q), so af cannot confirm this sandbox's "+
@@ -328,7 +335,7 @@ func findPersistedInstance(repoID, title, instanceID string) (*session.InstanceD
 		if data[i].Title != title {
 			continue
 		}
-		if stableIDMatchesForDaemon(data[i].ID, instanceID) {
+		if stableIDCompatible(data[i].ID, instanceID) {
 			return &data[i], nil
 		}
 		if foreign == nil {

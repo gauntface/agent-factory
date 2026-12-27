@@ -119,7 +119,7 @@ func helpKeyColumnGutter(keyColumnWidth int) int {
 // invariant is literal rather than nearly true, and that a rebind to a glyph key
 // cannot make this column disagree with the pane the overlay is drawn into
 // (#3635).
-func renderHelpSections(header string, sections []helpSection, contentWidth int) string {
+func renderHelpSections(header string, sections []helpSection, contentWidth int, footer ...string) string {
 	keyWidth := 0
 	var keyWidths []int
 	for _, s := range sections {
@@ -164,9 +164,34 @@ func renderHelpSections(header string, sections []helpSection, contentWidth int)
 				Render(keyStyle.Render(r.key))
 			dashBlock := descStyle.Render("- ")
 			descBlock := lipgloss.NewStyle().Width(descWidth).Render(descStyle.Render(r.desc))
+			// A key list that wraps to more lines than its description left
+			// the last key beside a blank cell, reading as undocumented
+			// (#8613). Rewrap the description at the narrowest width that
+			// still fits the key's lines, so each key line carries text and
+			// the row grows no taller — never narrower than its longest word,
+			// which would break that word instead.
+			if keyLines := lipgloss.Height(keyBlock); lipgloss.Height(descBlock) < keyLines {
+				longest := 1
+				for _, word := range strings.Fields(r.desc) {
+					longest = max(longest, layout.Cells(word))
+				}
+				for w := longest; w < descWidth; w++ {
+					if b := lipgloss.NewStyle().Width(w).Render(descStyle.Render(r.desc)); lipgloss.Height(b) <= keyLines {
+						descBlock = b
+						break
+					}
+				}
+			}
 			lines = append(lines, lipgloss.JoinHorizontal(lipgloss.Top, keyBlock, dashBlock, descBlock))
 		}
 		lines = append(lines, "")
+	}
+	// A footer (the general help's version line) sits after the last section's
+	// blank separator, so it reads as apart from the keymap.
+	for _, f := range footer {
+		if f != "" {
+			lines = append(lines, f)
+		}
 	}
 	// Drop the trailing blank so the overlay isn't bottom-padded.
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
@@ -187,7 +212,12 @@ type responsiveHelpText interface {
 	toContentWidth(width int) string
 }
 
-type helpTypeGeneral struct{}
+// helpTypeGeneral is the `?` overlay. daemonVersion is the daemon's reported
+// version, named in the footer only when it differs from this binary's
+// (#8449 TP-13); empty when unknown.
+type helpTypeGeneral struct {
+	daemonVersion string
+}
 
 type helpTypeInstanceStart struct {
 	instance *session.Instance
@@ -336,20 +366,35 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			// general help is at its 5-page budget at that size with nothing to spare
 			// (TestGeneralHelpReadsInFarFewerPagesAt80x24). Two clean lines instead of
 			// three, and one line at any width that fits the row.
+			//
+			// The checkout toggle (#8449) rides the same row as a third pair-free
+			// key, so the legend still names every field of the form.
 			{helpKey(keys.KeyChangeProgram) + "/" + helpKey(keys.KeySetPrompt) + " " +
-				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount),
-				"New session: agent · prompt · backend · account"},
+				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount) + " " +
+				helpKey(keys.KeySetInPlace),
+				"New session: agent · prompt · backend · account · project checkout"},
 			{helpKey(keys.KeySwitchProject), "Switch projects"},
 			// m opens the selected task's edit form with Name focused (#1249),
 			// so n and r there type into the name. They are live in the list,
 			// which esc reaches, and the row says so (#6400).
 			{helpKey(keys.KeyTaskList), "Edit a task · esc for the list: n new · r run"},
-			{helpKey(keys.KeyKill), "Delete session · its af-owned worktree and branch are removed"},
-			{helpKey(keys.KeyHandoff), "Hand off to another agent"},
+			// Two lines at 80 columns, not three: the help's 5-page budget at
+			// 80x24 has no spare line once the naming form's checkout key (#8449)
+			// wraps its row to three.
+			{helpKey(keys.KeyKill), "Delete session · af-owned worktree and branch go too"},
+			{helpKey(keys.KeyHandoff), "Hand off agent or backend"},
 			{helpKey(keys.KeySearch), "Search sessions"},
+			{helpKey(keys.KeyFilterRail), "Filter the rail by state · counts per state"},
 			{helpKey(keys.KeyArchive), "Archive locally · sandboxes publish work first"},
 			{helpKey(keys.KeyRestore), "Restore · reconnect or recover; absent sandboxes use last push"},
 			{helpKey(keys.KeyLimitRetry), "Retry a usage limit or inspected handoff"},
+			{helpKey(keys.KeyDismissAttention), "Dismiss attention · questions stay open"},
+			// One row for the pair, not two, and one line at 80 columns: the
+			// general help is at its page budget at 80x24
+			// (TestGeneralHelpReadsInFarFewerPagesAt80x24) with no spare line.
+			// i answers the open question; I reviews the answered ones.
+			{helpKey(keys.KeyAnswerQuestion) + "/" + helpKey(keys.KeyAnsweredQuestions), "Answer or review questions"},
+			{helpKey(keys.KeyProposal), "Start or attach a proposal"},
 			{navKeys, "Select a session"},
 			{helpKey(keys.KeyEnter), "Type in the pane · all keys go to that pane"},
 			{helpKey(keys.KeyExitInteractive), "Return to navigation"},
@@ -399,7 +444,27 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 		{title: "Other:", rows: []helpRow{
 			{helpKey(keys.KeyQuit), "Quit"},
 		}},
-	}, contentWidth)
+	}, contentWidth, helpVersionFooter(Version, h.daemonVersion))
+}
+
+// helpVersionFooter is the `?` overlay's last line (#8449 TP-13): "af <version>",
+// plus " · daemon <version>" only when the daemon reported a different one — the
+// skew a user would otherwise have to run `af version` and `af doctor` to see.
+// It is rendered dim: a reference, not a keymap row. An unknown af version (an
+// unstamped build) still names a differing daemon; with neither known there is
+// no line.
+func helpVersionFooter(afVersion, daemonVersion string) string {
+	var parts []string
+	if afVersion != "" {
+		parts = append(parts, "af "+afVersion)
+	}
+	if daemonVersion != "" && daemonVersion != afVersion {
+		parts = append(parts, "daemon "+daemonVersion)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return helpFooterStyle.Render(strings.Join(parts, " · "))
 }
 
 // railGlyphRows is the "Rail glyphs:" legend section (#8210): the icons and
@@ -445,6 +510,11 @@ func (h helpTypeInstanceStart) toContent() string {
 		keyStyle.Render(helpKey(keys.KeyEnter)) + descStyle.Render(fmt.Sprintf("     - Interact with the session in its pane (%s returns to nav)", helpKey(keys.KeyExitInteractive))),
 		keyStyle.Render(helpKey(keys.KeyAttach)) + descStyle.Render("     - Attach to the session full-screen"),
 		keyStyle.Render(tmux.DetachKeyDisplay) + descStyle.Render("     - Leave full-screen"),
+	}
+	// An in-place session (#8449, `--here`) has no worktree of its own: it works
+	// in the project checkout, and deleting it leaves the tree and branch be.
+	if h.instance.IsExternalWorktree() {
+		branchLine = "• Git branch: %s (the project checkout · no worktree)"
 	}
 	if h.instance.Capabilities().Workspace == session.WorkspaceRemote {
 		branchLine = "• Git branch: %s (in the sandbox's workspace)"
@@ -551,6 +621,8 @@ var (
 	headerStyle = lipgloss.NewStyle().Bold(true).Foreground(ui.CurrentTheme().Ink)
 	keyStyle    = lipgloss.NewStyle().Bold(true).Foreground(ui.CurrentTheme().Ink)
 	descStyle   = lipgloss.NewStyle().Foreground(ui.CurrentTheme().Ink)
+	// helpFooterStyle is the dim ink of the version footer (#8449 TP-13).
+	helpFooterStyle = lipgloss.NewStyle().Foreground(ui.CurrentTheme().InkMuted)
 )
 
 // showHelpScreen displays the help screen overlay if it hasn't been shown

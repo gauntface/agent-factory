@@ -36,6 +36,9 @@ func ComposerDraftPresent(content string) (present, provable bool) {
 		}
 		return false, false
 	}
+	// Claude's dim ghost text — a prompt suggestion or a `Try "…"` hint — is
+	// nobody's typing; judge the composer without it (#8821, composer_ghost.go).
+	rows = composerGhostCleared(content, rows, anchor)
 	// The glyph row's own text decides before the region is joined — but
 	// only a placeholder-SHAPED row af cannot match is answered here. Ghost
 	// text is drawn only into an EMPTY input, so the exact-placeholder
@@ -91,7 +94,7 @@ func ComposerDraftPresent(content string) (present, provable bool) {
 // composer text — the payload itself may open with '>' (the same discipline
 // stillChipComposer holds).
 func afterComposerGlyph(s string) string {
-	if r, size := utf8.DecodeRuneInString(s); r == '❯' || r == '›' || r == '❭' || r == '>' {
+	if r, size := utf8.DecodeRuneInString(s); isComposerGlyphRune(r) {
 		return s[size:]
 	}
 	return s
@@ -257,7 +260,7 @@ func composerAnchorAmbiguous(rows []string, anchor int) bool {
 			return false
 		}
 		r, _ := utf8.DecodeRuneInString(norm)
-		if r != '❯' && r != '›' && r != '❭' && r != '>' {
+		if !isComposerGlyphRune(r) {
 			return false
 		}
 		if afterComposerGlyph(norm) != "" {

@@ -122,7 +122,18 @@ func applyThemeStyles() {
 	actionGroupStyle = lipgloss.NewStyle().Bold(true).Foreground(activeTheme.Accent)
 	menuStyle = lipgloss.NewStyle().Foreground(activeTheme.Ink)
 
+	// Rebuilt here like every role-derived style — see ui/attention.go.
+	attentionHeaderStyle = lipgloss.NewStyle().Foreground(activeTheme.Attention)
+	attentionHeaderSelectedStyle = lipgloss.NewStyle().
+		Background(activeTheme.SurfaceRaised).
+		Foreground(activeTheme.Attention)
+	attentionMenuStyle = lipgloss.NewStyle().Foreground(activeTheme.Attention)
+
 	tabPaneStyle = lipgloss.NewStyle().Foreground(activeTheme.Ink)
+	// The pane's warning banner takes the rail's ⚠ colour (#8449 TP-6).
+	paneWarningStyle = lipgloss.NewStyle().Foreground(activeTheme.Dead)
+	// An open question's row takes the attention role, as the row's mark does.
+	paneQuestionStyle = lipgloss.NewStyle().Foreground(activeTheme.Attention)
 
 	taskPlaceholderStyle = lipgloss.NewStyle().
 		Foreground(activeTheme.InkMuted)

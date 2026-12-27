@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -354,8 +355,13 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			// other socket was ruled out, and signalling it recovers nothing.
 			// Only identified servers are offered a signal (#7541).
 			socketPath := absentTmuxSocketPath(diagnostic)
-			servers, boundUnidentified, unidentified, unattributed := possibleSocketOwners(socketPath)
+			servers, boundUnidentified, unidentified, unattributed, unsettled := possibleSocketOwners(socketPath)
+			owners := describeSocketOwners(servers, boundUnidentified, unidentified, unattributed)
 			advice := recreateSocketAdvice(servers, boundUnidentified, unidentified, unattributed)
+			if unsettled.count > 0 {
+				owners = withUnsettledSocketTables(owners, unsettled, servers, boundUnidentified, unidentified, unattributed)
+				advice += ". " + unsettledSocketTablesAdvice(unsettled)
+			}
 			if dir := missingSocketDir(socketPath); dir != "" {
 				// The uncertainty a signal cannot clear: a deleted directory
 				// is what leaves the comparison undecidable (#7647). Naming
@@ -367,7 +373,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			return fmt.Errorf("could not list tmux sessions%s, but %s. A server whose socket is removed "+
 				"(a /tmp cleaner will do it) keeps running with its sessions alive, so the missing socket "+
 				"does not prove there are none. Refusing to sweep: no tmux session was killed. %s: %w",
-				tmuxDiagnosticSuffix(err), describeSocketOwners(servers, boundUnidentified, unidentified, unattributed),
+				tmuxDiagnosticSuffix(err), owners,
 				advice, err)
 		}
 		return fmt.Errorf("could not list tmux sessions%s; refusing to sweep with the session set "+
@@ -431,7 +437,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 	var unprovenErrs error
 	ownHomeUnprovableReported := false
 	for _, match := range prefixed {
-		home, ok, markerErr := sessionHomeMarker(cmdExec, match)
+		home, ok, markerErr := SessionHomeMarker(cmdExec, match)
 		if markerErr != nil {
 			if errors.Is(markerErr, ErrTmuxTimeout) {
 				// The same server is already known to be wedged. A fallback
@@ -815,6 +821,19 @@ func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctr
 	// a fresh scope per call — four scopes for one sweep priced a wedged
 	// claim's full budget once per site (#7509).
 	att := newExeAttestations()
+	if generations.empty() && membership.LeftoverGeneration != "" {
+		// #8851: the sandbox relaunch names its own last launch's generation.
+		// First a read-only inspection of EVERY marked process, so one carrying
+		// any other generation — or none — refuses the whole sweep before
+		// anything is signalled; then the reap below runs on that generation
+		// alone.
+		generations = orphanGenerationSet{values: map[string]bool{membership.LeftoverGeneration: true}}
+		scan, refreshErr := refreshOrphanCandidates(candidates, match, nil)
+		_, _, inspectErr := markedOrphanProcesses(scan, match, ownHome, generations, membership, make(map[int]bool), att)
+		if err := errors.Join(sweepErr, refreshErr, inspectErr); err != nil {
+			return err
+		}
+	}
 	if generations.empty() {
 		blindCandidates, refreshErr := refreshOrphanCandidates(candidates, match, nil)
 		_, _, inspectErr := markedOrphanProcesses(blindCandidates, match, ownHome, generations, membership, reported, att)
@@ -823,6 +842,8 @@ func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctr
 	initialCandidates, initialErr := refreshOrphanCandidates(candidates, match, &generations)
 	sweepErr = errors.Join(sweepErr, initialErr)
 	candidates = initialCandidates
+	stopped := make(map[int]string)
+	defer func() { logStoppedLeftovers(match, membership.LeftoverGeneration, stopped) }()
 	// Two refresh/reap passes cover a helper that appears after the pre-marker
 	// snapshot and a child it forks during the first bounded grace period. A
 	// final non-destructive refresh below is the evidence that cleanup finished.
@@ -844,6 +865,9 @@ func reapVanishedSessionProcessCohort(match, ownHome string, candidates []proctr
 		// already gone — so the protected set is computed at reap entry, where it
 		// still positively excludes the reaper's chain and any af-daemon subtree
 		// in the signalled set (#7435).
+		for _, p := range marked {
+			stopped[p.PID] = p.Comm
+		}
 		remaining := reapSessionProcesses(reapEscaped, match, marked, 0, reapTermWait, nil, att)
 		if len(remaining) > 0 {
 			sweepErr = errors.Join(sweepErr, fmt.Errorf("marked processes %s are still alive after bounded teardown",
@@ -891,4 +915,25 @@ func earliestRecordedRoot(paneSIDs map[int]bool, recorded, proven map[int]uint64
 		}
 	}
 	return root
+}
+
+// logStoppedLeftovers is the one line a #8851 relaunch writes naming what its
+// sweep signalled: pid and kernel task name only — never arguments, which can
+// hold secrets (decision 5). Silent for every other caller and for a sweep
+// that signalled nothing.
+func logStoppedLeftovers(match, leftoverGeneration string, stopped map[int]string) {
+	if leftoverGeneration == "" || len(stopped) == 0 {
+		return
+	}
+	pids := make([]int, 0, len(stopped))
+	for pid := range stopped {
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	named := make([]string, 0, len(pids))
+	for _, pid := range pids {
+		named = append(named, fmt.Sprintf("%d (%s)", pid, stopped[pid]))
+	}
+	log.WarningLog.Printf("tmux session %s: relaunch stopped processes left by its vanished agent: %s",
+		match, strings.Join(named, ", "))
 }

@@ -73,17 +73,51 @@ The secondary line shows the branch when available. The selected row also shows
 idle detail, such as `pane changed · 12m ago`. These are observations of terminal activity,
 not a claim that the agent finished or asked a question. Diagnostic title prefixes
 such as `[lost]`, `[deleting]`, `[kill pending]`, `[limit]`, and `[remote]` add
-context.
+context. The session's name always keeps its share of the row: on a narrow rail
+the prefixes shorten first (a limited row's reset time before the `[limit]` word),
+so two limited sessions still show two different names. The glyph still marks the
+state, hovering the row reads it in words, and a screen reader hears the whole title.
 
 Agents learn `af sessions attention --self` from the af skill, and run it only when
 they are blocked on a decision or question that only you can answer. The yellow
 circle clears when you submit a line in the agent pane, dismiss it with the **×** on
 the **Attention** chip in the session header, or when the agent starts work again
-after it went idle. Typing a draft or just viewing the tab does not clear it. On a phone, a count on **Toggle sessions** shows how many *other* sessions need attention, and the open drawer says so in words ("1 session needs attention"), so you do not need hover to find out. While
+after it went idle. An open `af ask` question keeps the circle lit — and hides
+the chip's × — until you answer it. Typing a draft or just viewing the tab does not clear it. On a phone, a count on **Toggle sessions** shows how many *other* sessions need attention, and the open drawer says so in words ("1 session needs attention"), so you do not need hover to find out. While
 any session in the selected project needs attention, the browser tab's favicon also
 swaps its tile and mark colors every second, so you can see it from another tab.
 When your system asks for reduced motion, neither the circle nor the favicon blinks,
 the circle has a ring around it, the working spinner does not turn, and the chip's bell is still.
+
+Once you answer a session's `af ask` question, its card goes away completely:
+nothing stays between the session header and its terminal. The answer is kept
+behind the **Answered questions (N)** button in the top bar, next to the
+microphone, shown only while the session has answered at least one question.
+Press it to open the list over the terminal: each answered question, newest
+first, with the question, the options you picked and any text you wrote, who
+answered, and when. The list shows the newest 50 and scrolls when it is long.
+Press the button again, press Esc, or select another session to close it; it
+never opens by itself and is closed again after a reload. Answered questions
+and their answers are kept forever. A session lists only the questions it asked, even after it is
+renamed, and never those of an earlier session with the same title. (A
+question asked before af recorded the asking session's id is matched by title,
+so it stays with the title through a rename.)
+
+Mail that agents send you with `af mail send --to human`, and the `done`,
+`failed` and `blocked` reports of sessions that report to you, are behind the
+**Mail from agents** button (an envelope), right after **Answered questions**.
+On a phone the button gives its room to the session title: choose **Mail from
+agents** in the session's actions instead — in the app bar's **⋯** menu, or in
+the pane head's **⋯** menu while a Docs tab is open. It is there whenever a
+session is selected, and lists the mail of that session's project: newest first, each row with its sender, type, subject and time. Press a
+row to read its body, shown as plain text. The list is read when you open it and
+again each time you reopen it; nothing polls, counts or notifies. Reading it
+marks nothing as handled, so an agent's own `af mail check` and `af mail list`
+are unaffected. Two kinds of mail are left out: the daemon's automatic notices
+(a session that ended or sat idle without reporting, or became unreachable),
+which `af mail list` still shows, and `af ask` questions, which have their own
+cards. Press the button again, press Esc (the focus returns to the button, or
+to that **⋯** on a phone), or select another session to close it.
 
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 
@@ -120,6 +154,69 @@ number in [4, 32]) so the size survives a reload and follows every browser
 attached to this daemon.
 
 ![Session-first phone terminal](assets/design/3981/after-phone-session-390.png)
+
+**Voice input.** The microphone button types what you say into the session: in
+the top bar beside **Keys** on a desktop, and beside the attention chip in the
+phone's top row (hidden there while **Reconnecting…** shows, and on a phone
+screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
+tap it again, press Esc, switch session, tab or view, or open a dialog or the
+phone's session drawer: a microphone never stays on out of sight. Until then
+it stays on through pauses — when the browser ends recognition by itself, af
+starts it again — and Enter sends your message without turning it off. Right
+after the tap, and within about 10 seconds of the last words typed, everything
+it hears goes in. After a longer pause a phrase needs three words before any
+of it appears, so stray noise stays out; a shorter one still goes in once the
+browser settles it, if it is confident of it (a "yes" after the agent's turn),
+and otherwise af shows what it heard instead of typing it. After 10
+minutes without words it turns off and says so, and a browser that will not
+restart recognition without a new tap stops with a notice. Some phones play a
+sound each time recognition starts, so they may play it after every pause.
+While the microphone is on, the first Esc only turns it off and does not reach
+the agent; to interrupt the agent, press Esc a second time. The words appear in the
+session's input while you speak, through the same path as **Paste**, and are never submitted:
+newlines and control characters become spaces, and you press Enter yourself.
+When the browser revises a word it has not settled yet, af backspaces over just
+the part that changed and types the new end, so the input ends up as exactly the
+final text. af only ever backspaces over words it typed itself and the browser
+has not settled: if you type, paste, click or press any key while you speak,
+what is already there stays as it is, nothing of it is deleted, and af carries
+on with the words that follow — after Enter, at the start of the new line.
+At that seam a word may be repeated or dropped when the browser revises it.
+Only input from this browser tab counts: keys typed into the same session from
+another client do not stop af correcting. Words with a letter or emoji made of
+several code points (Devanagari, a family or skin-tone emoji) appear once the
+browser settles them, as they did before. A tap to stop keeps the words already typed and still takes the
+browser's last correction, which usually arrives just after the tap; Esc, a
+switch, a lost connection or a hidden page keep the words already typed and
+change nothing more. Esc while listening (on a
+phone, the key bar's **Esc**) only stops listening and never reaches the agent.
+Dictating again right after a dictation, with no key in between, puts one space
+between the two. On a phone, starting leaves the on-screen keyboard down; the
+tap that stops brings the terminal back, so Enter is there. The button is
+unavailable while a web or VS Code tab is in front, and says so: it types only
+into a terminal.
+
+It uses the browser's own speech recognition (Chrome, Edge, Safari, and Firefox
+160 or later on the desktop). Where that is missing, or the page is plain `http://` on
+another machine (browsers allow the microphone only on `https` or `localhost`),
+or recognition failed in this browser before (Brave's desktop speech API has no
+speech service behind it, for one), the button opens a **Dictate** sheet instead:
+tap your keyboard's own microphone key (on a desktop, start the system's
+dictation), speak, and tap **Insert**. That needs no
+microphone permission from the page and no `https`, and it is the route for
+Brave on an iPhone if its recognition fails. **Try voice again** in the sheet
+retries the browser's recognition. Once recognition has worked in a browser, a
+network outage only stops listening, and the next tap listens again.
+A blocked or missing microphone, or a browser that refuses to recognise speech,
+leads to the sheet on the next tap; for a blocked microphone the notice says to
+allow it in the browser's settings.
+
+**Privacy.** Some browsers send the audio to their maker's servers to turn it
+into text. Where the browser offers recognition on the device for your language
+already installed, af asks for that and the audio stays on the device; otherwise
+af says so once, before the first use, with Continue and Cancel. af itself
+neither receives nor stores any audio; only the recognised text reaches the
+session.
 
 **Share a link to a session.** Open **…** in the pane header and choose **Copy link**,
 or copy the address bar: it follows your selection.
@@ -468,6 +565,62 @@ static shell, using the network first, so an unreachable daemon can show the
 app's connection-error screen. It does not cache API requests, event streams,
 terminal streams, or previews. Installing is optional.
 
+### Notifications on your phone
+
+A device can be notified when a session starts to need you: an attention
+request or an open `af ask` question, the same rows the app marks. The
+notification's title is the session's title and its text is the reason or the
+question; tapping it opens that session (or the app, when several arrived
+together). While notifications are on, the app's icon shows how many sessions
+need you, over all projects; turning them off clears it.
+It works with the app closed, and the phone does not need to be on your
+tailnet to receive one, only to open the session.
+
+Turn it on per device: **Notifications** in the app bar (under **⋯** on a
+phone), then **Turn on**, and allow notifications when the browser asks. The
+same dialog sends a test notification and turns them off. Nothing is sent
+anywhere until a device turns them on. Each request is announced once; a
+request already open when you turn notifications on is not.
+
+The button shows one of these states:
+
+| State | What it means |
+|---|---|
+| **Off** | Available; turn it on from the dialog. |
+| **On** | This device is notified. |
+| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the dialog. |
+| **Blocked** | You denied permission. Allow notifications for the site in the browser's settings. |
+| **Needs the home screen** | An iPhone or iPad browser tab; see below. |
+| **Not available** | The browser has no web push, or the page is not on HTTPS or localhost. |
+
+#### On iPhone and iPad
+
+iOS 16.4 or later delivers notifications only to a web app added to the home
+screen and opened from there, over HTTPS:
+
+1. Open Agent Factory in the browser over HTTPS.
+2. Tap **Share**, then **Add to Home Screen**.
+3. Open Agent Factory from the home screen, then turn notifications on there.
+
+The app on the home screen may ask you to sign in again: iOS can keep its
+storage apart from the browser's. Signing out or in again does not change
+notifications: a device stays subscribed until it is turned off there.
+
+Whether another iOS browser's **Add to Home Screen** gives a full web app
+depends on the browser; the button reads **Needs the home screen** until it
+does.
+
+#### Why the count can be one too high
+
+Every push must show a notification, so a request answered somewhere else
+cannot lower the icon's count on its own. The count is corrected when you open
+the app or bring it back into view, and with the next notification.
+
+The daemon sends through the browser's push service (Apple, Google or
+Mozilla), encrypted for your device: the service sees neither the title nor
+the text. See [Web notifications](http-api.md#web-notifications) for what is
+sent, when, and how the daemon keeps it safe.
+
 ### Web tabs
 
 The preview toolbar's **Reload** refreshes the frame; **Open** opens its target
@@ -578,6 +731,61 @@ brings the tab back to life.
       **CRA/webpack** `homepage` / `publicPath`, **Next** `basePath`), or serve
       relative asset URLs. This is the option that also works remotely.
 
+!!! warning "A page's own `fetch` and `localStorage` need a real origin too"
+    The same opaque origin means the page's **own server counts as another
+    origin**. A `fetch()` or `XMLHttpRequest` the page makes to it, even to a
+    sibling file (`fetch('data.json')`), is a cross-origin request sent with
+    `Origin: null`. Scripts, styles and images still load, so the page renders
+    but its data never arrives. Chromium logs `has been blocked by CORS policy`
+    in the console; Safari reports only `TypeError: Load failed`.
+
+    Whether such a request can succeed depends on whether the daemon asks for
+    its token:
+
+    - **When the daemon asks for the token**, such a request never reaches the
+      dev server: the page cannot send it (the mirror cookie is
+      `SameSite=Strict` and never sent from an opaque origin), so the daemon
+      answers `401` with no CORS header.
+    - **The token is not asked for** when `network.require_token` is false, or
+      when the listener is bound to loopback, `network.require_loopback_token` is
+      false and the request arrives over loopback: a browser on the same
+      machine, `ssh -L`, or a same-host proxy such as `tailscale serve`. Then a
+      **simple** request (a `GET` or `HEAD`, or a form-encoded or plain-text
+      `POST` without custom headers) reaches the dev server. The browser hands
+      the answer to the page only if the server replies with
+      `Access-Control-Allow-Origin: null` (or `*`). A **preflighted** request (a
+      JSON `POST`, `PUT`, `PATCH`, `DELETE`, or any custom header such as
+      `Authorization`) fails however the dev server is configured: the daemon
+      answers the `OPTIONS` preflight itself, without an allow-origin header,
+      before the dev server is asked.
+
+    Neither a plain static server such as `python3 -m http.server` nor current
+    Vite (6.0.9 and later, 5.4.12, 4.5.6) allows `Origin: null` by default;
+    Vite opts in with `server.cors: { origin: 'null' }` or `server.cors: true`.
+
+    For the same reason `localStorage`, `sessionStorage` and `document.cookie`
+    **throw** a `SecurityError` when touched, so an app that reads them unguarded
+    at startup fails to render rather than merely forgetting its state. IndexedDB
+    and service workers are unavailable too.
+
+    af does not add the header itself. A grant to `null` admits every opaque
+    origin at once, including other tabs' previews. The ways out:
+
+    - **Turn on per-tab preview origins** (below). The page gets a real origin,
+      so its own requests are same-origin and its storage works (partitioned
+      under the web UI, not shared with the same app opened directly). It needs a
+      browser on the same machine, or an SSH tunnel that also forwards the
+      preview port, and it does not work in Safari, which does not resolve
+      `*.localhost` (the tab stays on the mirror).
+    - **For `GET`-only data, when the token is not asked for**, have the dev
+      server answer `Origin: null` with `Access-Control-Allow-Origin: null` (Vite:
+      `server.cors`). That lets any sandboxed page that can reach the server read
+      it, including other tabs' previews, so keep it to a local development
+      server.
+    - Otherwise the app cannot fetch from its own server on the mirror. A viewer
+      who must present the token, or a Safari user whose app needs more than
+      simple requests, has no remedy short of changing the app.
+
 #### Per-tab preview origins
 
 Set [`network.preview_listen_addr`](configuration.md#global-config) (for example
@@ -629,37 +837,51 @@ What to know before turning it on:
 - **It is off by default.** No second port opens unless you set the key, and a bind
   conflict is logged and skipped, never fatal.
 
-### Per-session editor origins for remote viewers
+### Per-tab origins for remote viewers
 
-A VS Code editor keeps its workbench state, terminal history included, in the browser's
-origin-scoped storage, so each session's editor needs its own origin. On the daemon's own
-machine that is a `*.localhost` name; a viewer on another machine resolves `*.localhost` to
-*its* loopback, so behind a single front-door hostname the only thing left to separate origins
-is the **port**. Declare a pool and each session's editor gets one port from it:
+A page needs an origin of its own for its own `fetch()` calls, `localStorage`, cookies and
+absolute asset paths to work, and a VS Code editor keeps its workbench state, terminal history
+included, in the browser's origin-scoped storage. On the daemon's own machine that origin is a
+`*.localhost` name; a viewer on another machine (an iPhone behind `tailscale serve`, say)
+resolves `*.localhost` to *its* loopback, so behind a single front-door hostname the only thing
+left to separate origins is the **port**. Declare a pool and each session's editor, and each
+**local web tab** (a loopback target in a local session), gets one port from it:
 
 ```toml
 [network]
-editor_origin_ports = "9100-9119"
+tab_origin_ports = "9100-9119"   # formerly editor_origin_ports, still accepted
 ```
 
-The editor then lives at `https://<same hostname>:<port>`. The daemon persists each
-session's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
-under it, survive daemon restarts; the port is taken back once the session is archived or
-gone and the pool is full. It binds the ports on **loopback only**; you expose them the way you
+The tab then lives at `https://<same hostname>:<port>`, a web tab at its target's own path. A
+web tab served this way needs nothing from its dev server: a plain `python3 -m http.server`
+works, WebSockets included. A browser on the daemon's machine still prefers the preview
+listener's `*.localhost` origin when `network.preview_listen_addr` is set, and falls back to the
+pool when it is not. External (non-loopback) web tabs and tabs of off-box sessions are not given
+a port. The daemon persists each tab's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
+under it, survive daemon restarts; the port is taken back once the pool no longer contains it, or —
+when the pool is full — once the session is archived or
+gone, or the web tab is gone. It binds the ports on **loopback only**; you expose them the way you
 expose the main UI, for example:
 
 ```sh
 for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 ```
 
-**The credential is a per-session key, not network reachability.** An editor is a shell in the
+Setting, changing or widening the pool needs no daemon restart, even the first time on a
+running daemon: reload a tab, or open a new one, and it is given its port. The save names any
+port of the new pool that another process already holds. Ports bound for an earlier pool stay
+bound until the daemon restarts.
+
+**The credential is a per-tab key, not network reachability.** An editor is a shell in the
 worktree, so a port anyone on the tailnet can open would be a side door around the operator
 token. The web UI asks `POST /v1/editor-origin?session=<id>` (behind the operator token) for a
 single-use bootstrap URL on the editor's origin; opening it sets an `HttpOnly`,
 `SameSite=Strict` cookie (`Secure` behind an HTTPS front door) and redirects, so the key does not
 stay in a URL. A port serves only its own session's editor and accepts only that session's
-cookie: another session's key, a replayed bootstrap URL, or the key of an archived or killed
-session is refused. Keys are in memory, so a daemon restart means the next editor open
+cookie: another session's key, or the key of an archived or killed session, is refused. A
+bootstrap URL opened a second time is refused unless the browser already holds that session's
+valid key for the port, as a frame reloaded from the URL it was first given does; then it enters
+just as the first use did, so without the key the URL is worth nothing. Keys are in memory, so a daemon restart means the next editor open
 bootstraps again. The path `/_af/editor-bootstrap` is reserved on these ports.
 
 **A reassigned port never shows a previous session's storage.** Browser storage belongs to the
@@ -674,11 +896,84 @@ the current epoch, for example after a daemon restart, keeps its storage. Reassi
 port that has been free longest, which shortens the window in which any browser can still hold an
 old owner's state.
 
-Unset (the default), nothing is bound and a remote viewer keeps the same-origin editor. If the
-pool is full the editor stays on the same-origin mirror and the daemon's error names
-`network.editor_origin_ports`. Both apply to a local session only: an off-box session's editor
+**Ports share one hostname, so every pool port is the same site to the browser**, and a
+previewed page sits beside editors. Each port therefore answers only its own page's requests
+(plus a `GET` navigation into it, which is how the web UI frames it), marks every answer
+`Cross-Origin-Resource-Policy: same-origin`, and drops any `Set-Cookie` a dev server sends under
+the name of one of af's own cookies. A tab's page cannot read another tab's responses or
+storage, an editor, af's API or the web UI's token.
+
+**Cookies are shared between the ports.** Browsers scope cookies by host name, not by port, so
+an app's own cookies on one pool port are sent to the pages on every other port of that host
+name, and a page there can read them unless they are `HttpOnly`. Two apps that use the same
+cookie name overwrite each other's. This is how cookies behave on `localhost` already, where
+dev servers on different ports share one jar. af's own cookies are `HttpOnly`, carry the port
+in their name, and are never forwarded to a dev server.
+
+When a tab stays on the shared address, its pane says why, once, in a notice you can dismiss
+(it does not return for that tab): every port of the pool belongs to a live tab (a full pool
+takes back only the port of an archived or gone session or tab), the tab's port is not
+reachable from this browser (with the `tailscale serve` line for it), or, with no pool, the
+page's own requests are being refused on the mirror (with the `af config set` and
+`tailscale serve` lines to copy). That last hint appears only when the page actually made a
+request its server refused for want of a grant; a site that works on the mirror never sees it.
+
+**A tab's own port needs cookies.** Before the web UI moves a tab to its port, it checks that the
+browser can reach the port and keeps a cookie set there; a browser that blocks all cookies keeps
+the tab on the shared address.
+
+**Service workers are not available in a web tab on its own port.** A page's request for a
+service worker script is refused, so registering one fails. A worker would outlive its tab in
+the browser and, when the port goes to another tab, see that tab's bootstrap before the daemon
+does. An editor's port keeps its workers, which VS Code needs.
+
+**A page of a former owner that is still open keeps its origin.** If a tab's page is still open
+somewhere else, in a second window or a popup it opened, and its port later goes to another tab,
+that page's requests carry the new owner's key once this browser has opened it. So an editor is
+never given a port that has ever served a web tab: preview script could otherwise become
+same-origin with a shell in the worktree. A web tab may be given a port another web tab used;
+close a preview's other windows before deleting it if the next tab's content matters. A web tab
+prefers a port that has already served one, so the ports editors can still use last longer.
+
+That mark is kept for good, so a busy pool can run out of ports an editor may take; the error
+then says so. The way out is to move the pool to a fresh range (`af config set
+network.tab_origin_ports 9200-9219`, and expose those ports), once no browser still has a page
+of an old one open. A rollback to a release before this one forgets the mark and may give a web
+tab's port to an editor; this release moves such an editor to a clean port when it is next
+opened.
+
+**Ports share one site, and af accounts for it.** To the browser, every port of one host name
+is the same site, so:
+
+- a pool port may be framed only by itself and by the web UI addresses that opened it
+  (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
+  editor and overlay it. The one exception is the "address expired" notice, which any page
+  may frame: it is what a pane shows once its key went stale, and it holds nothing. A web UI
+  opened at an IPv6 literal gets no tab addresses at all, since a `frame-ancestors` policy
+  cannot name one: open it at a host name or an IPv4 address;
+- the web UI itself may be framed only by itself and by the origins in
+  `network.cors_allowed_origins` (see below), so a page on a pool port cannot frame the web
+  UI and overlay it while it runs signed in;
+- af reads every value a browser sends for its key and epoch cookies, so a page on another port
+  that sets a cookie of the same name cannot lock an editor out or force its storage to be
+  cleared (a page can still push af's cookies out of the browser by flooding the host's cookie
+  jar, which only means opening the tab again);
+- a web tab's port answers `Cache-Control: no-store`, whatever its dev server asks for, because
+  on a plain-HTTP pool nothing can clear the HTTP cache when the port goes to another tab. An
+  editor's port keeps its caching.
+
+**The web UI can no longer be embedded by other sites** unless you list them. It now answers
+`Content-Security-Policy: frame-ancestors 'self'`, plus every origin in
+`network.cors_allowed_origins`. To show af inside a page of your own, add that page's origin
+there: `af config set network.cors_allowed_origins https://dash.example.com`. The proxied
+`/v1/webtab/` answers keep their own rules.
+
+Unset (the default), nothing is bound and a remote viewer keeps the same-origin mirror. If the
+pool is full (every port belongs to a live tab) the tab, editor or web tab, stays on the
+same-origin mirror: the API answers `port_pool_full` naming `network.tab_origin_ports`, and the
+pane's notice says why. Both apply to a local session only: an off-box session's editor
 is never served on the web UI's address, so without a port of its own its pane says which
-setting to turn on. See [`network.editor_origin_ports`](configuration.md).
+setting to turn on. See [`network.tab_origin_ports`](configuration.md).
 
 An editor port answers only its own `Host` names, so a front-door name that
 `tailscale serve` or Caddy forwards must be listed in `network.allowed_hosts` — one
@@ -806,7 +1101,7 @@ it on the web UI's address: a compromised workspace would otherwise run script a
 the web UI itself. It opens on the [per-session editor
 origin](#per-tab-preview-origins) when `network.preview_listen_addr` is set to a
 fixed loopback port and you view from this machine, or on an [editor-origin
-port](#per-session-editor-origins-for-remote-viewers) when you view from
+port](#per-tab-origins-for-remote-viewers) when you view from
 elsewhere. With neither, the pane says which one to turn on.
 
 The editor is stopped when its last VS Code tab is closed, and when the session is
@@ -858,7 +1153,7 @@ tab survives a restart and simply starts a new editor when you next open it.
     For a local editor opened on the web UI's address, that is the web UI's origin,
     with its token. Open notebooks only from repositories you trust there, or give
     local editors an origin of their own: `network.preview_listen_addr` when you
-    view from this machine, `network.editor_origin_ports` from elsewhere (above).
+    view from this machine, `network.tab_origin_ports` from elsewhere (above).
     af bounds who may load those pages as a class, not by name: an editor's static
     documents are framed or navigated only by the editor's own origin. A page under
     the editor's static tree loaded into a nested browsing context (an iframe,
@@ -913,5 +1208,5 @@ af sessions tab-create my-session --kind docs --proposal auth-rework
   close the tab or the page first, the doc saves with the markers in it, so no
   edit is lost and the agent sees both sides.
 
-The editor loads the first time a Proposal tab opens. In the **TUI** a Proposal tab
-shows a placeholder.
+The editor loads the first time a Proposal tab opens. In the **TUI**, `Enter`/`o`
+on a Proposal tab opens its docs read-only.

@@ -34,7 +34,6 @@ package doctor
 
 import (
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
@@ -234,7 +233,7 @@ type Options struct {
 	// remoteConfig resolves the remote-hook backend to validate and the repo
 	// root it was loaded from; nil hooks mean no remote is configured and the
 	// remote checks skip cleanly. Defaults to resolving the repo of the current
-	// working directory (defaultRemoteConfig); tests inject a hermetic resolver.
+	// working directory (remoteConfigFor); tests inject a hermetic resolver.
 	remoteConfig func() (*config.RemoteHooks, string, error)
 
 	// checkHosts asks the daemon to probe the listed hosts; defaults to
@@ -583,6 +582,7 @@ func Run(opts Options) (*Report, error) {
 	// sit directly under the temp dir by construction (#4170).
 	checkTestResidue(ctx, report)
 	checkTaskSchedules(ctx, report)
+	checkMailboxes(ctx, report)
 	checkRemoteSetup(ctx, report)
 	checkOrphanedHookHosts(ctx, report)
 	checkListedHosts(ctx, report, cfg, health)
@@ -625,15 +625,4 @@ func selfAndAncestors(snap map[int]proctree.Process) map[int]bool {
 		pid = p.PPID
 	}
 	return out
-}
-
-// sortedKeys returns m's keys in stable order so report output is
-// deterministic.
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

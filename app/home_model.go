@@ -30,7 +30,12 @@ type home struct {
 	snapshotUnavailable  bool
 	snapshotFailureSince *time.Time
 	snapshotClock        func() time.Time // nil uses time.Now; injected by snapshot recovery tests.
-	ctx                  context.Context
+	// snapshotNextAttempt is when the paced snapshot loop will start its next
+	// fetch: set when a landed poll re-arms the tick, zeroed when the tick
+	// fires and a fetch is in flight. The cannot-reach-daemon screen counts
+	// down to it (#8449 TP-7).
+	snapshotNextAttempt time.Time
+	ctx                 context.Context
 
 	// skippedRepos is the latest successful snapshot's report of repos the
 	// daemon could not load (#6986): while non-empty the bar carries a
@@ -46,6 +51,10 @@ type home struct {
 	skippedRepos             []daemon.SkippedRepo
 	skippedReposNoticeQueued bool
 	webListenerNotice        string
+	// daemonVersion is the version the daemon last reported on the listener
+	// health poll, for the help overlay's footer (#8449 TP-13). Empty until a
+	// read lands, and kept across a failed one.
+	daemonVersion string
 	// webUIHint is the pane placeholders' answer to "where is the web UI"
 	// (#7811): the freshest listener state the webListener poll landed, stored
 	// as a pointer so a placeholder composing off the event loop never races
@@ -176,6 +185,16 @@ type home struct {
 	// takeover) has had the real terminal at least once, so Run's exit path knows
 	// to leave it the way the shell expects (#6063).
 	tookTerminal atomic.Bool
+	// titlePushed records that Run pushed the user's terminal title onto the
+	// title stack, so exactly one exit path pops it (#8449 TP-5).
+	titlePushed atomic.Bool
+	// titleStale is set when something else had the terminal and may have set
+	// its own title (a full-screen attach, an ExecProcess child); the next
+	// Update writes af's title again even if it has not changed.
+	titleStale atomic.Bool
+	// titleTracker remembers the terminal title last written, so it is written
+	// only on a change. Event-loop owned.
+	titleTracker ui.TerminalTitleTracker
 	// appConfig stores persistent application configuration
 	appConfig *config.Config
 	// appState stores persistent application state like seen help screens
@@ -364,6 +383,20 @@ type home struct {
 	// The pane bindings can restore immediately, but a pane focus target is only
 	// focusable after the first non-fallback relayout has rebuilt the ring.
 	pendingTUIViewFocus *config.TUIStateFocus
+	// pendingTUIRestoreState holds the persisted TUI view state loaded at launch
+	// when the cold-start snapshot fetch hard-failed (snapshotUnavailable). The
+	// store is empty in that window, so applying the saved panes immediately
+	// would resolve zero of them, seed the persistence baseline from that
+	// degraded empty capture, and leave the auto-open latch open — so the first
+	// successful snapshot poll's reconcile would later overwrite the user's saved
+	// multi-pane layout with a single auto-opened pane (and a quit during the
+	// outage would flush an empty capture over it). Instead the restore is
+	// deferred: applyPendingTUIRestore re-runs applyTUIViewState once the first
+	// successful snapshot reconcile populates the instances the saved panes
+	// reference, and the persist/flush gates below refuse to write while it is
+	// set, so the saved layout survives a transient daemon outage (the outage
+	// screen's "Previous sessions are retained" promise).
+	pendingTUIRestoreState *config.TUIRepoViewState
 
 	// interactive is the two-mode keyboard switch (#1089 PR 2, RFC §2.3).
 	// Nav mode (false): the host owns the keyboard — focus ring, verbs,
@@ -525,6 +558,24 @@ type home struct {
 	// selectionOverlay handles short enum choices: program selection during
 	// new-instance naming and tab-kind selection from the new-tab action.
 	selectionOverlay *overlay.SelectionOverlay
+	// answerOverlay is the `af ask` answer form (#8448 PR 3); answerTarget and
+	// answerQuestion are the session and question it was opened for, kept so
+	// a snapshot that moves the selection cannot redirect the answer.
+	answerOverlay  *overlay.AnswerOverlay
+	answerTarget   sessionActionTarget
+	answerQuestion daemon.QuestionView
+	// answeredOverlay is the answered-questions list (#8448 follow-up).
+	answeredOverlay *overlay.AnsweredOverlay
+	// proposalTarget is the session the proposal picker was opened for, and
+	// proposalPicks the action behind each of its rows (#8449 TP-8).
+	proposalTarget sessionActionTarget
+	proposalPicks  []ui.ProposalPick
+	// docsView is the read-only Docs tab view (#8449 TP-9); docsTarget is the
+	// session whose Docs tab opened it, and docsGen fences replies to the view
+	// that asked for them.
+	docsView   *ui.DocsView
+	docsTarget sessionActionTarget
+	docsGen    int
 	// tabCreateTarget identifies the session that opened the tab-kind picker.
 	// Background snapshots may move the sidebar selection, replace its pointer,
 	// or reuse its display title while the modal is open (#2358).
@@ -548,6 +599,11 @@ type home struct {
 	handoffWarnings []string
 	// handoffResolvedAgents is the picker load's resolved_agents, kept for the confirm step's carry-intended judgment (#4367/#4504); nil -> enum like resolvedFor.
 	handoffResolvedAgents map[string]string
+	// handoffMove is the backend move the open picker offers as its last row, or "" (#8656).
+	handoffMove string
+	// handoffOpenedAt is the cursor the picker opened with, so the accounts
+	// answer's rebuild can tell a row the user picked meanwhile and keep it.
+	handoffOpenedAt int
 	// handoffTarget is the immutable session identity that opened the picker.
 	// Background snapshots may move the sidebar cursor or replace a same-title
 	// row while the modal owns the keyboard; submit must never re-read that
@@ -597,6 +653,12 @@ type home struct {
 	// would silently replace it — putting the session on an identity the user had
 	// just chosen against, which is the whole failure this field exists to prevent.
 	pendingAccountChosen bool
+	// pendingInPlace is the naming form's checkout toggle (#8449): true creates
+	// the session in the project's own checkout at its current branch, the
+	// field `af sessions create --here` fills. False, the default, is a new
+	// worktree and branch, so an untouched form is byte-identical to every
+	// create before the toggle existed. Reset with the rest of the form.
+	pendingInPlace bool
 	// pendingProgramChosen records that the USER confirmed this form's program
 	// through the picker (#4889 review) — including deliberately re-picking the
 	// value already shown. A confirmed choice submits the concrete program on

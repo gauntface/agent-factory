@@ -9,12 +9,6 @@ import (
 	"github.com/sachiniyer/agent-factory/task"
 )
 
-// beginSendConfirmation captures the pre-send frame the #6474 re-check needs to
-// exclude a turn that was already running. Call it before the send.
-func beginSendConfirmation(instance *session.Instance) *task.SendConfirmation {
-	return task.BeginInstanceSendConfirmation(context.Background(), instance)
-}
-
 // promoteUnverifiedSend is #6474: a delivery that landed but could not be proven
 // at the Enter should not read as unconfirmed forever. A sent-unverified send is
 // re-checked for a bounded window and promoted to the existing delivered status

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
@@ -241,10 +242,12 @@ func (m *Manager) mailSignal(repoID string) {
 // --- caller resolution -------------------------------------------------------
 
 // mailCaller is who a mail request acts as: addr is the concrete mail address
-// (the session's canonical title, or "human"), repoID its project.
+// (the session's canonical title, or "human"), repoID its project, and
+// sessionID the session's stable id ("" for human).
 type mailCaller struct {
-	addr   string
-	repoID string
+	addr      string
+	repoID    string
+	sessionID string
 }
 
 // mailAddressableTitle reports whether a session title may own a mailbox
@@ -271,7 +274,7 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 	if sessionID != "" {
 		// The id path resolves to a live instance or a named miss — never a
 		// bare row — so the resolved title is the session's own.
-		_, sessRepoID, title, _, _, err := s.manager.resolveActionSession(sessionID, "", "")
+		_, sessRepoID, title, id, _, err := s.manager.resolveActionSession(sessionID, "", "")
 		if err != nil {
 			return mailCaller{}, &mailError{http.StatusNotFound, fmt.Sprintf(
 				"the calling session %q is not tracked by the daemon — it may have been killed or archived; run outside a session to act as human (%v)", sessionID, err)}
@@ -299,7 +302,7 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 					MailCrossProjectLead, title, sessRepoID, want)}
 			}
 		}
-		return mailCaller{addr: title, repoID: sessRepoID}, nil
+		return mailCaller{addr: title, repoID: sessRepoID, sessionID: id}, nil
 	}
 
 	// Sessionless caller: the unbound local CLI or a terminal outside any af
@@ -403,14 +406,60 @@ func (s *controlServer) repoSessionTitles(repoID string) []string {
 	return titles
 }
 
+// mailOneRecipientHint is the unknown-recipient refusal's hint for a name with
+// a comma: `to` is one address, so a list reads as one title nothing answers to.
+const mailOneRecipientHint = "af mail takes one recipient per send. "
+
+// mailUnknownRecipientError is the unknown-recipient refusal, typed so a
+// sandbox caller can be told the name it sent (sandboxUnknownRecipientMessage)
+// while the roster in the local text stays withheld.
+type mailUnknownRecipientError struct {
+	*mailError
+	addr string
+}
+
+func (e *mailUnknownRecipientError) Unwrap() error { return e.mailError }
+
 func mailUnknownRecipient(addr string, titles []string) error {
 	known := "(none)"
 	if len(titles) > 0 {
 		known = strings.Join(titles, ", ")
 	}
-	return &mailError{http.StatusNotFound, fmt.Sprintf(
-		"%s %q — no session in this project answers to it. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
-		MailUnknownRecipientLead, addr, known)}
+	hint := ""
+	if strings.Contains(addr, ",") {
+		hint = mailOneRecipientHint
+	}
+	return &mailUnknownRecipientError{&mailError{http.StatusNotFound, fmt.Sprintf(
+		"%s %q — no session in this project answers to it. %sSessions in this project: %s. Run `af sessions list` to see the fleet.",
+		MailUnknownRecipientLead, addr, hint, known)}, addr}
+}
+
+// maxEchoedRecipientBytes bounds the name a sandbox refusal echoes back.
+const maxEchoedRecipientBytes = 256
+
+// sandboxUnknownRecipientMessage is what a sandbox caller is told for an
+// unknown recipient (#8862): the lead, the name it sent itself (quoted,
+// bounded) and constant text. Nothing in it depends on the host or on the
+// project's sessions, so it needs no scrub.
+func sandboxUnknownRecipientMessage(addr string) string {
+	if len(addr) > maxEchoedRecipientBytes {
+		cut := maxEchoedRecipientBytes
+		for cut > 0 && !utf8.RuneStart(addr[cut]) {
+			cut--
+		}
+		addr = addr[:cut] + "…"
+	}
+	return fmt.Sprintf("%s %q — no session in this project answers to it; af mail takes one recipient per send, so check the session title",
+		MailUnknownRecipientLead, addr)
+}
+
+// noteSandboxUnknownRecipient lets the sandbox scrub echo the rejected name
+// when err is the unknown-recipient refusal. Only the typed error qualifies.
+func noteSandboxUnknownRecipient(ctx context.Context, err error) {
+	var unknown *mailUnknownRecipientError
+	if errors.As(err, &unknown) {
+		noteSandboxEcho(ctx, err, sandboxUnknownRecipientMessage(unknown.addr))
+	}
 }
 
 // expandMailAddress resolves the `to` address to concrete recipients. Groups
@@ -553,7 +602,9 @@ func (s *controlServer) sendMailScoped(ctx context.Context, req SendMailRequest,
 		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
-	return s.sendMail(req, resp)
+	err := s.sendMail(req, resp)
+	noteSandboxUnknownRecipient(ctx, err)
+	return err
 }
 
 func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) error {
@@ -574,6 +625,13 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 			return &mailError{http.StatusBadRequest, fmt.Sprintf(
 				"unknown mail type %q (want one of %v)", req.Type, mail.AllTypes)}
 		}
+	}
+	// A question's from_session_id is the asker's id, which only AskQuestion
+	// stamps; histories match on it alone, so a plain send carrying one could
+	// plant a question in another session's history (#8668).
+	if q, _ := mail.DecodeQuestion(mail.Message{Type: msgType, Payload: req.Payload}); q.FromSessionID != "" {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: from_session_id is stamped by the daemon — ask with `af ask` instead of sending it in a payload", MailBadRequestLead)}
 	}
 	// reply_to is a message id (the dispatch this closes, the question this
 	// answers), stored as sent — the send verb does not resolve it.
@@ -605,6 +663,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Body:       req.Body,
 		ReplyTo:    req.ReplyTo,
 		Payload:    req.Payload,
+		NoWake:     req.NoWake,
 	}, redisps)
 	if err != nil {
 		// A non-empty stored.ID means the message landed and was indexed —

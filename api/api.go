@@ -18,6 +18,7 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // snapshotRead runs the non-spawning daemon snapshot and reports whether the
@@ -758,6 +759,8 @@ func silenceCobraOutput() {
 	ProposalCmd.SilenceErrors = true
 	MailCmd.SilenceUsage = true
 	MailCmd.SilenceErrors = true
+	AskCmd.SilenceUsage = true
+	AskCmd.SilenceErrors = true
 	if root := SessionsCmd.Root(); root != nil {
 		root.SilenceUsage = true
 		root.SilenceErrors = true
@@ -771,6 +774,10 @@ func silenceCobraOutput() {
 		root.SilenceErrors = true
 	}
 	if root := MailCmd.Root(); root != nil {
+		root.SilenceUsage = true
+		root.SilenceErrors = true
+	}
+	if root := AskCmd.Root(); root != nil {
 		root.SilenceUsage = true
 		root.SilenceErrors = true
 	}
@@ -809,7 +816,7 @@ func init() {
 	// project can use it, which is what "af sessions backends" answers (#1933).
 	// Naming that verb here is the only place a --backend reader will look.
 	sessionsCreateCmd.Flags().StringVar(&createHostFlag, "host", "", "Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run \"af sessions backends\" to see each host and whether it is usable")
-	sessionsCreateCmd.Flags().StringVar(&createBackendFlag, "backend", "", "Runtime to run the session on (one of: "+config.SupportedBackendsString()+"; defaults to the repo's backend config, or local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run \"af sessions backends\" for which of these this project can actually use, and why not")
+	sessionsCreateCmd.Flags().StringVar(&createBackendFlag, "backend", "", "Runtime to run the session on (one of: "+config.SupportedBackendsString()+"; defaults to the repo's backend config, then your default_backend setting, then local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run \"af sessions backends\" for which of these this project can actually use, and why not")
 	// The tree's create overrides (#8235 PR 3): absent, the daemon stamps the
 	// parent from WHO created the session — the session whose pane this ran
 	// in, or nothing for an operator create.
@@ -832,7 +839,7 @@ func init() {
 	// way. The positional stays supported: this is additive, not a migration.
 	sessionsSendPromptCmd.Flags().StringVar(&sendPromptPromptFlag, "prompt", "", "The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt')")
 	sessionsSendPromptCmd.Flags().BoolVar(&sendPromptCreateFlag, "create", false, "Auto-create the session if it doesn't exist (run from inside another session, the new session is placed under it in the tree)")
-	sessionsSendPromptCmd.Flags().StringVar(&sendPromptHostFlag, "host", "", "With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged")
+	sessionsSendPromptCmd.Flags().StringVar(&sendPromptHostFlag, "host", "", "With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged. Without it a new session follows the repo's backend, then your default_backend")
 	sessionsSendPromptCmd.Flags().StringVar(&sendPromptProgramFlag, "program", "", "Program to run when creating a new session (one of: "+tmux.SupportedProgramsString()+"; defaults to config default)")
 	sessionsSendPromptCmd.Flags().BoolVar(&sendPromptAllFlag, "all", false, "Broadcast the prompt to every live session in scope (current repo by default)")
 	sessionsSendPromptCmd.Flags().BoolVar(&sendPromptAllReposFlag, "all-repos", false, "With --all, broadcast across every repo instead of only the current/--repo one")
@@ -848,6 +855,7 @@ func init() {
 	sessionsKillCmd.Flags().Bool("forget-record", false, "Drop ONLY af's session record for a session af cannot otherwise kill — nothing on disk is deleted, moved or deregistered; the workspace is left in place to inspect and remove by hand")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchiveSelf, "self", false, "Archive the current session (resolved via whoami); use from inside a session when your work is done")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchivePush, "push", false, "Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push)")
+	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchiveForce, "force", false, "Archive even though it drops proposal edits a sandbox session never checkpointed; without it such an archive is refused and names them")
 
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffTo, "to", "", "Agent to hand the session off to (one of "+tmux.SupportedProgramsString()+")")
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBrief, "brief", "", "Mission for the incoming agent, replacing the session's stored prompt")
@@ -913,7 +921,7 @@ func init() {
 	// refusal names this exact invocation, and no config key restores the
 	// data-losing behaviour globally.
 	sessionsRestoreCmd.Flags().Bool("force-reap", false,
-		"replace a reachable sandbox WITHOUT pushing its work first (discards anything it has not pushed)")
+		"replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files, unpushed commits and uncheckpointed proposal edits are lost)")
 	SessionsCmd.AddCommand(sessionsRestoreCmd)
 
 	sessionsPruneCmd.Flags().StringVar(&sessionsPruneOlderThanStr, "older-than", "",
@@ -924,6 +932,8 @@ func init() {
 		"With --apply: skip the confirmation prompt (required when stdin is not a terminal)")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneAllFlag, "all", false,
 		"Span every project instead of only the current/--repo one")
+	sessionsPruneCmd.Flags().StringVar(&sessionsPruneIDFlag, "id", "",
+		"Limit the run to the session with this stable id; exits non-zero, naming the reason, when that session is skipped")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneForgetRecordFlag, "forget-record", false,
 		"Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place")
 	SessionsCmd.AddCommand(sessionsPruneCmd)
@@ -944,8 +954,9 @@ func init() {
 	tasksAddCmd.Flags().StringVar(&taskAddCronFlag, "cron", "", "Cron expression (exactly one of --cron / --watch-cmd)")
 	tasksAddCmd.Flags().StringVar(&taskAddWatchCmdFlag, "watch-cmd", "", "Long-running watch command; each stdout line triggers the task (exactly one of --cron / --watch-cmd)")
 	tasksAddCmd.Flags().StringVar(&taskAddTargetSessionFlag, "target-session", "", "Deliver the prompt into this session (auto-created if missing); empty creates a new session per run")
-	tasksAddCmd.Flags().StringVar(&taskAddHostFlag, "host", "", "Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend. A name that is not in the list is refused")
+	tasksAddCmd.Flags().StringVar(&taskAddHostFlag, "host", "", "Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend, then local — task sessions never follow default_backend. A name that is not in the list is refused")
 	tasksAddCmd.Flags().IntVar(&taskAddMaxConcurrentRunsFlag, "max-concurrent-runs", 0, "Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only)")
+	tasksAddCmd.Flags().StringVar(&taskAddDeliverFlag, "deliver", "", "How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is "+task.DeliverDefaultSummary+". mail requires --target-session")
 	tasksAddCmd.Flags().StringVar(&taskAddOnCompleteFlag, "on-complete", "", "What happens to the session a run spawns once it finishes: keep (default, leaves it in place), archive (restorable, but retains its whole worktree), or kill (reclaims the worktree and prunes the session's branch). Not for --target-session tasks, whose session is meant to be reused")
 	tasksAddCmd.Flags().BoolVar(&taskAddBudgetGatedFlag, "budget-gated", false, "Skip a scheduled run unless Claude plan use is under budget_limit (\"af config set budget_limit 50\", default 50%) for the 5-hour window and the week. --cron tasks with the claude program only")
 	tasksAddCmd.Flags().StringVar(&taskAddProgramFlag, "program", "", "Program to run (one of: "+tmux.SupportedProgramsString()+"; defaults to config default)")
@@ -966,6 +977,7 @@ func init() {
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateTargetSessionFlag, "target-session", "", "New target session; pass an empty value to revert to a new session per run")
 	tasksUpdateCmd.Flags().IntVar(&taskUpdateMaxConcurrentRunsFlag, "max-concurrent-runs", 0, "New in-flight session cap for this watch task; pass 0 to revert to unlimited")
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateHostFlag, "host", "", "New host for the sessions this task creates (a name from your global `hosts` list); pass an empty value (--host \"\") to clear it")
+	tasksUpdateCmd.Flags().StringVar(&taskUpdateDeliverFlag, "deliver", "", "New delivery mode: mail (stores af mail for the target session), prompt (types into it), or \"\" for the default ("+task.DeliverDefaultSummary+"); mail requires a target session")
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateOnCompleteFlag, "on-complete", "", "New spawned-session lifecycle: keep, archive, or kill; pass keep to revert to leaving sessions in place")
 	tasksUpdateCmd.Flags().BoolVar(&taskUpdateBudgetGatedFlag, "budget-gated", false, "Turn the budget gate on or off (--budget-gated=false turns it off)")
 	tasksUpdateCmd.Flags().StringVar(&taskUpdateProjectPathFlag, "project-path", "", "Move the task to this git repository (distinct from --repo, which scopes its current project)")

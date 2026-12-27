@@ -120,7 +120,8 @@ type ApplyConfigResult struct {
 	// surface shows these so the user learns when a socket key did not apply.
 	Warnings []string
 	// FailedListenerKeys names the socket keys (network.listen_addr / network.preview_listen_addr)
-	// whose live rebind failed, so a save surface can word THAT key's notice as
+	// whose live rebind failed, and network.tab_origin_ports when no port of a
+	// newly saved pool can be bound, so a save surface can word THAT key's notice as
 	// deferred rather than falsely "applied". The auth/CORS keys never appear here —
 	// they are live-read and cannot fail to apply.
 	FailedListenerKeys []string
@@ -159,16 +160,20 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"remote_env": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.RemoteEnv, b.RemoteEnv)
 	},
-	"on_archive_command":   func(a, b *config.Config) bool { return a.OnArchiveCommand != b.OnArchiveCommand },
-	"move_cmd":             func(a, b *config.Config) bool { return a.MoveCmd != b.MoveCmd },
-	"sandbox_agent_config": func(a, b *config.Config) bool { return !reflect.DeepEqual(a.SandboxAgentConfig, b.SandboxAgentConfig) },
-	"worktree_root":        func(a, b *config.Config) bool { return a.WorktreeRoot != b.WorktreeRoot },
-	"projects_root":        func(a, b *config.Config) bool { return a.ProjectsRoot != b.ProjectsRoot },
-	"vscode_server_binary": func(a, b *config.Config) bool { return a.VSCodeServerBinary != b.VSCodeServerBinary },
-	"daemon_poll_interval": func(a, b *config.Config) bool { return a.DaemonPollInterval != b.DaemonPollInterval },
-	"log_max_size_mb":      func(a, b *config.Config) bool { return a.LogMaxSizeMB != b.LogMaxSizeMB },
-	"log_max_backups":      func(a, b *config.Config) bool { return a.LogMaxBackups != b.LogMaxBackups },
-	"limit_auto_resume":    func(a, b *config.Config) bool { return a.LimitAutoResume != b.LimitAutoResume },
+	"on_archive_command": func(a, b *config.Config) bool { return a.OnArchiveCommand != b.OnArchiveCommand },
+	"move_cmd":           func(a, b *config.Config) bool { return a.MoveCmd != b.MoveCmd },
+	"archive_cleanup_command": func(a, b *config.Config) bool {
+		return a.ArchiveCleanupCommand != b.ArchiveCleanupCommand
+	},
+	"archive_cleanup_after": func(a, b *config.Config) bool { return a.ArchiveCleanupAfter != b.ArchiveCleanupAfter },
+	"sandbox_agent_config":  func(a, b *config.Config) bool { return !reflect.DeepEqual(a.SandboxAgentConfig, b.SandboxAgentConfig) },
+	"worktree_root":         func(a, b *config.Config) bool { return a.WorktreeRoot != b.WorktreeRoot },
+	"projects_root":         func(a, b *config.Config) bool { return a.ProjectsRoot != b.ProjectsRoot },
+	"vscode_server_binary":  func(a, b *config.Config) bool { return a.VSCodeServerBinary != b.VSCodeServerBinary },
+	"daemon_poll_interval":  func(a, b *config.Config) bool { return a.DaemonPollInterval != b.DaemonPollInterval },
+	"log_max_size_mb":       func(a, b *config.Config) bool { return a.LogMaxSizeMB != b.LogMaxSizeMB },
+	"log_max_backups":       func(a, b *config.Config) bool { return a.LogMaxBackups != b.LogMaxBackups },
+	"limit_auto_resume":     func(a, b *config.Config) bool { return a.LimitAutoResume != b.LimitAutoResume },
 	"limit_account_candidates": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.LimitAccountCandidates, b.LimitAccountCandidates)
 	},
@@ -183,12 +188,13 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"sandbox.push_credentials":       func(a, b *config.Config) bool { return a.SandboxPushCredentials != b.SandboxPushCredentials },
 	"hosts":                          func(a, b *config.Config) bool { return !reflect.DeepEqual(a.Hosts, b.Hosts) },
 	"default_host":                   func(a, b *config.Config) bool { return a.DefaultHost != b.DefaultHost },
+	"default_backend":                func(a, b *config.Config) bool { return a.DefaultBackend != b.DefaultBackend },
 	// Network listener keys — applied-live since #2480 PR2: the auth/CORS keys are
 	// read per request (livePosture); network.listen_addr / network.preview_listen_addr rebind the
 	// socket in place (webListeners.reconcile, below in ApplyConfig).
 	"network.listen_addr":            func(a, b *config.Config) bool { return a.ListenAddr != b.ListenAddr },
 	"network.preview_listen_addr":    func(a, b *config.Config) bool { return a.PreviewListenAddr != b.PreviewListenAddr },
-	"network.editor_origin_ports":    func(a, b *config.Config) bool { return a.EditorOriginPorts != b.EditorOriginPorts },
+	"network.tab_origin_ports":       func(a, b *config.Config) bool { return a.TabOriginPorts != b.TabOriginPorts },
 	"network.require_token":          func(a, b *config.Config) bool { return a.RequireToken != b.RequireToken },
 	"network.require_loopback_token": func(a, b *config.Config) bool { return a.RequireLoopbackToken != b.RequireLoopbackToken },
 	"network.cors_allowed_origins":   func(a, b *config.Config) bool { return !reflect.DeepEqual(a.CORSAllowedOrigins, b.CORSAllowedOrigins) },
@@ -410,6 +416,20 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 			// incomplete. Three outcomes, not two — applied, deferred to the next
 			// start, and attempted-but-not-in-effect, which is what these keys are.
 			result.Applied = withoutKeys(result.Applied, failed)
+		}
+	}
+	// The tab-origin pool applies live but binds lazily, one port per tab, so a
+	// port held by another process would otherwise be "applied" and fail only
+	// when a tab asks for it. Name such ports now; when none can be bound, the
+	// key is not in effect and is reported like a failed rebind.
+	if old.TabOriginPorts != newCfg.TabOriginPorts {
+		if warning, none := m.tabOriginPoolBindCheck(newCfg.TabOriginPorts); warning != "" {
+			result.Warnings = append(result.Warnings, warning)
+			if none {
+				const key = "network.tab_origin_ports"
+				result.FailedListenerKeys = append(result.FailedListenerKeys, key)
+				result.Applied = withoutKeys(result.Applied, []string{key})
+			}
 		}
 	}
 	// The tokenless-network exposure notice, surfaced at SAVE time so a user who

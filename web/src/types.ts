@@ -82,7 +82,8 @@ export interface AgentModelChange {
 /** Durable terminal result of the daemon's automatic Lost-session restore loop.
  * `kind` discriminates WHY the row is fenced: absent is the restore loop's own
  * give-up; "archive-did-not-finish" is a requested archive that refused or
- * rolled back (#7754, #7755).
+ * rolled back (#7754, #7755); "account-swap-did-not-finish" is a committed
+ * account swap retired after its replacement kept dying (#8498).
  * Any value still means the row is fenced — an older daemon writes neither kind
  * nor this field and an older client treats the row the same way. */
 export interface LostRestoreFailure {
@@ -130,6 +131,13 @@ export interface PausedData {
   reason?: string;
 }
 
+/** An off-box session's post_worktree_commands still running in its sandbox
+ *  (#5571 W2.6): since when, and the running entry's last output lines. */
+export interface SetupRunningData {
+  since?: string;
+  output?: string[];
+}
+
 /** Durable identity transaction retained until its replacement mission settles. */
 export interface AccountSwapData {
   manual?: boolean;
@@ -161,6 +169,17 @@ export const Status = {
 export interface Attention {
   reason?: string;
   set_at: string;
+}
+
+/** An open `af ask` question this session put to the human (#8448). CLIENT-DERIVED,
+ *  never on the wire: the web reads the open questions (ListQuestions) and marks
+ *  each asking session with its newest one (questions.ts markOpenQuestions), so the
+ *  "needs you" surfaces treat it like the agent's own attention request. */
+export interface OpenQuestionMark {
+  id: string;
+  /** The question's header chip, else its first line. */
+  summary: string;
+  created_at: string;
 }
 
 /** Where a session runs (#5571 W6.4); additive, derived by the daemon per snapshot. */
@@ -199,6 +218,11 @@ export interface SessionData {
    *  re-deriving the TUI's handoff policy from backend/liveness fields; absence/false
    *  fails closed. */
   can_handoff?: boolean;
+  /** Daemon-owned backend move this session admits now (#8656): "local" for a
+   *  hook sandbox session that can move back. A local session's move to a hook
+   *  sandbox comes from the backend catalog (BackendOption.move_target) when the
+   *  handoff modal opens. Absent: no move offered. */
+  move_to?: string;
   /** The agent enum this session is treated AS (session.CurrentAgentName): the
    *  handoff picker excludes it, matching the daemon's same-agent guard. Absent
    *  when unknowable. */
@@ -255,6 +279,9 @@ export interface SessionData {
   idle_reason?: IdleReason;
   /** The agent's own request for the user (`af sessions attention`). */
   attention?: Attention;
+  /** Client-derived, not projected by the daemon: the newest open question this
+   *  session asked the human (see OpenQuestionMark). */
+  open_question?: OpenQuestionMark;
   /** Present while a Lost row has exhausted automatic restore attempts. */
   lost_restore_failure?: LostRestoreFailure;
   /** Present while the restore loop defers a retry on the environment (#5295). */
@@ -271,6 +298,9 @@ export interface SessionData {
   /** Transition state only: an op is running resume_cmd for a paused session.
    *  Present while the wake is in flight; rides the snapshot, never persisted. */
   resuming?: boolean;
+  /** Daemon-projected running setup of an off-box session (#5571 W2.6).
+   *  Present while it runs; rides the snapshot, never persisted. */
+  setup_running?: SetupRunningData;
   /** RFC3339 time of the most recent actual prompt send attempt. */
   last_prompt_attempt_at?: string;
   /** Closed delivery observation. Both unverified values are uncertainty, not failure. */
@@ -462,6 +492,10 @@ export interface OnCompleteOption {
 export interface TaskData {
   on_complete?: string;
   budget_gated?: boolean;
+  /** How a run reaches target_session: "prompt" types the prompt into it;
+   *  "mail" stores it as af mail from task:<id>; absent is the default
+   *  (task.DeliverDefaultSummary in task/deliver.go). */
+  deliver?: string;
   /** Listed host (global `hosts`) the sessions this task creates are placed on;
    *  absent means the repo's backend decides (#5571 W6.3). */
   host?: string;
@@ -543,6 +577,8 @@ export interface TaskData {
 export interface TaskUpdate {
   on_complete?: string;
   budget_gated?: boolean;
+  /** "prompt", "mail", or "" for the default; absent leaves it alone. */
+  deliver?: string;
   /** "" clears the pick; absent leaves it alone. */
   host?: string;
   name?: string;
@@ -609,7 +645,8 @@ export type EventType =
   | "task.created"
   | "task.updated"
   | "task.removed"
-  | "proposal.changed";
+  | "proposal.changed"
+  | "webtab.blocked";
 
 /**
  * agentproto.Event (agentproto/message.go): one message on the /v1/events plane.

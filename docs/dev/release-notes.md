@@ -8,6 +8,157 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## The web lists mail from agents (#8235)
+
+- A **Mail from agents** button in the session top bar, after **Answered
+  questions** (on a phone, an entry of the same name in the app bar's **⋯**
+  menu), opens a read-only list of the mail agents sent to `human` in the
+  selected session's project, newest first. A row opens to its body, shown as
+  plain text.
+- It reads only when opened and reopened, through `ListMail` as the human, and
+  marks nothing handled. There is no badge, count or notification.
+- It leaves out the daemon's automatic notices (sender `daemon`) and `af ask`
+  questions. `af mail list` still shows both.
+- A daemon older than the mail routes gets one sentence asking to upgrade.
+
+## Sandbox sessions are woken for mail too (#8235)
+
+- Agent mail's wake and the task-mail default used to reach only claude sessions on the
+  daemon's own machine, because the "is the input box empty" check read the pane and its
+  cursor locally. Now a sandbox (or hook or ssh) session running claude gets the same
+  wake and the same default when two things hold: its agent-server is from this release
+  or later, which serves the input box over the new `composer-frame` route, and it holds
+  a live af callback, so it can run `af mail check`. Anything else is unchanged: mail to
+  it waits for its check, and tasks are typed into it. Sandboxes pick the route up when
+  they are next created or their agent-server is upgraded.
+- The same strict rules apply: never into a box that holds text, and never when af
+  cannot tell. The read has 5 seconds and the nudge's send 20; one that fails or times
+  out holds that sandbox for 30 seconds with no call to it, so a sandbox that stops
+  answering delays other sessions' nudges by at most about 30 seconds, once per 30
+  seconds. A send that timed out counts as sent and is never retyped.
+- **Agent mail never resumes a paused sandbox.** Reading the input box is not activity,
+  so it does not reset the idle-pause window. A task whose target is idle-paused when it
+  fires is typed into, which resumes it, as before. Task mail that was stored while the
+  sandbox was awake and then waited (a busy agent, a draft) past an idle-pause resumes it
+  once per batch, whichever mode stored it, so it still arrives as the typed run would
+  have. Agent mail waits for the sandbox to be resumed by something else.
+
+## Agent mail wakes its recipient (#8235)
+
+- `af mail send` used to store mail and do nothing else: the recipient saw it at its next
+  `af mail check`, so an agent that sent work, a question or a result to an idle session
+  waited until a person noticed. Now a direct message of type `message`, `question`,
+  `answer`, `done`, `failed` or `blocked` to one session wakes it, with the same single
+  line a task's mail gets: "You have N new af messages. Run: af mail check".
+- It goes only where af already wakes task mail by default: an existing claude session,
+  idle, with an input box af can read, on this machine or in a sandbox that supports it
+  (see the section above, and
+  [Delivering as mail](../tasks.md#delivering-as-mail)). Mail to any other session waits
+  for its check, as before.
+- The nudge waits until the recipient's newest such message is a minute old, and a
+  recipient gets at most one agent-mail nudge per 10 minutes (kept in memory, so a daemon
+  restart can allow one extra); `done`, `failed` and
+  `blocked` skip the 10-minute limit, once per recipient per 10 minutes. The nudge never
+  types into a box that holds any text, even with the cursor at its start. `status`
+  mail, group sends, mail to `human` and mail to yourself never wake anyone. Agent mail
+  never raises needs-you. The daemon's "ended without reporting" notice is a `failed` to
+  the dispatcher, so it now wakes the dispatcher too.
+- **An existing backlog stays quiet.** Agent mail more than an hour old never wakes
+  anyone, so the first pass after the upgrade wakes no one for mail already waiting. A
+  session with more than 50 unhandled messages is never woken for agent mail: one that
+  reads with `af mail list` marks nothing handled, and the nudge's `af mail check`
+  would return its whole backlog at once. To clear such a backlog, run
+  `af mail check --limit 50` there, repeated until it returns nothing: each run returns
+  and marks handled at most 50 messages, oldest first.
+- **The way out is `af mail send --no-wake`**, per message (`no_wake` on
+  `POST /v1/SendMail`). There is no config key. Over HTTP, a daemon older than this
+  release refuses the field as unknown; over the local socket it drops the field
+  silently, which is harmless because such a daemon never wakes on agent mail. Restart the
+  daemon after upgrading (`af daemon restart`).
+
+## Targeted tasks are delivered as af mail by default (#8235)
+
+- A task with a `target_session` used to type its prompt into that session's
+  composer and press Enter on every run. A task that has not chosen a
+  `deliver` mode is now stored as af mail from `task:<id>` when the target is
+  an existing claude session on this machine, or in a sandbox that supports it
+  (see the first section). Once the agent is idle, af types
+  one line telling it to run `af mail check`. This applies to existing tasks
+  too.
+- Every other target keeps having the prompt typed into it, as before:
+  - codex, for now, until af has proven it can wake codex in every theme;
+  - gemini, aider, amp, opencode and devin, judged by the command
+    `program_overrides` really launches, and custom programs;
+  - sessions on another machine, since the wake reads the pane cursor;
+  - titles that cannot own a mailbox, and prompts over af mail's 64 KiB limit.
+
+  A missing target is still created with the prompt. Tasks without a target are
+  unchanged. The full table is in
+  [Delivering as mail](../tasks.md#delivering-as-mail).
+- **The wake works in every Claude theme.** Claude's light themes and
+  `NO_COLOR` draw its input hint and its post-turn suggestion like ordinary
+  text. For default mail af also reads the pane cursor, which Claude parks at
+  the start of the input under that text, and nudges there.
+- **A draft left in the box now holds the run.** A typed task used to clear
+  the target's input before typing, erasing a half-written message. Default
+  mail waits for the draft instead, raises needs-you after 30 minutes naming
+  it, and is nudged once the draft is sent or cleared. A draft left overnight
+  therefore holds a nightly task until morning. Use `--deliver prompt` for a
+  task that must run regardless.
+- **The way back is `--deliver prompt`:** a task that should keep typing needs
+  `af tasks update <id> --deliver prompt`. An explicit `prompt` is now stored
+  as `prompt` rather than as no choice, and `af` refuses to send it to a daemon
+  older than this release, which would store it as no choice. Restart the
+  daemon after upgrading (`af daemon restart`).
+- **Upgrading from v1.0.388–v1.0.392:** those releases stored an explicit
+  `--deliver prompt`, and the forms' "Type into the session", as no choice.
+  - When a person switched a task from mail back to typing there, the task's
+    audit trail shows it, and the upgrade sets that task to `prompt` once, with
+    a `daemon-upgrade` entry in its trail (`af tasks show`).
+  - A task **added** with `--deliver prompt` on those releases left no trace,
+    so it now follows the default. Run `af tasks update <id> --deliver prompt`
+    again for it.
+- **Downgrading:** v1.0.388–v1.0.392 erase an explicit `prompt` on any task
+  added or updated while they run. Upgrading again does not repeat the
+  one-time repair, so set `--deliver prompt` again on those tasks afterwards.
+  Mail stored before a downgrade to v1.0.387 or earlier is never nudged there;
+  it waits for `af mail check`.
+
+## A sandbox launch whose caller gave up no longer starts an agent later (#8853)
+
+- The daemon's launch request to a sandbox gives up after 30 seconds. A relaunch
+  in the sandbox can hold the agent lock for about 2 minutes. A launch request
+  that timed out while waiting for that lock used to run anyway once the lock
+  was free. After a relaunch that refused because of leftover processes, it
+  then started a fresh agent beside them.
+- A launch whose request is gone now starts nothing when it gets the lock. A
+  caller that still wants the agent asks again, as the daemon's restore and
+  reattach already do after a failed launch.
+
+## A Lost sandbox session restarts past what its exited agent left running (#8851)
+
+- A sandbox session whose agent had exited could stay Lost indefinitely if the
+  agent had left a background process running, such as a script looping on
+  `sleep`. Every in-place relaunch refused, with a message about tmux names and
+  `/proc` that a web or phone user could not act on.
+- The relaunch now stops those leftovers and restarts the agent. A process
+  counts as a leftover only when it carries the session's own af home, its
+  session name and exactly the launch generation of the agent that exited, and
+  when no tmux server without those markers sits above it. Anything else is
+  left alone, and the relaunch still refuses. The refusal now starts with
+  what to do: af retries for a few minutes; if it still fails, stop the named
+  processes from a shell tab (when the session still opens one), then
+  restore the session.
+- **Upgrade effect:** relaunching a sandbox agent that has already exited now
+  stops processes it left running. That covers dev servers, file watchers,
+  `nohup` jobs and tmux servers the agent started itself, along with their
+  panes. Before, these processes blocked the relaunch forever. Each relaunch
+  logs one line naming what it stopped, by pid and command name.
+- If the sandbox's agent-server restarted after the agent exited, it no longer
+  knows that generation, and the relaunch still refuses. Stop the processes
+  the refusal names, then restore the session. Killing the session also
+  clears them, but any work in its sandbox that was not pushed is lost.
+
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 
 - A session running as an account refused every argument in the agent's command

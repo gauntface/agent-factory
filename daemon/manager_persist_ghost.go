@@ -9,6 +9,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -356,6 +357,13 @@ var ghostCleanupWorktree = func(
 
 var beforeGhostCheckpointSnapshot = func() {}
 
+// beforeGhostCleanupArms is a test seam fired at the top of ghostCleanup,
+// after the caller's pre-cleanup gate but before the first in-arm successor
+// re-check. It lets a regression test inject a same-title successor into
+// m.instances under the key at the exact window the one-shot gate cannot
+// observe, then assert the in-arm re-check prevents every destructive arm.
+var beforeGhostCleanupArms = func() {}
+
 // projectGhostPersistenceSnapshot copies relocation ownership and archive
 // completeness from one atomic GitWorktree snapshot. ForStorage rebuilds every
 // rollback projection from these canonical current-reader values before writing.
@@ -371,7 +379,7 @@ func projectGhostPersistenceSnapshot(data *session.InstanceData, gw *git.GitWork
 			startupUnknown := data.StartupStateUnknown
 			persisted = &session.GitWorktreeRelocationRecoveryData{
 				OriginalExternalWorktree:    &external,
-				OriginalBranchCreatedByUs:   cloneBool(data.Worktree.BranchCreatedByUs),
+				OriginalBranchCreatedByUs:   ptrutil.Clone(data.Worktree.BranchCreatedByUs),
 				OriginalStartupStateUnknown: &startupUnknown,
 			}
 			data.Worktree.RelocationRecovery = persisted
@@ -394,14 +402,6 @@ func projectGhostPersistenceSnapshot(data *session.InstanceData, gw *git.GitWork
 		report.RollbackFence = nil
 		data.ArchiveReport = &report
 	}
-}
-
-func cloneBool(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	clone := *value
-	return &clone
 }
 
 func ghostRestoredWorktreeRemovable(data *session.InstanceData) bool {
@@ -433,10 +433,33 @@ func (m *Manager) markGhostCleanupStalled(key, stableID string) {
 
 func (m *Manager) clearGhostCleanupStall(key, stableID string) {
 	m.mu.Lock()
-	if current, ok := m.ghostCleanupStalls[key]; ok && stableIDMatchesForDaemon(current, stableID) {
+	if current, ok := m.ghostCleanupStalls[key]; ok && stableIDCompatible(current, stableID) {
 		delete(m.ghostCleanupStalls, key)
 	}
 	m.mu.Unlock()
+}
+
+// ghostSupersededByLiveSuccessor reports whether m.instances[key] now tracks a
+// live successor whose stable ID is non-empty — i.e. NOT the empty-ID ghost the
+// kill began against. The create family commits entirely under m.mu with no
+// per-session op-lock and no killsInFlight entry (manager_create.go), so a
+// same-title create admitted while a ghost kill is between its tombstone write
+// and its destructive teardown can register a fresh instance under that key and
+// overwrite the tombstoned ghost row on disk wholesale. Once that has happened,
+// the ghost's recorded tmux name, worktree path and durable row are all now the
+// successor's own, and the kill must NOT act on its stale snapshot. Returning
+// true is the gate the kill tail uses to short-circuit destructive cleanup
+// (#8396 follow-up to #8389/#8396, which narrowed only the in-memory untrack).
+//
+// Only a non-empty current.ID qualifies as a successor: the legacy ghost's own
+// data.ID is "" (isLegacyTransientGhost excludes Loading/Deleting rows from the
+// durable ID backfill), so anything tracked with a real ID is provably not the
+// ghost this kill resolved.
+func (m *Manager) ghostSupersededByLiveSuccessor(key string) bool {
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	return current != nil && current.ID != ""
 }
 
 // completeLateGhostKill applies the same observable tail as a synchronous ghost
@@ -632,11 +655,26 @@ func ghostTmuxNames(data *session.InstanceData) []string {
 // and cleaned the worktree regardless, so a wedged server meant deleting the
 // workspace of a session that might still be running. Found by auditing every
 // caller of the bounded teardown rather than by the review itself.
+//
+// successorSuperseded is re-checked immediately before EACH destructive arm (the
+// by-name tmux kill and the worktree remove/branch delete). The create family
+// commits under m.mu with no per-session op-lock and no killsInFlight claim
+// (manager_create.go), so a same-title create can commit a live successor under
+// the same key at any point during this tail, overwriting the tombstoned ghost's
+// row wholesale and claiming its recorded tmux name and worktree path. A single
+// pre-cleanup gate (ghostSupersededByLiveSuccessor in killSessionRequestedBy)
+// cannot see a successor that commits in the window between that check and the
+// arms below; re-checking here shrinks the window from seconds to microseconds
+// (#8469 follow-up). When the gate fires, ghostCleanup returns (nil, nil, true):
+// no error, no late cleanup, and superseded=true so the caller short-circuits
+// before the record delete, vscode tail, and untrack — none of which must touch
+// a successor that now owns the key's runtime, workspace, and durable row.
 func ghostCleanup(
 	data *session.InstanceData,
 	title string,
 	checkpoint func(*session.InstanceData) error,
-) (error, <-chan error) {
+	successorSuperseded func() bool,
+) (error, <-chan error, bool) {
 	// Kill EVERY tmux session this ghost owns, not just the agent tab. The live
 	// teardown path (Instance.teardownTabs) closes every tab's tmux; the ghost
 	// path has no live Instance, so it must reconstruct the same set from the
@@ -650,8 +688,12 @@ func ghostCleanup(
 	// a pane writing into the workspace, so we stop before touching it and keep the
 	// record intact for a retry. Tmux still goes FIRST for the #802 reason (a live
 	// agent racing git's recursive delete leaks a half-deleted directory).
+	beforeGhostCleanupArms()
 	ghostBlind := false
 	for _, name := range ghostTmuxNames(data) {
+		if successorSuperseded != nil && successorSuperseded() {
+			return nil, nil, true
+		}
 		state, blind, killErr := ghostKillTmuxByName(name)
 		ghostBlind = ghostBlind || blind
 		if killErr != nil {
@@ -659,7 +701,7 @@ func ghostCleanup(
 		}
 		if state != tmux.PaneStateKnown {
 			return fmt.Errorf("ghost session %q: %w: leaving its workspace and record intact: %v",
-				title, session.ErrPaneMayBeLive, killErr), nil
+				title, session.ErrPaneMayBeLive, killErr), nil, false
 		}
 	}
 	// After every ghost tmux name is closed, and only if one of them was blind:
@@ -670,13 +712,16 @@ func ghostCleanup(
 	if ghostBlind && ghostWorktreeRemovable(data) {
 		if err := session.CheckWorktreeOccupants(data.Worktree.WorktreePath); err != nil {
 			return fmt.Errorf("ghost session %q: %w: leaving its workspace and record intact: %v",
-				title, session.ErrPaneMayBeLive, err), nil
+				title, session.ErrPaneMayBeLive, err), nil, false
 		}
+	}
+	if successorSuperseded != nil && successorSuperseded() {
+		return nil, nil, true
 	}
 	state, cleanupErr, lateResult := ghostCleanupWorktree(data, title, checkpoint)
 	if state != git.CleanupSettled {
 		return fmt.Errorf("ghost session %q: %w: keeping its record so the cleanup can be retried: %w",
-			title, session.ErrWorkspaceStateUnknown, cleanupErr), lateResult
+			title, session.ErrWorkspaceStateUnknown, cleanupErr), lateResult, false
 	}
-	return nil, nil
+	return nil, nil, false
 }

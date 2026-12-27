@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"os"
 	"syscall"
@@ -8,22 +9,18 @@ import (
 
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // What a stop does to the headless agent-server's workspace (#5571 W8.6). Split
 // out of agentserver_headless.go for the file-length limit.
 
-// shutdownWorkspace is what a SIGTERM does to the workspace. An ordinary server
-// kills it. A server that adopted a preserved workspace (#5571 W8.6) never does:
-// the work in it belongs to the archive, so every stop of that server — a failed
-// adoption, an aborted restore, a rollback — stops the agent and tabs and leaves
-// the tree where it is. An explicit Kill RPC (the user's kill) is a different
-// path and still destroys it.
+// shutdownWorkspace is what a SIGTERM or SIGINT does to the workspace: it stops
+// the agent and tabs and leaves the tree, its uncommitted work and its branch
+// where they are (#8737). A signal is a reboot, docker stop, a service manager's
+// stop after an OOM kill or an administrator's kill as often as a teardown, and
+// the daemon's restart adopts the workspace it left. Only the explicit Kill RPC
+// (the user's kill, a failed create's clean-up) deletes it.
 func (hs *headlessServer) shutdownWorkspace() error {
-	if !hs.adopted {
-		return hs.as.Kill(false)
-	}
 	stopper, ok := hs.as.(session.WorkspaceStopper)
 	if !ok {
 		// No safe stop is available, and Kill is the unsafe one: leave everything.
@@ -34,8 +31,7 @@ func (hs *headlessServer) shutdownWorkspace() error {
 
 // StopPreserving stops the agent and its tabs and leaves the workspace on disk
 // (#5571 W8.5): archive without publishing. The process then exits, since nothing
-// is left for it to serve; its shutdown path kills a workspace it no longer holds,
-// which is a no-op.
+// is left for it to serve.
 func (hs *headlessServer) StopPreserving(_ struct{}, resp *agentOKResponse) error {
 	stopper, ok := hs.as.(session.WorkspaceStopper)
 	if !ok {
@@ -68,23 +64,33 @@ type agentRelaunchResponse struct {
 // own resume verdict — the only carried/not-carried answer the driving daemon
 // can truthfully relay for a sandbox session (#6868).
 func (hs *headlessServer) Relaunch(_ struct{}, resp *agentRelaunchResponse) error {
-	if rr, ok := hs.as.(session.AgentRelaunchReporter); ok {
+	rr, reports := hs.as.(session.AgentRelaunchReporter)
+	r, relaunches := hs.as.(session.AgentRelauncher)
+	if !reports && !relaunches {
+		return session.ErrRelaunchUnsupported
+	}
+	// The relaunch's respawn can start a fresh Codex conversation just as a
+	// launch can, and this server is the only process that can name it (#8581).
+	codexSnap, codex := hs.beginCodexCapture()
+	carried := false
+	if reports {
 		report, err := rr.RelaunchReporting()
 		if err != nil {
 			return err
 		}
-		resp.OK = true
 		resp.Conversation = report
-		return nil
-	}
-	r, ok := hs.as.(session.AgentRelauncher)
-	if !ok {
-		return session.ErrRelaunchUnsupported
-	}
-	if err := r.Relaunch(); err != nil {
+		carried = report != nil && report.Conversation.HasID()
+	} else if err := r.Relaunch(); err != nil {
 		return err
 	}
 	resp.OK = true
+	// Decided by the respawn's own plan, which named the recorded conversation
+	// it resumed before anything started, never by what the row holds now. The
+	// relaunch retired the stopped agent's capture once it had stopped it, so only
+	// this capture, bound to the replacement, can record what it runs.
+	if codex && !carried {
+		hs.captureCodexConversation(codexSnap)
+	}
 	return nil
 }
 
@@ -120,11 +126,12 @@ func (hs *headlessServer) SwapAgent(req agentSwapRequest, resp *agentSwapRespons
 // a package-level seam — like restoreSurvivingTabs below — so the Codex capture
 // wiring around it in launchWorkspace can be exercised without the local runtime
 // a real adopted launch respawns through.
-var launchAdopted = func(hs *headlessServer, req agentLifecycleRequest, resp *agentOKResponse) error {
-	if err := hs.inst.LaunchAdopted(req.Conversation); err != nil {
+var launchAdopted = func(ctx context.Context, hs *headlessServer, req agentLifecycleRequest, resp *agentOKResponse) error {
+	if err := hs.inst.LaunchAdoptedContext(ctx, req.Conversation); err != nil {
 		return err
 	}
 	resp.OK = true
+	resp.ResumedConversation = hs.inst.LaunchResumedConversation()
 	if conv := hs.inst.AgentConversation(); conv.HasID() {
 		resp.Conversation = &conv
 	}
@@ -141,8 +148,12 @@ var restoreSurvivingTabs = func(inst *session.Instance, rows []session.TabData) 
 // shell/process tabs (W1.4, #6162). It does so after EITHER launch path: a sandbox
 // created normally restarts through its persisted launch script with no
 // --adopt-worktree, so hs.adopted is false there and only this wrapper sees it.
-func (hs *headlessServer) Launch(req agentLifecycleRequest, resp *agentOKResponse) error {
-	if err := hs.launchWorkspace(req, resp); err != nil {
+//
+// ctx is the request's: a launch still waiting for agentOpMu when its caller
+// gives up (the daemon's call times out, or its connection drops) starts
+// nothing once it gets the lock (#8853).
+func (hs *headlessServer) Launch(ctx context.Context, req agentLifecycleRequest, resp *agentOKResponse) error {
+	if err := hs.launchWorkspace(ctx, req, resp); err != nil {
 		return err
 	}
 	// The worktree create inside that launch recorded any setup-payload overlay
@@ -153,6 +164,11 @@ func (hs *headlessServer) Launch(req agentLifecycleRequest, resp *agentOKRespons
 	if req.RestartAdoption && len(req.Tabs) > 0 && hs.inst != nil {
 		rep := restoreSurvivingTabs(hs.inst, req.Tabs)
 		resp.TabsRestored, resp.TabsGone = rep.Restored, rep.Gone
+	}
+	// Tell the restarting daemon whether the agent it prompted is still the one
+	// running, so a reattach keeps its evidence and only a respawn drops it (#8672).
+	if req.RestartAdoption && hs.inst != nil {
+		resp.AgentKept = !hs.inst.AgentRuntimeReplaced()
 	}
 	return nil
 }
@@ -175,14 +191,30 @@ type agentOKResponse struct {
 	OK bool `json:"ok"`
 	// Conversation is the conversation a launch came up on (#5571 W7.2); the
 	// daemon records it as it does for a local session.
-	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
+	Conversation        *session.AgentConversationData `json:"conversation,omitempty"`
+	ResumedConversation string                         `json:"resumed_conversation,omitempty"` // see session.agentLaunchResp
 	// TabsRestored / TabsGone answer a restart adoption's Tabs.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`
+	// AgentKept answers a restart adoption: the agent's tmux session survived
+	// and was reattached rather than respawned (#8672).
+	AgentKept bool `json:"agent_kept,omitempty"`
 	// SetupHookFailed carries the in-sandbox overlay failure the launch recorded
 	// (#6667): the daemon-side hook failure travels the ProvisionResult; this is
 	// the half only the remote worktree can see.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+}
+
+func (hs *headlessServer) SetupStatus(_ struct{}, resp *session.AgentSetupStatusResp) error {
+	if hs.inst == nil {
+		return nil
+	}
+	st := hs.inst.PostWorktreeHookStatus()
+	resp.Running, resp.Output, resp.Failed = st.Running, st.Output, st.Failed
+	if st.Running && !st.StartedAt.IsZero() {
+		resp.ElapsedMS = time.Since(st.StartedAt).Milliseconds()
+	}
+	return nil
 }
 
 func (hs *headlessServer) Provision(req agentLifecycleRequest, resp *agentOKResponse) error {
@@ -196,7 +228,7 @@ func (hs *headlessServer) Provision(req agentLifecycleRequest, resp *agentOKResp
 	return nil
 }
 
-func (hs *headlessServer) launchWorkspace(req agentLifecycleRequest, resp *agentOKResponse) error {
+func (hs *headlessServer) launchWorkspace(ctx context.Context, req agentLifecycleRequest, resp *agentOKResponse) error {
 	// A restore-launch that carries the recorded conversation must not respawn a
 	// vanished agent onto a guessed one (#4797): see RefuseGuessedRespawn.
 	if req.RestartAdoption && !req.FirstTimeSetup && req.Conversation != nil && hs.inst != nil {
@@ -204,21 +236,11 @@ func (hs *headlessServer) launchWorkspace(req agentLifecycleRequest, resp *agent
 			return err
 		}
 	}
-	codex := tmux.DetectAgentFromCommand(hs.program) == tmux.ProgramCodex
-	var codexSnap session.ConversationCaptureSnapshot
-	if codex && hs.inst != nil {
-		// Before the spawn, so the capture can tell the new rollout from old ones.
-		// Correlated against the directory the launch command actually runs the
-		// agent in (an `env -C DIR codex` moves it off the worktree), not the
-		// worktree; unscoped when that is not provable (#5861). The adopted and
-		// ordinary launch paths share this arm: both can start a fresh Codex
-		// conversation (an adopt whose recorded id this host's store refuses, or a
-		// first-time setup the store would not resume), and both must let the
-		// capture name the rollout that fresh conversation mints (#5947).
-		codexSnap = session.BeginConversationCaptureAtCodexHomeAndWorkingDir(
-			codexHomeFor(hs.program, hs.inst.GetWorktreePath()),
-			session.LaunchCaptureWorkingDir(hs.program, hs.inst.GetWorktreePath()))
-	}
+	// The adopted and ordinary launch paths share this arm: both can start a
+	// fresh Codex conversation (an adopt whose recorded id this host's store
+	// refuses, or a first-time setup the store would not resume), and both must
+	// let the capture name the rollout that fresh conversation mints (#5947).
+	codexSnap, codex := hs.beginCodexCapture()
 	if hs.adopted && !req.FirstTimeSetup && hs.inst != nil {
 		// A restore-adopt can refuse the recorded conversation — this host's
 		// provider store does not hold it (for an account-scoped Codex sandbox the
@@ -229,7 +251,7 @@ func (hs *headlessServer) launchWorkspace(req agentLifecycleRequest, resp *agent
 		// the daemon and the row learn it. Without this the row keeps an abandoned
 		// id and every later relaunch starts fresh again, silently losing the
 		// session's context each time (#5947).
-		if err := launchAdopted(hs, req, resp); err != nil {
+		if err := launchAdopted(ctx, hs, req, resp); err != nil {
 			return err
 		}
 		if codex && resp.Conversation == nil {
@@ -247,7 +269,11 @@ func (hs *headlessServer) launchWorkspace(req agentLifecycleRequest, resp *agent
 				req.Conversation.ID, req.Conversation.Agent)
 		}
 	}
-	if err := hs.as.Launch(req.FirstTimeSetup); err != nil {
+	launch := func() error { return hs.as.Launch(req.FirstTimeSetup) }
+	if cl, ok := hs.as.(session.AgentContextLauncher); ok {
+		launch = func() error { return cl.LaunchContext(ctx, req.FirstTimeSetup) }
+	}
+	if err := launch(); err != nil {
 		return err
 	}
 	resp.OK = true

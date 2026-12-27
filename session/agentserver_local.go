@@ -121,7 +121,12 @@ func (i *Instance) agentServerLocked() AgentServer {
 			// the poll's remote-probe-failure path (#1794) and the restore loop's
 			// Alive gate already handle that, and the instance keeps its started+Lost
 			// state so auto-recovery is never stranded.
-			i.agentSrv = &deadRemoteAgentServer{title: i.Title, teardown: i.runtimeTeardown}
+			//
+			// An ssh/sandbox row that still holds a reattachable runtime identity
+			// is not "not provisioned": its workspace may be on a host that was
+			// down when the daemon started. A missing client is not evidence of
+			// absence, so its Alive reports unbound instead (#5571 W1.6).
+			i.agentSrv = &deadRemoteAgentServer{title: i.Title, teardown: i.runtimeTeardown, unbound: i.sandboxRuntimeUnboundLocked()}
 		default:
 			las := &localAgentServer{inst: i}
 			// Rehydrate the recorder from the durable store the agent-server
@@ -186,12 +191,61 @@ type captureAwareUpdateBackend interface {
 	HasUpdatedObserved(*Instance) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool)
 }
 
+// trustInObservationBackend marks a backend whose HasUpdatedObserved runs the
+// trust/permission gate (CheckAndHandleTrustPrompt) on the capture it observes
+// the pane with, so Snapshot must not run the gate, and capture, a second time.
+type trustInObservationBackend interface {
+	trustInObservation()
+}
+
+// captureLivenessBackend reports whether the capture HasUpdatedObserved just
+// took proved the session live (Observation.AliveByCapture, #6976).
+type captureLivenessBackend interface {
+	CaptureProvedLive(*Instance) bool
+}
+
 func (s *localAgentServer) Provision(firstTimeSetup bool) error {
 	return s.inst.currentBackend().Provision(s.inst, firstTimeSetup)
 }
 
+// Launch holds agentOpMu (#8851): it starts a tmux session under this
+// session's name, so it must never run beside a relaunch's stop, whose
+// leftover sweep relies on no same-name replacement appearing mid-call. Only
+// the sandbox agent-server calls it; a host-local session launches through
+// its backend.
 func (s *localAgentServer) Launch(firstTimeSetup bool) error {
+	return s.LaunchContext(context.Background(), firstTimeSetup)
+}
+
+// AgentContextLauncher is the optional capability of an AgentServer whose
+// launch can be abandoned by its caller: see LaunchContext.
+type AgentContextLauncher interface {
+	LaunchContext(ctx context.Context, firstTimeSetup bool) error
+}
+
+// LaunchContext is Launch for a caller whose request can go away (#8853): once
+// agentOpMu is held, a launch whose ctx is done starts nothing and returns.
+// The wait for the lock can outlast the caller — a relaunch holds it for up
+// to AgentRelaunchCallTimeout, the daemon's launch call gives up after 30s —
+// and a launch nobody is waiting for would otherwise start an agent after a
+// relaunch refused to, beside the leftovers that refusal protects.
+func (s *localAgentServer) LaunchContext(ctx context.Context, firstTimeSetup bool) error {
+	s.agentOpMu.Lock()
+	defer s.agentOpMu.Unlock()
+	if err := abandonedLaunch(ctx); err != nil {
+		return err
+	}
 	return s.inst.currentBackend().Launch(s.inst, firstTimeSetup)
+}
+
+// abandonedLaunch is the error a launch returns, holding agentOpMu, when the
+// request that asked for it is gone. Nobody reads it but the log: the caller
+// that still wants an agent asks again.
+func abandonedLaunch(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("launch: the request that asked for it is gone (%w), so the agent was not started", err)
+	}
+	return nil
 }
 
 func (s *localAgentServer) Expose() (StreamEndpoint, error) {
@@ -209,17 +263,24 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 	// restore's rebind and dismiss a prompt on one backend while reading the pane
 	// of another (#2096).
 	b := s.inst.currentBackend()
-	b.CheckAndHandleTrustPrompt(s.inst)
+	// The local backend runs the gate inside HasUpdatedObserved, on the
+	// observation's own capture: one capture per pane per tick (#6976).
+	if _, inObservation := b.(trustInObservationBackend); !inObservation {
+		b.CheckAndHandleTrustPrompt(s.inst)
+	}
 	var updated, hasPrompt, baseline bool
 	var content string
 	// Capture success defaults to true: a backend without the distinction
 	// reports the narrower contract, which already asserts its observation
 	// ran. Only the tmux path can prove a probe returned nothing.
 	captured := true
-	var reflow bool
+	var reflow, aliveByCapture bool
 	switch aware := b.(type) {
 	case captureAwareUpdateBackend:
 		updated, hasPrompt, content, baseline, captured, reflow = aware.HasUpdatedObserved(s.inst)
+		if proof, ok := b.(captureLivenessBackend); ok && captured {
+			aliveByCapture = proof.CaptureProvedLive(s.inst)
+		}
 	case baselineUpdateBackend:
 		updated, hasPrompt, content, baseline = aware.HasUpdatedWithBaseline(s.inst)
 	default:
@@ -231,14 +292,15 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 		dialogHold = holder.DialogHold(s.inst)
 	}
 	return Observation{
-		Updated:     updated,
-		Baseline:    baseline,
-		HasPrompt:   hasPrompt,
-		Content:     content,
-		ModelChange: b.AgentModelChange(s.inst),
-		Captured:    captured,
-		Reflow:      reflow,
-		DialogHold:  dialogHold,
+		Updated:        updated,
+		Baseline:       baseline,
+		HasPrompt:      hasPrompt,
+		Content:        content,
+		ModelChange:    b.AgentModelChange(s.inst),
+		Captured:       captured,
+		AliveByCapture: aliveByCapture,
+		Reflow:         reflow,
+		DialogHold:     dialogHold,
 	}, nil
 }
 
@@ -325,6 +387,37 @@ func (s *localAgentServer) PreviewGridByID(tabID string) (PaneSnapshot, error) {
 		return PaneSnapshot{}, fmt.Errorf("session %q tab id %q: no tmux pane to capture a grid from", s.inst.Title, tabID)
 	}
 	return tmuxPaneSnapshot(ts)
+}
+
+// ComposerFramer is the agent server that can read a tab's grid and cursor in
+// one tmux command list (#8685 item 2). Only the local runtime can: the
+// remote preview reports no cursor, so the mail pump reads a remote composer
+// by its text alone.
+type ComposerFramer interface {
+	ComposerFrameByID(tabID string) (tmux.ComposerFrame, error)
+}
+
+// ComposerFrameByID implements ComposerFramer, selecting the pane under the
+// roster lock the way PreviewGridByID does.
+func (s *localAgentServer) ComposerFrameByID(tabID string) (tmux.ComposerFrame, error) {
+	s.inst.mu.RLock()
+	idx, ok := s.inst.tabIndexByIDLocked(tabID)
+	var ts *tmux.TmuxSession
+	if ok {
+		if idx == 0 {
+			ts = s.inst.tmuxLocked()
+		} else {
+			ts = s.inst.Tabs[idx].tmux
+		}
+	}
+	s.inst.mu.RUnlock()
+	if !ok {
+		return tmux.ComposerFrame{}, fmt.Errorf("session %q tab id %q: %w", s.inst.Title, tabID, ErrTabGone)
+	}
+	if ts == nil {
+		return tmux.ComposerFrame{}, fmt.Errorf("session %q tab id %q: no tmux pane to read a composer from", s.inst.Title, tabID)
+	}
+	return ts.CaptureComposerFrame()
 }
 
 // PreviewByID binds directly to the tmux/backend target selected under the
@@ -675,10 +768,7 @@ func (s *localAgentServer) Kill(trustLiveGeneration bool) error {
 	// Instance.RetireDurableAccountSwapRecord itself after this kill succeeds
 	// (row-removal kills AND archive teardown both call it — archive keeping
 	// its row is safe because archive refuses a session with an in-flight
-	// swap). Every signal-driven path that lands here — a host reboot's
-	// SIGTERM through shutdownWorkspace, a restart's pre-launch
-	// stopUnadoptedServer on a never-launched server — keeps the record for
-	// the reattach's restart to rehydrate in this same session dir; the
-	// mktemp reap's own rm -rf covers the SIGTERM-then-reap case.
+	// swap). A signal never lands here (#8737): shutdownWorkspace takes
+	// StopPreservingWorkspace instead.
 	return s.inst.currentBackend().Kill(s.inst, trustLiveGeneration)
 }

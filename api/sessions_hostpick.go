@@ -6,6 +6,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // pingViaDaemon returns the Ping reply of the daemon this command targets: its
@@ -36,6 +37,7 @@ func routedPing() (daemon.PingResponse, error) {
 			return daemon.PingResponse{
 				OK: true, HostPick: snap.Capabilities.HostPick,
 				DeliverHostPick: snap.Capabilities.DeliverHostPick, TaskHost: snap.Capabilities.TaskHost,
+				TaskDeliverMail: snap.Capabilities.TaskDeliverMail, TaskDeliverPrompt: snap.Capabilities.TaskDeliverPrompt,
 			}, nil
 		}
 	}
@@ -53,6 +55,16 @@ var (
 // requireHostPickSupport fails closed BEFORE a host pick is sent to create.
 func requireHostPickSupport(host string) error {
 	return requireHostPickOn(hostPickOnCreate, host)
+}
+
+// requireTaskDeliver fails closed BEFORE an explicit --deliver mode is sent.
+func requireTaskDeliver(mode string) error {
+	mode = task.CanonicalDeliver(mode)
+	if mode == "" {
+		return nil
+	}
+	resp, err := pingViaDaemon()
+	return daemon.RequireTaskDeliver("--deliver", mode, resp, err)
 }
 
 func requireHostPickOn(surface daemon.HostPickSurface, host string) error {

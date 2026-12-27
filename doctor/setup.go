@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -353,20 +355,30 @@ func checkAgentPrograms(cfg *config.Config, report *Report) {
 	// repo the launch directory cannot be determined, so today's CheckCommand
 	// is kept and any failure is reported with an honest message instead of
 	// install/reinstall guidance (#6487).
-	checkOneProgram(workspace, repoErr, "default_program", effective.DefaultProgram, config.ResolveProgram(effective, effective.DefaultProgram), report)
-	for _, agent := range sortedKeys(effective.ProgramOverrides) {
+	checkOneProgram(workspace, repoErr, "default_program", effective.DefaultProgram, config.ResolveProgram(effective, effective.DefaultProgram), effective, report)
+	for _, agent := range slices.Sorted(maps.Keys(effective.ProgramOverrides)) {
 		command := strings.TrimSpace(effective.ProgramOverrides[agent])
 		if command == "" {
 			continue
 		}
-		checkOneProgram(workspace, repoErr, "program_overrides."+agent, agent, command, report)
+		checkOneProgram(workspace, repoErr, "program_overrides."+agent, agent, command, nil, report)
 	}
 }
 
-func checkOneProgram(workspace string, repoErr error, field, agent, command string, report *Report) {
+// checkOneProgram checks one configured agent command. A non-nil cfg also names
+// the supported agents that are installed when this one is not (#6427).
+func checkOneProgram(workspace string, repoErr error, field, agent, command string, cfg *config.Config, report *Report) {
 	check, err, outsideRepo := checkProgramCommand(workspace, repoErr, command)
 	if err != nil {
-		detail := fmt.Sprintf("%s resolves to %q but is not runnable — %v", field, command, preflight.ProgramError(agent, command, err))
+		cause := preflight.ProgramError(agent, command, err)
+		if cfg != nil {
+			dir := workspace
+			if repoErr != nil {
+				dir = "" // checkProgramCommand checked from here, too
+			}
+			cause = preflight.MissingProgramError(cfg, agent, dir, err)
+		}
+		detail := fmt.Sprintf("%s resolves to %q but is not runnable — %v", field, command, cause)
 		if outsideRepo {
 			detail = noAnchorMessage(command)
 		}

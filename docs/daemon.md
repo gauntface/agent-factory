@@ -5,7 +5,7 @@ page you will know what the daemon owns, why there is exactly one writer of that
 state, and the few commands that manage its lifecycle.
 
 Behind the TUI is a long-lived background process: the **Agent Factory daemon**.
-It is the piece that keeps sessions running across restarts (local sessions are re-adopted, ssh and sandbox sessions reattach to their agent-server, and docker and hook sessions recover by re-provisioning from their pushed branch), keeps automations firing,
+It is the piece that keeps sessions running across restarts (local sessions are re-adopted, ssh, sandbox and hook sessions reattach to their agent-server, and docker sessions recover by re-provisioning from their pushed branch), keeps automations firing,
 and guarantees the TUI, the CLI, and the HTTP API never disagree about what
 exists. You rarely interact with it directly, but understanding it explains a lot
 about how `af` behaves.
@@ -76,7 +76,7 @@ To keep tasks and sessions running across logouts and reboots, install the
 daemon's autostart unit once:
 
 ```bash
-af daemon install     # systemd user service on Linux, launchd agent on macOS
+af daemon install     # systemd user service on Linux (turns on lingering), launchd agent on macOS
 af daemon status      # liveness, supervision ownership, and config freshness
 af daemon restart     # restart the daemon process; local sessions are re-adopted
 af daemon uninstall   # remove the autostart unit
@@ -85,8 +85,11 @@ af daemon uninstall   # remove the autostart unit
 Because the daemon owns live state, you don't stop it by force while sessions
 are running; let `af` manage its lifecycle. `af daemon restart` restarts only
 the daemon process and re-adopts existing local tmux sessions from persisted
-state; ssh and sandbox sessions reattach to their running agent-server, and docker
-and hook sessions recover by re-provisioning.
+state; ssh, sandbox and hook sessions reattach to their running agent-server, and
+docker sessions recover by re-provisioning.
+`af daemon restart` and `af upgrade` wait up to 30 seconds for the new daemon to
+answer; if it has not, they print a note on stderr in place of `daemon restarted`
+and still exit 0.
 `af daemon status` is the right tool when you want to know whether it's up,
 whether the installed unit actually owns the responder, whether config edits
 have reached it, and where its sockets are. Those checks are read-only; an
@@ -103,7 +106,8 @@ listeners: the web listener on
 `network.listen_addr` (default `127.0.0.1:8443`) serves the bundled web client
 and the same HTTP API — set the key to `""` to turn it off — and, when
 `network.preview_listen_addr` is set (empty by default), a per-tab preview
-listener that hosts web-tab previews only. A daemon under a non-default
+listener that hosts web-tab previews and, on a loopback fixed port,
+per-session VS Code editor origins — never the control API. A daemon under a non-default
 `AGENT_FACTORY_HOME` never takes the default web port away from another AF
 home's daemon: when the port is held by (or claimed for) another home's
 daemon the web listener is refused — logged, and named by `af doctor` and

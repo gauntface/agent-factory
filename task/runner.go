@@ -25,8 +25,9 @@ var (
 	// waitForReadyHookGrace bounds how long in-flight post-worktree hooks may
 	// hold the readiness deadline open (see WaitForReady). It only matters for a
 	// misconfigured non-terminating hook; real provisioning builds finish far
-	// inside it, so it is generous rather than tight.
-	waitForReadyHookGrace = 10 * time.Minute
+	// inside it, so it is generous rather than tight. Shared with the daemon's
+	// report of an off-box run still going past it (#5571 W2.6).
+	waitForReadyHookGrace = session.PostWorktreeHookGrace
 )
 
 // postWorktreeHooksDoneForWait resolves the instance's post-worktree hook
@@ -59,6 +60,21 @@ type LimitReachedError struct {
 	Evidence     string
 	BannerPrefix string
 	BannerCount  int
+	// BannerText is the matched banner lead (LimitSighting.BannerText): what
+	// scopes a transcript refusal record to the wall on screen (#8473).
+	BannerText string
+	// FreshRefusal reports that the session's own transcript proved this
+	// sighting is a NEW refusal renewing the row's recorded wall, not that
+	// wall's leftover banner (#8473). The park that consumes the error must
+	// take the refusal's own claim — session.LimitBanner.FreshRefusal carries
+	// it there — rather than the recorded wall's spent reset and tombstone.
+	FreshRefusal bool
+	// DatedResetAt is the pane parse's reset when the banner's phrase named an
+	// explicit calendar date (LimitSighting.DatedReset), zero otherwise. Unlike
+	// ResetAt it is never replaced by a transcript record: it is the banner's
+	// own claim, which the residue verdict weighs against an expired recorded
+	// wall (#8634).
+	DatedResetAt time.Time
 }
 
 // ErrLimitReached is the sentinel LimitReachedError wraps so callers can match
@@ -142,13 +158,22 @@ func (t instanceReadinessTarget) HooksDone() <-chan struct{} {
 	return postWorktreeHooksDoneForWait(t.inst)
 }
 
-// RecordedLimitWallExpired forwards the session row's residue verdict: the
+// agentZoneTarget is the optional capability a ReadinessTarget exposes to say
+// whether its agent shares the daemon's time zone (#8753): an off-box agent's
+// does not, and a reset clock with no zone is then not read in the daemon's.
+type agentZoneTarget interface{ AgentZoneKnown() bool }
+
+// AgentZoneKnown reports whether the agent runs on the daemon's machine.
+func (t instanceReadinessTarget) AgentZoneKnown() bool { return !t.inst.StreamsViaAgentServer() }
+
+// LimitSightingIsResidue forwards the session row's residue verdict: the
 // pane still showing the row's own recorded wall after its claimed reset
-// passed is not a wall the wait may refuse (#6959). freshRuntime is the
-// caller's "this pane was just launched" signal — a just-launched pane can
-// never prove residue (#6972).
-func (t instanceReadinessTarget) RecordedLimitWallExpired(prefix string, count int, evidence string, freshRuntime bool) bool {
-	return t.inst.RecordedLimitWallExpired(prefix, count, evidence, freshRuntime)
+// passed is not a wall the wait may refuse (#6959), unless the transcript
+// recorded a refusal since the last prompt (#8473) or the banner names a
+// dated reset still ahead (#8634). freshRuntime is the caller's "this pane was
+// just launched" signal — a just-launched pane can never prove residue (#6972).
+func (t instanceReadinessTarget) LimitSightingIsResidue(prefix string, count int, evidence, bannerText string, datedReset time.Time, freshRuntime bool) (residue, freshRefusal bool) {
+	return t.inst.LimitSightingIsResidue(waitLimitNow(), prefix, count, evidence, bannerText, datedReset, freshRuntime)
 }
 
 // ClaudeActiveLimitReset forwards the session's structural reset source: the
@@ -158,6 +183,13 @@ func (t instanceReadinessTarget) RecordedLimitWallExpired(prefix string, count i
 // it names which wall the pane shows.
 func (t instanceReadinessTarget) ClaudeActiveLimitReset(now time.Time, banner string) (time.Time, bool) {
 	return t.inst.ClaudeActiveLimitReset(now, banner)
+}
+
+// ClaudeRefusalStanding forwards whether the session's own Claude transcript,
+// readable for this run and account, shows a standing refusal — the evidence
+// that overrules a screen reading its limit message as history (#8890).
+func (t instanceReadinessTarget) ClaudeRefusalStanding(now time.Time) bool {
+	return t.inst.ClaudeTranscriptWall(now).Confirmed
 }
 
 type readinessClock struct {
@@ -367,6 +399,11 @@ type contextPreviewer interface {
 	PreviewContext(ctx context.Context, tab int, full bool) (string, error)
 }
 
+// CaptureAgentPane is capturePreview for the daemon's due-time checks (#8753).
+func CaptureAgentPane(ctx context.Context, instance *session.Instance) (string, error) {
+	return capturePreview(ctx, instance)
+}
+
 // capturePreview captures the agent pane but abandons the wait the moment ctx is
 // done OR the capture exceeds waitForReadyCaptureTimeout, so a cancelled/timed-out
 // create returns — and releases the per-repo start lock — within a bounded window
@@ -421,12 +458,24 @@ func capturePreview(ctx context.Context, instance *session.Instance) (string, er
 // next poll tell a clipped re-read of it from a banner printed after (#6823).
 func limitParkError(detector LimitDetector, content, agent string, target ReadinessTarget) error {
 	now := waitLimitNow()
-	if s := detector.Sight(content, agent, now); s.Hit {
+	sight := detector.Sight
+	if z, ok := target.(agentZoneTarget); ok && !z.AgentZoneKnown() {
+		sight = detector.SightZoneUnknown // #8753: not the daemon's zone
+	}
+	s := sight(content, agent, now)
+	if standing, ok := s.Standing(); ok {
+		if src, ok := target.(claudeRefusalTarget); ok && src.ClaudeRefusalStanding(now) {
+			s = standing // the transcript overrules the screen's "history" (#8890)
+		}
+	}
+	if s.Hit {
 		err := &LimitReachedError{
 			ResetAt:      s.ResetAt,
 			Evidence:     s.Evidence,
 			BannerPrefix: s.BannerPrefix,
 			BannerCount:  s.BannerCount,
+			BannerText:   s.BannerText,
+			DatedResetAt: s.DatedReset(),
 		}
 		// A Claude session's own transcript is the authoritative reset source
 		// (#6944): its refusal record carries the wall's instant in epoch
@@ -454,7 +503,7 @@ func limitParkError(detector LimitDetector, content, agent string, target Readin
 // carry no recorded wall behind them, simply do not — and for them every
 // banner remains a wall.
 type recordedLimitWallTarget interface {
-	RecordedLimitWallExpired(prefix string, count int, evidence string, freshRuntime bool) bool
+	LimitSightingIsResidue(prefix string, count int, evidence, bannerText string, datedReset time.Time, freshRuntime bool) (residue, freshRefusal bool)
 }
 
 // claudeLimitResetTarget is the optional capability a ReadinessTarget exposes
@@ -466,6 +515,14 @@ type claudeLimitResetTarget interface {
 	ClaudeActiveLimitReset(now time.Time, banner string) (time.Time, bool)
 }
 
+// claudeRefusalTarget is the optional capability a ReadinessTarget exposes
+// when the session's own Claude transcript can show a standing refusal for this
+// run and account (#8890). session.Instance implements it; bare tmux targets
+// do not, and the screen's reading stands.
+type claudeRefusalTarget interface {
+	ClaudeRefusalStanding(now time.Time) bool
+}
+
 // expiredRecordedLimitWall reports whether err is a LimitReachedError whose
 // sighting the target recognizes as its own recorded wall's residue — the
 // banner it already parked on, still displayed after the reset it advertised.
@@ -473,14 +530,23 @@ type claudeLimitResetTarget interface {
 // or the send; honoring it would re-park the row onto an expired claim and the
 // retry's prompt would replay on every idle poll. freshRuntime is the caller's
 // "this pane was just launched" signal: a just-launched pane can never prove
-// residue, so a lookalike banner there stays a wall (#6972).
+// residue, so a lookalike banner there stays a wall (#6972). A sighting the
+// target proves is a fresh refusal is marked on err itself (FreshRefusal), so
+// the park that consumes the error knows it is new evidence (#8473).
 func expiredRecordedLimitWall(target ReadinessTarget, err error, freshRuntime bool) bool {
 	var limitErr *LimitReachedError
 	if !errors.As(err, &limitErr) {
 		return false
 	}
 	rw, ok := target.(recordedLimitWallTarget)
-	return ok && rw.RecordedLimitWallExpired(limitErr.BannerPrefix, limitErr.BannerCount, limitErr.Evidence, freshRuntime)
+	if !ok {
+		return false
+	}
+	residue, fresh := rw.LimitSightingIsResidue(limitErr.BannerPrefix, limitErr.BannerCount, limitErr.Evidence, limitErr.BannerText, limitErr.DatedResetAt, freshRuntime)
+	if fresh {
+		limitErr.FreshRefusal = true
+	}
+	return residue
 }
 
 // formatWaitForReadyTimeoutError builds the user-facing timeout error. When
@@ -488,14 +554,31 @@ func expiredRecordedLimitWall(target ReadinessTarget, err error, freshRuntime bo
 // snippet of the last few lines so users see what the agent was doing instead
 // of an opaque "timed out" message. See sachiniyer/agent-factory#502.
 func formatWaitForReadyTimeoutError(timeout time.Duration, content string) error {
-	base := fmt.Sprintf("timed out waiting for program to start (%s)", timeout)
+	return withPaneContent(fmt.Sprintf("timed out waiting for program to start (%s)", timeout), "last pane content", content)
+}
+
+// agentExitedAfterPromptError is why a create whose agent exited as its
+// prompt was sent failed (#8801), with the last pane af captured after the
+// send or, when the agent was gone before af looked again, the pane the
+// prompt was sent into.
+func agentExitedAfterPromptError(last, before string) error {
+	const base = "the agent exited as its prompt was sent; if it was showing a dialog, the prompt's Enter may have answered it"
+	if trimPaneSnippet(last) != "" {
+		return withPaneContent(base, "last pane content", last)
+	}
+	return withPaneContent(base, "pane the prompt was sent into", before)
+}
+
+// withPaneContent is base, then the last few lines of the captured pane
+// content under label when it has any.
+func withPaneContent(base, label, content string) error {
 	snippet := trimPaneSnippet(content)
 	if snippet == "" {
 		return errors.New(base)
 	}
 	var b strings.Builder
 	b.WriteString(base)
-	b.WriteString("\nlast pane content:")
+	b.WriteString("\n" + label + ":")
 	for _, line := range strings.Split(snippet, "\n") {
 		b.WriteString("\n  ")
 		b.WriteString(line)

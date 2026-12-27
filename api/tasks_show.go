@@ -126,6 +126,13 @@ func renderTaskShow(w io.Writer, t task.Task, now time.Time, daemonURL string) {
 	row("Daemon", daemonURL)
 	row("Program", t.Program)
 	row("Target", t.TargetSession)
+	if task.CanonicalTargetSession(t.TargetSession) != "" || t.DeliversMail() {
+		mode := t.DeliveryMode()
+		if mode == "" {
+			mode = "default"
+		}
+		row("Delivery", mode+" · "+task.DeliverHint(t.DeliveryMode()))
+	}
 
 	fmt.Fprintf(w, "\n  Audit\n")
 	if len(t.Audit) == 0 {
@@ -244,8 +251,7 @@ func describeScheduleHealth(t task.Task, now time.Time, remote bool) string {
 		// difference between "February 31st, never" and "a leap-day expression
 		// whose next match is more than five years out" — the scheduler will not
 		// fire either one.
-		return "the scheduler cannot derive a next run from this expression " +
-			"(it matches no date within its five-year horizon), so the task will not fire"
+		return noOccurrenceVerdict
 	}
 	health := task.DeriveScheduleHealth(t, now)
 	if health.Unassessable {
@@ -272,6 +278,12 @@ func describeScheduleHealth(t task.Task, now time.Time, remote bool) string {
 		missed, health.OldestMissedAt.Format(showTimeFormat))
 }
 
+// noOccurrenceVerdict words task.ReasonNoOccurrence. It is shared by both
+// renderings above and by the warning `af tasks add|update --cron` prints
+// (#8874), so the three surfaces cannot drift apart.
+const noOccurrenceVerdict = "the scheduler cannot derive a next run from this expression " +
+	"(it matches no date within its five-year horizon), so the task will not fire"
+
 // describeRecordedScheduleHealth renders the verdict the DAEMON derived, carried
 // on the record it sent (task.Task's read-time-derived fields). It is the remote
 // half of describeScheduleHealth.
@@ -296,8 +308,7 @@ func describeRecordedScheduleHealth(t task.Task) string {
 		case task.ReasonInvalidExpression:
 			return "cron expression is invalid, so nothing is scheduled (as reported by the daemon)"
 		case task.ReasonNoOccurrence:
-			return "the scheduler cannot derive a next run from this expression " +
-				"(it matches no date within its five-year horizon), so the task will not fire"
+			return noOccurrenceVerdict
 		default:
 			// A reason this build does not know is still a verdict the daemon
 			// reached. Report it rather than dropping to "on schedule", which

@@ -498,14 +498,18 @@ func TestTaskPaneEditModePresetFromExistingProgram(t *testing.T) {
 	}
 }
 
-// TestTaskPaneEditModeCollapsesLegacyProgramToDefault verifies that opening
-// edit mode on a task whose Program is a legacy free-text command collapses
-// the selector to the "(use config default)" sentinel. Saving rewrites the
-// Program to the empty string — the on-disk legacy value is not preserved
-// because per-task Program is now enum-only (#658) and save-side enum
-// validation would reject any free-text value. Users must explicitly choose
-// a SupportedPrograms entry (or accept the config default) on edit.
-func TestTaskPaneEditModeCollapsesLegacyProgramToDefault(t *testing.T) {
+// TestTaskPaneEditModePreservesUnknownProgram verifies that opening edit mode
+// on a task whose Program is not in the local binary's SupportedPrograms list
+// preserves the stored value verbatim on an untouched save. The selector
+// appends a trailing keep option seeded from the stored value, mirroring the
+// web UI's programChoices `keep` choice (web/src/programs.ts). This covers
+// both legacy free-text commands and — critically — daemon-valid enum values
+// an older TUI client does not know under client/daemon version skew
+// (docs/http-api.md: "the daemon is upgraded independently of its clients").
+// The prior behavior collapsed unknown values to "Use config default", so an
+// untouched save silently rewrote the stored program to "" — durable loss of
+// the task's explicit per-task agent assignment.
+func TestTaskPaneEditModePreservesUnknownProgram(t *testing.T) {
 	tp := NewTaskPane()
 	const legacy = "/usr/local/bin/aider --model gpt-4"
 	tp.SetTasks([]task.Task{{
@@ -528,9 +532,13 @@ func TestTaskPaneEditModeCollapsesLegacyProgramToDefault(t *testing.T) {
 	assert.False(t, tp.IsEditing(), "save should exit edit mode")
 	tasks := tp.GetTasks()
 	if assert.Len(t, tasks, 1) {
-		assert.Equal(t, "", tasks[0].Program,
-			"legacy free-text program must collapse to the default sentinel")
+		assert.Equal(t, legacy, tasks[0].Program,
+			"unknown program value must be preserved verbatim on an untouched save")
 	}
+	// An untouched save emits no patch: the stored value round-trips
+	// byte-identical, so DiffTask drops it.
+	assert.Empty(t, tp.ConsumeDirty(),
+		"an untouched save must not emit a program patch")
 }
 
 // TestTaskPaneEnterEditSelectedEntersEditWhenTaskExists is the #1249 unit
@@ -1411,7 +1419,9 @@ func TestTaskPaneEditFormClampsToHeightWithFocusInView(t *testing.T) {
 // TestTaskPaneEditFormUnclampedWhenItFits: at normal sizes the form renders
 // unchanged — no window, no more-markers.
 //
-// 27, measured, not guessed: the Max-runs row (#4180) moved the unclamped floor
+// 29, measured, not guessed: the Deliver row (task mail delivery) moved the
+// unclamped floor from 27 — two rows, because the prompt textarea (height/4)
+// crossed its own step at 28 — and the Max-runs row (#4180) had moved it
 // from 26 (itself moved from 25 by the Host row, #5571 W6.3, and from 23 by the
 // On-done row, #2595, whose two-row jump was the prompt textarea, sized at
 // height/4, crossing its own step at the same time) to 27. A pane 26 tall is
@@ -1420,7 +1430,7 @@ func TestTaskPaneEditFormClampsToHeightWithFocusInView(t *testing.T) {
 func TestTaskPaneEditFormUnclampedWhenItFits(t *testing.T) {
 	repo := newGitRepo(t)
 	tp := NewTaskPane()
-	tp.SetSize(80, 27)
+	tp.SetSize(80, 29)
 	tp.EnterCreateMode(repo)
 
 	out := tp.String()

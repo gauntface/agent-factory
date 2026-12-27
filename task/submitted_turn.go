@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,7 +24,7 @@ var (
 	// interrupt"), and this repository's own source quotes the chrome
 	// verbatim, so an agent printing that file would render a matching row.
 	// What separates chrome from text is that chrome TICKS — see
-	// submittedTurnVisible.
+	// watchSubmittedTurn.
 	runningTimer = regexp.MustCompile(`\d+s`)
 	// elapsedTimer reads the elapsed time off a timed status row — "12s", and
 	// claude's longer "1m 30s" / "1h 2m 3s" forms — so two captures of the SAME
@@ -43,7 +44,17 @@ var (
 	postSubmitDeliveredPoll   = 200 * time.Millisecond
 )
 
-// submittedTurnVisible is the post-submit positive observation for
+// submittedTurn is what watchSubmittedTurn saw after a send.
+type submittedTurn struct {
+	// visible: the agent's turn chrome proved the submission started.
+	visible bool
+	// gone: the agent's session disappeared during the watch, so the agent
+	// exited (#8801). last is the last pane the watch captured before that.
+	gone bool
+	last string
+}
+
+// watchSubmittedTurn is the post-submit positive observation for
 // WaitForReadyAndSendPromptWithStatus (#4429). A sent-unverified verdict means
 // every capture succeeded but none rendered prompt-specific proof; this poll
 // adds the one signal that can still settle it — the agent's own in-turn
@@ -51,11 +62,12 @@ var (
 // mid-turn chrome appearing inside the window is this submission's work
 // starting: positive delivery evidence, not a readability guess. A miss claims
 // nothing — an agent with no working signature, or chrome that has not painted
-// yet, keeps the ambiguous verdict.
-func submittedTurnVisible(ctx context.Context, target ReadinessTarget) bool {
+// yet, keeps the ambiguous verdict. It also reports whether the session
+// disappeared while it watched, with the last pane it captured.
+func watchSubmittedTurn(ctx context.Context, target ReadinessTarget) (seen submittedTurn) {
 	agent := target.ResolvedAgent()
 	if agent == "" {
-		return false
+		return seen
 	}
 	// Claude, devin and codex print an elapsed timer on their in-turn row, and
 	// that is the only part of this pane a running turn is guaranteed to
@@ -81,29 +93,36 @@ func submittedTurnVisible(ctx context.Context, target ReadinessTarget) bool {
 	deadline := time.Now().Add(postSubmitDeliveredBudget)
 	for {
 		if ctx.Err() != nil {
-			return false
+			return seen
 		}
 		content, err := target.PreviewContent(ctx)
 		switch {
+		case errors.Is(err, tmux.ErrSessionGone):
+			seen.gone = true
+			return seen
 		case err != nil:
 		case !timed:
+			seen.last = content
 			if submittedTurnContent(content, agent) {
-				return true
+				seen.visible = true
+				return seen
 			}
 		default:
+			seen.last = content
 			cur := timedRowsFor(content, agent)
 			if timedRowTicked(prev, cur) ||
 				(agent == tmux.ProgramCodex && codexInterruptHintBelowComposer(content)) {
-				return true
+				seen.visible = true
+				return seen
 			}
 			prev = cur
 		}
 		if !time.Now().Before(deadline) {
-			return false
+			return seen
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return seen
 		case <-time.After(postSubmitDeliveredPoll):
 		}
 	}
@@ -116,7 +135,7 @@ func submittedTurnVisible(ctx context.Context, target ReadinessTarget) bool {
 // hint cannot pass. The timed-row agents (devin, codex) are the exception the
 // promotion paths close: their row shape is prose-holdable on one line, so
 // this function is only the busy/eligibility answer for them, and the ticking
-// requirement lives in submittedTurnVisible and TurnWatch (timedRowTicked).
+// requirement lives in watchSubmittedTurn and TurnWatch (timedRowTicked).
 func submittedTurnContent(content, agent string) bool {
 	switch agent {
 	case tmux.ProgramAmp, tmux.ProgramOpencode:
@@ -133,13 +152,13 @@ func submittedTurnContent(content, agent string) bool {
 		// composer and its interrupt hint on a separate footer below it —
 		// no row carries both fragments any more (#6590). The scoped
 		// spinner row, or a footer hint on its own, is the busy signal;
-		// submittedTurnVisible is what requires the row to tick.
+		// watchSubmittedTurn is what requires the row to tick.
 		return isClaudeWorkingContent(content)
 	case tmux.ProgramDevin:
 		// Devin still embeds the hint in a timed status row —
 		// "Thinking · 3s (esc twice to interrupt)" on current builds (the
 		// wording drifted in 3000.11.x, #6879). The shape alone is not proof
-		// that a turn is running; submittedTurnVisible is what requires the
+		// that a turn is running; watchSubmittedTurn is what requires the
 		// row to tick.
 		return len(timedTurnRows(content)) > 0
 	}
@@ -329,7 +348,7 @@ func timedRowTicked(prev, cur map[string]timedRow) bool {
 // TurnWatch accumulates one session's consecutive pane captures and reports
 // when the agent's own in-turn chrome is demonstrated — the signal that
 // separates a live turn from boot or prompt-echo noise (#5219). It is the
-// poll-cadence sibling of submittedTurnVisible: same vocabulary, fed one
+// poll-cadence sibling of watchSubmittedTurn: same vocabulary, fed one
 // capture per status tick instead of inside the submit window. A task run's
 // idle edge may only spend the session once this fires (or the quieter
 // fallback qualifies), because nothing else the pane renders proves the agent
@@ -383,7 +402,7 @@ func (w *TurnWatch) Clone() *TurnWatch {
 // review). For the timed-row agents (claude, devin) a row's presence is not
 // enough — scrollback can hold a stale one — so the row's elapsed timer must
 // have advanced against the previous capture, the same contract
-// submittedTurnVisible applies inside the submit window; and the ticking
+// watchSubmittedTurn applies inside the submit window; and the ticking
 // row's own elapsed must fit inside the boundary's age at capture, or a turn
 // already running when the prompt went out gets attributed to it. The other
 // agents' indicators are scoped to their live frame but carry no clock, so
@@ -451,7 +470,7 @@ func tickingTimedRow(prev, cur map[string]timedRow) (timedRow, bool) {
 }
 
 // turnSignaturedAgent reports whether the resolved agent draws in-turn chrome
-// submittedTurnVisible can find (#5221 review): scoped indicators for amp and
+// watchSubmittedTurn can find (#5221 review): scoped indicators for amp and
 // opencode; timed status rows for claude, devin and codex, plus codex's older
 // scoped hint. A signatureless agent's pane has nothing the watch can
 // attribute — running it would only burn the post-submit budget.

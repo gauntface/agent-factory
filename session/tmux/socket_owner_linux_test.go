@@ -4,9 +4,11 @@ package tmux
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +20,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/internal/testguard/sleeper"
+	"github.com/sachiniyer/agent-factory/internal/testguard/sweepretry"
 )
 
 // The #7695 acceptance cases, end to end on real tmux servers: every title
@@ -119,7 +122,7 @@ func TestSocketOwnerSweepFindsARenamedServerByBinding(t *testing.T) {
 
 			require.NoError(t, os.Remove(sock), "unlink the socket under the live server")
 
-			sweep := probeSocketOwners(sock)
+			sweep := sweepUntilBound(t, sock, serverPID)
 			owner, tied := sweep.bound[serverPID]
 			require.True(t, tied, "the kernel's tables must tie the retitled server (%q) to its unlinked socket", comm)
 			require.NotEmpty(t, owner.spelling)
@@ -233,13 +236,16 @@ func TestSocketOwnerSweepStaysDeterminateBesideANonDumpableProcess(t *testing.T)
 
 	neverBound := testguard.SocketPath(t, "never-bound.sock")
 	for attempt := 1; attempt <= claimSweepAttempts; attempt++ {
-		sweep := probeSocketOwners(neverBound)
+		// A table that never read whole rules nobody out and claims the path
+		// for that reason alone; the claim's causes are judged on a settled one.
+		sweep := sweepretry.Until(t, func() socketSweep { return probeSocketOwners(neverBound) },
+			func(s socketSweep) bool { return s.unsettled == 0 }, unsettledReason)
 		// The verdict socketClaimedByProbe computes, asked of the sweep
 		// the assertions inspect — not of a second one they cannot see.
 		claimed := socketClaimedBySweep(neverBound, sweep)
 		t.Logf("claim sweep %d: claimed=%v unprobed=%v uncovered=%v bound=%v uncertain=%v unattributed=%d/%d",
 			attempt, claimed, sweep.unprobed, sweep.uncovered,
-			sortedSweepOwners(sweep.bound), sortedKeys(sweep.uncertain),
+			slices.Sorted(maps.Keys(sweep.bound)), slices.Sorted(maps.Keys(sweep.uncertain)),
 			sweep.unattributedBound, sweep.unattributedUncertain)
 
 		// The fixture among the claim's causes — uncovered, or tied to
@@ -379,12 +385,10 @@ func TestSocketOwnerSweepNamesAnUnattributedBoundHolder(t *testing.T) {
 	skipIfFdTableReadable(t, nd.Process.Pid)
 	require.NoError(t, os.Remove(sock), "unlink the socket under the non-dumpable holder")
 
-	require.Eventually(t, func() bool {
-		sweep := probeSocketOwners(sock)
-		return sweep.unattributedBound > 0
-	}, 5*time.Second, 10*time.Millisecond,
-		"the kernel's tables must show the bound row whose holder's fds refuse")
-	sweep := probeSocketOwners(sock)
+	// The holder's fds refuse, so its row is unattributed on a complete scan
+	// too: only an unsettled table or an uncovered pid may hide it.
+	sweep := sweepretry.Until(t, func() socketSweep { return probeSocketOwners(sock) },
+		func(s socketSweep) bool { return s.unattributedBound > 0 }, unreadReason)
 	require.Empty(t, sweep.bound, "no pid may be named for a holder whose fd table refuses")
 	require.False(t, noServerRunningFromAbsent(t, sock),
 		"an unattributed bound holder is a possible owner: claimed, never a determinate empty")
@@ -791,7 +795,7 @@ func TestSocketOwnerSweepFindsAnOwnerThroughABasenameSymlink(t *testing.T) {
 			_, statErr := os.Stat(sock)
 			require.Error(t, statErr, "the symlink's target is absent: a client connect answers ENOENT and the probe runs")
 
-			sweep := probeSocketOwners(sock)
+			sweep := sweepUntilBound(t, sock, child.Process.Pid)
 			owner, tied := sweep.bound[child.Process.Pid]
 			require.True(t, tied,
 				"the kernel's verbatim row /<x>/af.sock must converge with want after the walk the prefilter skipped")
@@ -833,7 +837,7 @@ func TestSocketOwnerSweepResolvesARealRelativeRowThroughItsHolder(t *testing.T) 
 	}, 5*time.Second, 10*time.Millisecond, "the child must bind its relative socket")
 	require.NoError(t, os.Remove(sock), "unlink the socket under the live holder")
 
-	sweep := probeSocketOwners(sock)
+	sweep := sweepUntilBound(t, sock, child.Process.Pid)
 	owner, tied := sweep.bound[child.Process.Pid]
 	require.True(t, tied,
 		"the relative row resolves through its holder's cwd, not af's — the child bound exactly here")

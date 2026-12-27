@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -47,6 +48,24 @@ type socketSweep struct {
 	// unprobed is true when the sweep itself could not run — the process
 	// table or the socket table could not be read at all.
 	unprobed bool
+	// unsettled counts socket tables that read but never read whole: the
+	// table changed under every read the sweep could spend, so a skipped row
+	// could hide the owner (#8831). Nobody is ruled out on such a table, and
+	// the refusal says it was churn, not a process af could not read.
+	unsettled int
+	// unsettledPending lists the listener paths of connections still
+	// waiting to be accepted in an unsettled table's last read: a read with
+	// one is never proved whole, so a listener that never accepts holds the
+	// table unsettled for good, and the refusal names its path (#8832).
+	unsettledPending []string
+}
+
+// unsettledTables is what the socket-absent refusal says about tables that
+// never read whole: how many, and the paths of the waiting connections that
+// held their last reads back.
+type unsettledTables struct {
+	count   int
+	pending []string
 }
 
 // boundOwner is one pid tied to the absent path by a bound socket: the
@@ -197,8 +216,8 @@ func socketClaimedBySweep(socketPath string, s socketSweep) bool {
 	logSocketSweep(socketPath, s)
 	signaled := false
 	unprobedOwnerPossible := s.unprobed || len(s.uncovered) > 0 || len(s.uncertain) > 0 ||
-		s.unattributedBound > 0 || s.unattributedUncertain > 0
-	for _, pid := range sortedSweepOwners(s.bound) {
+		s.unattributedBound > 0 || s.unattributedUncertain > 0 || s.unsettled > 0
+	for _, pid := range slices.Sorted(maps.Keys(s.bound)) {
 		owner := s.bound[pid]
 		if !tmuxServerIdentified(pid) {
 			// Bound to the path but not positively a tmux server — a renamed
@@ -258,33 +277,14 @@ func socketClaimedBySweep(socketPath string, s socketSweep) bool {
 	}
 }
 
-// sortedSweepOwners orders a sweep bucket's pids so signals and logs are
-// deterministic.
-func sortedSweepOwners(m map[int]boundOwner) []int {
-	pids := make([]int, 0, len(m))
-	for pid := range m {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
-}
-
 // logSocketSweep summarizes one sweep for the INFO log, so a determinate
 // "unclaimed" and a refusal both carry the evidence they rested on — the
 // same traceability #7541 demanded of the signal lines.
 func logSocketSweep(socketPath string, s socketSweep) {
 	log.InfoLog.Printf("tmux socket %s is missing: socket-owner sweep found bound=%v uncertain=%v uncovered=%v "+
-		"unattributed=%d/%d unprobed=%v (asked by %s)", socketPath, sortedSweepOwners(s.bound), sortedKeys(s.uncertain),
-		s.uncovered, s.unattributedBound, s.unattributedUncertain, s.unprobed, socketProbeCaller())
-}
-
-func sortedKeys(m map[int]string) []int {
-	pids := make([]int, 0, len(m))
-	for pid := range m {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
+		"unattributed=%d/%d unprobed=%v unsettled-tables=%d pending-connections=%q (asked by %s)", socketPath,
+		slices.Sorted(maps.Keys(s.bound)), slices.Sorted(maps.Keys(s.uncertain)), s.uncovered, s.unattributedBound, s.unattributedUncertain,
+		s.unprobed, s.unsettled, s.unsettledPending, socketProbeCaller())
 }
 
 // possibleSocketOwners is the socket-absent refusal's list of who could
@@ -296,10 +296,15 @@ func sortedKeys(m map[int]string) []int {
 // identified (#7695 R4); unidentified are the rest — possible owners
 // against which no bound evidence points, the 0 sentinel for a sweep that
 // could not run among them; unattributed is the count of bound rows whose
-// holder no process could be named for (#7695). A pid ruled out by
-// evidence, or proved gone, is left out.
-func possibleSocketOwners(socketPath string) (servers, boundUnidentified, unidentified []int, unattributed int) {
-	return possibleSocketOwnersBySweep(socketOwnerSweep(socketPath))
+// holder no process could be named for (#7695); unsettled is the socket
+// tables no read could prove whole, ruling nobody out (#8831), with the
+// waiting connections that held them back. A pid ruled out by evidence, or
+// proved gone, is left out.
+func possibleSocketOwners(socketPath string) (servers, boundUnidentified, unidentified []int, unattributed int, unsettled unsettledTables) {
+	s := socketOwnerSweep(socketPath)
+	servers, boundUnidentified, unidentified, unattributed = possibleSocketOwnersBySweep(s)
+	return servers, boundUnidentified, unidentified, unattributed,
+		unsettledTables{count: s.unsettled, pending: s.unsettledPending}
 }
 
 // possibleSocketOwnersForCandidates is the candidacy version of
@@ -314,14 +319,14 @@ func possibleSocketOwnersBySweep(s socketSweep) (servers, boundUnidentified, uni
 	if s.unprobed {
 		unidentified = append(unidentified, 0)
 	}
-	for _, pid := range sortedSweepOwners(s.bound) {
+	for _, pid := range slices.Sorted(maps.Keys(s.bound)) {
 		if tmuxServerIdentified(pid) {
 			servers = append(servers, pid)
 		} else {
 			boundUnidentified = append(boundUnidentified, pid)
 		}
 	}
-	others := append(sortedKeys(s.uncertain), s.uncovered...)
+	others := append(slices.Sorted(maps.Keys(s.uncertain)), s.uncovered...)
 	sort.Ints(others)
 	// A pid can sit in two buckets — an undecidable spelling for a process
 	// whose coverage also failed — and is named once, not per bucket.

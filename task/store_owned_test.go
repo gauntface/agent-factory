@@ -14,7 +14,7 @@ import (
 // task's DEFINITION. Every other field is in storeOwnedTaskFields.
 var createDefinitionFields = []string{
 	"id", "name", "prompt", "cron_expr", "watch_cmd", "target_session",
-	"max_concurrent_runs", "on_complete", "budget_gated", "host", "project_path", "program", "enabled",
+	"max_concurrent_runs", "on_complete", "deliver", "budget_gated", "host", "project_path", "program", "enabled",
 }
 
 // storeOwnedTaskFields are the Task fields the store owns rather than the caller

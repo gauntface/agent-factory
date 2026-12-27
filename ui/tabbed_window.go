@@ -30,8 +30,11 @@ var selectedWindowStyle = windowStyle.
 	BorderForeground(activeTheme.Accent)
 
 // interactiveWindowStyle marks the pane that owns the keyboard in
-// interactive mode (#1089, RFC §2.3): an accent DOUBLE border still signals
-// "keystrokes go INTO this terminal" even when colors are unavailable.
+// interactive mode (#1089, RFC §2.3). Its frame is the same single square
+// border as every other pane (#3954 reduced chrome); the accent colour plus the
+// "· keyboard" header marker (see the header render below) signal "keystrokes
+// go INTO this terminal", and the marker still reads when colours are
+// unavailable.
 var interactiveWindowStyle = windowStyle.
 	Border(lipgloss.NormalBorder()).
 	BorderForeground(activeTheme.Accent)
@@ -127,10 +130,23 @@ type TabbedWindow struct {
 	// tab drag is active. It is render-only and never changes pane focus.
 	dropTarget bool
 
+	// answerTarget is the session the answer key (i) will act on — the sidebar
+	// cursor's row (RowVerbTarget). The pane's question banner advertises the
+	// key only when its effective instance is this session, so the banner never
+	// names a key whose target is a different session than the one it shows
+	// (#8448 fix). Set by the app each frame before the window renders; nil
+	// (or a different session) suppresses the advertisement but leaves the
+	// "? <question>" row.
+	answerTarget *session.Instance
+
 	// preview is a transient render binding for #1321. While set, the window
 	// still owns its committed store.OpenPane binding, but capture/render uses
 	// preview.instance + preview.tab and the header makes that explicit.
 	preview *windowPreview
+	// bannerRows is the height of the warning banner atop the content area
+	// (#8449 TP-6), as last applied to the content's size; see
+	// syncWarningBanner.
+	bannerRows int
 	// contentSeq invalidates off-loop captures whose binding was superseded
 	// while they were in flight. The root model captures a sequence on the event
 	// loop and TabPane writes only if the sequence is still current.
@@ -327,14 +343,8 @@ func tabLabelFor(inst *session.Instance, idx int) string {
 func (w *TabbedWindow) SetRect(r layout.Rect) {
 	w.rect = r
 	iw, ih := w.innerSize()
-	w.tab.SetSize(iw, ih)
-	// A zero rect means the pane is auto-hidden (§2.6): don't push a
-	// degenerate winsize at the live attachment — the root model closes it
-	// on its next sync, and shrinking the tmux session to ~1x1 in the
-	// meantime would visibly disrupt the session for no reason.
-	if w.live != nil && iw > 0 && ih > 0 {
-		w.live.Resize(iw, ih)
-	}
+	w.bannerRows = len(warningBanner(w.effectiveInstance(), iw, ih, w.answerKeyAdvertised()))
+	w.applyContentSize()
 }
 
 // innerSize is the TabPane content area: the rect minus the frame and header.
@@ -369,8 +379,8 @@ func (w *TabbedWindow) SetLive(v LiveView) {
 	if v == nil {
 		return
 	}
-	if iw, ih := w.innerSize(); iw > 0 && ih > 0 {
-		v.Resize(iw, ih)
+	if cw, ch := w.contentSize(); cw > 0 && ch > 0 {
+		v.Resize(cw, ch)
 	}
 }
 
@@ -430,6 +440,27 @@ func (w *TabbedWindow) SetDropTarget(on bool) {
 	w.dropTarget = on
 }
 
+// SetAnswerTarget records the session the answer key (i) targets — the sidebar
+// cursor's row — so the pane's question banner advertises the key only when it
+// shows that session. nil (the default, or a row with no session) suppresses
+// the advertisement; the "? <question>" row itself is unchanged. The app sets
+// this each frame before the window renders, the same way it sets the selection
+// hint.
+func (w *TabbedWindow) SetAnswerTarget(target *session.Instance) {
+	w.answerTarget = target
+}
+
+// answerKeyAdvertised reports whether the answer key's target is the session
+// this pane is showing — the pane's effective instance equals the cursor's
+// row — so the banner names a key whose target it actually performs. While a
+// preview owns this pane, effectiveInstance() is the cursor's instance, so a
+// previewing pane advertises; a pane whose committed binding is not the
+// cursor's session does not.
+func (w *TabbedWindow) answerKeyAdvertised() bool {
+	inst := w.effectiveInstance()
+	return inst != nil && inst == w.answerTarget
+}
+
 // registerZones records this frame's hit-test rects: the whole pane as the
 // body (click focuses; click focused interacts; wheel scrolls), the one-line
 // `title · tab` header inside the frame on top of it, and — exactly while the
@@ -447,9 +478,11 @@ func (w *TabbedWindow) registerZones(liveShowing bool) {
 			X: w.rect.X + 1, Y: w.rect.Y + 1, W: w.rect.W - 2, H: paneHeaderRows,
 		})
 		if liveShowing {
-			iw, ih := w.innerSize()
+			// The terminal grid starts below the warning banner, so a click
+			// still lands on the emulator cell it was painted over.
+			cw, ch := w.contentSize()
 			w.zones.Register(zones.PaneTerm(w.region), layout.Rect{
-				X: w.rect.X + 1, Y: w.rect.Y + 1 + paneHeaderRows, W: iw, H: ih,
+				X: w.rect.X + 1, Y: w.rect.Y + 1 + paneHeaderRows + w.bannerRows, W: cw, H: ch,
 			})
 		}
 	}
@@ -662,7 +695,9 @@ func (w *TabbedWindow) String() string {
 	if w.rect.Empty() {
 		return ""
 	}
-	iw, ih := w.innerSize()
+	iw, _ := w.innerSize()
+	banner := w.syncWarningBanner()
+	cw, ch := w.contentSize()
 	liveShowing := w.live != nil && !w.tab.IsScrolling()
 	w.registerZones(liveShowing)
 	// The live embedded terminal renders instead of the capture when bound
@@ -673,14 +708,14 @@ func (w *TabbedWindow) String() string {
 	if liveShowing {
 		// The cursor overlays only while this pane's terminal owns the
 		// keyboard — the interactive typing cue (#1089 PR 2).
-		content = w.live.Render(iw, ih, w.interactive)
+		content = w.live.Render(cw, ch, w.interactive)
 	} else {
 		content = w.tab.String()
 	}
-	inner := lipgloss.JoinVertical(lipgloss.Left,
-		w.renderHeader(iw),
-		layout.ClampToRect(content, layout.Rect{W: iw, H: ih}),
-	)
+	parts := []string{w.renderHeader(iw)}
+	parts = append(parts, banner...)
+	parts = append(parts, layout.ClampToRect(content, layout.Rect{W: cw, H: ch}))
+	inner := lipgloss.JoinVertical(lipgloss.Left, parts...)
 	return layout.ClampToRect(w.frameStyle().Render(inner), w.rect)
 }
 

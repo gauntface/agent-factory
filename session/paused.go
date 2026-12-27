@@ -48,6 +48,24 @@ import (
 type PausedData struct {
 	Since  time.Time `json:"since"`
 	Reason string    `json:"reason,omitempty"`
+	// ReconnectOwed records that this marker was NOT left by a deliberate
+	// idle suspend: a recovery ran resume_cmd (or an ssh probe) and proved
+	// the host awake, and the transport rebind that followed failed — so the
+	// durable marker stays over a REACHABLE host whose client is nil. The two
+	// write sites are the failed-pause_cmd recovery in SuspendForIdlePause and
+	// the woken-host rebuild in rebuildWokenTransport. The host is awake (or was
+	// just proven so) but remoteClient is nil, so no status probe ever visits
+	// the row to retrigger recovery, and an idle session never self-generates
+	// the "next operation" those leave-the-marker branches once assumed. The
+	// daemon's reconnect sweep must therefore drive the retry. Durable so a
+	// daemon restart re-arms the sweep: the in-memory reconnectOwed the daemon
+	// arms for the external-pause flavor is lost on restart, the failed-pause
+	// flavor is never armed in-memory at all, and the startup reattach refuses
+	// paused rows — so nothing else could re-derive the obligation from disk.
+	// False for an ordinary idle pause (the feature must keep parking idle
+	// rows, not wake every persisted-paused one at boot); cleared alongside the
+	// marker when an op-driven resume succeeds.
+	ReconnectOwed bool `json:"reconnect_owed,omitempty"`
 }
 
 // clonePausedData copies a pause marker — the projections copy out, so a
@@ -123,7 +141,7 @@ func (i *Instance) ReconcilePaused(p *PausedData) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	same := (i.paused == nil && p == nil) ||
-		(i.paused != nil && p != nil && i.paused.Since.Equal(p.Since) && i.paused.Reason == p.Reason)
+		(i.paused != nil && p != nil && i.paused.Since.Equal(p.Since) && i.paused.Reason == p.Reason && i.paused.ReconnectOwed == p.ReconnectOwed)
 	if same {
 		return false
 	}
@@ -501,7 +519,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 
 	// Step 3: pause_cmd, same --name <slug> argument shape delete_cmd gets.
 	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
-	out, pauseCmd, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
+	out, pauseCmd, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, true, hooks.PauseCmd,
 		agent, selectors, passthrough, injected, "--name", slug)
 	if err != nil {
 		// A failed pause_cmd is killed only at the SCRIPT — its provider CLI
@@ -518,7 +536,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		// because the marker is the only thing keeping an unreached host
 		// resumable across a daemon death anywhere in this recovery.
 		if hooks.ResumeCmd != "" {
-			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
+			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, true, hooks.ResumeCmd,
 				agent, selectors, passthrough, injected, "--name", slug); rerr != nil {
 				killHookScriptGroup(rcmd)
 				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.CombinedDiagnostic(), rout.injected))
@@ -526,7 +544,27 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		}
 		rebindErr := i.rebindHookTransport(persist)
 		if rebindErr != nil {
-			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable so the next operation still wakes the host", i.Title, err, rebindErr)
+			// resume_cmd just proved the host awake, but the transport rebind
+			// failed and this durable marker now sits over a REACHABLE host
+			// nothing will revisit: the status sweep skips paused rows, and an
+			// idle session never generates "the next operation" the marker was
+			// left for — so without an armed driver the row strands indefinitely
+			// over a billing host. Stamp ReconnectOwed so the daemon's reconnect
+			// sweep drives the retry, and make it durable so a daemon restart
+			// re-arms it: the in-memory reconnectOwed the external-pause path
+			// arms is never armed for this flavor and is lost on restart anyway.
+			i.mu.Lock()
+			if i.paused != nil {
+				i.paused.ReconnectOwed = true
+				i.touchLocked()
+			}
+			i.mu.Unlock()
+			if persist != nil {
+				if perr := persist(i); perr != nil {
+					log.WarningLog.Printf("session %q: the reconnect-owed flag could not be persisted after the failed-pause rebind: %v — a daemon restart may not re-arm the sweep", i.Title, perr)
+				}
+			}
+			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable; the reconnect sweep will retry", i.Title, err, rebindErr)
 		}
 		// A kill that landed anywhere in this recovery owns the row now — and
 		// its teardown may have fired while the host was still suspended,
@@ -622,20 +660,29 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	if hooks != nil {
 		resumeCmd = hooks.ResumeCmd
 	}
-	if resumeCmd == "" {
+	// A ReconnectOwed marker is not a suspended host: it records one that was
+	// proven awake and whose transport rebind failed, so a project with no
+	// resume_cmd (a provision_cmd host af never pauses, #8672) retries the
+	// rebind alone. Any other marker still needs resume_cmd to wake its host.
+	i.mu.Lock()
+	reconnectOnly := resumeCmd == "" && i.paused != nil && i.paused.ReconnectOwed
+	i.mu.Unlock()
+	if resumeCmd == "" && !reconnectOnly {
 		return fmt.Errorf("session %q is paused but remote_hooks.resume_cmd is no longer configured — restore the key (or run delete_cmd and re-provision the session)", i.Title)
 	}
-	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
-	out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, resumeCmd,
-		agent, selectors, passthrough, injected, "--name", slug)
-	if err != nil {
-		// Same hole the failed pause_cmd quiesce closes: the script is dead
-		// but a provider CLI it spawned survives in its group, able to keep
-		// acting on the host — overlapping a retry's resume or finishing a
-		// wake after a kill deleted this row. Stop the group before the
-		// transition is released.
-		killHookScriptGroup(resumeProc)
-		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
+	if !reconnectOnly {
+		agent, selectors, passthrough, injected, slug := i.hookRunFacts()
+		out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, true, resumeCmd,
+			agent, selectors, passthrough, injected, "--name", slug)
+		if err != nil {
+			// Same hole the failed pause_cmd quiesce closes: the script is dead
+			// but a provider CLI it spawned survives in its group, able to keep
+			// acting on the host — overlapping a retry's resume or finishing a
+			// wake after a kill deleted this row. Stop the group before the
+			// transition is released.
+			killHookScriptGroup(resumeProc)
+			return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
+		}
 	}
 	if err := i.rebindHookTransport(persist); err != nil {
 		// Reattachment fails on a killed row by construction — the reattach
@@ -644,6 +691,9 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		// delete_cmd would leave the revived sandbox running unowned.
 		if i.compensateKilledResume() {
 			return fmt.Errorf("session %q was killed while it resumed — the revived host was torn back down", i.Title)
+		}
+		if reconnectOnly {
+			return fmt.Errorf("session %q is still unreachable: %w — it stays paused; the reconnect sweep and the next operation retry", i.Title, err)
 		}
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
 	}
@@ -665,7 +715,11 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 			log.WarningLog.Printf("session %q: resumed but the marker clear could not be persisted: %v", i.Title, perr)
 		}
 	}
-	log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
+	if reconnectOnly {
+		log.InfoLog.Printf("session %q: reconnected to its remote sandbox", i.Title)
+	} else {
+		log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
+	}
 	// A paused scope takes no reconcile while the daemon's broker keeps
 	// refreshing its account, and it holds no refresh token of its own: the
 	// operation that woke it must find the current access token there, so the
@@ -849,12 +903,7 @@ func (i *Instance) rebindHookTransport(persist func(*Instance) error) error {
 	i.materializeRestorableTabs()
 	i.mu.Lock()
 	i.started = true
-	if len(i.Tabs) == 0 {
-		i.Tabs = []*Tab{newRemoteAgentTab()}
-		if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
-			i.conversationUnpersisted = true
-		}
-	}
+	i.seedRemoteAgentTabLocked()
 	i.appendPendingMetadataTabsLocked()
 	i.liveness = LiveRunning
 	i.touchLocked()

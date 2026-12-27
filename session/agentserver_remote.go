@@ -61,6 +61,8 @@ type remoteAgentServer struct {
 	// restartAdoption is set on the short-lived server a W1.4 restart uses to
 	// adopt the surviving workspace; it rides the Launch request.
 	restartAdoption bool
+	// agentKept is the restart adoption's Launch answer (agentLaunchResp.AgentKept).
+	agentKept bool
 	// teardown reaps the off-box workspace AFTER its in-sandbox agent is killed over
 	// REST. nil for an out-of-process `af agent-server` the caller owns. Run
 	// best-effort in Kill so a session kill also removes its sandbox; idempotent
@@ -90,6 +92,9 @@ type remoteAgentServer struct {
 	idPlaneKnown bool
 	idPlane      bool
 	features     []string
+	// frameFailUntil: composer-frame reads answer "cannot tell" without a
+	// network call until then (composerFrameBackoff).
+	frameFailUntil time.Time
 
 	// relays are the open loopback port relays (W5.1); Kill closes them.
 	relays map[*trackedRelayConn]struct{}
@@ -171,12 +176,17 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 		if s.inst != nil && resp.Conversation != nil {
 			s.inst.recordReportedConversationFrom(s.rc, *resp.Conversation)
 		}
+		if s.inst != nil {
+			s.inst.setLaunchResumed(resp.ResumedConversation)
+		}
 		if s.inst != nil && resp.SetupHookFailed != "" {
 			s.inst.noteSetupHookFailure(resp.SetupHookFailed)
 		}
+		s.watchSetup() // the sandbox's post_worktree_commands (#5571 W2.6)
 		if s.inst != nil && len(req.Tabs) > 0 {
 			s.inst.applyRestoreOutcome(req.Tabs, resp.TabsRestored, resp.TabsGone)
 		}
+		s.agentKept = s.restartAdoption && resp.AgentKept
 	}
 	return err
 }
@@ -283,13 +293,19 @@ func (s *remoteAgentServer) SendPrompt(prompt string) error {
 }
 
 func (s *remoteAgentServer) SendPromptWithStatus(prompt string) (PromptDeliveryStatus, error) {
+	return s.sendPromptWithStatusWithin(prompt, agentSendPromptCallTimeout)
+}
+
+// sendPromptWithStatusWithin is SendPromptWithStatus with the call's budget
+// given (see WithSendPromptBudget).
+func (s *remoteAgentServer) sendPromptWithStatusWithin(prompt string, timeout time.Duration) (PromptDeliveryStatus, error) {
 	// Adoption, counted before the write (#3865). SendPrompt above routes through
 	// here, so this is the one bump for both.
 	if err := s.noteAdoption(); err != nil {
 		return PromptNotDelivered, err
 	}
 	var resp agentSendPromptResp
-	if err := s.rc.callWithin("/v1/agent/send-prompt", agentSendPromptReq{Prompt: prompt}, &resp, agentSendPromptCallTimeout); err != nil {
+	if err := s.rc.callWithin("/v1/agent/send-prompt", agentSendPromptReq{Prompt: prompt}, &resp, timeout); err != nil {
 		return PromptCouldNotConfirm, err
 	}
 	if !resp.Status.Valid() {
@@ -427,9 +443,17 @@ type deadRemoteAgentServer struct {
 	// identity was restored from storage. There is still no agent-server client,
 	// but finishUserKill must be able to reap the sandbox itself after restart.
 	teardown func() error
+	// unbound marks a row that recorded a runtime on its host but has no client:
+	// its Alive answers ErrRemoteSandboxUnbound, never the absence sentinel.
+	unbound bool
 }
 
 var _ AgentServer = (*deadRemoteAgentServer)(nil)
+
+// ErrRemoteSandboxUnbound marks a clientless row that still records a runtime on
+// its host (#5571 W1.6). The workspace may be there with unpushed work, so this is
+// not absence evidence: restore must reattach or refuse, never replace.
+var ErrRemoteSandboxUnbound = errors.New("af has not reconnected to this session's sandbox since the daemon started")
 
 // ErrRemoteSandboxNotProvisioned marks the clientless AgentServer sentinel used
 // when af knows this session has no provisioned runtime to contact. It is
@@ -453,9 +477,15 @@ func (s *deadRemoteAgentServer) PreviewByID(string, bool) (PreviewSnapshot, erro
 }
 
 // Alive returns the typed not-provisioned error rather than an ordinary transport
-// error. Restore must re-provision an inert record after restart or a failed
-// recovery, while a real endpoint that merely cannot answer remains unknown.
-func (s *deadRemoteAgentServer) Alive() (bool, error) { return false, s.err() }
+// error. Restore may re-provision a record with no runtime to reattach, while a
+// real endpoint that merely cannot answer remains unknown, and so does a row whose
+// recorded runtime has not been reattached yet (unbound).
+func (s *deadRemoteAgentServer) Alive() (bool, error) {
+	if s.unbound {
+		return false, fmt.Errorf("%w (session %q)", ErrRemoteSandboxUnbound, s.title)
+	}
+	return false, s.err()
+}
 
 func (s *deadRemoteAgentServer) SendPrompt(string) error { return s.err() }
 
@@ -596,7 +626,7 @@ func (c *remoteAgentClient) doJSON(method, path string, req, resp any, timeout t
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("remote agent-server: %s %s: %w", method, path, c.scrubEndpointURL(err))
+		return tagRefusedDial(fmt.Errorf("remote agent-server: %s %s: %w", method, path, c.scrubEndpointURL(err)))
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -743,9 +773,12 @@ func (c *remoteAgentClient) createTab(id, kind, command, name string) (TabData, 
 // closeTab asks the sandbox to close the tab a stable id names — never an
 // ordinal. ErrTabGone when it names no live tab (reconstructed from the
 // envelope's tab_gone code), which a W4.4 reconciler reads as "already closed"
-// rather than a failure.
-func (c *remoteAgentClient) closeTab(id, gen string) error {
-	return c.call("/v1/agent/tab-close", agentTabCloseReq{ID: id, Gen: gen}, nil)
+// rather than a failure. TmuxName is the sandbox tmux session name the daemon's
+// durable record carries; a restarted sandbox that has no roster row and no
+// in-memory handle for the id spends it to kill the surviving session by name,
+// so "no record of the id" no longer false-confirms "gone".
+func (c *remoteAgentClient) closeTab(id, gen, tmuxName string) error {
+	return c.call("/v1/agent/tab-close", agentTabCloseReq{ID: id, Gen: gen, TmuxName: tmuxName}, nil)
 }
 
 // tabs reads the sandbox's roster: every tab with its stable id, kind, name,

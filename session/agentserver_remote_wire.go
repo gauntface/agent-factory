@@ -8,10 +8,12 @@ import (
 
 // --- wire structs: the /v1/agent/* request/response shapes (mirror PR1) ---
 //
-// These match daemon/agentserver_headless.go's agent* types field-for-field (the
-// server side). They are duplicated as unexported session types rather than
-// imported because daemon imports session (a cycle the other way); the shared
-// contract is the JSON tags, which the round-trip test pins.
+// These match the daemon's agent* types field-for-field (the server side —
+// daemon/agentserver_headless_control.go, with the launch acknowledgement in
+// daemon/agentserver_headless_workspace.go). They are duplicated as unexported
+// session types rather than imported because daemon imports session (a cycle
+// the other way); the shared contract is the JSON tags, which the round-trip
+// test pins.
 
 type agentLifecycleReq struct {
 	FirstTimeSetup bool `json:"first_time_setup"`
@@ -35,10 +37,16 @@ type agentLifecycleReq struct {
 // agentLaunchResp carries back the conversation the server launched or resumed.
 type agentLaunchResp struct {
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
+	// ResumedConversation is the id the launch resumed; absent when it resumed none (#8656).
+	ResumedConversation string `json:"resumed_conversation,omitempty"`
 	// TabsRestored and TabsGone answer a restart adoption's Tabs: the ids rebound
 	// to a live session, and the ids whose session tmux confirmed absent.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`
+	// AgentKept answers a restart adoption's launch: true when the agent's
+	// tmux session survived and was reattached, not respawned (#8672). A server
+	// built before the field omits it, which reads as a respawn.
+	AgentKept bool `json:"agent_kept,omitempty"`
 	// SetupHookFailed relays an in-sandbox setup-payload overlay failure the
 	// remote worktree create recorded (#6667).
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
@@ -114,8 +122,8 @@ type agentSendPromptResp struct {
 	Status PromptDeliveryStatus `json:"status"`
 }
 
-// agentBoundDraftStillStagedResp mirrors
-// daemon/agentserver_headless.go's agentBoundDraftStillStagedResponse — the
+// agentBoundDraftStillStagedResp mirrors the daemon's
+// agentBoundDraftStillStagedResponse (agentserver_headless_control.go) — the
 // closed enum alone crosses the wire; the daemon phrases it (#7546).
 type agentBoundDraftStillStagedResp struct {
 	Read StagedDraftRead `json:"read"`
@@ -127,7 +135,8 @@ type agentArchiveResp struct {
 
 // --- wire structs: the W4.3 stable-id tab surface (#5571) ---
 //
-// These mirror daemon/agentserver_headless.go's agentTab*/agentHealth* types
+// These mirror the daemon's agentTab* types (agentserver_headless_tabs.go) and
+// its agentHealth*/agentCPU* types (agentserver_headless_control.go)
 // field-for-field, the same duplication rule as the rest of this file: the JSON
 // tags are the contract, and the round-trip tests pin them.
 
@@ -156,6 +165,12 @@ type agentTabCloseReq struct {
 	// Gen makes the close conditional on the tab's incarnation, checked
 	// atomically on the sandbox (#5996). Empty closes whatever holds the id.
 	Gen string `json:"gen,omitempty"`
+	// TmuxName is the sandbox tmux session name the daemon's durable record
+	// carries. A restarted sandbox has no roster row and no in-memory handle for
+	// the id, so without a name to kill it would answer ErrTabGone for a session
+	// that is still alive. With the name, the close path kills the survivor by
+	// name the way settleRetainedTeardown/killTabCleanupSession already do.
+	TmuxName string `json:"tmux_name,omitempty"`
 }
 
 // agentTabsResp is the sandbox's roster: every tab as TabData, exit evidence

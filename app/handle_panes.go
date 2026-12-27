@@ -88,9 +88,14 @@ func (m *home) focusedOpenPane() *store.OpenPane {
 // selection — nil while the cursor rests on a section header — never the
 // store's sticky display binding (#5154 review): pushSelection deliberately
 // leaves that binding in place on a header click, and a title still naming it
-// would claim a cursor position the tree is not showing.
+// would claim a cursor position the tree is not showing. The same holds while
+// the Automations or Projects rail has focus (#8569): the cursor is on a task
+// or project row there, and the tree's last row is not under it.
 func (m *home) paneSelectionHint(p *store.OpenPane) string {
 	if p == nil {
+		return ""
+	}
+	if active := m.ring.Active(); active == layout.RegionAutomations || active == layout.RegionProjects {
 		return ""
 	}
 	selected := m.sidebar.GetSelectedInstance()
@@ -246,7 +251,7 @@ func (m *home) hidePane(p *store.OpenPane) {
 	} else {
 		m.ring.Focus(layout.RegionTree)
 	}
-	m.suppressPanePreviewForSelection(focusedAfter)
+	m.suppressPanePreviewForSelection(focusedAfter, false)
 	m.syncFocus()
 }
 
@@ -288,7 +293,8 @@ func paneFocusReservedKey(msg tea.KeyMsg) bool {
 // pane is consumed but leaves focus where it is.
 func (m *home) focusAdjacentPane(delta int) tea.Cmd {
 	var refresh tea.Cmd
-	if m.panePreviewTxn != nil {
+	dismissedPreview := m.panePreviewTxn != nil
+	if dismissedPreview {
 		m.suppressActivePanePreview()
 		m.cancelPanePreview(true)
 		refresh, _ = m.panesRefresh(m.attached.Load())
@@ -321,6 +327,14 @@ func (m *home) focusAdjacentPane(delta int) tea.Cmd {
 		return refresh
 	}
 	m.focusRegion(layout.PaneRegion(m.visiblePanes[next].ID()))
+	if dismissedPreview {
+		// suppressActivePanePreview above keyed a durable suppression on the
+		// outgoing owner, which the idle tick on the destination pane would not
+		// match; replace it with a tickOnly one for the same target (see
+		// panePreviewSuppression.tickOnly). The early returns above leave focus
+		// on the outgoing owner, where that suppression still holds.
+		m.suppressPanePreviewForSelection(m.focusedOpenPane(), true)
+	}
 	return refresh
 }
 
@@ -670,6 +684,14 @@ func (m *home) enterPane(p *store.OpenPane, replayKey *tea.KeyMsg) (tea.Model, t
 	// body click on a previewed web tab rebinds the pane to it, and without this the
 	// unstreamable tab would fall through to a full-screen attach instead of the
 	// "view it in the web UI" message.
+	// A Docs tab opens the read-only Docs view (#8449 TP-9) on Enter or a
+	// click; a typed rune is pane input with nowhere to go, so it opens nothing.
+	if _, isDocs := docsTabSlug(p.Instance(), p.Tab()); isDocs && replayKey != nil && isSwitchTypingKey(*replayKey) {
+		return m, commitCmd
+	}
+	if docsCmd, ok := m.openDocsViewIfDocsTab(p.Instance(), p.Tab()); ok {
+		return m, tea.Batch(commitCmd, docsCmd)
+	}
 	if webErr := webTabAttachGuard(p.Instance(), p.Tab()); webErr != nil {
 		return m, tea.Batch(commitCmd, m.handleNotice(webErr))
 	}
@@ -713,6 +735,9 @@ func (m *home) handleEnterPane(p *store.OpenPane) (tea.Model, tea.Cmd) {
 	// is what gets attached. Without this, Enter/`o` on such a pane dials a PTY
 	// stream for a tab that has none and surfaces the low-level attach failure
 	// rather than the message telling the user where to actually view it.
+	if cmd, ok := m.openDocsViewIfDocsTab(instance, p.Tab()); ok {
+		return m, cmd
+	}
 	if err := webTabAttachGuard(instance, p.Tab()); err != nil {
 		return m, m.handleNotice(err)
 	}

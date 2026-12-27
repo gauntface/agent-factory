@@ -145,6 +145,11 @@ type CreateSessionRequest struct {
 
 type CreateSessionResponse struct {
 	Instance session.InstanceData `json:"instance"`
+	// BackendNote says the repo's checked-in `backend` overrode the caller's
+	// default_backend (#5571 W10.6), so every create surface can tell the user
+	// where the session actually runs. Empty otherwise; an older daemon never
+	// sets it.
+	BackendNote string `json:"backend_note,omitempty"`
 	// The response stays successful on a committed failure — a create that
 	// retained and durably recorded its session/workspace (#3233) — so every
 	// transport keeps Instance and clients can address the retained row
@@ -256,6 +261,10 @@ type ArchiveSessionRequest struct {
 	// docker and hook sessions keep no host directory to leave in place, so they
 	// push whatever this says.
 	Push bool `json:"push,omitempty"`
+	// Force archives a session whose sandbox is removed even though its
+	// proposal working copy holds text that was never checkpointed (#8654),
+	// which the archive otherwise refuses.
+	Force bool `json:"force,omitempty"`
 }
 
 type ArchiveSessionResponse struct {
@@ -424,6 +433,17 @@ type DeliverPromptRequest struct {
 	// claimed session rather than landing top-level. Ignored when the prompt
 	// lands in an existing session.
 	SessionID string `json:"session_id,omitempty"`
+	// Deliver is the owning task's delivery mode (task.Task.Deliver). "mail"
+	// stores Prompt as af mail from task:<TaskID> to Title with MailSubject as
+	// its subject, instead of typing it (daemon/task_mail.go). Daemon-internal
+	// like TaskID: gob loopback only, so no client can ask an ordinary
+	// send-prompt to forge task mail.
+	Deliver     string `json:"-"`
+	MailSubject string `json:"-"`
+	// deliverDefaulted records, inside the daemon, that Deliver was resolved
+	// from no stored choice (#8685 item 2): mail stored that way carries the
+	// default's payload. Unexported, so it never crosses the wire.
+	deliverDefaulted bool
 }
 
 // DeliverPromptResponse reports how the prompt was handled. Status is "started"
@@ -764,6 +784,16 @@ type PingResponse struct {
 	// two releases honors one and silently drops the other.
 	DeliverHostPick bool `json:"deliver_host_pick,omitempty"`
 	TaskHost        bool `json:"task_host,omitempty"`
+	// TaskDeliverMail: the daemon honors Task.Deliver / TaskUpdate.Deliver
+	// (task/deliver.go). An older daemon drops the field and the task would
+	// keep typing its prompt into the session, so a client setting "mail"
+	// must see true here first.
+	TaskDeliverMail bool `json:"task_deliver_mail,omitempty"`
+	// TaskDeliverPrompt: the daemon keeps an explicit "prompt" and resolves
+	// no choice per run (task.ResolveDelivery). An older daemon stores
+	// "prompt" as no choice, which a later daemon mails, so a client setting
+	// "prompt" must see true here first.
+	TaskDeliverPrompt bool `json:"task_deliver_prompt,omitempty"`
 	// ConfigHostsEdit: the daemon honors SetConfigValueRequest.HostsEdit. An older
 	// daemon drops the field, so an edit must see true here first.
 	ConfigHostsEdit bool `json:"config_hosts_edit,omitempty"`

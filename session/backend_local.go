@@ -439,6 +439,12 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		// that did not run, is non-blocking like the hook failure itself, but the
 		// row must say so (#6667, #7079, #7084).
 		i.noteWorktreeSetup(gw)
+		if gw.ContinuedOriginBranch() {
+			i.mu.Lock()
+			i.continuedOriginBranch = true
+			i.touchLocked()
+			i.mu.Unlock()
+		}
 
 		// Inject Agent Factory instructions into the session. The daemon create
 		// path supplies a command frozen after provisioning and before process
@@ -457,7 +463,7 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 			if prepared.conversation.HasID() {
 				i.SetAgentConversation(prepared.conversation)
 			}
-			i.setLaunchStartedOnCarried(prepared.startedOnCarried)
+			i.setLaunchResumed("")
 		} else {
 			// The pre-rewrite command is resolved once and kept with the proof it
 			// produces. A prepared create carries both from its earlier freeze.
@@ -880,7 +886,7 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 	// create path hermetic. Reuse the dead tab's OWN persisted tmux name rather than
 	// re-deriving from its display name (#1957): the session it names is dead, so
 	// retaking it is free, and it cannot collide with a renamed tab's live session.
-	// uniqueTabTmuxName covers only a legacy single-shell row whose TmuxName predates
+	// uniqueTabTmuxNameReserving covers only a legacy single-shell row whose TmuxName predates
 	// that field. Names derived this pass are RESERVED as they are chosen — not
 	// recomputed against the stale snapshot, which never learns them — so two
 	// nil-TmuxName dead shells cannot resolve to the same token and collide on the

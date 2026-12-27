@@ -73,14 +73,15 @@ import (
 // stays put: a transient fault must not permanently set aside a record that
 // may be fine. It survives only until the recorder's next write, whose atomic
 // rename replaces it. At the END, the record is retired at the explicit Kill
-// RPC — the handler in daemon/agentserver_headless.go (#7897). Row-removal
+// RPC — the handler in daemon/agentserver_headless_control.go (#7897). Row-removal
 // kills (af sessions kill, create-cleanup) and archive teardown both call it;
 // archive keeping its row is safe because archive refuses a session with an
 // in-flight swap (daemon/archive.go). Every other path that ends the process
-// keeps it: a crashed server never ran Kill at all, and a signal-driven kill
-// — a host reboot's SIGTERM, a restart's pre-launch stopUnadoptedServer —
-// survives for the reattach's restart to rehydrate in this same dir (#7862);
-// the mktemp reap's own rm -rf covers the SIGTERM-then-reap case. A record
+// keeps it: a crashed server never ran Kill at all, and a signal — a host
+// reboot's SIGTERM, a restart's pre-launch stopUnadoptedServer — reaches no
+// Kill either (#8737), so the record survives for the reattach's restart to
+// rehydrate in this same dir (#7862); the reap's rm -rf covers the
+// signal-then-reap case. A record
 // can also outlive its row — af reset, or a kill a dead server never answered
 // — which is harmless: it sits in a per-generation mktemp dir no later
 // generation reuses, so nothing loads it into a new generation's recorder.
@@ -415,14 +416,14 @@ func (i *Instance) InstallDurableAccountSwapRecord(dir, key string) error {
 }
 
 // RetireDurableAccountSwapRecord removes the recorder's durable record at the
-// explicit Kill RPC — the handler in daemon/agentserver_headless.go is the
-// only caller (#7897): af sessions kill and create-cleanup remove the session
+// explicit Kill RPC — the handler in daemon/agentserver_headless_control.go is
+// the only caller (#7897): af sessions kill and create-cleanup remove the session
 // row there, and archive teardown retires on a row it keeps — safe because
-// archive refuses a session with an in-flight swap (daemon/archive.go). Every
-// signal-driven path into the same backend kill — a host reboot's SIGTERM, a
-// restart's pre-launch stopUnadoptedServer — keeps the record: the reattach
-// restarts the server in this same session dir and rehydrates it (#7862), and
-// the mktemp reap's own rm -rf covers the SIGTERM-then-reap case. A record
+// archive refuses a session with an in-flight swap (daemon/archive.go). A
+// signal — a host reboot's SIGTERM, a restart's pre-launch stopUnadoptedServer
+// — reaches no kill at all (#8737) and keeps the record: the reattach restarts
+// the server in this same session dir and rehydrates it (#7862), and the
+// reap's rm -rf covers the signal-then-reap case. A record
 // that still outlives its row — af reset, a kill a dead server never answered
 // — sits in a per-generation mktemp dir no later generation reuses, so it can
 // never be loaded into a new generation's recorder. A missing store or file

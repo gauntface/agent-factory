@@ -58,7 +58,12 @@ type autoAccountSwap struct {
 	// an earlier refusal carries only that refusal's projection there, and
 	// counting it would wedge every retry behind a wall no retraction can
 	// retire (#6915 review).
-	instance    *session.Instance
+	instance *session.Instance
+	// engine marks a move the account-handoff engine decided (#6776): its
+	// candidates are the engine's order, and admitHandoffSwap — never the
+	// limit scheduler's admission — admits it.
+	engine      bool
+	counted     bool // recorded on the switch-loop ledger (countHandoffMove)
 	alreadySet  bool
 	fallbackDue bool
 	fellBack    bool
@@ -107,13 +112,10 @@ func (m *Manager) setLimitReached(instance *session.Instance, resetAt time.Time,
 	instance.SetLimitReachedAtEvidence(resetAt, evidence, banner, false)
 }
 
-func (m *Manager) setLimitReachedAtEpoch(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner, epoch uint64, authoritative bool) bool {
+func (m *Manager) setLimitReachedAtEpoch(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner, epoch uint64, authoritative, freshRefusal bool) bool {
 	m.accountLimitMu.Lock()
 	defer m.accountLimitMu.Unlock()
-	if authoritative {
-		return instance.SetLimitReachedAtEpochAuthoritative(resetAt, evidence, banner, epoch)
-	}
-	return instance.SetLimitReachedAtEpoch(resetAt, evidence, banner, epoch)
+	return instance.SetLimitReachedAtEpochSighting(resetAt, evidence, banner, epoch, authoritative, freshRefusal)
 }
 
 // freshRuntime marks a sighting read off the just-spawned incoming pane — the
@@ -312,10 +314,7 @@ func (m *Manager) accountSwapOpportunityFromFactsWithEvidence(
 	}
 	current, currentAuto := instance.AccountSelection()
 	limitedAccount, _ := instance.LimitAccount()
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	root := instanceConfigRoot(instance)
 	resolved, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, global)
 	if err != nil {
 		return nil, fmt.Errorf("resolve limit account candidates for %q: %w", instance.Title, err)
@@ -323,26 +322,10 @@ func (m *Manager) accountSwapOpportunityFromFactsWithEvidence(
 	if len(resolved.LimitAccountCandidates) == 0 {
 		return nil, nil
 	}
-	home, err := config.GetConfigDir()
-	if err != nil {
-		return nil, fmt.Errorf("locate registered accounts for %q: %w", instance.Title, err)
-	}
-	registered, err := agentaccount.List(home, agent)
-	if err != nil {
-		return nil, fmt.Errorf("list registered %s accounts for %q: %w", agent, instance.Title, err)
-	}
-
-	limited, err := m.limitedAccountsForSwap(agent, loadEvidence)
+	candidates, err := m.selectSwapCandidates(instance.Title, agent, current, currentAuto, resolved.LimitAccountCandidates, loadEvidence)
 	if err != nil {
 		return nil, err
 	}
-	candidates := quota.SelectAccountCandidates(quota.AccountSelection{
-		CurrentAccount:      current,
-		CurrentAutoSelected: currentAuto,
-		Candidates:          resolved.LimitAccountCandidates,
-		Registered:          registered,
-		Limited:             limited,
-	})
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -356,6 +339,32 @@ func (m *Manager) accountSwapOpportunityFromFactsWithEvidence(
 		agent:                agent,
 		instance:             instance,
 	}, nil
+}
+
+// selectSwapCandidates reads the agent's registered accounts and its
+// still-excluding limit evidence, and answers which of candidates, in their
+// given order, may replace current. Any failed read is an error, never an
+// empty list that looks like "no account".
+func (m *Manager) selectSwapCandidates(title, agent, current string, currentAuto bool, candidates []string, loadEvidence accountLimitEvidenceLoader) ([]string, error) {
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return nil, fmt.Errorf("locate registered accounts for %q: %w", title, err)
+	}
+	registered, err := agentaccount.List(home, agent)
+	if err != nil {
+		return nil, fmt.Errorf("list registered %s accounts for %q: %w", agent, title, err)
+	}
+	limited, err := m.limitedAccountsForSwap(agent, loadEvidence)
+	if err != nil {
+		return nil, err
+	}
+	return quota.SelectAccountCandidates(quota.AccountSelection{
+		CurrentAccount:      current,
+		CurrentAutoSelected: currentAuto,
+		Candidates:          candidates,
+		Registered:          registered,
+		Limited:             limited,
+	}), nil
 }
 
 // preflightAccountSwapCandidates is the candidate-specific half of admission.
@@ -467,13 +476,19 @@ func (m *Manager) commitNewAccountSwapIdentity(
 ) (fallbackEligible bool, settle func() error, err error) {
 	fallbackDue := scheduled.fallbackDue
 	var admitted *autoAccountSwap
-	if scheduled.manual {
+	switch {
+	case scheduled.manual:
 		admitted, err = m.admitManualAccountSwap(instance, scheduled)
-	} else {
+	case scheduled.engine:
+		admitted, err = m.admitHandoffSwap(instance, global, scheduled.candidates)
+	default:
 		admitted, err = m.admitAccountSwap(instance, global)
 	}
 	if err != nil {
 		return true, nil, fmt.Errorf("no configured account can replace the limited identity for %q: %w", requestedTitle, err)
+	}
+	if err := m.countHandoffMove(repoID, instance, admitted); err != nil {
+		return true, nil, err
 	}
 	admitted.fallbackDue = fallbackDue
 	// Update the scheduler-owned opportunity too: the first candidate can be
@@ -502,7 +517,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 		// the checkpoint, so the pending record only ever claims a conversation
 		// the new account already holds (#4367). A failed copy re-plans a
 		// stated fresh start; only an unplannable fallback is an error here.
-		err = instance.CarryAccountSwapConversation()
+		err = restoreOriginBeforeCheckpoint(instance, scheduled, instance.CarryAccountSwapConversation())
 	}
 	if err != nil {
 		if errors.Is(err, session.ErrAccountSwapAgentTeardownBlind) {
@@ -592,7 +607,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 // revalidateGoneAccountSwap re-plans a committed replacement whose runtime is
 // gone. If it had already been launched on a carried conversation, the new
 // account may be unable to run that resume, so this launch starts fresh and
-// its notice says why (#4367).
+// its notice says why (#4367) — unless the swap requires carry (#6776).
 func revalidateGoneAccountSwap(instance *session.Instance, to string) error {
 	if err := instance.AbandonCarriedConversationAfterFailedLaunch(to); err != nil {
 		return err
@@ -768,7 +783,7 @@ func (m *Manager) settleReplacementRuntime(
 		// no-op rather than re-stamping the wall's instant (#6880); launched is
 		// the fresh-runtime bit — a wall out of a pane this attempt spawned is
 		// always a new sighting.
-		banner := session.LimitBanner{Prefix: limitErr.BannerPrefix, Count: limitErr.BannerCount}
+		banner := limitBannerOf(limitErr)
 		var parkErr error
 		if swap.manual {
 			m.accountLimitMu.Lock()

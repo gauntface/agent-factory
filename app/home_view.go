@@ -196,7 +196,7 @@ func (m *home) View() string {
 	}
 
 	if m.snapshotUnavailable && m.state == stateDefault {
-		return m.fullScreenRecovery("Cannot reach the daemon", "Previous sessions are retained · retrying automatically.",
+		return m.fullScreenRecovery("Cannot reach the daemon", m.snapshotUnavailableDetail(),
 			"Check the daemon connection.")
 	}
 
@@ -236,7 +236,10 @@ func (m *home) View() string {
 		// that. Advertising `s` for a row that would no-op is a real problem, but
 		// a PROJECTION one — those rows should not be in the store — and
 		// re-prioritizing this message would paper over it in the wrong layer.
-		case m.store.NumInstances() > 0:
+		//
+		// The row the create form is naming is not a session until submit
+		// (#8757), so it does not turn the first run into "No panes".
+		case m.store.NumInstances() > m.namingRows():
 			cols = append(cols, ui.EmptyWorkspace(m.lastLayout.Workspace))
 		case m.repoRoot == "" && m.projects.Degraded():
 			cols = append(cols, ui.RecoveryScreen(m.lastLayout.Workspace, "Cannot load projects", "The project registry is unavailable.", "Check the project registry.", true))
@@ -251,6 +254,11 @@ func (m *home) View() string {
 			cols = append(cols, ui.FirstRunWorkspace(m.lastLayout.Workspace))
 		}
 	}
+	// The answer key (i) targets the sidebar cursor's row, not whichever pane
+	// the banner renders, so each pane advertises the key only when its
+	// effective instance is that session (#8448 fix). Resolved once: every
+	// pane shares the same cursor-derived target this frame.
+	answerTarget := m.sidebar.RowVerbTarget()
 	for i, p := range m.visiblePanes {
 		if i > 0 {
 			cols = append(cols, m.renderDivider(i-1))
@@ -258,6 +266,7 @@ func (m *home) View() string {
 		if w := m.paneWindows[p.ID()]; w != nil {
 			w.SetSidebarSelected(m.paneMatchesSelection(p))
 			w.SetSelectionHint(m.paneSelectionHint(p))
+			w.SetAnswerTarget(answerTarget)
 			w.SetDropTarget(m.tabDragDropTargetRegion() == layout.PaneRegion(p.ID()))
 			cols = append(cols, w.View())
 		}
@@ -305,12 +314,21 @@ func (m *home) View() string {
 		return placeOverlay(fg, mainView)
 	} else if m.state == stateSelectProgram || m.state == stateSelectHandoffAgent ||
 		m.state == stateSelectBackend || m.state == stateSelectAccount ||
-		m.state == stateSelectHandoffResolve {
+		m.state == stateSelectHandoffResolve || m.state == stateFilterRail ||
+		m.state == stateSelectProposal {
 		if m.selectionOverlay == nil {
 			log.ErrorLog.Printf("selection overlay is nil")
 		}
 		fg := m.selectionOverlay.Render()
 		m.selectionOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
+		return placeOverlay(fg, mainView)
+	} else if m.state == stateAnswerQuestion && m.answerOverlay != nil {
+		fg := m.answerOverlay.Render()
+		m.answerOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
+		return placeOverlay(fg, mainView)
+	} else if m.state == stateAnsweredQuestions && m.answeredOverlay != nil {
+		fg := m.answeredOverlay.Render()
+		m.answeredOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
 		return placeOverlay(fg, mainView)
 	} else if m.state == stateSelectTabKind {
 		if m.selectionOverlay == nil {
@@ -320,7 +338,8 @@ func (m *home) View() string {
 		fg := m.selectionOverlay.Render()
 		m.selectionOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
 		return placeOverlay(fg, mainView)
-	} else if m.state == statePromptInput || m.state == stateJumpTab || m.state == stateRenameTab {
+	} else if m.state == statePromptInput || m.state == stateJumpTab || m.state == stateRenameTab ||
+		m.state == stateNameProposal {
 		// These states drive the same promptOverlay — the naming form's initial-prompt
 		// field, the jump-to-tab prompt (#3021), and the rename-tab prompt. They differ
 		// in who owns the answer, not in how a single line of text is drawn.
@@ -329,6 +348,8 @@ func (m *home) View() string {
 			return mainView
 		}
 		return placeOverlay(m.promptOverlay.Render(), mainView)
+	} else if m.state == stateDocsView && m.docsView != nil {
+		return placeOverlay(m.renderDocsOverlay(), mainView)
 	} else if m.state == stateHooks {
 		return m.placePaneOverlay(m.renderHooksOverlay(), mainView, m.hooksPane)
 	} else if m.state == stateTasks {

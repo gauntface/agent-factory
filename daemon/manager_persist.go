@@ -61,7 +61,7 @@ var testHookPersistInstanceData = func(string, session.InstanceData) error { ret
 // "key by stable id, not title/ordinal" class as #1678/#1738): if a record with
 // the same title carries a DIFFERENT stable id, a kill/recreate has replaced the
 // session out from under this writer, so it REFUSES to write rather than clobber
-// the new instance's identity with the caller's stale data. stableIDMatchesForDaemon
+// the new instance's identity with the caller's stale data. stableIDCompatible
 // treats an empty id on either side as a match, so legacy records without a
 // stored id, and callers whose in-memory instance predates the id, still persist.
 // Errors when no record with that title exists (the caller already resolved a
@@ -74,53 +74,90 @@ var testHookPersistInstanceData = func(string, session.InstanceData) error { ret
 var errStorageIdentityChanged = errors.New("identity changed in storage")
 
 func persistInstanceData(repoID string, data session.InstanceData) error {
-	data = data.ForStorage()
-	if err := testHookPersistInstanceData(repoID, data); err != nil {
-		return err
+	errs, fileErr := persistInstancesData(repoID, []session.InstanceData{data})
+	if fileErr != nil {
+		return fileErr
 	}
-	found := false
-	sameTitleDifferentID := false
-	if err := config.UpdateRepoInstances(repoID, func(raw json.RawMessage) (json.RawMessage, error) {
-		var existing []session.InstanceData
-		if err := json.Unmarshal(raw, &existing); err != nil {
-			return nil, fmt.Errorf("failed to parse existing instances: %w", err)
+	return errs[0]
+}
+
+// persistInstancesData is persistInstanceData for several rows of one repo in
+// ONE read-modify-write of its instances file. errs holds each row's own
+// outcome, in order; fileErr is a failure of the file itself, which no row
+// reached, and is returned with errs nil. Every row is matched and refused
+// exactly as persistInstanceData matches and refuses it, and a refused or
+// hook-failed row leaves the others to land. One write matters on a large
+// home: a write re-reads and re-serializes every stored row, so a pass that
+// flags thousands of rows one write at a time cost thousands of whole-file
+// rewrites (#6976).
+func persistInstancesData(repoID string, rows []session.InstanceData) (errs []error, fileErr error) {
+	errs = make([]error, len(rows))
+	pending := make(map[int]session.InstanceData, len(rows))
+	for i, data := range rows {
+		data = data.ForStorage()
+		if err := testHookPersistInstanceData(repoID, data); err != nil {
+			errs[i] = err
+			continue
 		}
-		// Prefer the row whose stable id matches; only if NO same-titled row
-		// shares this id do we treat it as an identity change. Scanning the whole
-		// slice (rather than deciding on the first title hit) keeps a stray
-		// duplicate-title row — a foreign id ordered before the real one — from
-		// masking the legitimate write and failing a live caller (Greptile P1).
-		match := -1
-		for i := range existing {
-			if existing[i].Title != data.Title {
-				continue
+		pending[i] = data
+	}
+	if len(pending) == 0 {
+		return errs, nil
+	}
+	found := make(map[int]bool, len(pending))
+	sameTitleDifferentID := make(map[int]bool)
+	// Only the matched rows are encoded; every other stored row keeps its bytes
+	// (config.UpdateRepoInstanceRows, #6976).
+	written, err := config.UpdateRepoInstanceRows(repoID, func(keys []config.InstanceRowKey) (map[int]json.RawMessage, error) {
+		byTitle := make(map[string][]int, len(keys))
+		for j, key := range keys {
+			byTitle[key.Title] = append(byTitle[key.Title], j)
+		}
+		replacements := make(map[int]json.RawMessage, len(pending))
+		for i, data := range pending {
+			// Prefer the row whose stable id matches; only if NO same-titled row
+			// shares this id do we treat it as an identity change. Scanning every
+			// same-titled row (rather than deciding on the first) keeps a stray
+			// duplicate-title row — a foreign id ordered before the real one —
+			// from masking the legitimate write and failing a live caller
+			// (Greptile P1).
+			for _, j := range byTitle[data.Title] {
+				if stableIDCompatible(keys[j].ID, data.ID) {
+					row, err := json.Marshal(data)
+					if err != nil {
+						return nil, fmt.Errorf("failed to encode instance %q: %w", data.Title, err)
+					}
+					replacements[j] = row
+					keys[j].ID = data.ID
+					found[i] = true
+					break
+				}
+				// A same-titled record with a different stable id belongs to a
+				// different (newer) session; never overwrite its identity.
+				sameTitleDifferentID[i] = true
 			}
-			if stableIDMatchesForDaemon(existing[i].ID, data.ID) {
-				match = i
-				break
-			}
-			// A same-titled record with a different stable id belongs to a
-			// different (newer) session; never overwrite its identity.
-			sameTitleDifferentID = true
 		}
-		if match >= 0 {
-			existing[match] = data
-			found = true
-			return json.MarshalIndent(existing, "", "  ")
+		// No replacement leaves the file unchanged; the caller turns !found /
+		// sameTitleDifferentID into an error below.
+		return replacements, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// This process's own write is read back by the next poll as a cache hit
+	// rather than a re-parse of every stored row (#6976).
+	refreshRepoFileCache.NoteWrite(repoID, written)
+	refreshRowOutcomes.noteWrite(repoID, written)
+	for i, data := range pending {
+		switch {
+		case found[i]:
+		case sameTitleDifferentID[i]:
+			errs[i] = fmt.Errorf("instance %q %w", data.Title, errStorageIdentityChanged)
+		default:
+			errs[i] = fmt.Errorf("instance %q not found in storage", data.Title)
 		}
-		// Leave the file unchanged when no matching-id record exists; the caller
-		// turns !found / sameTitleDifferentID into an error below.
-		return raw, nil
-	}); err != nil {
-		return err
 	}
-	if !found && sameTitleDifferentID {
-		return fmt.Errorf("instance %q %w", data.Title, errStorageIdentityChanged)
-	}
-	if !found {
-		return fmt.Errorf("instance %q not found in storage", data.Title)
-	}
-	return nil
+	return errs, nil
 }
 
 // renameInstanceDataTitle rewrites the on-disk record currently stored under
@@ -147,7 +184,7 @@ func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceDa
 		// holds. Drop any such ghost before the collision check so the rename
 		// REPLACES the ghost instead of writing a second same-titled record beside
 		// it (#1951). Without this the ghost's empty ID also makes
-		// stableIDMatchesForDaemon report a match, so the collision guard below
+		// stableIDCompatible report a match, so the collision guard below
 		// never fires and the duplicate persists silently — two rows sharing one
 		// title, i.e. instances.json corruption.
 		kept := existing[:0]
@@ -159,7 +196,7 @@ func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceDa
 		}
 		existing = kept
 		for i := range existing {
-			if existing[i].Title == newData.Title && !stableIDMatchesForDaemon(existing[i].ID, newData.ID) {
+			if existing[i].Title == newData.Title && !stableIDCompatible(existing[i].ID, newData.ID) {
 				return nil, fmt.Errorf("cannot rename archived session to %q: another session already holds that title", newData.Title)
 			}
 		}
@@ -167,7 +204,7 @@ func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceDa
 			if existing[i].Title != oldTitle {
 				continue
 			}
-			if !stableIDMatchesForDaemon(existing[i].ID, newData.ID) {
+			if !stableIDCompatible(existing[i].ID, newData.ID) {
 				continue
 			}
 			existing[i] = newData

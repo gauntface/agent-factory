@@ -3,8 +3,9 @@
 //
 // Layout: Open is handed a per-repository directory (the daemon passes
 // <AF home>/mail/<repoID>/), created 0700 if missing. Inside it,
-// mail.jsonl holds one JSON event per line. Three event kinds exist: a
-// "message" event carries a whole message; "handled" and "nudged" events
+// mail.jsonl holds one JSON event per line. The core event kinds: a
+// "message" event carries a whole message; "handled", "nudged" and
+// "flagged" events
 // carry (message id, recipient, time) — handled and nudged state is per
 // recipient, so a message expanded from a group is acknowledged by each
 // member separately. Every line stamps a format version ("v"); a reader
@@ -60,13 +61,15 @@ const (
 	MaxBodyBytes = 64 * 1024
 	// MaxPayloadBytes caps the machine-readable payload.
 	MaxPayloadBytes = 8 * 1024
-	// MaxUnhandledMessages caps the number of messages in one store that
-	// still have at least one recipient who has not handled them. A send
-	// past the cap is refused; old mail is never dropped to make room.
+	// MaxUnhandledMessages caps the number of messages one recipient's
+	// mailbox holds that the recipient has not handled (#8833). A send to a
+	// full mailbox is refused, and only that mailbox's mail: other mailboxes
+	// in the project keep working. Old mail is never dropped to make room.
 	MaxUnhandledMessages = 10000
 	// DefaultRetention is how long fully handled mail survives compaction.
 	// Unhandled mail is never dropped whatever its age (decided 2026-12-09,
-	// see #8235).
+	// see #8235), and neither is a structured `af ask` question nor the
+	// answer that settled it (decided 2026-12-17, keepForQuestion).
 	DefaultRetention = 30 * 24 * time.Hour
 )
 
@@ -77,11 +80,14 @@ var (
 	ErrPayloadTooLarge      = errors.New("mail payload exceeds the 8 KiB limit")
 	ErrPayloadNotObject     = errors.New("mail payload is not a JSON object")
 	ErrSubjectNotSingleLine = errors.New("mail subject must be a single line — put the detail in --body")
-	ErrUnhandledCap         = errors.New("mail store is at the 10,000 unhandled-message cap")
-	ErrUnknownType          = errors.New("unknown mail message type")
-	ErrNotFound             = errors.New("mail message not found")
-	ErrNotRecipient         = errors.New("address is not a recipient of this mail message")
-	ErrInvalidAddress       = errors.New("invalid mail address")
+	// ErrUnhandledCap keeps its released text: a released af on the gob socket
+	// maps exit code 3 by matching it. The wrapped sentence names the full
+	// mailbox (#8833).
+	ErrUnhandledCap   = errors.New("mail store is at the 10,000 unhandled-message cap")
+	ErrUnknownType    = errors.New("unknown mail message type")
+	ErrNotFound       = errors.New("mail message not found")
+	ErrNotRecipient   = errors.New("address is not a recipient of this mail message")
+	ErrInvalidAddress = errors.New("invalid mail address")
 	// ErrDurabilityUnconfirmed marks an event whose bytes landed in full but
 	// whose fsync/close failed — the record IS indexed (the store keeps index
 	// and file consistent on a landed line), so callers must not treat it as
@@ -107,9 +113,17 @@ type Message struct {
 	ReplyTo    string          `json:"reply_to,omitempty"`
 	Payload    json.RawMessage `json:"payload,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	// NoWake leaves the message out of wake-on-mail: the daemon's mail pump
+	// never nudges a recipient on its account (`af mail send --no-wake`,
+	// #8235). Stored, so a restart keeps it; a release that predates it reads
+	// the line and ignores the field.
+	NoWake bool `json:"no_wake,omitempty"`
 	// HandledAt/NudgedAt are keyed by recipient. HandledAt is set by
 	// MarkHandled (the check path); NudgedAt by MarkNudged (the mail pump,
 	// PR 5).
 	HandledAt map[string]time.Time `json:"-"`
 	NudgedAt  map[string]time.Time `json:"-"`
+	// FlaggedAt is set by MarkFlagged: the daemon raised "needs you" on the
+	// recipient because the message sat unhandled past the pump's window.
+	FlaggedAt map[string]time.Time `json:"-"`
 }

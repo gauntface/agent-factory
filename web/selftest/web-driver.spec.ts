@@ -160,8 +160,8 @@ const RAIL_STEP_SETTLE_MS = 5_000;
  *  `index` is the row's POSITION in the rail, and that choice is load-bearing (#2893).
  *  Two earlier attempts were both wrong:
  *
- *    * the TITLE churns — rowTitle (web/src/status.ts) prepends `[lost] `,
- *      `[deleting] `, `[model changed] `, so a repaint under the Lost -> Ready churn of
+ *    * the TITLE churns — rowTitleParts (web/src/status.ts) adds `[lost] `,
+ *      `[deleting] `, `[model changed] ` before the name, so a repaint under the Lost -> Ready churn of
  *      #2813 looks like a step with the selection never moving;
  *    * the BRANCH collides — sessionRow renders `s.branch || "—"`, so every row without
  *      a branch shares one identity, and a real move between two of them looks like no
@@ -1854,8 +1854,11 @@ test("#2458 mobile (375px): the phone appbar carries no live indicator", REAL_FI
     await openTokenless(p);
     await expect(p.locator(".af-app")).toHaveAttribute("data-live", "open");
 
-    // With no session open the More menu has nothing to hold, so it is not offered.
-    await expect(p.locator(".af-appbar-more")).toBeHidden();
+    // The More menu always holds Notifications (#8796), the phone's only way to
+    // it, so it is offered with no session open; what it must not carry, here or
+    // in the bar, is a live indicator.
+    await expect(p.locator(".af-appbar-more")).toBeVisible();
+    await expect(p.locator(".af-appbar-tools .af-notify")).toHaveCount(1);
     await expect(p.locator(".af-appbar .af-live")).toHaveCount(0);
     await expect(p.locator(".af-appbar")).not.toContainText("Live");
     await expect(p.locator(".af-appbar")).not.toContainText("Connecting…");
@@ -7110,7 +7113,10 @@ test("tasks view edit (#1935): the Edit form is seeded from the task, and a chan
   // leaves the toggle's bit as-stored (the field-level merge, #1700).
   expect(updateBody?.id, "UpdateTask must target the id AddTask minted").toBe(addedTaskId);
   expect(updateBody?.update?.cron_expr).toBe(newCron);
-  expect(updateBody?.update?.watch_cmd, "switching to/keeping cron clears watch_cmd").toBe("");
+  // The task was created with cron and no watch_cmd, so an edit that stays on cron
+  // carries it through patchedWatchCmd as `undefined` (#8242 — no spurious patch for
+  // the unchanged, empty trigger arm), the same no-op the `enabled` line below uses.
+  expect(updateBody?.update, "switching to/keeping cron with no stored watch omits watch_cmd").not.toHaveProperty("watch_cmd");
   expect(updateBody?.update?.prompt).toBe("echo edited");
   expect(updateBody?.update?.project_path, "the edit reaches project_path (#1935)").toBeTruthy();
   expect(updateBody?.update, "the edit patch omits `enabled` (the toggle owns it)").not.toHaveProperty("enabled");
@@ -10657,9 +10663,14 @@ test("#2224/#3981: desktop keeps title + tabs; phone consolidates session contro
                 barPosition: barStyle.position,
                 barParent: bar.parentElement?.className ?? "",
                 hostPrevious: document.querySelector(".af-term-host")?.previousElementSibling?.className ?? "",
+                questionPanels: document.querySelectorAll(".af-questions").length,
               };
             });
             expect(layout.barParent).toContain("af-term-head");
+            // This fixture asks no `af ask` question, so no question panel may be
+            // mounted: the panel exists only while it shows a card (#8523), and an
+            // empty one between head and host is exactly what broke this check.
+            expect(layout.questionPanels, "no question, no question panel in the DOM").toBe(0);
             expect(layout.hostPrevious).toContain("af-term-head");
             expect(layout.head.height, "phone separates title and tabs; desktop keeps one row").toBeLessThan(width <= 768 ? 170 : 64);
             expect(layout.bar.top).toBeGreaterThanOrEqual(layout.head.top);
@@ -11393,10 +11404,11 @@ test("#3681 a zero box over a QUIET window is reported as a product defect, nami
     expect(survivors, "only the icons built outside the replaced containers keep a box").toEqual([
       "folder-git",
       "chevron-down",
+      "bell", // the app bar's Notifications button (#8796)
       "funnel",
       "plus",
     ]);
-    // 4 is the count master reported. The audit must still refuse it…
+    // 4 is the count master reported (5 with the bell). The audit must still refuse it…
     expect(survivors.length).toBeLessThanOrEqual(5);
     // …and the message must name the icons and the clause, so the next occurrence
     // costs a glance rather than a trace excavation.
@@ -13451,7 +13463,9 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
         await expect(brand, "decoration yields before project context").toBeHidden();
         await expect(toggle).toBeVisible();
         await expect(project).toBeVisible();
-        await expect(more, "an empty More menu is not offered").toBeHidden();
+        // The More menu always holds Notifications (#8796), so it is offered; the
+        // project name must still win the width beside it.
+        await expect(more, "More holds Notifications, the phone's only way to it").toBeVisible();
         await expect(tools).toBeHidden();
 
         const primary = await p.evaluate(() => {
@@ -13463,6 +13477,7 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
             toggle: rect(".af-nav-toggle"),
             views: rect(".af-viewnav"),
             project: rect(".af-project-switch"),
+            more: rect(".af-appbar-more"),
           };
         });
         for (const [name, box] of Object.entries(primary)) {
@@ -13471,6 +13486,8 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
           expect(box.height, `${name} keeps a comfortable tap height`).toBeGreaterThanOrEqual(44);
         }
         expect(primary.project.width, "project context owns nearly the whole second row").toBeGreaterThan(200);
+        expect(primary.project.width, "the project name, not More, wins the width").toBeGreaterThan(primary.more.width * 4);
+        expect(primary.more.top, "More shares the project row").toBeGreaterThanOrEqual(primary.project.top - 1);
         expect(Math.abs(primary.toggle.top - primary.views.top), "top-level navigation shares one top edge").toBeLessThanOrEqual(1);
         expect(primary.project.top, "the project row follows the top-level navigation row").toBeGreaterThan(
           primary.toggle.top + primary.toggle.height,

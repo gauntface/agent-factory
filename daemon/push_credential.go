@@ -44,9 +44,12 @@ import (
 //     W7.8 changes no af-initiated push (the owner's answer to the plan's Q4). An
 //     explicit `archive --push` and the agent's own pushes are answered.
 //
-// The token itself comes from the daemon box (internal/pushcred): its own
-// GH_TOKEN-family variables, else `gh auth token`, with gh located on absolute
-// PATH entries only. It is held in memory for at most a minute and never logged.
+// The token itself comes from the session's project's configured token source
+// when one resolves (hook_credentials.push_token_file / push_token_command,
+// #8655, push_credential_token_source.go) — and then ONLY from it. With none,
+// it comes from the daemon box (internal/pushcred): its own GH_TOKEN-family
+// variables, else `gh auth token`, with gh located on absolute PATH entries
+// only, held in memory for at most a minute. Neither is ever logged.
 
 // GitCredentialRequest is the git credential-protocol request the in-sandbox
 // helper relays: the three fields git sends with credential.useHttpPath.
@@ -70,6 +73,7 @@ const pushCredentialUsername = "x-access-token"
 const (
 	refusePushOverMainListener = "push credentials are answered only over the session's own af callback socket"
 	refusePushNotLive          = "push credentials are answered only for a live off-box session"
+	refusePushStillStarting    = "this session is still starting, and push credentials are answered once af has finished creating it: try again in a moment"
 	refusePushNotLicensed      = "push credentials are not enabled for this session's placement: the operator sets push_credentials = true on the listed host, sandbox.push_credentials = true for the sandbox.ssh target, or hook_credentials.push = true in the project's config for a provision_cmd hook sandbox"
 	refusePushNoOrigin         = "push credentials cover an https GitHub origin, and this session's origin is not one"
 	refusePushOtherRepo        = "push credentials cover only this session's own origin repository"
@@ -139,18 +143,18 @@ type pushAsk struct {
 // meant to stop. A LAST liveness check follows, and only then is the answer
 // logged, so the audit line records what was actually sent.
 func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, error) {
-	origin, _, err := m.authorizePushCredential(ask)
+	if err := m.awaitOwnCreate(ctx, ask.owner); err != nil {
+		return "", err
+	}
+	origin, pass, err := m.authorizePushCredential(ctx, ask)
 	if err != nil {
 		return "", err
 	}
-	token, err := m.pushCreds.token(ctx, origin)
-	if errors.Is(err, pushcred.ErrNoLogin) {
-		return "", sandboxRefusal(refusePushNoLogin)
-	}
+	token, err := m.pushTokenFor(ctx, ask.owner, pass.inst.Path, origin)
 	if err != nil {
 		return "", err
 	}
-	again, pass, err := m.authorizePushCredential(ask)
+	again, pass, err := m.authorizePushCredential(ctx, ask)
 	if err != nil {
 		return "", err
 	}
@@ -160,12 +164,62 @@ func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, e
 		return "", sandboxRefusal(refusePushOtherRepo)
 	}
 	testHookPushBeforeFinalCheck()
-	if err := m.pushStillLive(ask, pass); err != nil {
+	if err := m.pushStillLive(ctx, ask, pass); err != nil {
 		m.info().Printf("push credential: refused session %s for https://%s/%s at the final check: %v", ask.owner, origin.Host, origin.Path, err)
 		return "", err
 	}
 	m.info().Printf("push credential: answered session %s for https://%s/%s", ask.owner, origin.Host, origin.Path)
 	return token, nil
+}
+
+// pushCreateSettleWait bounds how long a credential request waits for its own
+// session's create to commit (#8673), and pushCreateSettlePoll how often it
+// looks. Within the in-session client's 30s fetch budget, leaving the rest for
+// the authorization and the token read. The wait is a var so a test can
+// shorten it.
+var pushCreateSettleWait = 15 * time.Second
+
+const pushCreateSettlePoll = 50 * time.Millisecond
+
+// awaitOwnCreate waits while owner's own create is still in flight (#8673).
+// The create delivers the first prompt BEFORE it commits the row to the roster
+// (manager_create.go: StartAndSendPrompt, then the persist section), so an
+// agent that runs gh or git at once asks while only the pending projection
+// exists, and the row lookup below would refuse it as not live. This only
+// WAITS: it authorizes nothing, and returns nil once the row is committed or
+// the create is gone, after which every rule runs on the committed row
+// exactly as for a later request. A create that is still pending after the
+// bound is refused with a text that says it may pass by itself.
+func (m *Manager) awaitOwnCreate(ctx context.Context, owner string) error {
+	deadline := time.Now().Add(pushCreateSettleWait)
+	for m.createPending(owner) {
+		if !time.Now().Before(deadline) {
+			return sandboxRefusal(refusePushStillStarting)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pushCreateSettlePoll):
+		}
+	}
+	return nil
+}
+
+// createPending reports whether owner has no tracked row but a create in
+// flight. The create inserts the row before it drops the pending entry, under
+// m.mu both, so a successful create never reads as neither.
+func (m *Manager) createPending(owner string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if inst, _ := m.trackedSessionByIDLocked(owner); inst != nil {
+		return false
+	}
+	for _, p := range m.pendingCreates {
+		if p.ID == owner {
+			return true
+		}
+	}
+	return false
 }
 
 // authorizePushCredential applies every rule but the token read, and returns the
@@ -174,8 +228,10 @@ func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, e
 // every rule that can change runs after it, and the liveness of the row and of
 // the very credential presented runs LAST, after every lock and read the others
 // take. It also returns what the pass authorized (pushPass), which the final
-// check re-validates.
-func (m *Manager) authorizePushCredential(ask pushAsk) (pushcred.Origin, pushPass, error) {
+// check re-validates. ctx bounds the hook licence probe threaded through
+// placementLicensed/pushStillLive; the route's request context honours a
+// client disconnect there too.
+func (m *Manager) authorizePushCredential(ctx context.Context, ask pushAsk) (pushcred.Origin, pushPass, error) {
 	none := pushPass{}
 	inst, err := m.pushCredentialRow(ask.owner, nil)
 	if err != nil {
@@ -206,7 +262,7 @@ func (m *Manager) authorizePushCredential(ask pushAsk) (pushcred.Origin, pushPas
 		return pushcred.Origin{}, none, sandboxRefusal(refusePushSandboxCreated)
 	}
 	placement, ok := instancePushPlacement(inst)
-	if !ok || !m.placementLicensed(inst, placement, backend) {
+	if !ok || !m.placementLicensed(ctx, inst, placement, backend) {
 		return pushcred.Origin{}, none, sandboxRefusal(refusePushNotLicensed)
 	}
 	machine := placement.Machine.Identity()
@@ -233,7 +289,7 @@ func (m *Manager) authorizePushCredential(ask pushAsk) (pushcred.Origin, pushPas
 		return pushcred.Origin{}, none, sandboxRefusal(refusePushOtherRepo)
 	}
 	pass := pushPass{inst: inst, machine: machine, placement: placement, backend: backend}
-	if err := m.pushStillLive(ask, pass); err != nil {
+	if err := m.pushStillLive(ctx, ask, pass); err != nil {
 		return pushcred.Origin{}, none, err
 	}
 	return origin, pass, nil
@@ -268,13 +324,15 @@ func (m *Manager) pushCredentialRow(owner string, want *session.Instance) (*sess
 // that blocking read, the licence still holds and no automatic push has fenced
 // the runtime (Codex P1 on #6433: a change made while the read waited for its
 // lock), and the row is still the one authorized, still live, and the
-// credential the request presented is still that row's.
-func (m *Manager) pushStillLive(ask pushAsk, pass pushPass) error {
+// credential the request presented is still that row's. ctx bounds the licence
+// re-read a hook placement takes here, the same bounded probe the first pass
+// ran.
+func (m *Manager) pushStillLive(ctx context.Context, ask pushAsk, pass pushPass) error {
 	inst := pass.inst
 	if err := m.grantRefusal(ask.owner, pass.machine, " at the final check"); err != nil {
 		return err
 	}
-	if !m.placementLicensed(pass.inst, pass.placement, pass.backend) {
+	if !m.placementLicensed(ctx, pass.inst, pass.placement, pass.backend) {
 		return sandboxRefusal(refusePushNotLicensed)
 	}
 	if m.pushCreds.autoPushFenced(inst.ID, pass.placement.CallbackRef) {
@@ -298,22 +356,53 @@ func (m *Manager) pushStillLive(ask pushAsk, pass pushPass) error {
 	return nil
 }
 
+// hookRepoProbeBudget bounds each repo-config resolve attempt under
+// hookPushLicenceForRoot. The unbounded RepoFromPath/ResolveConfigForRepo run
+// git and the config-file reads under context.Background() (config/repo.go:
+// RepoFromPathContext's contract), so a git wedged on a stalled mount never
+// returns and the classify-and-retry loop below never engages — the loop only
+// classifies errors a call RETURNS. The bounded variants turn a stall into
+// context.DeadlineExceeded, which ResolveWentUnanswered classifies as
+// unanswered, so the retry loop reaches its intended fail-closed path.
+// Mirrors daemon/project_identity.go's projectRepoProbeBudget (a stalled
+// checkout must not hold the gate) and the session-side twin's
+// hookProbeResolveBudget.
+var hookRepoProbeBudget = 2 * time.Second
+
 // repoConfigFor resolves the configuration of the repository at root the same
 // way the session package's runtimes resolve it — RepoFromPath first, so a
 // linked worktree or a path inside the checkout lands on the right identity.
 // A var so tests can license a session without writing config files.
-var repoConfigFor = func(root string) (*config.ResolvedConfig, error) {
-	repo, err := config.RepoFromPath(root)
+//
+// Each attempt is bounded by ctx (clamped to hookRepoProbeBudget): a wedged git
+// or a stalled mount turns into context.DeadlineExceeded instead of blocking
+// the first attempt forever. The caller's ctx is honored too — a request
+// cancelled by a client disconnect or a provision-time teardown breaks the
+// probe even before the budget elapses.
+var repoConfigFor = func(ctx context.Context, root string) (*config.ResolvedConfig, error) {
+	ctx, cancel := context.WithTimeout(ctx, hookRepoProbeBudget)
+	defer cancel()
+	repo, err := config.RepoFromPathContext(ctx, root)
 	if err != nil {
 		return nil, err
 	}
-	return config.ResolveConfigForRepo(repo)
+	// Strict: which credential a project is lent, and whether it is lent one,
+	// need the project's COMPLETE personal policy. The ordinary resolve turns
+	// an unreadable registry into "no personal layer", which would drop a
+	// project's narrow token source (lending the daemon's login) or its
+	// push = false (review on #8662).
+	return config.ResolveConfigForRepoContextStrict(ctx, repo)
 }
 
 // hookPushLicenceAttempts is how many times the hook push-licence probe asks
-// the repo config before failing closed. Only unanswered attempts are
-// repeated; an answer — including "this config is invalid" — is final on the
-// first try. Mirrors the session-side hook probe and the launch-class resolver
+// the repo config before failing closed. Every failure — not only the
+// "git never answered" class — is retried, so a transient environmental
+// failure (a *fs.PathError read from EMFILE/ENFILE/EIO, a git child that
+// completed with a transient nonzero exit) is not fabricated as a final
+// "not licensed" verdict on the first try. A genuine verdict (not-a-repo,
+// invalid config) fails every attempt identically, so retrying it costs only
+// the budget and loses nothing. Mirrors the session-side hook probe
+// (hookProbeAttempts) and the launch-class resolver
 // (launchConfigResolveAttempts).
 var (
 	hookPushLicenceAttempts   = 3
@@ -325,60 +414,91 @@ var (
 // resolved live on every read — a config write needs no restart, and the
 // licence's disappearance withholds the next answer rather than the one after.
 //
-// An UNANSWERED repo probe — the transient "git never answered" class the
-// codebase otherwise classifies and retries (config.ResolveWentUnanswered,
-// #3500) — is retried a bounded number of times before failing closed. Failing
-// closed is correct for a GITHUB TOKEN gate: a token must never be handed out
-// without confirmed authorization. But the retry ensures a transient load
-// spike does not turn into a spurious refusal, and the warning on persistent
-// unknown makes the failure visible rather than a bare "not licensed" the
-// operator cannot distinguish from "the project didn't opt in." This is the
-// daemon-side twin of the session-side hookUsesProvisionCmd gate; both must
-// classify and retry so the two cannot disagree when the mint's probe and the
-// provision's independent resolve race.
-func hookPushLicenceForRoot(root string) bool {
+// A repo probe that FAILS — whether the transient "git never answered" class
+// (config.ResolveWentUnanswered, #3500) or a transient environmental failure
+// (a *fs.PathError read from EMFILE/ENFILE/EIO, a git child that completed
+// with a transient nonzero exit) — is retried a bounded number of times
+// before failing closed. Failing closed is correct for a GITHUB TOKEN gate: a
+// token must never be handed out without confirmed authorization. But the
+// retry ensures a transient load spike (or a transient fs error) does not
+// turn into a spurious refusal, and the warning on persistent failure makes
+// it visible rather than a bare "not licensed" the operator cannot
+// distinguish from "the project didn't opt in." A genuine verdict (not-a-repo,
+// invalid config) fails every attempt identically, so retrying it costs only
+// the budget and loses nothing. This is the daemon-side twin of the
+// session-side hookUsesProvisionCmd gate; both must classify and retry every
+// error so the two cannot disagree when the mint's probe and the provision's
+// independent resolve race.
+//
+// ctx bounds each attempt (clamped to hookRepoProbeBudget): a wedged git on a
+// stalled mount returns context.DeadlineExceeded on the first attempt instead
+// of hanging forever, so the retry loop can classify it. Route callers thread
+// the request context so a client disconnect breaks an in-flight probe too;
+// the provision seam passes context.Background() and relies on the per-attempt
+// budget alone.
+func hookPushLicenceForRoot(ctx context.Context, root string) bool {
 	if strings.TrimSpace(root) == "" {
 		return false
 	}
+	resolved, attempts, err := resolvePushProjectConfig(ctx, root)
+	if err == nil {
+		return resolved != nil && resolved.HookCredentials.Push
+	}
+	if ctx.Err() != nil {
+		// The caller hung up (#8673): the route's request context ends only
+		// when its client closes the connection. Nobody is left to refuse.
+		log.InfoLog.Printf("hook push credential: stopped confirming the push licence for %q: the request was abandoned by its caller (%v)", root, ctx.Err())
+		return false
+	}
+	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, err)
+	return false
+}
+
+// resolvePushProjectConfig is the bounded, retried repo-config resolve every
+// push-credential read of a project's config shares: the hook licence and the
+// token source (#8655). It returns the attempts it made, for the caller's log.
+func resolvePushProjectConfig(ctx context.Context, root string) (*config.ResolvedConfig, int, error) {
 	attempts := hookPushLicenceAttempts
 	if attempts < 1 {
 		attempts = 1
 	}
-	var unanswered error
+	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 && ctx.Err() != nil {
+			// A caller that went away is not a transient failure: another
+			// attempt would only fail the same way.
+			return nil, attempt - 1, lastErr
+		}
 		if attempt > 1 && hookPushLicenceRetryPause > 0 {
 			time.Sleep(hookPushLicenceRetryPause)
 		}
-		resolved, err := repoConfigFor(root)
+		resolved, err := repoConfigFor(ctx, root)
 		if err == nil {
-			return resolved != nil && resolved.HookCredentials.Push
+			return resolved, attempt, nil
 		}
-		if !config.ResolveWentUnanswered(err) {
-			return false
-		}
-		unanswered = err
+		lastErr = err
 	}
-	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q in time to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, unanswered)
-	return false
+	return nil, attempts, lastErr
 }
 
 // hookPushLicensed is hookPushLicenceForRoot for the session's own repository:
 // the project licence is the ONLY licence a hook placement knows — there is no
 // machine-level opt-in because the machine itself is per-session.
-func (m *Manager) hookPushLicensed(inst *session.Instance) bool {
+func (m *Manager) hookPushLicensed(ctx context.Context, inst *session.Instance) bool {
 	if inst == nil {
 		return false
 	}
-	return hookPushLicenceForRoot(inst.Path)
+	return hookPushLicenceForRoot(ctx, inst.Path)
 }
 
 // placementLicensed is PushPlacement.Licensed with each licence resolved the
 // way its placement kind needs it: the global file for ssh/sandbox, and the
-// session's own project for a provision_cmd hook sandbox.
-func (m *Manager) placementLicensed(inst *session.Instance, p session.PushPlacement, backend string) bool {
+// session's own project for a provision_cmd hook sandbox. ctx bounds the hook
+// licence probe; non-hook backends need no repo read.
+func (m *Manager) placementLicensed(ctx context.Context, inst *session.Instance, p session.PushPlacement, backend string) bool {
 	hookLicensed := false
 	if p.Hook && backend == "remote" {
-		hookLicensed = m.hookPushLicensed(inst)
+		hookLicensed = m.hookPushLicensed(ctx, inst)
 	}
 	return p.Licensed(m.Config(), backend, hookLicensed)
 }
@@ -432,7 +552,7 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	case pending.ID != "":
 		licenceRoot = pending.Worktree.RepoPath
 	}
-	if !hookPushLicenceForRoot(licenceRoot) {
+	if !hookPushLicenceForRoot(ctx, licenceRoot) {
 		return "", sandboxRefusal(refusePushNotLicensed)
 	}
 	if !m.pushTaintsRestored() {
@@ -458,10 +578,7 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	if inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
 		return "", sandboxRefusal(refusePushAutoPreserve)
 	}
-	token, err := m.pushCreds.token(ctx, origin)
-	if errors.Is(err, pushcred.ErrNoLogin) {
-		return "", sandboxRefusal(refusePushNoLogin)
-	}
+	token, err := m.pushTokenFor(ctx, owner, licenceRoot, origin)
 	if err != nil {
 		return "", err
 	}
@@ -477,7 +594,7 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	if m.sandboxTokens.refFor(owner) == "" && !m.sandboxTokens.mintWasRefused(owner) {
 		return "", sandboxRefusal(refusePushNotLive)
 	}
-	if !hookPushLicenceForRoot(licenceRoot) {
+	if !hookPushLicenceForRoot(ctx, licenceRoot) {
 		return "", sandboxRefusal(refusePushNotLicensed)
 	}
 	if err := m.grantRefusal(owner, session.MachineIdentity{}, " during its provision"); err != nil {

@@ -74,24 +74,7 @@ const claudeLimitTailBytes = 512 * 1024
 // record overriding a weekly wall — is never this wall's). When nothing
 // proves the candidate is the one on screen the pane parse stands instead.
 func (i *Instance) ClaudeActiveLimitReset(now time.Time, banner string) (time.Time, bool) {
-	configDir, dirs, err := i.ClaudeRunTranscriptDirs()
-	if err != nil {
-		return time.Time{}, false
-	}
-	convID := ""
-	if conv := i.AgentConversation(); conv.Agent == tmux.ProgramClaude && conv.ID != "" &&
-		claudeConversationFileRE.MatchString(conv.ID+".jsonl") {
-		// The conversation id IS the transcript's file name — and the regex
-		// confines it to uuid characters, so it can never escape the dir.
-		convID = conv.ID
-	}
-	banner = claudeLimitNormText(banner)
-	if convID == "" && banner == "" {
-		// No conversation identity and no banner text: nothing can prove a
-		// candidate is the wall on screen — the pane parse stands.
-		return time.Time{}, false
-	}
-	claim, ok := i.newestClaudeLimitClaim(configDir, dirs, convID, banner, now)
+	claim, ok := i.claudeLimitClaimForBanner(now, banner, false)
 	if !ok || claim.verdict != quota.ClaudeLimitParsed || claim.record.ResetsAt == nil {
 		return time.Time{}, false
 	}
@@ -109,6 +92,42 @@ func (i *Instance) ClaudeActiveLimitReset(now time.Time, banner string) (time.Ti
 		return time.Time{}, false
 	}
 	return *claim.record.ResetsAt, true
+}
+
+// claudeLimitClaimForBanner is the freshest refusal claim in the session's
+// Claude transcripts that can be the wall the pane shows: the session's own
+// conversation file when its id is known, else a record whose display text
+// carries the banner. ok=false when nothing can prove a candidate is that
+// wall — no transcript access, or neither a conversation id nor banner text.
+//
+// ownOnly restricts the answer to the session's own conversation file and
+// refuses outright when its id is unknown. A banner-text match across the
+// launch project can establish the account's reset — every conversation on
+// one account shares the wall — but not that THIS session's prompt was the
+// one refused: a sibling session in the same repo writes to the same
+// project directory (#8473 review).
+func (i *Instance) claudeLimitClaimForBanner(now time.Time, banner string, ownOnly bool) (claudeLimitClaim, bool) {
+	configDir, dirs, err := i.ClaudeRunTranscriptDirs()
+	if err != nil {
+		return claudeLimitClaim{}, false
+	}
+	convID := ""
+	if conv := i.AgentConversation(); conv.Agent == tmux.ProgramClaude && conv.ID != "" &&
+		claudeConversationFileRE.MatchString(conv.ID+".jsonl") {
+		// The conversation id IS the transcript's file name — and the regex
+		// confines it to uuid characters, so it can never escape the dir.
+		convID = conv.ID
+	}
+	if ownOnly && convID == "" {
+		return claudeLimitClaim{}, false
+	}
+	banner = claudeLimitNormText(banner)
+	if convID == "" && banner == "" {
+		// No conversation identity and no banner text: nothing can prove a
+		// candidate is the wall on screen — the pane parse stands.
+		return claudeLimitClaim{}, false
+	}
+	return i.newestClaudeLimitClaim(configDir, dirs, convID, banner, now)
 }
 
 // claudeLimitClaim is one transcript's freshest usage-limit statement.
@@ -139,6 +158,10 @@ type claudeLimitScanEntry struct {
 	size      int64
 	watermark int64
 	claims    []claudeLimitClaim
+	// turns are the timestamps of the successful assistant turns in the
+	// same eligible region (quota.ParseClaudeTurnLine) — the evidence that
+	// a wall ended before the date its banner names (#8634).
+	turns []time.Time
 }
 
 // claudeLimitSnapshot reads the durable carry bookkeeping: the first
@@ -192,7 +215,7 @@ func claudeLimitSnapshot() (handoff.Snapshot, error) {
 // named limit (its rateLimitType, else its text) contradicts the displayed
 // banner's is skipped; an unnamed side cannot contradict.
 func (i *Instance) newestClaudeLimitClaim(configDir string, dirs []string, convID, banner string, now time.Time) (claudeLimitClaim, bool) {
-	bannerKind := claudeLimitKindOf(banner)
+	bannerKind := ClaudeLimitKindOf(banner)
 	snap, snapErr := claudeLimitSnapshot()
 	if snapErr == nil && configDir != "" && snap.AccountUntrusted(configDir) {
 		return claudeLimitClaim{}, false
@@ -263,12 +286,12 @@ func (i *Instance) newestClaudeLimitClaim(configDir string, dirs []string, convI
 			}
 			if !ok || !entry.modTime.Equal(info.ModTime()) || entry.size != info.Size() ||
 				entry.watermark != watermark {
-				claims, err := transcriptLimitClaims(path, info.ModTime(), watermark)
+				claims, turns, err := transcriptLimitClaims(path, info.ModTime(), watermark)
 				if err != nil {
 					continue
 				}
 				entry = claudeLimitScanEntry{
-					modTime: info.ModTime(), size: info.Size(), watermark: watermark, claims: claims,
+					modTime: info.ModTime(), size: info.Size(), watermark: watermark, claims: claims, turns: turns,
 				}
 			}
 			live[path] = entry
@@ -328,16 +351,18 @@ func (i *Instance) newestClaudeLimitClaim(configDir string, dirs []string, convI
 // timestamp is unreadable. The eligible region is [watermark, size): bytes
 // below the carried-prefix watermark are the SOURCE account's records — a
 // refusal recorded before the file carried cannot supply the new account's
-// reset.
-func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]claudeLimitClaim, error) {
+// reset. turns are the region's successful assistant turns, by timestamp: the
+// same watermark bounds them, so a turn the source account served before the
+// carry cannot prove the new account's wall ended (#8634).
+func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]claudeLimitClaim, []time.Time, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	offset := int64(0)
 	if size := info.Size(); size > claudeLimitTailBytes {
@@ -347,14 +372,14 @@ func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]cla
 		offset = watermark
 	}
 	if offset >= info.Size() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tail, err := io.ReadAll(f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	lines := bytes.Split(tail, []byte{'\n'})
 	if offset > 0 && offset != watermark {
@@ -366,6 +391,7 @@ func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]cla
 		lines = lines[1:]
 	}
 	var claims []claudeLimitClaim
+	var turns []time.Time
 	for _, raw := range lines {
 		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
@@ -382,11 +408,14 @@ func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]cla
 				sortAt = mtime
 			}
 		default:
+			if at, ok := quota.ParseClaudeTurnLine(line); ok {
+				turns = append(turns, at)
+			}
 			continue
 		}
 		claims = append(claims, claudeLimitClaim{verdict: verdict, record: record, sortAt: sortAt})
 	}
-	return claims, nil
+	return claims, turns, nil
 }
 
 // claudeLimitNormText normalizes banner/record text for comparison: fold
@@ -405,14 +434,15 @@ func claudeLimitTextMatches(recordText, banner string) bool {
 	return strings.Contains(claudeLimitNormText(recordText), banner)
 }
 
-// claudeLimitKindOf names the limit a text advertises — Claude's display
-// language ("5-hour limit", "Opus limit", "weekly limit") and its
-// structural rateLimitType spellings share the same vocabulary here so
+// ClaudeLimitKindOf names the limit a text advertises — Claude's display
+// language ("5-hour limit", "session limit", "Opus limit", "weekly limit")
+// and its structural rateLimitType spellings share the same vocabulary here so
 // either side of a contradiction check can come from either carrier. The
 // model-specific kinds check first: a "seven_day_opus" type or an "Opus
 // weekly" banner is the opus pool, not the plain weekly one. "" means the
 // text names no limit kind af recognizes: it cannot contradict anything.
-func claudeLimitKindOf(text string) string {
+// task's claudeTimeOnlyWindow keys the time-only reset window on it (#8634).
+func ClaudeLimitKindOf(text string) string {
 	lower := strings.ToLower(text)
 	switch {
 	case strings.Contains(lower, "opus"):
@@ -421,7 +451,8 @@ func claudeLimitKindOf(text string) string {
 		return "sonnet"
 	case strings.Contains(lower, "5-hour"), strings.Contains(lower, "5 hour"),
 		strings.Contains(lower, "5_hour"), strings.Contains(lower, "five-hour"),
-		strings.Contains(lower, "five hour"), strings.Contains(lower, "five_hour"):
+		strings.Contains(lower, "five hour"), strings.Contains(lower, "five_hour"),
+		strings.Contains(lower, "session limit"):
 		return "five_hour"
 	case strings.Contains(lower, "week"), strings.Contains(lower, "7-day"),
 		strings.Contains(lower, "7 day"), strings.Contains(lower, "7_day"),
@@ -437,10 +468,10 @@ func claudeLimitKindOf(text string) string {
 // the refusal record and the pane banner render the same wall's language
 // (#6975 review).
 func claudeLimitRecordKind(record quota.ClaudeLimitRecord) string {
-	if kind := claudeLimitKindOf(record.RateLimitType); kind != "" {
+	if kind := ClaudeLimitKindOf(record.RateLimitType); kind != "" {
 		return kind
 	}
-	return claudeLimitKindOf(record.Text)
+	return ClaudeLimitKindOf(record.Text)
 }
 
 // claudeClaimTimestamp extracts a transcript line's own timestamp to order a

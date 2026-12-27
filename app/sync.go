@@ -105,6 +105,50 @@ var tickRefreshExternalCmd = func() tea.Msg {
 	return tickRefreshExternalMessage{}
 }
 
+// snapshotNow is the snapshot loop's clock: the injected snapshotClock in tests,
+// time.Now otherwise.
+func (m *home) snapshotNow() time.Time {
+	if m.snapshotClock != nil {
+		return m.snapshotClock()
+	}
+	return time.Now()
+}
+
+// armSnapshotTick re-arms the pacing tick after a poll lands and records when
+// it will fire, so the cannot-reach-daemon screen can say when the next attempt
+// is (#8449 TP-7). It returns the tick command itself; the two must never be
+// separated, or the countdown would name an attempt nobody scheduled.
+func (m *home) armSnapshotTick() tea.Cmd {
+	m.snapshotNextAttempt = m.snapshotNow().Add(snapshotRefreshInterval)
+	return tickRefreshExternalCmd
+}
+
+// snapshotRetryIn is the whole seconds, rounded up, until the next snapshot
+// attempt — the web's "retry in Ns" (web/src/connection.ts). It is 0 when no
+// attempt is scheduled or one is already in flight: like the web, the screen
+// then says nothing rather than "retry in 0s".
+func (m *home) snapshotRetryIn() int {
+	if m.snapshotNextAttempt.IsZero() {
+		return 0
+	}
+	remaining := m.snapshotNextAttempt.Sub(m.snapshotNow())
+	if remaining <= 0 {
+		return 0
+	}
+	return int((remaining + time.Second - 1) / time.Second)
+}
+
+// snapshotUnavailableDetail is the cannot-reach-daemon screen's detail line,
+// with " · retry in Ns" appended while the next attempt is scheduled. It is
+// re-rendered on the existing ticks; nothing animates (#1766).
+func (m *home) snapshotUnavailableDetail() string {
+	const base = "Previous sessions are retained · retrying automatically"
+	if n := m.snapshotRetryIn(); n > 0 {
+		return fmt.Sprintf("%s · retry in %ds.", base, n)
+	}
+	return base + "."
+}
+
 // fetchSnapshotCmd fetches the daemon's authoritative session list off the event
 // loop (the RPC may briefly block while a daemon warms up — #829) and returns it
 // as a snapshotFetchedMsg for on-loop reconciliation. Mirrors runMetadataTickCmd:
@@ -367,8 +411,11 @@ func buildSnapshotInstances(data []session.InstanceData, workers int) []*session
 // tolerates a warming daemon (#829) exactly like create/kill — see
 // fetchSnapshotWaitingOutWarmup — and tells the user on stdout that it is
 // waiting, matching newHome's other pre-TUI startup messages. On a hard error
-// the daemon is unavailable and the launch aborts — post-#782 the daemon is
-// always-on, so there is no degraded standalone path. A project switch never
+// the daemon is unavailable; newHome logs the failure and renders the
+// cannot-reach-daemon outage screen rather than aborting, while the background
+// snapshot poll retries — and restoreTUIViewStateOnLaunch defers re-applying
+// the saved TUI view state until the first successful reconcile populates the
+// store, so the persisted layout survives the outage. A project switch never
 // comes here: it runs the same wait in a tea.Cmd, where nothing may write to
 // stdout over the alt-screen (#7377).
 func (m *home) fetchColdStartSnapshot(repoID string) ([]session.InstanceData, []daemon.SkippedRepo, error) {
@@ -460,11 +507,7 @@ func (m *home) handleSnapshot(msg snapshotFetchedMsg) bool {
 			// failure window; only a successful snapshot ends the outage.
 			return false
 		}
-		now := time.Now
-		if m.snapshotClock != nil {
-			now = m.snapshotClock
-		}
-		at := now()
+		at := m.snapshotNow()
 		if m.snapshotFailureSince == nil {
 			m.snapshotFailureSince = &at
 		}
@@ -504,6 +547,15 @@ func (m *home) handleSnapshot(msg snapshotFetchedMsg) bool {
 	// stays live.
 	if m.repoID != "" {
 		changed = m.reconcileSnapshot(msg.data) || changed
+	}
+	// A cold-start failure deferred the saved view-state restore until the store
+	// had the instances the saved panes reference. The first successful
+	// reconcile above just populated them, so re-apply now — before this Update
+	// returns and the persist defer runs, so the degraded empty-store capture is
+	// never written over the saved layout. This is the only point that consumes
+	// pendingTUIRestoreState; subsequent successful polls find it nil and no-op.
+	if m.applyPendingTUIRestore() {
+		changed = true
 	}
 	if m.applyDeliveryAlarms(msg.alarms) {
 		changed = true

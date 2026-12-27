@@ -95,6 +95,15 @@ var verbTargetClass = map[string]string{
 	"af mail failed":  classRouted,
 	"af mail blocked": classRouted,
 
+	// af ask (#8448) rides the mailbox routes and follows the target the same
+	// way. `af ask` itself is the group's own RunE and routes too
+	// (api/ask.go runAsk → callMailRoute); collectLeaves counts only leaves.
+	"af ask get":    classRouted,
+	"af ask wait":   classRouted,
+	"af ask list":   classRouted,
+	"af ask show":   classRouted,
+	"af ask answer": classRouted,
+
 	"af quota":             classRouted,
 	"af daemon status":     classRouted, // the target's health route
 	"af config set":        classRouted, // global form; --project refuses in-verb
@@ -139,9 +148,10 @@ var verbTargetClass = map[string]string{
 	"af hook-guard-tmux": classLocal,
 	// W7.8: run on the SANDBOX host by git and the gh shim; each dials its own
 	// session's callback socket, never a --daemon-url target.
-	"af internal git-credential": classLocal,
-	"af internal gh-shim":        classLocal,
-	"af internal plan-tap":       classLocal,
+	"af internal git-credential":       classLocal,
+	"af internal gh-shim":              classLocal,
+	"af internal claude-session-start": classLocal,
+	"af internal plan-tap":             classLocal,
 }
 
 func collectLeaves(c *cobra.Command, out *[]string) {

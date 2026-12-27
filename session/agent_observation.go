@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -109,6 +110,16 @@ func (i *Instance) AgentObservationCurrent(generation AgentObservationGeneration
 // snapshot already in flight has completed, then records the delivery verdict
 // before another snapshot can begin.
 func (i *Instance) SendPromptWithEvidence(prompt string, now func() time.Time) (PromptDeliveryStatus, error) {
+	return i.SendPromptWithEvidenceCtx(context.Background(), prompt, now)
+}
+
+// SendPromptWithEvidenceCtx is SendPromptWithEvidence for a send that is
+// withdrawn when ctx ends before transport: ctx is checked last, under the
+// runtime lock, immediately before the prompt is handed to the transport. A
+// withdrawn send returns ctx's error without calling now or recording an
+// attempt, so nothing was sent (#8669). Once transport began, ctx no longer
+// matters: the verdict is the transport's.
+func (i *Instance) SendPromptWithEvidenceCtx(ctx context.Context, prompt string, now func() time.Time) (PromptDeliveryStatus, error) {
 	for {
 		target := i.agentObservationTarget()
 		target.runtime.mu.Lock()
@@ -119,8 +130,12 @@ func (i *Instance) SendPromptWithEvidence(prompt string, now func() time.Time) (
 			target.runtime.mu.Unlock()
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			target.runtime.mu.Unlock()
+			return PromptNotDelivered, err
+		}
 		attemptedAt := now()
-		status, err := SendPromptWithStatus(target.server, prompt)
+		status, err := sendPromptWithStatusCtx(ctx, target.server, prompt)
 		i.recordPromptAttemptForObservation(status, attemptedAt, target.runtime)
 		target.runtime.mu.Unlock()
 		return status, err
@@ -157,6 +172,17 @@ func (i *Instance) NotePaneCaptureObserved(at time.Time, expectedInterval time.D
 	}
 	i.lastPaneCaptureAt = at
 	i.paneObservationExpiresAt = at.Add(maxGap)
+}
+
+// PaneCaptured reports whether this instance's most recent status probe
+// captured its pane. The instance is built fresh at every daemon start and a
+// failed probe clears the stamp, so true also proves a capture since the
+// daemon started: the stored liveness a row was loaded with has been
+// re-derived from a real frame (#6976).
+func (i *Instance) PaneCaptured() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return !i.lastPaneCaptureAt.IsZero()
 }
 
 // NotePaneCaptureFailed breaks the observation streak on a probe the daemon

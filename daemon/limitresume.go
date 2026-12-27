@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"errors"
 	"sort"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -45,6 +47,12 @@ var (
 	limitResumeBackoffMax  = 5 * time.Minute
 )
 
+// limitResumeBlindRefusalBudget is how many consecutive attempts may refuse on
+// a gone agent pane whose worktree could not be proven empty before automatic
+// resume stops (#8567). One reading is not enough: the occupant may be a child
+// that exits seconds later, or the process table may be briefly unreadable.
+const limitResumeBlindRefusalBudget = 3
+
 // limitResumeState is the per-session auto-resume retry state, keyed by
 // stableSessionKey — the stable instance id, NOT the repo/title daemon key
 // (#2876) — and guarded by Manager.mu (the loop runs on the poll goroutine;
@@ -72,6 +80,14 @@ type limitResumeState struct {
 	nextAttempt          time.Time
 	ordinaryAttemptedFor time.Time
 	parkedAt             time.Time
+	// blindRefusals counts consecutive attempts the stop refused on a gone
+	// agent pane (ErrAccountSwapAgentTeardownBlind); any other outcome resets it.
+	blindRefusals int
+	// selfResumeLooks counts due-time looks at a Claude wall still promising to
+	// continue by itself, and selfResumeWall names the wall they were spent on
+	// (#8753, limit_self_resume.go).
+	selfResumeLooks int
+	selfResumeWall  string
 }
 
 // ResumeLimitedSessions runs one auto-resume pass over every LiveLimitReached
@@ -306,6 +322,13 @@ func (m *Manager) resumeLimitedSession(
 	if killing || current != inst || inst.UserKilled() || !accountSwapScheduledResumeEligible(inst) {
 		return
 	}
+	settleAnswered := func() {
+		before := inst.GetLiveness()
+		beforeReset, _ := inst.LimitResetAt()
+		beforeEvidence := inst.LimitResetEvidence()
+		inst.ClearLimitReached()
+		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
+	}
 	if inst.LimitWallPromptSent() {
 		// The parked wall's resume prompt already landed — an explicit retry
 		// sent past it before the reset, the unchanged banner re-parked the
@@ -318,15 +341,21 @@ func (m *Manager) resumeLimitedSession(
 		// persist-and-publish path every poll transition takes: an in-memory
 		// clear alone leaves the stored row parked and clients displaying a
 		// limit block that no longer exists (#6972, Codex).
-		before := inst.GetLiveness()
-		beforeReset, _ := inst.LimitResetAt()
-		beforeEvidence := inst.LimitResetEvidence()
-		inst.ClearLimitReached()
 		// The settle is a one-shot settlement checkpoint: a transient write
 		// failure must enroll the obligation so FlushOwedSettlements retires
 		// the durable limit block instead of leaving the row parked on disk
 		// forever (#6972, Codex).
-		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
+		settleAnswered()
+		return
+	}
+	// A codex or claude wall behind a later turn on screen is over (#8887,
+	// #8890): settle it before either a plain resume or a new swap reaches a
+	// session that has finished. A committed swap is recovery of its own and
+	// still runs. A plain claude resume is settled by selfResumeCheck instead,
+	// on its one capture of the screen.
+	if (accountSwap == nil || !accountSwap.alreadySet) && m.wallBehindLaterTurn(inst, accountSwap != nil, now) {
+		m.info().Printf("limit-blocked %s session %q shows a later turn below its wall; settled, af sent nothing", inst.ResolvedAgent(), inst.Title)
+		settleAnswered()
 		return
 	}
 	// A TUI attached to this session holds the attach pause lease, and the resume
@@ -354,13 +383,47 @@ func (m *Manager) resumeLimitedSession(
 	// Record the attempt and set the backoff/interval gate BEFORE firing, so a
 	// resume that re-hits the wall on the very next tick is already throttled —
 	// never a hot re-limit loop.
+	//
+	// A candidate's preflight retries are throttled independently of the
+	// original wall, and a committed swap that is not at a wall retries its
+	// delivery on the ladder. A committed swap parked at its incoming identity's
+	// wall is retrying the identity that wall belongs to, so a reset-less wall
+	// keeps the configured interval (#8770). The wall's live attribution decides,
+	// as for incomingManualReset above: a failed respawn re-parks the outgoing
+	// wall under its own attribution, but stamps the wall shadow with the
+	// already-committed account. An empty account is the ambient identity, and
+	// a committed swap's target never is.
 	ordinaryAttempt := ordinarySchedulable && !now.Before(ordinaryDue)
+	committedAtWall := false
+	if accountSwap != nil && accountSwap.alreadySet {
+		limitedAgent, limitedAccount, limited := inst.LimitIdentity()
+		committedAtWall = limited && limitedAgent == accountSwap.accountNamespace() && limitedAccount == accountSwap.to
+	}
 	attempts, wait := m.limitResumeAttempted(
-		st, now, hadReset || accountSwap != nil, retryInterval, ordinaryDue, ordinaryAttempt)
+		st, now, hadReset || (accountSwap != nil && !committedAtWall), retryInterval, ordinaryDue, ordinaryAttempt)
 
 	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
+	// A Claude that resumes by itself got nothing from af (#8753): settle the
+	// park, or look again one grace period later. Neither is an attempt, so the
+	// one just recorded is taken back and no backoff step is spent.
+	if resumeErr == nil && (outcome == resumeSelfResumed || outcome == resumeSelfResumeWait) {
+		m.mu.Lock()
+		st.attempts--
+		st.nextAttempt = now.Add(limitResumeGrace)
+		m.mu.Unlock()
+		if outcome == resumeSelfResumed {
+			m.info().Printf("limit-blocked session %q resumed by itself; af sent nothing", inst.Title)
+			settleAnswered()
+		}
+		return
+	}
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {
 		wait = m.limitResumeFixedFallbackScheduled(st, now, retryInterval)
+	}
+	blind := errors.Is(resumeErr, session.ErrAccountSwapAgentTeardownBlind) && !inst.StartupStateUnknown()
+	if refusals := m.limitResumeBlindRefused(st, blind); refusals >= limitResumeBlindRefusalBudget {
+		m.fenceBlindLimitResume(repoID, key, inst, refusals, resumeErr)
+		return
 	}
 	if resumeErr != nil {
 		m.warn().Printf("auto-resume of limit-blocked session %q failed (attempt %d), backing off %s: %v", inst.Title, attempts, wait, resumeErr)
@@ -386,6 +449,38 @@ func (m *Manager) resumeLimitedSession(
 			trigger = "after its parsed usage-limit reset time passed"
 		}
 		m.info().Printf("auto-resumed limit-blocked session %q (repo %s) %s (attempt %d)", inst.Title, repoID, trigger, attempts)
+	}
+}
+
+// limitResumeBlindRefused records whether this attempt was a blind refusal and
+// returns the consecutive count. Guarded by m.mu, like the rest of st.
+func (m *Manager) limitResumeBlindRefused(st *limitResumeState, blind bool) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !blind {
+		st.blindRefusals = 0
+		return 0
+	}
+	st.blindRefusals++
+	return st.blindRefusals
+}
+
+// fenceBlindLimitResume ends automatic resume for a session whose agent pane
+// is gone while af cannot prove nothing else is still working in its worktree
+// (#8567). The stop step re-checks that on every attempt and refuses the same
+// way while an occupant stays, so after limitResumeBlindRefusalBudget
+// consecutive refusals retrying would only loop at the backoff cap forever.
+// The row takes the startup-unknown fence the account handoff's own
+// blind teardown already uses: the scheduler skips it, the row says its
+// runtime could not be confirmed, and an explicit retry — the operator's
+// statement that the worktree was inspected — runs the same check again.
+func (m *Manager) fenceBlindLimitResume(repoID, key string, inst *session.Instance, refusals int, resumeErr error) {
+	inst.MarkStartupStateUnknown()
+	retry := shellsuggest.PositionalCommand("af", append([]string{"sessions", "retry-limit"}, sessionRepoScope(inst)...), inst.Title)
+	m.warn().Printf("auto-resume of limit-blocked session %q stopped after %d attempts in a row: its agent pane is gone and af could not prove nothing is still working in worktree %q, so it will not start a second agent beside one that may still be running; inspect the worktree, stop anything left there, then run `%s`, or remove the session: %v",
+		inst.Title, refusals, inst.GetWorktreePath(), retry, resumeErr)
+	if err := m.persistSettlement(repoID, key, inst); err != nil {
+		m.warn().Printf("auto-resume of limit-blocked session %q could not persist its stop: %v", inst.Title, err)
 	}
 }
 

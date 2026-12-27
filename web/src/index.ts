@@ -14,7 +14,7 @@ import "./styles.css";
 import "./tokens.css";
 import "./recovery.css";
 import { appendMutationOutcome, type MutationOutcomeNotice } from "./recovery.js";
-import { parseRoute, parseProjectRoute, replaceRoute, restoreLoginRoute, stashLoginRoute, clearLoginRoute, sessionURL } from "./route.js";
+import { parseRoute, serializeRoute, parseProjectRoute, replaceRoute, restoreLoginRoute, stashLoginRoute, clearLoginRoute, sessionURL } from "./route.js";
 import { copyText } from "./clipboard.js";
 import {
   addTask,
@@ -90,7 +90,8 @@ import { emptyQuotaState } from "./quota.js";
 import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
-import type { HostOption } from "./backends.js";
+import { type HostOption, moveTargetOption } from "./backends.js";
+import { MOVE_DIALOG_FAILED, type MoveModalModule, moveModalLoader } from "./move_modal_slot.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -103,9 +104,12 @@ import {
   newSessionModal,
   rebindProjectModal,
   removeTaskModal,
+  voicePrivacyModal,
 } from "./modals.js";
+import { setVoicePrivacyPrompt, voiceInput } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
+import { NotificationsControl, resetBadgeMemo } from "./notifications.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
 import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
@@ -125,7 +129,7 @@ import { SplitView } from "./split.js";
 import { archiveKey, archiveFromSnapshot, archiveNeedsFirstPage, emptyArchive } from "./archive.js";
 import { settleLookup } from "./route_lookup.js";
 import { reconcileWindow } from "./archive_window.js";
-import { canHandoff, canProposal, isArchived, operatorKind, type OperatorKind } from "./status.js";
+import { canHandoff, canProposal, hasAttention, isArchived, operatorKind, type OperatorKind } from "./status.js";
 import { isRenameableTab, tabDisplayLabel } from "./tablabel.js";
 import { PendingRestores, type RestoreEvidence } from "./pending_restores.js";
 import { CreateSelectionIntent, OptimisticSessions } from "./optimistic.js";
@@ -140,7 +144,8 @@ import {
   type ThemeChoice,
 } from "./theme.js";
 import { createFencedRefetcher, createLatestRequestGate, retryWithBackoff, type LatestRequest } from "./refetch.js";
-import { addTaskModal, type AddTaskInput, buildTask, editTaskModal } from "./tasks.js";
+import { type AddTaskInput, buildTask, patchedCronExpr, patchedTargetSession, patchedWatchCmd } from "./tasks.js";
+import { TASK_FORM_FAILED, type TaskFormModule, taskFormLoader } from "./task_form_slot.js";
 import type { ProgramCatalog } from "./programs.js";
 import type { TerminalStatus } from "./terminal.js";
 import {
@@ -169,6 +174,9 @@ import { type AccountsResponse, type DaemonHealth, type HostEntry, type SessionD
 import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
 import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
 import { proposalModal } from "./proposal_modal.js";
+import { QUESTIONS_POLL_MS, QuestionsSync } from "./questions_sync.js";
+import { AnsweredSync } from "./answered_sync.js";
+import type { AnswerInput, QuestionEntry } from "./questions.js";
 import { trackViewportInsets } from "./viewport-insets.js";
 
 // Boot stamp (redesign PR1): apply the saved theme choice to <html> BEFORE the app
@@ -257,6 +265,34 @@ const pendingRestores = new PendingRestores(
   requestPendingRestoreResync,
 );
 const connectionGate = createLatestRequestGate();
+
+// The open `af ask` questions (#8448): read on a poll and soon after any
+// session's attention request changes, committed with the session rows they
+// mark. See questions_sync.ts.
+const questionsSync = new QuestionsSync({
+  readToken: () => token,
+  sessions: () => store.get().sessions,
+  commit: (questions, sessions) => store.set({ questions, sessions }),
+  notice: (message) => surfaceNotice(message),
+  answered: () => void answeredSync.refresh(),
+});
+// The selected session's answered questions (#8448 follow-up), read on the
+// same poll, on a new selection and after an answer. See answered_sync.ts.
+const answeredSync = new AnsweredSync({
+  readToken: () => token,
+  selected: () => {
+    const st = store.get();
+    return st.phase === "app" ? st.sessions.find((s) => s.id === st.selectedId) ?? null : null;
+  },
+  commit: (answered) => store.set({ answered: answered ?? undefined }),
+});
+store.subscribe(() => answeredSync.note());
+window.setInterval(() => {
+  if (store.get().phase === "app") {
+    void questionsSync.refresh();
+    void answeredSync.refresh();
+  }
+}, QUESTIONS_POLL_MS);
 /** Fetches the agent catalog for a project (#1970), shared by the three forms that
  *  offer a program picker: new session, add task, edit task. One helper rather than
  *  three copies of the token dance — the hardcoded-list bug this RPC exists to
@@ -337,6 +373,35 @@ let accountLogin: AccountLoginController | null = null;
 // beforeinstallprompt on a discarded copy. It stays hidden unless the browser says
 // the app is installable; see install.ts.
 const installAffordance = new InstallAffordance();
+
+// Phone notifications and the app-icon badge (#8796), built once for the same
+// reason. The badge is the count of sessions that need the user over every
+// project, kept by the control and shown only while notifications are on. It
+// is written whenever the sessions change and again when the page comes back
+// into view: a push can only raise it, so a request answered elsewhere is
+// corrected here.
+const notificationsControl = new NotificationsControl({
+  token: () => token,
+  open: (m) => openModal(m, true),
+  close: () => closeModal(),
+});
+store.subscribe((state) => {
+  if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  resetBadgeMemo();
+  void notificationsControl.refresh();
+});
+// The service worker asks an open app to show a session rather than opening a
+// second window (sw.js notificationclick).
+navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
+  const data = event.data as { type?: string; session?: string } | null;
+  if (data?.type === "af-open-session" && typeof data.session === "string" && data.session) {
+    const hash = serializeRoute({ session: data.session });
+    if (location.hash !== hash) location.hash = hash;
+  }
+});
 
 // Overlays lay out against the visible area above a soft keyboard, not the layout
 // viewport the keyboard does not shrink (#6431).
@@ -438,7 +503,7 @@ function rerender(): void {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
     root.replaceChildren(shell.el);
   }
   // Unrelated event paints must not overwrite a hashchange queued by the browser.
@@ -615,6 +680,8 @@ function disconnect(loginError: string | null = null, authRequired = store.get()
   rebindInFlight = null;
   pendingRestores.reset();
   optimisticSessions.reset();
+  questionsSync.reset();
+  answeredSync.reset();
   stopStream();
   closeOverlays();
   token = null;
@@ -635,6 +702,7 @@ function disconnect(loginError: string | null = null, authRequired = store.get()
     openTabs: [],
     paneCount: 1,
     tabError: null,
+    questions: [],
     mutationError: undefined,
     tasks: [],
     registeredProjects: [],
@@ -670,9 +738,19 @@ function tabSynthOf(list: SessionData[], id: string | null): string[] {
 // Resolve only against an authenticated snapshot, never a partially loaded rail.
 let resolvingRoute = false;
 let routeSelection: string | null = null;
+// The session id a deep link (#/session/<id>) to an ARCHIVED session is visiting.
+// resolveRoute sets it to its target; applySessions reads it to hold the visited
+// session's repo scoped for the visit (reconcileProject's visitedRoot) against the
+// #1735 archived-only demotion that would otherwise clear the selection the visit
+// just built. A live target's repo is already a project, so visitedRoot only holds
+// for an archived target; applySessions clears visitId once the visit ends.
+let visitId: string | null = null;
 const createSelectionIntent = new CreateSelectionIntent();
 function resolveRoute(): void {
   createSelectionIntent.navigate();
+  // Each resolution re-derives the visit: a prior visit ends unless this resolution
+  // re-establishes it against its target session below.
+  visitId = null;
   if (store.get().phase !== "app") {
     stashLoginRoute();
     return;
@@ -690,6 +768,14 @@ function resolveRoute(): void {
       if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
       store.set({ statusFilter: withKind(durableFilter, operatorKind(session), true) });
       openFromRail(session.id);
+      // Track the target ONLY when it is already archived at route resolution: the
+      // hold exists to defeat the #1735 archived-only demotion for an archived-row
+      // visit, and a live target's repo is already a project. Gating here closes the
+      // window between this assignment and the next applySessions commit — without
+      // it, a live visit (track set, applySessions not yet run) would become a held
+      // archived visit if another client archived the target before the next commit,
+      // bypassing the demotion the delete flow needs (#1735).
+      visitId = isArchived(session) ? session.id : null;
     } else if (lookup && route) {
       void resolveArchivedRoute(route.session, createSelectionIntent.snapshot());
     } else if (projectRoute) {
@@ -894,6 +980,8 @@ function switchView(view: View): void {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    // Tasks and Config have no terminal and hide the button: stop listening (#8736).
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {
@@ -3036,6 +3124,7 @@ window.setInterval(() => {
   }
 }, TASK_HEALTH_POLL_MS);
 
+
 /** Refetches the authoritative task list and commits it to the store. Failures are
  *  swallowed: the events plane / a later action retries, exactly like the Snapshot
  *  resync.
@@ -3054,12 +3143,23 @@ const tasksRefetcher = createFencedRefetcher({
     // task-only project appears once its tasks load, and drops when its last task
     // is removed (if it also has no live sessions). This is what makes a task-only
     // repo reachable in the switcher and its tasks scoped to it.
+    const sessions = store.get().sessions;
+    // An active deep-link visit to an ARCHIVED session must survive a background
+    // task reconciliation: passing the visited repo as visitedRoot (parallel to
+    // applySessions) keeps the scope on it, so an unrelated task.* event in another
+    // repo does not demote a held visit before the next session commit can recover
+    // it. Without this, reconcileProject would switch the scope off /visit-repo and
+    // applySessions' scope-drop would clear the visited selection and its URL.
+    const visited = visitId && store.get().selectedId === visitId
+      ? sessions.find((s) => s.id === visitId && isArchived(s))
+      : null;
     const selectedProject = reconcileProject(
-      store.get().sessions,
+      sessions,
       tasks,
       loadProjectChoice(),
       store.get().selectedProject,
       projectRoots(store.get().registeredProjects),
+      visited?.worktree?.repo_path ?? null,
     );
     store.set({ tasks, selectedProject, tasksError: "" });
   },
@@ -3132,12 +3232,21 @@ function commitRegisteredProjects(projects: RegisteredProject[]): void {
       projectColorRegistrations.delete(root);
     }
   }
+  const sessions = store.get().sessions;
+  // An active deep-link visit's repo must stay scoped across a registry read too
+  // (parallel to applySessions' visitedRoot): without this, registering a nearby
+  // project would demote a held archived-only visit before the next session commit
+  // recovers it.
+  const visited = visitId && store.get().selectedId === visitId
+    ? sessions.find((s) => s.id === visitId && isArchived(s))
+    : null;
   const selectedProject = reconcileProject(
-    store.get().sessions,
+    sessions,
     store.get().tasks,
     loadProjectChoice(),
     store.get().selectedProject,
     projectRoots(projects),
+    visited?.worktree?.repo_path ?? null,
   );
   store.set({ registeredProjects: projects, selectedProject, projectsError: "" });
 }
@@ -3205,6 +3314,16 @@ function requestProjectsResync(): void {
   }, 150);
 }
 
+const loadTaskForm = taskFormLoader();
+
+/** Runs `open` with the task form (task_form_slot.ts): once loaded, unless a
+ *  modal opened or the connection went meanwhile; a failed load says so. */
+function withTaskForm(open: (m: TaskFormModule) => void): void {
+  const tok = token;
+  const generation = modalGeneration;
+  loadTaskForm(open, () => token === tok && modalGeneration === generation && !modal, () => showTransientNotice(TASK_FORM_FAILED, false));
+}
+
 /** Opens the add-task modal, its project picker seeded from the live projects. On
  *  submit it builds a task.Task (a fresh id, exactly one trigger) and POSTs AddTask;
  *  the created task also arrives via a task.created event, and a refetch reconciles.
@@ -3214,9 +3333,8 @@ function openAddTask(): void {
   // follow-on Fix 1), so a TASK-ONLY project is selectable and the default lands on
   // the currently-scoped project — adding a task targets ITS repo, and is never
   // blocked by the absence of a session.
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    addTaskModal(projects, store.get().selectedProject, {
+  withTaskForm((form) => openModal(
+    form.addTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -3248,7 +3366,7 @@ function openAddTask(): void {
       },
       onCancel: closeModal,
     }),
-  );
+  ));
 }
 
 /** Opens the edit-task modal seeded from the task, then submits the collected fields
@@ -3263,9 +3381,8 @@ function openAddTask(): void {
  *  must appear at this exact call site. The unused trigger is cleared to "" — safe on
  *  the HTTP/JSON path, which (unlike the CLI's gob socket) never elides "" to nil. */
 function openEditTask(task: TaskData): void {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    editTaskModal(projects, task, {
+  withTaskForm((form) => openModal(
+    form.editTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -3278,19 +3395,43 @@ function openEditTask(task: TaskData): void {
         const m = modal;
         m.setBusy(true);
         const value = buildTask(input);
+        // `cron_expr` and `watch_cmd` are patched only when CHANGED
+        // (semantically, not bytewise — see patchedCronExpr/patchedWatchCmd):
+        // an untouched re-save must not rewrite a non-canonical-but-equivalent
+        // stored cron spelling (leading zeros, dow 7, unsorted day list) or trim
+        // a stored watch command's surrounding whitespace, which the picker /
+        // submit canonicalizes/trim while parseCron and the store are lenient
+        // (#8242/#2057). The unused trigger clears to "" only when the task
+        // actually carried it (otherwise undefined drops out of the JSON, same
+        // no-op as `host` below). Both keys stay present so the surface-parity
+        // field audit (parity/honesty_test.go) still derives their reach here.
+        // `target_session` follows the SAME changed-gate: the form seeds the
+        // field verbatim but submit trims, and the daemon stores it RAW and
+        // compares byte-wise for retarget (CanonicalTargetSession preserves
+        // non-blank values verbatim), so an untouched re-save on a padded
+        // stored target would otherwise rewrite the bytes — silently
+        // redirecting the next fire to the trimmed title AND resetting
+        // TargetLostRefusals on a no-op (#8150). `patchedTargetSession` compares
+        // the field's RAW form value (targetSessionRaw) to the stored bytes, so a
+        // padded stored value round-trips intact on an untouched save while an
+        // explicit whitespace-only retarget (stripping padding off
+        // " mysession " → "mysession" — a distinct target under
+        // CanonicalTargetSession, which a trimmed-only comparison would drop)
+        // still rides the patch with the submit-trimmed value.
         // `host` is patched only when CHANGED (undefined drops out of the JSON): an
         // unrelated edit must not re-validate, and fail on, a host removed from the
-        // list since the task was written.
+        // list since the task was written. `deliver` follows the same rule.
         void updateTask(
           task,
           {
             name: input.name,
             prompt: input.prompt,
-            cron_expr: input.trigger === "cron" ? input.cron : "",
-            watch_cmd: input.trigger === "watch" ? input.watchCmd : "",
-            target_session: input.targetSession,
+            cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
+            watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
+            target_session: patchedTargetSession(input.targetSessionRaw ?? input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
             budget_gated: input.budgetGated === (task.budget_gated === true) ? undefined : value.budget_gated,
+            deliver: (value.deliver ?? "") !== (task.deliver ?? "") ? value.deliver ?? "" : undefined,
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : undefined,
             project_path: input.projectPath,
@@ -3315,7 +3456,7 @@ function openEditTask(task: TaskData): void {
       },
       onCancel: closeModal,
     }),
-  );
+  ));
 }
 
 /** Enables/disables a task (UpdateTask with `enabled` flipped), then refetches. A
@@ -3480,16 +3621,32 @@ function doMarkDelivered(): void {
  * agent), which the id/title-only selectedSession() omits. */
 function doHandoff(): void {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  // The Handoff action is the invoker of whichever dialog follows, so focus
+  // returns to it even when the move dialog replaces the handoff modal.
+  const invoker = captureModalInvoker();
+  if (!canHandoff(sel)) {
+    // A hook session cannot swap its agent, but the daemon may offer the move
+    // back (#8656): the action then opens the move directly.
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
   openModal(
     handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
       // The agent enum is global (#1970), so the picker asks with no repo scope.
       loadPrograms: () => loadPrograms(""),
       loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
       currentAccount: sel.account,
+      // A local session may move to a hook sandbox: the catalog the new-session
+      // form loads says so (#8656).
+      loadMoveTarget: () => (token === null || repoPath === ""
+        ? Promise.resolve(null)
+        : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to: string, account?: string) => {
         const tok = token;
         // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
@@ -3515,6 +3672,62 @@ function doHandoff(): void {
       },
       onCancel: closeModal,
     }),
+    false,
+    invoker,
+  );
+}
+
+const loadMoveModal = moveModalLoader();
+
+/** Opens the move dialog for `target` (#8656): it checks with the daemon, then
+ *  moves on confirm. The move takes minutes; the dialog stays busy meanwhile, and
+ *  the session's updates repaint the rail as it goes. */
+function openMoveModal(target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker): void {
+  // The dialog is a lazy chunk (move_modal_slot.ts). The hand-off modal may be
+  // the one open when Move is pressed, so "still wanted" is: the same modal and
+  // connection as at the click.
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false),
+  );
+}
+
+/** openMoveModal once the dialog's chunk is loaded. */
+function openMoveModalNow(
+  { moveModal, checkSessionMove, moveSession, runMove }: MoveModalModule,
+  target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker,
+): void {
+  openModal(
+    moveModal(target.title, backend, destination, {
+      check: () => (token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token)),
+      onSubmit: (discard: string[]) => {
+        const tok = token;
+        if (tok === null || !modal) {
+          return;
+        }
+        const m = modal;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` · its conversation did not resume: ${why}` : ""}`);
+          },
+        });
+      },
+      onCancel: closeModal,
+    }),
+    false,
+    invoker,
   );
 }
 
@@ -3652,6 +3865,13 @@ function doRemoveTask(task: TaskData): void {
   }, closeModal));
 }
 
+// A stop while the question is open (a switch, a hidden page) closes it too.
+setVoicePrivacyPrompt((message, signal) => new Promise<boolean>((resolve) => {
+  const notice = voicePrivacyModal(message, () => { closeModal(); resolve(true); }, () => { closeModal(); resolve(false); });
+  openModal(notice);
+  signal.addEventListener("abort", () => { if (modal === notice) closeModal(); resolve(false); }, { once: true });
+}));
+
 /** The action callbacks the shell + login view invoke. */
 // --- theme (redesign PR1) --------------------------------------------------
 
@@ -3710,6 +3930,8 @@ const actions = {
   restore: (session: ActionableSession) => openConfirm("restore", session),
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
+  answerQuestion: (entry: QuestionEntry, input: AnswerInput) => questionsSync.answer(entry, input),
+  readToken: () => token,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,
@@ -3734,6 +3956,7 @@ const actions = {
   switchView,
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
@@ -3912,6 +4135,13 @@ function stopStream(): void {
  * terminal down for.
  */
 function onEvent(ev: WireEvent): void {
+  // A web tab's page had a request of its own refused on the mirror (#8816);
+  // its pane says why. Not a session delta.
+  if (ev.type === "webtab.blocked") {
+    const d = ev.data as unknown as { session_id?: string; tab_id?: string; pool?: string } | undefined;
+    splitView.webTabBlocked(d?.session_id ?? "", d?.tab_id ?? "", d?.pool ?? "");
+    return;
+  }
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);
@@ -3953,9 +4183,25 @@ function onEvent(ev: WireEvent): void {
  *  so a tab closed/created out-of-band by another client can't leave the visible
  *  tab or the streamed tab pointing past the end; if the selection changed (e.g.
  *  the selected session was killed), the active tab resets to the agent tab. */
-function applySessions(sessions: SessionData[], evidence?: RestoreEvidence,
+function applySessions(rows: SessionData[], evidence?: RestoreEvidence,
   authoritative: ReadonlyArray<SessionData> = optimisticSessions.authoritativeRows()): void {
+  // Open `af ask` questions mark their sessions (#8448), so the rail and every
+  // "needs you" surface read them like an attention request.
+  const { sessions, questions } = questionsSync.decorate(rows);
   const prevSel = store.get().selectedId;
+  let selectedId = pickSelection(sessions, prevSel);
+  // A deep-link visit to an ARCHIVED session holds that session's repo scoped for the
+  // visit. The target is archived, so its repo is not a root validRoots admits — an
+  // archived-only repo (no live session, no task, no registration) drops out (#1735).
+  // Without holding it, the next projection commit's reconcileProject demotes the
+  // scope and the drop below clears the selection the visit just built. The visit
+  // holds only while the visited archived session is the current selection; a rail
+  // click, a kill, or a restore to live moves the selection off it and the visit ends
+  // (visitedRoot null ⇒ visitId clears, restoring the #1735 demotion for a dead root).
+  const visited = visitId && selectedId === visitId
+    ? sessions.find((s) => s.id === visitId && isArchived(s))
+    : null;
+  const visitedRoot = visited?.worktree?.repo_path ?? null;
   // Reconcile the project scope against the new session set (redesign PR2): a project
   // that vanished (its last session gone) falls back gracefully to the persisted/
   // default one, so the rail is never pinned to a dead root.
@@ -3965,8 +4211,8 @@ function applySessions(sessions: SessionData[], evidence?: RestoreEvidence,
     loadProjectChoice(),
     store.get().selectedProject,
     projectRoots(store.get().registeredProjects),
+    visitedRoot,
   );
-  let selectedId = pickSelection(sessions, prevSel);
   // Drop a selection that no longer belongs to the scoped project, so the terminal
   // never stays attached to a session hidden from the (now re-scoped) rail.
   if (selectedId) {
@@ -3975,6 +4221,7 @@ function applySessions(sessions: SessionData[], evidence?: RestoreEvidence,
       selectedId = null;
     }
   }
+  if (!visitedRoot) visitId = null;
   // The split layout owns which TAB is focused; resolve its retained identity against
   // this roster before store.set synchronously rerenders AppShell. Keeping the old
   // ordinal for an unchanged selection is wrong when another client reordered tabs:
@@ -3989,12 +4236,13 @@ function applySessions(sessions: SessionData[], evidence?: RestoreEvidence,
   // notice from this state instead of presenting the truncated rows as complete.
   // Event deltas (no snapshot evidence) leave skippedRepos untouched — the skip
   // set changes only on a snapshot refresh, so a session.* event never clears it.
-  store.set({ sessions, selectedProject, selectedId, activeTab,
+  store.set({ sessions, questions, selectedProject, selectedId, activeTab,
     ...(evidence?.kind === "snapshot" ? {
       skippedRepos: evidence.skippedRepos ?? [],
       archive: archiveFromSnapshot(store.get().archive, evidence.archived),
     } : {}),
   });
+  questionsSync.noteSessions(sessions);
   // Evidence distinguishes causal completion from delayed updates/cache repaints.
   if (evidence) pendingRestores.observe(authoritative.map(s => ({
     id: s.id, restoreEligible: isActionableSession(s) && s.lifecycle_action === "restore",

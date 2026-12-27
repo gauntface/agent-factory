@@ -145,8 +145,27 @@ func (target sessionActionTarget) handoffRequest(to string, accounts ...string) 
 	}
 }
 
+// moveRequest is a backend move of the target (#8656). discard is the list of
+// a move back's ignored files the user confirmed deleting, exactly as shown:
+// if it changed since, the daemon refuses again with the new one.
+func (target sessionActionTarget) moveRequest(backend string, discard []string) daemon.HandoffSessionRequest {
+	return daemon.HandoffSessionRequest{ID: target.id, Title: target.title, RepoID: target.repoID, Backend: backend,
+		DiscardIgnored: len(discard) > 0, DiscardIgnoredPaths: discard}
+}
+
 func (target sessionActionTarget) resumeFromLimitRequest() daemon.ResumeFromLimitRequest {
 	return daemon.ResumeFromLimitRequest{ID: target.id, Title: target.title, RepoID: target.repoID}
+}
+
+// clearAttentionRequest names the attention request the row SHOWED when the
+// key landed: the keyed clear retires exactly that request, so an agent that
+// raised a newer one in the meantime keeps it — the contract the web's chip ×
+// and `af sessions attention --clear` share (#8449 TP-1).
+func (target sessionActionTarget) clearAttentionRequest(setAt time.Time) daemon.SetAttentionRequest {
+	return daemon.SetAttentionRequest{
+		ID: target.id, Title: target.title, RepoID: target.repoID,
+		Clear: true, SetAt: setAt.UTC().Format(time.RFC3339Nano),
+	}
 }
 
 func (target sessionActionTarget) confirmHandoffDeliveryRequest() daemon.ConfirmHandoffDeliveryRequest {

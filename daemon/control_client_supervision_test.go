@@ -86,7 +86,8 @@ func TestEnsureDaemonPrefersHomeServingLaunchdUnit(t *testing.T) {
 	managerDir := t.TempDir()
 	marker := filepath.Join(managerDir, "kickstart-called")
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" != \"kickstart\" ] || [ \"$2\" != \"-k\" ] || [ \"$3\" != \"" + launchdServiceTarget() + "\" ]; then\n" +
+		// Plain kickstart: -k would kill a job that is still starting (#8667).
+		"if [ \"$1\" != \"kickstart\" ] || [ \"$2\" != \"" + launchdServiceTarget() + "\" ] || [ $# -ne 2 ]; then\n" +
 		"  exit 64\n" +
 		"fi\n" +
 		"printf 'called\\n' > " + shellQuote(marker) + "\n"
@@ -450,6 +451,7 @@ func TestEnsureDaemonActiveUnitUnreachableReclaimsThroughManager(t *testing.T) {
 		"case \"$2\" in\n" +
 		"  start) printf 'called\\n' > " + shellQuote(startMarker) + "; exit 0;;\n" +
 		"  is-active) exit 0;;\n" +
+		fakeLongActiveUnitShow +
 		"  restart) printf 'called\\n' > " + shellQuote(restartMarker) + "; exit 0;;\n" +
 		"  reset-failed) exit 0;;\n" +
 		"esac\n" +
@@ -696,6 +698,7 @@ func TestCallDaemonReclaimPastDeadlineStillDials(t *testing.T) {
 		"case \"$2\" in\n" +
 		"  start) exit 0;;\n" +
 		"  is-active) exit 0;;\n" +
+		fakeLongActiveUnitShow +
 		"  restart) printf 'called\\n' > " + shellQuote(restartMarker) + "; exit 0;;\n" +
 		"  reset-failed) exit 0;;\n" +
 		"esac\n" +
@@ -746,6 +749,7 @@ func TestCallDaemonReEnsurePastDeadlineStillDials(t *testing.T) {
 		"case \"$2\" in\n" +
 		"  start) exit 0;;\n" +
 		"  is-active) exit 0;;\n" +
+		fakeLongActiveUnitShow +
 		"  restart) printf 'called\\n' > " + shellQuote(restartMarker) + "; exit 0;;\n" +
 		"  reset-failed) exit 0;;\n" +
 		"esac\n" +
@@ -816,6 +820,7 @@ func TestEnsureDaemonActiveUnitReadyDaemonIsNotRestarted(t *testing.T) {
 		"case \"$2\" in\n" +
 		"  start) exit 0;;\n" +
 		"  is-active) printf 'called\\n' > " + shellQuote(activeMarker) + "; sleep 1; exit 0;;\n" +
+		fakeLongActiveUnitShow +
 		"  restart) printf 'called\\n' > " + shellQuote(restartMarker) + "; exit 0;;\n" +
 		"  reset-failed) exit 0;;\n" +
 		"esac\n" +
@@ -984,6 +989,12 @@ func installEnsureTestUnitAndManager(t *testing.T, block bool) (string, string) 
 	// socket bind a real unix listener under this base, and macOS's
 	// 104-byte sun_path cannot hold a /var/folders/.../T/... path.
 	systemdUserBusBase = testguard.SocketTempDir(t)
+	// The reclaim reads the unit's activation stamp on this clock (#8664);
+	// pin it to the fake managers' clock so "active for an hour" is positive
+	// on a host that booted minutes ago.
+	prevMono := unitMonotonicNow
+	t.Cleanup(func() { unitMonotonicNow = prevMono })
+	unitMonotonicNow = func() (time.Duration, error) { return fakeUnitClockNow(), nil }
 	unit := systemdAutostartUnit("/opt/agent-factory/bin/af", "", "", home)
 	if err := os.WriteFile(filepath.Join(unitDir, autostartUnitName), []byte(unit), 0o600); err != nil {
 		t.Fatalf("write home-serving unit: %v", err)

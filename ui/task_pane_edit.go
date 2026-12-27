@@ -62,6 +62,11 @@ func (s *TaskPane) validateForm() (string, int) {
 	// inapplicable buffer never reaches this check — and an applicable one is
 	// parsed by the same rule the web form uses (task.ParseCapInput, pinned by
 	// the shared vectors in task/testdata/cap_vectors.json).
+	// Mail needs a session to wait in (task.validateDeliver): refused here
+	// rather than silently reverted to typing.
+	if s.editDeliver == task.DeliverMail && task.CanonicalTargetSession(s.editTarget.Value()) == "" {
+		return "mail delivery needs a target session — name one, or switch to default or prompt", taskFocusDeliver
+	}
 	if s.capApplies() {
 		if _, ok := task.ParseCapInput(s.editMaxRuns.Value()); !ok {
 			return "max runs must be a non-negative integer", taskFocusMaxRuns
@@ -221,14 +226,43 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 				s.editErrorField = taskFocusPath
 				return true
 			}
-			s.tasks[s.selectedIdx].Name = s.editName.Value()
-			s.tasks[s.selectedIdx].Prompt = s.editPrompt.Value()
+			// Preserve the stored spelling when the user did not change a field
+			// semantically. bubbles v0.20.0's textinput/textarea SetValue run a
+			// rune sanitizer over the seeded value (textinput: \t/\r/\n collapse
+			// to a single space; textarea: \t widens to four spaces, \r and \n
+			// both map to \n), so the widget buffers diverge from the loaded
+			// original even on an untouched save. Writing them back
+			// unconditionally would rewrite stored text containing \t or \r
+			// (silent corruption of e.g. a tab-indented or CRLF prompt) and —
+			// dirty tracking being byte-based (task.DiffTask) — emit a spurious
+			// patch that can clobber a concurrent writer's change to that
+			// field. preservedCron/preservedWatch already cover the trigger
+			// value (#8242/#2057); the same preservation is applied here to the
+			// remaining text fields (Name/Prompt/Target/Host). The diff
+			// baseline is the loaded original, so preserve against it. Host is
+			// additionally edge-trimmed on save (and stored trimmed), so its
+			// mirrored sanitizer trims too.
+			name := s.editName.Value()
+			prompt := s.editPrompt.Value()
+			target := s.editTarget.Value()
+			host := strings.TrimSpace(s.editHost.Value())
+			if orig, ok := s.originals[s.tasks[s.selectedIdx].ID]; ok {
+				cron = preservedCron(orig.CronExpr, cron)
+				watch = preservedWatch(orig.WatchCmd, watch)
+				name = preservedTextField(orig.Name, name, sanitizeTextInput)
+				prompt = preservedTextField(orig.Prompt, prompt, sanitizeTextArea)
+				target = preservedTextField(orig.TargetSession, target, sanitizeTextInput)
+				host = preservedTextField(orig.Host, host, sanitizeTextInputTrimmed)
+			}
+			s.tasks[s.selectedIdx].Name = name
+			s.tasks[s.selectedIdx].Prompt = prompt
 			s.tasks[s.selectedIdx].CronExpr = cron
 			s.tasks[s.selectedIdx].WatchCmd = watch
-			s.tasks[s.selectedIdx].TargetSession = s.editTarget.Value()
+			s.tasks[s.selectedIdx].TargetSession = target
 			s.tasks[s.selectedIdx].OnComplete = s.onCompleteValue()
+			s.tasks[s.selectedIdx].Deliver = s.deliverValue()
 			s.tasks[s.selectedIdx].MaxConcurrentRuns = s.capValue()
-			s.tasks[s.selectedIdx].Host = strings.TrimSpace(s.editHost.Value())
+			s.tasks[s.selectedIdx].Host = host
 			s.tasks[s.selectedIdx].ProjectPath = absPath
 			s.tasks[s.selectedIdx].Program = s.programValue()
 			s.markTaskDirty(s.tasks[s.selectedIdx].ID)
@@ -253,6 +287,21 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 			s.editPrompt, _ = s.editPrompt.Update(msg)
 		case taskFocusTarget:
 			s.editTarget, _ = s.editTarget.Update(msg)
+		case taskFocusDeliver:
+			modes := []string{"", task.DeliverMail, task.DeliverPrompt}
+			step := 0
+			switch msg.String() {
+			case "down", "j", "right", "l", " ":
+				step = 1
+			case "up", "k", "left", "h":
+				step = len(modes) - 1
+			}
+			for i, mode := range modes {
+				if step != 0 && mode == s.editDeliver {
+					s.editDeliver = modes[(i+step)%len(modes)]
+					break
+				}
+			}
 		case taskFocusOnComplete:
 			s.handleOnCompleteKey(msg)
 		case taskFocusMaxRuns:
@@ -454,7 +503,7 @@ func (s *TaskPane) renderEditMode() string {
 		b.WriteString(editTitleStyle.Render("New task"))
 	} else if s.selectedTaskInRange() {
 		tsk := s.tasks[s.selectedIdx]
-		b.WriteString(editTitleStyle.Render(fmt.Sprintf("Edit task %s", tsk.ID)))
+		b.WriteString(editTitleStyle.Render(s.withDraftLabel("Edit task "+tsk.ID, tsk)))
 	}
 	b.WriteString("\n")
 
@@ -513,6 +562,12 @@ func (s *TaskPane) renderEditMode() string {
 	b.WriteString(s.editTarget.View())
 	b.WriteString("\n")
 	markEnd(taskFocusTarget)
+	markStart(taskFocusDeliver)
+	b.WriteString(label("Deliver:"))
+	b.WriteString(s.renderDeliverSelector())
+	b.WriteString("\n")
+	b.WriteString(fieldErr(taskFocusDeliver))
+	markEnd(taskFocusDeliver)
 	markStart(taskFocusOnComplete)
 	b.WriteString(label("On done:"))
 	b.WriteString(s.renderOnCompleteSelector())
@@ -588,7 +643,7 @@ func (s *TaskPane) renderEditMode() string {
 		// The action row is contextual (#5538), the same contract the Trigger
 		// selector's "←/→ switch" already follows: r/x/D fire only from
 		// selector/button stops. At a text stop they are typed input (#4838).
-		var tiers []string
+		var tiers, draftFallback []string
 		if s.textFocusStop() {
 			// A text stop lists no verb at all, not even as a destination
 			// (#6400). The row used to read "tab → r run now · …", and
@@ -640,7 +695,11 @@ func (s *TaskPane) renderEditMode() string {
 					toggle + " · D del · esc",
 				}
 			}
+			// A draft's marker (#8535) leads every tier; where none fits,
+			// it keeps the toggle state and esc and drops the other verbs.
+			draftFallback = []string{toggle + " · esc"}
 		}
+		tiers = s.withDraftTiers(tiers, draftFallback...)
 		b.WriteString(ActionHint(fitLine(firstFittingTier(tiers, s.width), s.width)))
 	}
 
@@ -750,6 +809,27 @@ func (s *TaskPane) renderTriggerSelector() string {
 		out += hintStyle.Render("   ←/→ switch")
 	}
 	return out
+}
+
+// renderDeliverSelector renders the delivery-mode toggle in the selector
+// shape: the current mode, with ←/→ switching when focused.
+func (s *TaskPane) renderDeliverSelector() string {
+	t := CurrentTheme()
+	hintStyle := DialogHintStyle()
+	value := s.editDeliver
+	if value == "" {
+		value = "default"
+	}
+	if s.focusIndex != taskFocusDeliver {
+		return lipgloss.NewStyle().Foreground(t.Ink).Render(value)
+	}
+	selectedStyle := lipgloss.NewStyle().Bold(true).Background(t.SurfaceRaised).Foreground(t.Ink)
+	picker := SelectionMarker("◂ ") + selectedStyle.Render(value) + SelectionMarker(" ▸")
+	hint := "←/→ " + task.DeliverHint(s.editDeliver)
+	if s.width > 0 && taskLabelWidth+lipgloss.Width(picker)+3+lipgloss.Width(hint) > s.width {
+		return picker + "\n" + strings.Repeat(" ", taskLabelWidth) + hintStyle.Render(s.wrapFieldText(hint))
+	}
+	return picker + hintStyle.Render("   "+hint)
 }
 
 // renderOnCompleteSelector renders the spawned-session lifecycle choice on one

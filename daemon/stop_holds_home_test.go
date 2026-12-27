@@ -251,7 +251,10 @@ func TestRunDaemonFinalSaveEndsAtItsDeadline(t *testing.T) {
 	saving := make(chan struct{}, 1)
 	releaseSave := make(chan struct{})
 	previousSave := finalSave
-	finalSave = func(*Manager) error {
+	finalSave = func(m *Manager) error {
+		// The steps a real save would have recorded when it stalled (#6976).
+		m.noteSavePhase("taking the instances lock of project /stalled")
+		m.noteSavePhase("writing project /stalled (1 sessions)")
 		saving <- struct{}{}
 		<-releaseSave
 		return nil
@@ -286,6 +289,13 @@ func TestRunDaemonFinalSaveEndsAtItsDeadline(t *testing.T) {
 		"the save must be given until its deadline")
 	require.Contains(t, manager.lifecycle.stopClock().abandonments(), "the final save")
 	require.Contains(t, warn.String(), "the final save did not finish by")
+	require.Contains(t, warn.String(), "abandoning it while writing project /stalled",
+		"the abandon line names the step the save was in (#6976)")
+	require.Contains(t, warn.String(), "in that step, after",
+		"the abandon line says how long the save spent in that step and before it (#8861)")
+	require.Contains(t, warn.String(), "slowest step: taking the instances lock of project /stalled",
+		"the abandon line names the slowest completed step (#8861)")
+	require.Contains(t, warn.String(), "the save began")
 }
 
 // TestRunDaemonStopSignalDeadlineStartsAtArrival: a SIGTERM in the daemon's

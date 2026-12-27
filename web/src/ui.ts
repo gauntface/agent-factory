@@ -24,7 +24,9 @@ import { icon } from "./icon.js";
 import { connectionInput, connectionNotice, connectionWords, isDown } from "./connection.js";
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
-import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu } from "./components.js";
+import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
+import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu, answeredLabel } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
 import {
   FILTER_KINDS,
@@ -48,7 +50,7 @@ import {
   otherAttentionCount,
   hasAttention,
   callbackUnavailableText,
-  canHandoff,
+  handoffActionVisible,
   canProposal,
   compareSessionsForRail,
   isArchived,
@@ -56,6 +58,7 @@ import {
   isRestoringLiveSession,
   idleReasonDetail,
   pausedDetail,
+  setupRunningDetail,
   killPendingDetail,
   unreachableDetail,
   isLimitReached,
@@ -71,7 +74,7 @@ import {
   operatorKind,
   rowDot,
   rowStatus,
-  rowTitle,
+  rowTitleParts,
   isOffBoxWorkspace,
   sessionWarningText,
 } from "./status.js";
@@ -86,6 +89,8 @@ import { activeRevealKey, scrollDeltaToReveal, shouldRevealActive, tabOverflowFl
 import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict } from "./tabtouch.js";
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
+import { QuestionSlot } from "./question_slot.js";
+import type { AnswerInput, AnsweredHistory, QuestionEntry } from "./questions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 import { TasksPane } from "./tasks.js";
 import { type ThemeChoice, THEME_CHOICES, currentMode, themeSurfaces } from "./theme.js";
@@ -100,6 +105,7 @@ import {
   type TaskData,
   TabKind,
 } from "./types.js";
+import { phoneMedia } from "./phone.js";
 
 /** The daemon's stable reason codes for a skipped repo (daemon/snapshot.go). Mirror
  *  the exact strings the Go side stamps so the web never reclassifies a reason the
@@ -359,6 +365,14 @@ export interface AppState {
    *  ops have no modal to surface an error in (unlike create/kill/archive), so the
    *  failure is shown here instead of being silently swallowed (#1592 Phase 5 PR7/PR8). */
   tabError: string | null;
+  /** The `af ask` questions shown as cards (#8448): every open question to the
+   *  human, each on the session that asked it, plus any this page saw answered
+   *  and the user has not dismissed. Absent until the first read lands. */
+  questions?: QuestionEntry[];
+  /** The selected session's answered `af ask` questions, newest first, for the
+   *  top bar's "Answered questions (N)" button and its list (#8793); absent
+   *  while there are none. */
+  answered?: AnsweredHistory;
   tabNotice?: boolean;
   /** An optimistic mutation outcome remains explained until explicitly dismissed. */
   mutationError?: MutationOutcomeNotice;
@@ -417,6 +431,10 @@ export interface AppState {
   statusFilter: StatusFilter;
 }
 
+/** The "Mail from agents" list (#8235) is a lazy chunk, loaded on its first opening. */
+type MailListModule = typeof import("./mail_list.js");
+const loadMailList = chunkLoader(() => importLazyChunk<MailListModule>("./lazy/mail-list.js"));
+
 /** Callbacks the shell invokes; index.ts owns the real behavior. */
 /** Why a dragged agent tab did not move. The mouse path refuses this by declining to
  *  be a drop target (the browser then shows a no-drop cursor); a finger has no cursor
@@ -451,6 +469,12 @@ export interface Actions {
   retryLimit(): void;
   /** Dismisses the selection's attention request — the × on the header chip. */
   clearAttention(): void;
+  /** Answers an `af ask` question as the operator (#8448); resolves to an error
+   *  to show on the card, or null once the answer is stored and the card gone. */
+  answerQuestion?(entry: QuestionEntry, input: AnswerInput): Promise<string | null>;
+  /** The daemon token the reads use, null while disconnected; the mail list
+   *  (#8235) reads with it when it opens. */
+  readToken?(): string | null;
   /** Retires the selection's pending handoff mission WITHOUT resending it
    *  (#4429) — the web half of the TUI resolve picker's "Mark delivered" row.
    *  Opens a confirm modal: the attestation is the operator's, so the click must
@@ -481,6 +505,8 @@ export interface Actions {
    *  (#5500): ±1 selects the direction; the step size, clamp, and the debounced
    *  config write all live in terminal-font.ts. */
   stepTerminalFontSize(delta: number): void;
+  /** The focused pane's terminal, for voice input (#8736). */
+  voiceTarget?(): VoiceTarget | null;
   /** Switches to a tab AND attaches its terminal (a tab-bar click, mirroring how a
    *  session-row click attaches). */
   openTab(index: number): void;
@@ -1088,7 +1114,7 @@ export class AppShell {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   private readonly viewTabs: Map<View, HTMLElement>;
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
   private readonly header: HTMLElement;
   private readonly viewNav: HTMLElement;
   private sessionFirst: ReturnType<typeof sessionFirstComposition> | null = null;
@@ -1195,6 +1221,20 @@ export class AppShell {
   // limit wall — or is resumed off it — WITHOUT a selection change, which is the
   // only thing that rebuilds the header, so patchMainHead toggles it in place.
   private attentionChip: ReturnType<typeof terminalChrome>["attention"] | null = null;
+  // The selected session's `af ask` cards (#8448), between the header and the
+  // terminal; the cards load lazily the first time a question is on screen.
+  private readonly questionPanel = new QuestionSlot({
+    answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
+  });
+  // The selected session's answered history behind the top bar's button
+  // (#8793), and the signature of what its open list last showed.
+  private answeredHistory: AnsweredHistory | null = null;
+  // The selected session's project root, which the mail list reads (#8235).
+  private mailRepo = "";
+  private answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  private openQuestionIds: Set<string> | null = null;
   private retryBtn: HTMLElement | null = null;
   private retryKind: RetryActionPresentation["kind"] | null = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -1287,6 +1327,8 @@ export class AppShell {
      *  rebuilt on every logout/login. Optional so a caller that does not care about
      *  install (a harness) can leave it out. */
     private readonly installEl?: HTMLElement,
+    /** The notifications control (#8796), owned by index.ts for the same reason. */
+    private readonly notifyEl?: HTMLElement,
   ) {
     // The view switcher: one tab per top-level view, left-to-right in the [ / ] cycle
     // order (nav.ts VIEWS), the active one highlighted in update(). A click routes
@@ -1364,6 +1406,7 @@ export class AppShell {
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
+      ...(this.notifyEl ? [this.notifyEl] : []),
       this.keysButton.el,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
@@ -1558,6 +1601,8 @@ export class AppShell {
       return;
     }
     this.navOpen = open;
+    // The drawer covers the terminal and the phone app bar's button (#8736).
+    if (open) voiceInput().covered();
     this.el.classList.toggle("af-nav-open", open);
     this.navToggle.setAttribute("aria-expanded", open ? "true" : "false");
     // The drawer overlays the pane, so its transition need not change the host's
@@ -2665,6 +2710,7 @@ export class AppShell {
       return;
     }
     const chrome = terminalChrome({
+      mailFocus: () => this.appControls.trigger,
       title: selected.title,
       placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
@@ -2679,6 +2725,7 @@ export class AppShell {
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
       fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null,
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -2691,7 +2738,7 @@ export class AppShell {
     this.deliverVisible = markDeliveredActionForSession(selected) !== null;
     chrome.deliver.hidden = !this.deliverVisible;
     this.handoffBtn = chrome.handoff;
-    this.handoffVisible = canHandoff(selected);
+    this.handoffVisible = handoffActionVisible(selected);
     chrome.handoff.hidden = !this.handoffVisible;
     this.proposalBtn = chrome.proposal;
     this.proposalVisible = canProposal(selected);
@@ -2727,6 +2774,11 @@ export class AppShell {
 
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
+    // Voice input lives in the app bar beside Keys (#8736); the phone
+    // composition below moves it beside the attention chip.
+    this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.mountAnswered(chrome);
+    this.mountMail(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -2741,17 +2793,106 @@ export class AppShell {
     } else {
       this.main.replaceChildren(head, archiveWarning, this.termHost);
     }
+    this.questionPanel.mountBefore(this.termHost);
     this.sessionFirst = sessionFirstComposition([
       // Restore runs in reverse and inserts each node before its old next sibling,
       // so a node must be listed before the sibling that follows it.
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header], [chrome.answered.el, this.header], [chrome.mail.el, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);
     this.patchMainHead(state);
+  }
+
+  /** Mounts the answered-questions button right after voice input, in both
+   *  compositions (#8793). The disclosure's own click handler has toggled the
+   *  list by the time this one runs; an opened list is filled then, never
+   *  before. */
+  private mountAnswered(chrome: Pick<ReturnType<typeof terminalChrome>, "answered">): void {
+    this.header.insertBefore(chrome.answered.el, this.appControls.el);
+    this.answeredSig = "";
+    this.openQuestionIds = null;
+    chrome.answered.trigger.addEventListener("click", () => {
+      if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+
+  /** "Mail from agents" (#8235): each opening reads afresh from a lazy chunk. */
+  private mountMail(chrome: Pick<ReturnType<typeof terminalChrome>, "mail" | "mailEntry">, load = loadMailList): void {
+    const menu = chrome.mail;
+    this.header.insertBefore(menu.el, this.appControls.el);
+    let list: InstanceType<MailListModule["MailList"]> | null = null;
+    // A session switch disposes (closes) this chrome, so "open" is the guard.
+    const current = () => !menu.panel.hidden;
+    const fill = () => {
+      const repo = this.mailRepo;
+      const token = this.actions.readToken?.() ?? null;
+      if (repo === "" || token === null) return;
+      const note = (text: string) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
+      note("Loading…");
+      load((m) => {
+        list ??= new m.MailList(menu.panel);
+        void list.open(repo, token, current);
+      }, current, () => { if (current()) note("Could not load mail. Close and open this list to try again."); });
+    };
+    menu.trigger.addEventListener("click", () => { if (!menu.panel.hidden) fill(); });
+    chrome.mailEntry.addEventListener("click", () => {
+      this.appControls.close();
+      menu.open();
+      fill();
+    });
+  }
+
+  /** No project, no mailbox: the mail button and entry show only with one. */
+  private patchMail(repo: string): void {
+    this.mailRepo = repo;
+    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.terminalChrome.mailEntry.hidden = repo === "";
+  }
+
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  private noteOpenQuestions(ids: readonly string[]): void {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
+  }
+
+  /** Shows the answered-questions button exactly while the selected session
+   *  has history, keeps its label current, and refreshes its list while open
+   *  when the history changed (#8793). It never opens the list itself. */
+  private patchAnswered(history: AnsweredHistory | null): void {
+    this.answeredHistory = history;
+    const menu = this.terminalChrome?.answered;
+    if (!menu) return;
+    menu.el.hidden = history === null;
+    if (history === null) {
+      menu.close();
+      menu.panel.replaceChildren();
+      this.answeredSig = "";
+      return;
+    }
+    const label = answeredLabel(history.total);
+    if (menu.trigger.title !== label) {
+      menu.trigger.title = label;
+      menu.trigger.setAttribute("aria-label", label);
+      menu.panel.setAttribute("aria-label", label);
+    }
+    if (!menu.panel.hidden && answeredSignature(history) !== this.answeredSig) this.fillAnswered();
+  }
+
+  private fillAnswered(): void {
+    const menu = this.terminalChrome?.answered;
+    const history = this.answeredHistory;
+    if (!menu || !history) return;
+    this.answeredSig = answeredSignature(history);
+    void this.questionPanel.fillHistory(menu.panel, history);
   }
 
   /**
@@ -3392,7 +3533,7 @@ export class AppShell {
     if (this.terminalChrome) {
       this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
-    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
+    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected), selected.attention !== undefined);
     const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
@@ -3405,6 +3546,12 @@ export class AppShell {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
+    const answered = state.answered;
+    this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
+    this.patchMail(selected.worktree?.repo_path ?? "");
     // The terminal's connection state is published without being drawn, for the same
     // reason as the event stream above (#2458): the pane header no longer shows
     // "Live · master", but the status still has to be observable for the selftests
@@ -3446,7 +3593,7 @@ export class AppShell {
     // handoff-capable without a selection change (#2013): a fresh session finishing
     // startup, or one archived/killed from another client, flips can_handoff while it
     // stays selected — the same in-place path Retry above uses, for the same reason.
-    const nowHandoff = canHandoff(selected);
+    const nowHandoff = handoffActionVisible(selected);
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
@@ -3920,16 +4067,33 @@ export function sessionRow(
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
 
-  const title = h("div", { class: "af-row-title" }, rowTitle(s));
+  // The prefixes and the name are separate boxes so CSS gives the name its share
+  // and shrinks the prefixes first (#8712); the row's text, and so its accessible
+  // name, is still every prefix followed by the name.
+  const parts = rowTitleParts(s);
+  const title = h("div", { class: "af-row-title" });
+  if (parts.prefixes.length > 0) {
+    title.append(
+      h(
+        "span",
+        { class: "af-row-prefixes" },
+        ...parts.prefixes.map((p) => h("span", { class: p.reset ? "af-row-reset" : "af-row-badge" }, p.text)),
+      ),
+    );
+  }
+  title.append(h("span", { class: "af-row-name" }, parts.name));
   // The outage detail outranks the idle reason: it explains why every other
   // fact on the row may be stale, so it renders even on unselected rows — the
   // TUI keeps it for the same reason (#5571 W1.3). The pause detail sits in
   // the same slot (#5571 W11): a suspended row's stillness is its story.
   // A pending kill outranks both (#8381): the session is going away whichever
-  // way the sandbox is.
+  // way the sandbox is. An off-box setup still running (#5571 W2.6) takes the
+  // slot last: it is why the agent may be slow to come up.
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
-  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
   if ((selected || outageDetail !== "") && idleDetail) {
@@ -3942,6 +4106,10 @@ export function sessionRow(
       // Repaint hook: refreshIdleReasonAges re-ages the pause like the outage.
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      // Repaint hook: refreshIdleReasonAges re-ages the running setup.
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
       // Repaint hook: refreshIdleReasonAges re-ages the outage without a
       // session event, exactly like the pane-churn arm below.
@@ -4066,6 +4234,10 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
       idle.textContent = detail;
     }
   }
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } } as SessionData, now));
+  }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
       {
@@ -4099,3 +4271,8 @@ function repaintIdleDetail(idle: HTMLElement, detail: string): void {
   }
 }
 
+/** What the open answered list shows: rebuilt only when this changes, so an
+ *  unrelated update never resets its scroll (#8793). */
+function answeredSignature(history: AnsweredHistory): string {
+  return `${history.sessionId}:${history.total}:${history.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
+}

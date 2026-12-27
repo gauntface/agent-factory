@@ -187,6 +187,33 @@ func (m *home) deleteProjectCmd(msg startDeleteProjectMsg) tea.Cmd {
 // the project is still registered and its rows are accurate. This mirrors the
 // rebind flow, which closes the picker on every owned async outcome.
 func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) {
+	// A delete completion of the project a pending switch targets cancels that
+	// switch — whatever the delete's outcome. switchProject (#7379) fetches the
+	// target's snapshot off the event loop and commits only when the reply lands,
+	// so a delete whose round-trip completes in that window leaves the fetch still
+	// in flight; the reply's guard is generation-only, and the daemon answers a
+	// deregistered repoID with a successful empty snapshot, so the stale reply
+	// would otherwise pass the check and commitProjectSwitch would re-scope the
+	// TUI onto the project this completion just removed and tombstoned — the
+	// zombie active scope. This hazard is live on every outcome that may have
+	// landed: clean success, a committed warning, and the unknown-outcome branch
+	// below (#4824 — the reply was lost, so the delete may have archived the
+	// project's sessions and dropped its registration with only the reply lost),
+	// which returns early before the rescope. cancelProjectSwitch nils
+	// m.projectSwitch (and cancels its fetch ctx), so the existing gen guard in
+	// handleProjectSwitchFetched drops the late reply. The tombstone in
+	// goneProjectRepoIDs is NOT consulted from the switch path:
+	// refreshSidebarProjects below can run a clean registry read that
+	// clearGoneProjectRows uses to drop the tombstone before the fetch reply
+	// lands (the switch fetch never registers with noteSnapshotFetchStarted, so
+	// preMutationSnapshotFetchInFlight does not retain it), which is why the
+	// cancel here — not a tombstone read in the reply handler — is the reliable
+	// close. The cancel is keyed on msg.repoID == m.projectSwitch.repo.ID, so a
+	// definitive-refusal delete (the fall-through return below) is a no-op for a
+	// still-registered target — the switch is for a project that is still there.
+	if m.projectSwitch != nil && msg.repoID == m.projectSwitch.repo.ID {
+		m.cancelProjectSwitch()
+	}
 	committedWarning := msg.err != nil && apiclient.IsMutationCommitted(msg.err)
 	if msg.err != nil && !committedWarning {
 		// The delete may have archived the project's sessions and dropped its
@@ -245,6 +272,7 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 		m.repoID = ""
 		m.repoRoot = ""
 		m.sidebar.SetProjectName("")
+		m.syncProjectChipColor()
 		// The in-repo config, hooks, and program are scoped to the deleted
 		// project; clear them so nothing from it leaks into the registry-mode
 		// TUI (#1686/#2138). The global default_program is what a project that

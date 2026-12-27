@@ -10,6 +10,7 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -69,8 +70,9 @@ type agentLimitMatcher struct {
 	// tested path never calls time.Now() itself, so tests are deterministic.
 	// nil for a detect-only (surface-only) agent — devin (#2411), whose
 	// exhaustion banner is recognizable but whose reset format is
-	// uncharacterized.
-	parseReset func(rowLead, content string, now time.Time) (resetAt time.Time, evidence string, ok bool)
+	// uncharacterized. dated reports that the phrase named an explicit
+	// calendar date (LimitSighting.ResetDated, #8634).
+	parseReset func(rowLead, content string, now time.Time) (resetAt time.Time, evidence string, dated, ok bool)
 }
 
 var (
@@ -98,7 +100,7 @@ var (
 	// session. Codex has rendered the contraction's apostrophe as both ASCII '
 	// and typographic U+2019, so only that rune is flexible. The reset phrase
 	// ("try again at <ts>" / "try again in <duration>") is often on a later line,
-	// so reset extraction is a separate scan (parseCodexReset) over the whole
+	// so reset extraction is a separate scan (codexResetParse) over the whole
 	// capture. The trailing punctuation varies — "…usage limit." (weekly) vs
 	// "…usage limit, try again in…" (relative, openai/codex#3031) — so it is
 	// intentionally not anchored here. Healthy prose containing the shorter
@@ -149,8 +151,8 @@ var (
 // per config without mutating shared state.
 func builtinLimitMatchers() map[string]agentLimitMatcher {
 	return map[string]agentLimitMatcher{
-		tmux.ProgramClaude: {detect: claudeLimitDetect, parseReset: parseClaudeReset, lineAnchored: true},
-		tmux.ProgramCodex:  {detect: codexLimitDetect, parseReset: parseCodexReset, lineAnchored: true},
+		tmux.ProgramClaude: {detect: claudeLimitDetect, parseReset: claudeResetParse, lineAnchored: true},
+		tmux.ProgramCodex:  {detect: codexLimitDetect, parseReset: codexResetParse, lineAnchored: true},
 		// devin is DETECT-ONLY (#2411): its exhaustion banner is inferred from the
 		// binary (not captured live) and its reset format is uncharacterized — so no
 		// parseReset and no auto-resume. See devinLimitDetect.
@@ -226,6 +228,15 @@ type LimitSighting struct {
 	// Evidence is the reset phrase the parse consumed — identical whenever an
 	// unchanged banner is re-read (#6765).
 	Evidence string
+	// ResetDated reports that the reset phrase named an explicit calendar date
+	// ("resets Dec 23, 5am (…)", "try again at Jul 25th, 2026 5:55 PM"), so
+	// ResetAt is the banner's own fact rather than a guess against the reading
+	// clock: re-parsing it later resolves to the same instant, and a date that
+	// just passed stays this year's (yearlessResetDate). A time-only, weekday or
+	// relative phrase rolls forward with the clock and is never dated. The
+	// session's residue verdict trusts a dated reset still ahead over a recorded
+	// wall that already expired (#8634).
+	ResetDated bool
 	// BannerPrefix is the capture's bytes before the LAST banner match — the
 	// match's absolute position inside this capture. Comparing it to the
 	// prefix a parked session recorded is what proves the last match sits at
@@ -242,6 +253,13 @@ type LimitSighting struct {
 	// does not carry the banner names a different limit's wall and can never
 	// supply this one's reset (#6975 review).
 	BannerText string
+	// Superseded: a miss whose banners all sit above a later turn — positive
+	// evidence the wall is over (codexCurrentMatches #8887,
+	// claudeCurrentMatches #8890).
+	Superseded bool
+	// standing is a superseded claude screen's sighting without the history
+	// rule (Standing).
+	standing *LimitSighting
 }
 
 // NewLimitDetector builds a detector from per-agent detect-pattern overrides
@@ -267,7 +285,7 @@ func (d LimitDetector) Check(content, agent string, now time.Time) (hit bool, re
 // recorded banner from a genuinely new wall printed after it. The daemon poll
 // uses this; callers that only need detection keep Check.
 func (d LimitDetector) Sight(content, agent string, now time.Time) LimitSighting {
-	return isLimitSighting(content, agent, d.matchers, now)
+	return isLimitSighting(content, agent, d.matchers, now, true)
 }
 
 // isLimitContent reports whether the captured pane content shows a usage-limit
@@ -291,7 +309,7 @@ func (d LimitDetector) Sight(content, agent string, now time.Time) LimitSighting
 // now is the injected clock used to turn time-of-day-only and relative reset
 // phrases into an absolute instant.
 func isLimitContent(content, agent string, matchers map[string]agentLimitMatcher, now time.Time) (hit bool, resetAt time.Time, hasResetTime bool, evidence string) {
-	s := isLimitSighting(content, agent, matchers, now)
+	s := isLimitSighting(content, agent, matchers, now, true)
 	return s.Hit, s.ResetAt, s.HasResetTime, s.Evidence
 }
 
@@ -299,7 +317,7 @@ func isLimitContent(content, agent string, matchers map[string]agentLimitMatcher
 // returns the zero sighting; on a hit it fills the banner anchor — the bytes
 // before the last match and the match count — so the caller can compare WHICH
 // banner produced the claim, not just what it claimed (#6823).
-func isLimitSighting(content, agent string, matchers map[string]agentLimitMatcher, now time.Time) LimitSighting {
+func isLimitSighting(content, agent string, matchers map[string]agentLimitMatcher, now time.Time, zoneKnown bool) LimitSighting {
 	matcher, ok := matchers[agent]
 	if !ok || matcher.detect == nil {
 		return LimitSighting{}
@@ -312,14 +330,32 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if matcher.lineAnchored {
 		matches = anchoredMatches(content, matches, matcher.lead)
 	}
-	if len(matches) == 0 {
+	// The count covers every banner on screen, history included: its growth is
+	// what tells a new wall with a recurring phrase from residue (#8889).
+	count := len(matches)
+	current := currentMatches(content, agent, matches, matcher.lineAnchored) // #8887, #8890
+	if count > 0 && len(current) == 0 {
+		s := LimitSighting{Superseded: true}
+		if agent == tmux.ProgramClaude { // the transcript may overrule the screen
+			standing := sightingOf(content, agent, matcher, matches, count, now, zoneKnown)
+			s.standing = &standing
+		}
+		return s
+	}
+	if len(current) == 0 {
 		return LimitSighting{}
 	}
+	return sightingOf(content, agent, matcher, current, count, now, zoneKnown)
+}
+
+// sightingOf fills the hit for the current matches; count is every anchored
+// banner on screen.
+func sightingOf(content, agent string, matcher agentLimitMatcher, matches [][]int, count int, now time.Time, zoneKnown bool) LimitSighting {
 	last := matches[len(matches)-1]
 	s := LimitSighting{
 		Hit:          true,
 		BannerPrefix: content[:last[0]],
-		BannerCount:  len(matches),
+		BannerCount:  count,
 		// The match can span a wrap inside the banner's own words; normalize
 		// so the sighting carries the lead's text, not its layout.
 		BannerText: strings.Join(strings.Fields(xansi.Strip(content[last[0]:last[1]])), " "),
@@ -327,48 +363,18 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if matcher.parseReset == nil {
 		return s
 	}
-	lineStart := strings.LastIndexByte(content[:last[0]], '\n') + 1
-	if reset, phrase, parsed := matcher.parseReset(content[lineStart:last[0]], content[last[0]:], now); parsed {
-		s.ResetAt, s.HasResetTime, s.Evidence = reset.UTC(), true, phrase
-	}
+	sightingReset(&s, matcher, agent, content, matches, now, zoneKnown) // the zone rules: limit_zone.go
 	return s
 }
 
-// bannerLeadMarkers are the glyphs an agent draws in front of its own error or
-// result line: Codex's error cell ("■ You’ve hit your usage limit…", captured
-// verbatim in #4718) and Claude Code's result gutter ("⎿  Claude usage limit
-// reached…"). Anything else before the text means it is inside something else —
-// a bullet or paragraph of the agent's reply, a quotation, a diff line, a numbered
-// listing, a table cell — and is not the provider speaking.
-const bannerLeadMarkers = "■⎿⚠✗✘✖×"
-
-// anchoredMatches keeps the matches that open their screen row, once ANSI styling
-// is stripped from what precedes them (#4721). The detectors used to search the
-// whole capture, so a healthy session that merely DISPLAYED the banner's words —
-// an agent quoting it, a fixture or a diff that contains it, a summary of work on
-// this very feature — and then went idle was parked as limit-blocked, and with
-// failover on would have been moved to another account. A capture where the text
-// appears but never opens a row is therefore unknown, not a limit: the caller
-// treats it as an ordinary idle pane.
-//
-// The residual: a tool result that prints a file whose own line begins with the
-// banner still opens a row. That cannot be told from the real thing by position
-// alone, and the cost of the stricter alternative (requiring the provider's colour
-// or theme) is the silent miss of #4718, so it is left to a future signal.
-func anchoredMatches(content string, matches [][]int, lead *regexp.Regexp) [][]int {
-	kept := matches[:0:0]
-	for _, m := range matches {
-		lineStart := strings.LastIndexByte(content[:m[0]], '\n') + 1
-		prefix := xansi.Strip(content[lineStart:m[0]])
-		if lead != nil {
-			if lead.MatchString(prefix) {
-				kept = append(kept, m)
-			}
-		} else if strings.Trim(prefix, " \t\r"+bannerLeadMarkers) == "" {
-			kept = append(kept, m)
-		}
+// DatedReset returns the sighting's reset when its phrase named an explicit
+// calendar date (ResetDated), else zero — the input the session's residue
+// verdict takes, captured before a transcript record overrides ResetAt.
+func (s LimitSighting) DatedReset() time.Time {
+	if !s.ResetDated {
+		return time.Time{}
 	}
-	return kept
+	return s.ResetAt
 }
 
 // --- reset-time parsers ---------------------------------------------------
@@ -625,9 +631,16 @@ func cutLine(s string) (line, rest string) {
 // degrades to hit=true, hasResetTime=false (#6944: a clause that cannot prove
 // its extent records what it can prove, never a guess from a neighbor row).
 func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string, bool) {
+	reset, evidence, _, ok := claudeResetParse(rowLead, content, now)
+	return reset, evidence, ok
+}
+
+// claudeResetParse is parseClaudeReset plus whether the clause named an
+// explicit calendar date — the matcher's parseReset (LimitSighting.ResetDated).
+func claudeResetParse(rowLead, content string, now time.Time) (time.Time, string, bool, bool) {
 	evidence, reset := claudeResetClause(rowLead, content)
 	if reset == "" {
-		return time.Time{}, "", false
+		return time.Time{}, "", false, false
 	}
 
 	loc := now.Location()
@@ -653,7 +666,7 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 	}
 	hour, minute, ok := parseClockTime(reset)
 	if !ok {
-		return time.Time{}, "", false
+		return time.Time{}, "", false, false
 	}
 	if len(rejected) > 0 && !zoneSeen {
 		// The banner carried a parenthesized zone and every candidate failed
@@ -664,7 +677,7 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 		// candidate resolving in the host zone resumed one session five
 		// hours early).
 		warnClaudeTimezoneOnce(content, rejected)
-		return time.Time{}, "", false
+		return time.Time{}, "", false, false
 	}
 
 	// Scan the reset clause with the parenthesized timezone spans blanked out:
@@ -686,15 +699,16 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 		year := now.In(loc).Year()
 		if m[3] != "" {
 			year, _ = strconv.Atoi(m[3])
-			return time.Date(year, month, day, hour, minute, 0, 0, loc).UTC(), evidence, true
+			return time.Date(year, month, day, hour, minute, 0, 0, loc).UTC(), evidence, true, true
 		}
-		// No year in the banner: pick the year that puts the date in the
-		// future relative to now (this year, else next).
-		candidate := time.Date(year, month, day, hour, minute, 0, 0, loc)
-		if !candidate.After(now) {
-			candidate = time.Date(year+1, month, day, hour, minute, 0, 0, loc)
-		}
-		return candidate.UTC(), evidence, true
+		// No year in the banner ("resets Dec 16, 5am (…)", #8473): a date
+		// that passed within the last week is the one a banner still on
+		// screen names (Dec 16 read an hour after its reset is this year's,
+		// already spent); otherwise it is the next occurrence (Jan 2 read on
+		// Dec 30 is next year's). "Next year whenever this year's date has
+		// passed" read that stale banner as a wall a year away, so the
+		// expired claim never retired and the row stayed parked.
+		return yearlessResetDate(now, loc, year, month, day, hour, minute).UTC(), evidence, true, true
 	}
 
 	// Weekday name (weekly variant that names a day): next such weekday at the
@@ -702,11 +716,27 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 	// weekday-prefixed tz name cannot satisfy this regex — see the clause note.
 	if m := weekday.FindStringSubmatch(clause); m != nil {
 		target := weekdayIndex[strings.ToLower(m[1][:3])]
-		return nextWeekday(now, loc, target, hour, minute).UTC(), evidence, true
+		return nextWeekday(now, loc, target, hour, minute).UTC(), evidence, false, true
 	}
 
-	// Time-only (5h window): next occurrence of the clock time after now.
-	return nextTimeOfDay(now, loc, hour, minute).UTC(), evidence, true
+	// Time-only: the banner's kind bounds how far ahead its reset can be.
+	return nextTimeOfDay(now, loc, hour, minute, claudeTimeOnlyWindow(content)).UTC(), evidence, false, true
+}
+
+// claudeBannerLead is "You've hit your <kind> limit"; content opens at it.
+var claudeBannerLead = regexp.MustCompile(`^You['’]ve\s+hit\s+your\s+[\w-]+\s+limit`)
+
+// claudeTimeOnlyWindow is a time-only reset clause's stale window, keyed on
+// the banner's session.ClaudeLimitKindOf (#8634). Claude prints a bare clock
+// time for any wall under a day out, so a kind known to be long names a reset
+// up to 24h ahead. Every other kind, or none, keeps fiveHourLimitWindow
+// (#8546): wrong that way costs one early retry, the other way an idle day.
+func claudeTimeOnlyWindow(content string) time.Duration {
+	switch session.ClaudeLimitKindOf(claudeBannerLead.FindString(content)) {
+	case "seven_day", "opus", "sonnet":
+		return 24 * time.Hour
+	}
+	return fiveHourLimitWindow
 }
 
 var (
@@ -727,46 +757,79 @@ var (
 	ordinalSuffix = regexp.MustCompile(`(?i)(\d{1,2})(st|nd|rd|th)`)
 )
 
-// parseCodexReset scans the detector-matched tail for Codex's reset phrase. It
-// prefers an absolute "try again at <ts>" timestamp (weekly
-// date+time or 5h time-only), then falls back to a relative "try again in
-// <duration>" countdown. Codex renders in local time with no timezone in the
-// banner, so absolute forms are interpreted in now's location. The returned
-// evidence is the matched reset phrase itself — identical whenever the banner
-// is re-read unchanged (#6765). Returns ok=false when neither form is found or
-// parses, so a reworded banner degrades to hit=true, hasResetTime=false.
-func parseCodexReset(_ string, content string, now time.Time) (time.Time, string, bool) {
-	if m := codexResetAt.FindStringSubmatch(content); m != nil {
-		if t, ok := parseCodexAbsolute(strings.TrimSpace(m[1]), now); ok {
-			return t, strings.TrimSpace(m[0]), true
-		}
+// codexResetParse scans the banner's own message rows for Codex's reset
+// phrase. It bounds the scan to the banner's own rows (codexBannerMessage) so
+// post-banner prose — an agent reply, a user draft, a composer draft — that
+// happens to contain a "try again at/in <time>" phrase can never supply or
+// override this wall's reset, then picks the LEFTMOST parseable "try again
+// at/in" phrase within those rows. Neither form is preferred by precedence: a
+// relative countdown the banner actually carries is not overridden by an
+// absolute phrase that sits further down the same banner, and any matching
+// phrase outside the banner's own rows is rejected outright — the unbounded,
+// absolute-first scan this replaced once let post-banner prose hijack or
+// fabricate the reset time. Codex renders in local time with no timezone in
+// the banner, so absolute forms are interpreted in now's location. The
+// returned evidence is the matched reset phrase itself — identical whenever
+// the banner is re-read unchanged (#6765). Returns ok=false when neither
+// form is found or parses, so a reworded banner degrades to hit=true,
+// hasResetTime=false. dated reports whether the phrase carried an explicit
+// date — only the weekly "Jul 25th, 2026 5:55 PM" layout does.
+func codexResetParse(rowLead, content string, now time.Time) (time.Time, string, bool, bool) {
+	joined := codexBannerMessage(rowLead, content)
+	at := codexResetAt.FindStringSubmatchIndex(joined)
+	in := codexResetIn.FindStringSubmatchIndex(joined)
+	// Leftmost phrase within the banner's own rows wins. The prior parser
+	// tried the absolute form first over the whole capture; that let a
+	// post-banner "try again at 9am" override the banner's own relative
+	// countdown or fabricate a reset from a no-reset banner. Once the scan
+	// is bounded to the banner's own rows, leftmost is the principled pick,
+	// and a phrase that fails to parse degrades to no reset rather than
+	// borrowing a later phrase's clock.
+	var m []int
+	absolute := false
+	switch {
+	case at == nil && in == nil:
+		return time.Time{}, "", false, false
+	case at == nil:
+		m = in
+	case in == nil:
+		m, absolute = at, true
+	case at[0] <= in[0]:
+		m, absolute = at, true
+	default:
+		m = in
 	}
-	if m := codexResetIn.FindStringSubmatch(content); m != nil {
-		if d, ok := parseRelativeDuration(m[1]); ok {
-			return now.Add(d), strings.TrimSpace(m[0]), true
+	phrase := strings.TrimSpace(joined[m[0]:m[1]])
+	if absolute {
+		if t, dated, ok := parseCodexAbsolute(strings.TrimSpace(joined[m[2]:m[3]]), now); ok {
+			return t, phrase, dated, true
 		}
+		return time.Time{}, "", false, false
 	}
-	return time.Time{}, "", false
+	if d, ok := parseRelativeDuration(joined[m[2]:m[3]]); ok {
+		return now.Add(d), phrase, false, true
+	}
+	return time.Time{}, "", false, false
 }
 
 // parseCodexAbsolute parses a Codex "try again at" timestamp in now's
 // location, trying the weekly date+time layout first, then the 5h time-only
-// form (whose next occurrence after now is minted).
-func parseCodexAbsolute(ts string, now time.Time) (time.Time, bool) {
+// form (whose next occurrence after now is minted). dated reports the former.
+func parseCodexAbsolute(ts string, now time.Time) (time.Time, bool, bool) {
 	loc := now.Location()
 	cleaned := ordinalSuffix.ReplaceAllString(ts, "$1")
 
 	// Weekly: "Jul 25, 2026 5:55 PM" (post-ordinal-strip).
 	if t, err := time.ParseInLocation("Jan 2, 2006 3:04 PM", cleaned, loc); err == nil {
-		return t, true
+		return t, true, true
 	}
 
 	// 5h window: "6:34 AM" — a clock time with no date. Mint the next
 	// occurrence after now.
 	if hour, minute, ok := parseClockTime(cleaned); ok {
-		return nextTimeOfDay(now, loc, hour, minute), true
+		return nextTimeOfDay(now, loc, hour, minute, fiveHourLimitWindow), false, true
 	}
-	return time.Time{}, false
+	return time.Time{}, false, false
 }
 
 // parseRelativeDuration sums the day/hour/minute components of a Codex
@@ -820,20 +883,97 @@ func parseClockTime(s string) (hour, minute int, ok bool) {
 	return hour, minute, true
 }
 
-// nextTimeOfDay returns the next instant in loc whose clock reads hour:minute
-// and that is strictly after now — today if it has not passed, else tomorrow.
-func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int) time.Time {
+// nextTimeOfDay resolves a bare clock-time reset phrase (Claude's "resets 2pm",
+// Codex's "try again at 6:34 AM") to an absolute instant in loc.
+//
+// When today's clock time has not yet passed it is today's occurrence. When it
+// has passed, the banner on screen is the spent wall named unless tomorrow's
+// occurrence could itself be a fresh banner's reset — a banner names a reset
+// within window (fiveHourLimitWindow for a 5h banner, 24h for a weekly one,
+// claudeTimeOnlyWindow), so tomorrow is only a candidate once it falls within window of
+// now; before then the spent wall stands. This mirrors the stale-banner
+// handling of yearlessResetDate (the yearless-date form). A re-read of a banner
+// already recorded keeps its first instant whatever this resolves to: the
+// session's evidence dedupe owns that (#6765).
+func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int, window time.Duration) time.Time {
 	base := now.In(loc)
 	candidate := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc)
 	if !candidate.After(now) {
+		// Today's clock time already passed. Tomorrow's occurrence cannot be a
+		// fresh banner's reset until it is within window of now; until then
+		// the banner still on screen is today's spent wall.
+		if candidate.AddDate(0, 0, 1).Sub(now) > window {
+			return candidate
+		}
 		candidate = candidate.AddDate(0, 0, 1)
 	}
 	return candidate
 }
 
-// nextWeekday returns the next instant in loc that falls on target at
-// hour:minute and is strictly after now. When today is the target weekday but
-// the clock time has already passed, it rolls a full week forward.
+// claudeStaleResetWindow is how long after a reset the banner names could
+// still be on screen: Claude's longest window is a week, so a yearless reset
+// date that passed within the last week is the spent wall a banner still on
+// screen names, not next year's occurrence. Used by yearlessResetDate (the
+// yearless-date form). The weekly weekday form does NOT use it: the weekly
+// period equals this window, so the past-within-window check carries no
+// signal there — a same-weekday past clock time is always within the window,
+// and a fresh banner first read after that clock time legitimately refers to
+// next week's occurrence (under seven days away). See nextWeekday.
+const claudeStaleResetWindow = 7 * 24 * time.Hour
+
+// fiveHourLimitWindow is the duration of the usage-limit window a bare
+// clock-time reset phrase names a reset within: the 5-hour rolling limit for
+// the Claude ("resets 2pm (…)", "reset at 2pm") and Codex ("try again at
+// 6:34 AM") time-only forms. nextTimeOfDay uses it to tell a stale
+// (already-fired) banner from a fresh one: a banner printed within this window
+// BEFORE today's stated clock time cannot refer to tomorrow's occurrence until
+// that occurrence falls within the window of now (a 5h banner reset is at most
+// 5h in the future when printed), so today's spent wall stands until tomorrow
+// is within the window.
+const fiveHourLimitWindow = 5 * time.Hour
+
+// yearlessResetDate returns month/day at hour:minute in loc for a yearless
+// reset date: the most recent occurrence at or before now when it passed
+// within claudeStaleResetWindow (a banner still on screen after its reset),
+// else the next occurrence after now.
+func yearlessResetDate(now time.Time, loc *time.Location, year int, month time.Month, day, hour, minute int) time.Time {
+	var past, future time.Time
+	for _, y := range []int{year - 1, year, year + 1} {
+		c := time.Date(y, month, day, hour, minute, 0, 0, loc)
+		if c.After(now) {
+			if future.IsZero() {
+				future = c
+			}
+		} else {
+			past = c
+		}
+	}
+	if !past.IsZero() && now.Sub(past) <= claudeStaleResetWindow {
+		return past
+	}
+	return future
+}
+
+// nextWeekday resolves a weekly weekday reset phrase (Claude's "resets Monday
+// at 2pm") to the next instant in loc that falls on target at hour:minute and
+// is strictly after now. When today is the target weekday but the clock time
+// has already passed, it rolls a full week forward.
+//
+// Unlike the time-only form (nextTimeOfDay) and the yearless-date form
+// (yearlessResetDate), this weekly form deliberately has NO stale-banner
+// handling. claudeStaleResetWindow (7 days) equals the weekly period, so a
+// same-weekday past clock time is always within the window — a same-day spent
+// wall is indistinguishable from a fresh banner whose next-week occurrence is
+// under seven days away ("resets Monday at 2pm" first read on Monday at 3pm
+// legitimately means next Monday at 2pm). Treating every same-weekday past
+// clock time as today's spent wall would therefore mint an already-expired
+// reset on the fresh case, and the daemon (daemon/limitresume.go) would
+// compute an already-due resume deadline and retry before the actual reset.
+// The parser rolls a week forward instead, and the unchanged-banner
+// spent-wall property for the weekly form is what the daemon's evidence
+// dedupe (#6765) keeps on a re-read of a banner already recorded — that is
+// the layer with the "this banner is unchanged" signal the parser lacks as
+// inputs (now, loc, target, hour, minute).
 func nextWeekday(now time.Time, loc *time.Location, target time.Weekday, hour, minute int) time.Time {
 	base := now.In(loc)
 	daysAhead := (int(target) - int(base.Weekday()) + 7) % 7

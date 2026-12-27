@@ -104,7 +104,7 @@ var settableKeySpecs = map[string]settableKeySpec{
 	// listen_addr, so the identical validator — an empty value disables the
 	// second listener, any host:port binds it.
 	"network.preview_listen_addr": {kind: cfgString, section: "network", validate: func(_, v string) error { return validateListenAddrValue(v) }},
-	"network.editor_origin_ports": {kind: cfgString, section: "network", validate: validateEditorOriginPorts},
+	"network.tab_origin_ports":    {kind: cfgString, section: "network", validate: validateTabOriginPorts},
 	// A []string written as a single-line TOML array, comma-separated on the CLI
 	// (empty clears it). Each element must be a well-formed browser origin
 	// (scheme://host[:port]); the writer rejects a malformed one eagerly so a typo
@@ -155,7 +155,11 @@ var settableKeySpecs = map[string]settableKeySpec{
 	"branch_prefix":             {kind: cfgString},
 	"on_archive_command":        {kind: cfgString},
 	"move_cmd":                  {kind: cfgString},
-	"projects_root":             {kind: cfgString, validate: validateProjectsRoot},
+	"archive_cleanup_command":   {kind: cfgString},
+	"archive_cleanup_after": {kind: cfgString, validate: func(_, v string) error {
+		return validateArchiveCleanupAfter(v)
+	}},
+	"projects_root": {kind: cfgString, validate: validateProjectsRoot},
 	"worktree_root": {kind: cfgString, validate: func(_, v string) error {
 		if !validateWorktreeRootValue(v) {
 			return fmt.Errorf("worktree_root must be one of [%s, %s], got %q", WorktreeRootSubdirectory, WorktreeRootSibling, v)
@@ -203,6 +207,9 @@ var settableKeySpecs = map[string]settableKeySpec{
 	"hosts": {structured: true},
 	"default_host": {kind: cfgString, validate: func(_, v string) error {
 		return validateOptionalHostName(v)
+	}},
+	"default_backend": {kind: cfgString, validate: func(_, v string) error {
+		return ValidateDefaultBackend(v)
 	}},
 	"session_env_passthrough": {structured: true},
 	"sandbox_agent_config":    {structured: true},
@@ -252,8 +259,10 @@ var settableKeySpecs = map[string]settableKeySpec{
 	// account (checked per send), `push` lends the daemon's GitHub authority
 	// (read per credential request).
 	"hook_credentials": {structured: true, subkeys: map[string]settableLeafSpec{
-		"agent": {kind: cfgBool},
-		"push":  {kind: cfgBool},
+		"agent":              {kind: cfgBool},
+		"push":               {kind: cfgBool},
+		"push_token_file":    {kind: cfgString, validate: validatePushTokenFileLeaf},
+		"push_token_command": {kind: cfgString},
 	}},
 }
 

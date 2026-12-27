@@ -63,6 +63,10 @@ type ProjectConfig struct {
 	// OnArchiveCommand overrides the operator-authored archive hook for this
 	// project. This file is machine-local under the AF home, never checked in.
 	OnArchiveCommand string `toml:"on_archive_command,omitempty"`
+	// DefaultBackend overrides the global default_backend for this project
+	// (#5571 W10.6); `local` here keeps one project local under a remote global
+	// default. The repo's checked-in `backend` still outranks it.
+	DefaultBackend string `toml:"default_backend,omitempty"`
 	// LimitAccountCandidates replaces the global account-swap candidate list for
 	// this project. It is machine-local identity policy, never checked in.
 	LimitAccountCandidates []string `toml:"limit_account_candidates,omitempty"`
@@ -125,13 +129,13 @@ func (c *ProjectConfig) UnknownLeaves() []InRepoUnknownLeaf {
 var projectPersonalAllowedKeys = manifestKeysForSource(SourceProjectPersonal)
 
 // projectPersonalAllowedTableLeaves mirrors inRepoAllowedTableLeaves for the
-// structured tables this loader admits. account_handoff is the only
-// structured (struct-typed) table whose Sources admit SourceProjectPersonal —
-// program_overrides and default_accounts are free-form maps keyed by agent
-// name, so their leaves are dynamic, not struct fields — so this map has one
-// entry. The set is derived from AccountHandoffConfig's struct tags the same
-// way inRepoAllowedTableLeaves derives DockerConfig/SSHConfig leaves, so
-// adding a field to the table automatically admits it here. An unknown/typo'd
+// structured (struct-typed) tables whose Sources admit SourceProjectPersonal:
+// account_handoff and hook_credentials. program_overrides and default_accounts
+// are free-form maps keyed by agent name, so their leaves are dynamic, not
+// struct fields, and they have no entry here. Each set is derived from its
+// config type's struct tags the same way inRepoAllowedTableLeaves derives
+// DockerConfig/SSHConfig leaves, so adding a field to one of these tables
+// automatically admits it here. An unknown/typo'd
 // leaf earns a loud warn-only warning in parseProjectConfig via the shared
 // #4599 warnUnknownTableLeaf machinery, matching the in-repo [docker]/[ssh]
 // surface and the global strict probe — without it a typo'd leaf would be
@@ -325,6 +329,7 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	shellValues := shellValueSet{}
 	shellValues.addMap("program_overrides", cfg.ProgramOverrides, nil, "")
 	shellValues.add("on_archive_command", cfg.OnArchiveCommand)
+	shellValues.add("hook_credentials.push_token_command", cfg.HookCredentials.PushTokenCommand)
 	shellValues.warnExecSeparator(prettyPath)
 
 	normalizedCandidates, err := normalizeLimitAccountCandidates(cfg.LimitAccountCandidates)
@@ -340,6 +345,9 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	// the EFFECTIVE table and is checked on the merged result in
 	// materializeResolution.
 	if err := validateAccountHandoffFields(cfg.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
+	}
+	if err := validateHookCredentials(cfg.HookCredentials); err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
 	}
 	return &cfg, nil

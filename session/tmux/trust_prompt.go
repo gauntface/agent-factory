@@ -29,11 +29,24 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 	if err != nil {
 		return true
 	}
+	return t.handleTrustPromptLocked(content)
+}
+
+// handleTrustPromptLocked is CheckAndHandleTrustPrompt's decision on a pane
+// already captured under inputMu, which the caller holds: the status poll
+// hands it the capture it observes the pane with, so one tick reads one screen
+// (#6976).
+func (t *TmuxSession) handleTrustPromptLocked(content string) (held bool) {
 	// Once the decision below is made, time the hold it left behind (#7635).
 	// The recorder runs after every return, changes none of them, and sends
 	// no key: a dialog held on an unchanged pane past the settle time becomes
 	// a notice the daemon can show.
-	defer func(keysBefore uint64) { t.recordDialogHold(content, keysBefore, held) }(t.dialogKeysSent())
+	//
+	// liveMenu is set by the one clause that holds a working agent's own menu
+	// or question (#8808), so the recorder names that hold by the clause that
+	// made it rather than by reading the screen again.
+	liveMenu := false
+	defer func(keysBefore uint64) { t.recordDialogHold(content, keysBefore, held, liveMenu) }(t.dialogKeysSent())
 
 	// Key off the agent actually running in the pane, token-matched — a loose
 	// substring check would route e.g. /opt/claude-wrapper/run through the
@@ -46,182 +59,20 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 		// the empty composer of its kind, so its draft rows are never a
 		// dialog's (claudeScreenOf, #7464).
 		screen := claudeScreenOf(content)
-		// First-run screens hold before every answerable dialog: a fresh config
-		// dir's theme/login/security screens and the bypass-permissions
-		// acceptance are all screens af never answers — "No, exit" is the
-		// bypass dialog's preselected row, and an automated Enter must never
-		// confirm it (#8296). The scope seed prevents them; this clause is the
-		// fail-closed net when the seed missed or the flow changed.
-		if verdict := claudeFirstRunScreenOf(screen); verdict != claudeFirstRunNone {
-			return true
+		if t.claudeTrust.launching && claudeComposerIsLast(screen) {
+			// The agent reached its input box: the launch is over.
+			t.claudeTrust.launching = false
 		}
-		if claudeTrustPromptPresent(screen) {
-			// A composer's closing rule under the dialog's footer: the dialog
-			// is in a draft whose prompt the pane is too short to show. Hold,
-			// and send nothing (#7464).
-			if claudeComposerRuleUnderDialog(screen) {
-				t.refuseClaudeDialogInADraft()
-				return true
+		d := claudeTrustDecide(screen, content, t.claudeTrust.launching)
+		switch d.action {
+		case claudeTrustHold:
+			if d.refuse != nil {
+				d.refuse(t)
 			}
-			// NOT a bare Enter. Claude Code 2.1.257 made "No, exit" the
-			// preselected option of the folder-trust dialog, so the Enter this
-			// branch used to send chose to QUIT the agent (#3579).
-			// answerClaudeTrustPrompt reads the pane, moves the cursor onto the
-			// affirmative row by label, and confirms only what it has seen
-			// selected — the same look-then-act contract the codex branch below
-			// already keeps.
+			liveMenu = d.liveMenu
+			return true
+		case claudeTrustAnswer:
 			return t.answerClaudeTrustPrompt(screen)
-		}
-		// The MCP trust modal is NOT atomic: Claude Code paints the question and
-		// options before it paints the "Enter to confirm" footer, so a capture
-		// taken mid-paint shows the question without the footer.
-		// claudeTrustPromptPresent requires the complete modal structure, so it
-		// returns false for a partially rendered frame. Without this guard, that
-		// false falls through to the return false below, and
-		// task.DismissTrustPrompt treats it as "pane is clear" — the prompt is
-		// delivered directly into the live but partially painted MCP picker.
-		//
-		// Requiring the confirmed structure to send a key is correct. Requiring
-		// the confirmed structure to PROCEED is not: "I could not confirm a trust
-		// prompt" and "there is definitely no trust prompt" are different answers
-		// and must not map to the same return value. The MCP question appearing
-		// on screen is enough to hold; the folder-trust handler already has
-		// settling logic for the same reason.
-		if claudeMCPDialogPartiallyRendered(screen) {
-			return true
-		}
-		// The 2.1.322 MCP-server dialog is painted top-down too. A frame that is
-		// a proper prefix of it — preamble, body, some of the options, no footer
-		// yet — holds the same way (#7163). So does the dialog in a shape af
-		// cannot read, such as a pane narrow enough that Claude Code wraps its
-		// rows: hold, say why once, and send nothing.
-		// The multi-server picker (#7166) holds the same way while painting,
-		// and when it is plainly on screen but af cannot read it.
-		switch claudeMCPServersPickerOf(screen) {
-		case claudeMCPServersPartial:
-			return true
-		case claudeMCPServersUnreadable:
-			t.refuseClaudeMCPServers("its rows do not read as the picker af knows (a pane too narrow, or a server name too long, wraps them)")
-			return true
-		}
-		switch claudeMCPServerDialogOf(screen).verdict {
-		case claudeMCPServerPartial:
-			return true
-		case claudeMCPServerUnreadable:
-			t.refuseClaudeMCPServer("its rows do not read as the dialog af knows (a pane too narrow for them wraps them)")
-			return true
-		}
-		// The reworded folder-trust dialog holds the same two ways (#7271):
-		// while Claude Code paints it, and when af cannot read it as rows —
-		// a pane narrow enough that Claude Code wraps its question. Before,
-		// either one matched no clause, the pane read clear, and the create
-		// typed its prompt into the modal. It also holds while it shows a row
-		// it does not paint, such as a footer swapped by one Ctrl-C, unless the
-		// agent's composer below it shows the dialog is only quoted (#7275
-		// review).
-		switch claudeFolderTrustDialogOf(screen) {
-		case claudeFolderTrustPartial:
-			return true
-		case claudeFolderTrustUnreadable:
-			t.refuseTrustPicker(claudeFolderTrustUnreadablePicker(screen))
-			return true
-		}
-		// The legacy folder-trust dialog is not atomic either: Claude Code
-		// paints its question, then its body, then its options one row at a
-		// time. claudeLegacyTrustDialogOf reports a frame that is a proper
-		// prefix of the dialog — or a complete one whose cursor is not on Yes —
-		// as partial: hold without a key, never report the pane clear.
-		if claudeLegacyTrustDialogOf(screen) == claudeLegacyTrustPartial {
-			return true
-		}
-		// The old single-server MCP modal, in a shape no clause above reads:
-		// its footer under one of its own option rows, and no composer below.
-		// A pane too short scrolls its question off, one too narrow wraps it,
-		// and either way Enter would land on its preselected Yes (#7306). Asked
-		// last, so it turns a clear pane into a hold and changes nothing else.
-		if tail, held := claudeMCPTrustTailOf(screen); held {
-			t.refuseClaudeMCPTrustTail(tail)
-			return true
-		}
-		// The same modal while Claude Code is still painting it, on a pane
-		// narrow enough to wrap its preamble or question (#7330). Asked last
-		// too: it only turns a clear pane into a hold.
-		if claudeMCPTrustPaintingOf(screen) {
-			return true
-		}
-		// A folder-trust dialog, reworded or legacy, or the 2.1.322 MCP server
-		// dialog (#7364), that the pane ends with a part of, read with its
-		// whitespace removed so that no wrap point matters (#7346). Asked last
-		// of all: it only turns a clear pane into a hold.
-		if match, held := claudeLaunchDialogRewrapOf(screen); held {
-			t.refuseClaudeLaunchDialog(match)
-			return true
-		}
-		// The multi-server picker by its own trailing rows: its footer the
-		// last content, whole or only begun, under its "Enable selected" row,
-		// with or without its header (#7463, #7870). A pane too short scrolls
-		// the header off, and one too narrow wraps the footer; either way the
-		// picker clauses above, which read it from its header down, declined
-		// it. Asked last too: it only turns a clear pane into a hold. A begun
-		// footer holds silently, as painting, the way the painting reader
-		// below holds a begun row — the refusal is for the whole-footer read,
-		// where the pane may stay (#7872 review, R2).
-		tail := claudeMCPServersTailOf(screen)
-		switch tail {
-		case claudeMCPServersTailWhole:
-			t.refuseClaudeMCPServers("the pane shows its footer under its \"Enable selected\" row, but not the picker whole (a pane too short scrolls its header off, one too narrow wraps its footer)")
-			return true
-		case claudeMCPServersTailBegun:
-			return true
-		}
-		// The multi-server picker while Claude Code paints it, read from its
-		// header down (#7504): under a composer an earlier Claude left above
-		// it, with a row only begun, or with its header or a server name
-		// wrapped. The grammar above declined each one. Asked last too: it
-		// only turns a clear pane into a hold.
-		if claudeMCPServersPaintingOf(screen) {
-			return true
-		}
-		// The reworded folder-trust dialog while Claude Code paints it, read
-		// from its head down (#7505): its title and path before the question
-		// is whole, or an option row begun, or cut short by a narrow pane, that
-		// the grammar above took for a composer. Asked last too: it only turns
-		// a clear pane into a hold.
-		if claudeFolderTrustPaintingOf(screen) {
-			return true
-		}
-		// The legacy folder-trust dialog while Claude Code paints its option
-		// rows (#7584): the cursor row or the No row only begun, which the
-		// grammar above took for a draft or for rows the dialog never paints.
-		// Asked last too: it only turns a clear pane into a hold.
-		if claudeLegacyTrustPaintingOf(screen) {
-			return true
-		}
-		// The reworded folder-trust dialog's question while Claude Code
-		// paints it with no title above it (#7585): a pane too short scrolls
-		// the title off, and nothing above anchored the sentence begun. Asked
-		// last too: it only turns a clear pane into a hold.
-		if claudeFolderTrustQuestionPaintingOf(screen) {
-			return true
-		}
-		// A folder-trust dialog, reworded or legacy, that a pane shows only a
-		// remnant of (#7618): its guide row, what a pane too narrow or too
-		// short leaves of its option rows, and its footer; or the dialog with
-		// an exit notice where its footer was. Asked last of all: it only
-		// turns a clear pane into a hold.
-		if remnant := claudeLaunchDialogRemnantRead(screen); remnant.kind != claudeLaunchDialogRemnantNone {
-			t.refuseClaudeLaunchDialogRemnant(remnant)
-			return true
-		}
-		// One paint instant before the picker's footer begins: the pane's
-		// last content is the "Enable selected" row itself — whole, begun, or
-		// begun only as far as its ❯ cursor — under the picker's own rows or
-		// the pane's top edge (#7873, #7876 review R1). Asked last of all, so
-		// a frame a clause above already holds — a folder-trust remnant among
-		// them — keeps that clause's own kind and refusal (#7876 review, R2).
-		// Held silently, as painting, the way the begun-footer read is.
-		if tail == claudeMCPServersTailSubmit {
-			return true
 		}
 		// A pane with no dialog on it retires the refusal notice, so a later
 		// dialog af cannot read is reported again rather than swallowed.
@@ -461,12 +312,18 @@ func reverseVideoURLSubject(line string) bool {
 }
 
 // sgrSetsReverse applies one SGR parameter list to current and returns the
-// resulting reverse-video state. "7" sets reverse video only as a standalone
-// attribute; a "7" that is a sub-parameter of a 38/48/58 extended-color
-// payload (256-color 5;<index> or truecolor 2;R;G;B) is skipped along with the
-// rest of that payload. "0"/"27"/"" clear the attribute.
+// resulting reverse-video state: sgrSetsAttribute for "7", cleared by "27".
 func sgrSetsReverse(params string, current bool) bool {
-	reverse := current
+	return sgrSetsAttribute(params, current, "7", "27")
+}
+
+// sgrSetsAttribute applies one SGR parameter list to current and returns the
+// resulting state of one attribute. set turns it on only as a standalone
+// attribute; a set code that is a sub-parameter of a 38/48/58 extended-color
+// payload (256-color 5;<index> or truecolor 2;R;G;B) is skipped along with the
+// rest of that payload. "0", clear and an empty list turn it off.
+func sgrSetsAttribute(params string, current bool, set, clear string) bool {
+	on := current
 	tokens := strings.Split(params, ";")
 	for i := 0; i < len(tokens); i++ {
 		switch tokens[i] {
@@ -479,13 +336,13 @@ func sgrSetsReverse(params string, current bool) bool {
 					i += 4 // 2;<R>;<G>;<B>
 				}
 			}
-		case "", "0", "27":
-			reverse = false
-		case "7":
-			reverse = true
+		case "", "0", clear:
+			on = false
+		case set:
+			on = true
 		}
 	}
-	return reverse
+	return on
 }
 
 // claudeTrustPromptPresent reports whether the captured pane content is showing

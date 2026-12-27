@@ -121,6 +121,9 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 		return nil, err
 	}
 	if metadata, err := metadataForSource(data, prettyConfigPath, FormatTOML); err == nil {
+		if err := groupedAliasConflict(metadata.shape, prettyConfigPath); err != nil {
+			return nil, err
+		}
 		applyGroupedConfigAliases(config, tables, metadata.shape)
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
@@ -265,8 +268,7 @@ func validateConfig(config *Config, prettyConfigPath string, warnShellValues boo
 	// Beside the program-override KEY check above: warn about the SHAPE of a
 	// value this file hands to /bin/sh -c (#3566). Each of the three config
 	// sources warns for the keys it admits — this one is the only source of
-	// sandbox.ssh and root_agents, and the operator's own layer for
-	// on_archive_command.
+	// sandbox.ssh, and the operator's own layer for on_archive_command.
 	if warnShellValues {
 		warnGlobalShellValues(config, prettyConfigPath)
 	}
@@ -292,6 +294,9 @@ func validateConfig(config *Config, prettyConfigPath string, warnShellValues boo
 	// engine reads thresholds verbatim, and mode = "live" is rejected outright
 	// until its slice ships.
 	if err := validateAccountHandoff(config.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
+	}
+	if err := validateHookCredentials(config.HookCredentials); err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
 	}
 

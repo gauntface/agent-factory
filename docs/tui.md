@@ -42,6 +42,10 @@ produced.
 - **Agent tab.** A snapshot of the selected agent's terminal, updated as it
   works — so you can follow progress across several agents without attaching to
   any of them. Toggle it with `s` (open) and `x` (hide).
+- **Tab rows.** An expanded session lists its tabs under it. The tab a pane
+  shows ends in ` · open`, and a terminal tab that has exited ends in ` · dead`.
+  On a narrow sidebar these shorten to ` *` and ` ○` so the tab's name still
+  fits.
 
 <figure markdown>
 ![The TUI showing a selected session and its Agent pane](assets/tui/pane-dark.png)
@@ -78,6 +82,19 @@ viewer has attached. Use `tmux resize-window` if you want the pane at a
 different size. (Account login panes and the config agent are the exception:
 they still size to the attaching client, the way tmux does by default.)
 
+**Voice input.** The TUI has no microphone button: a terminal program cannot
+reach the microphone. Your operating system's dictation already types into
+any terminal, so use it while a pane has the keyboard. On a Mac, use the
+Dictation shortcut or the microphone key
+([Apple](https://support.apple.com/guide/mac-help/use-dictation-mh40584/mac)). On Windows,
+press Windows key+H
+([Microsoft](https://support.microsoft.com/en-us/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc-fec94565-c4bd-329d-e59a-af033fa5689f)).
+It works over ssh too, because the words are typed on your own machine.
+**A spoken "new line" presses Return, which submits the prompt to the agent**:
+dictation arrives as ordinary keystrokes, so af cannot hold it back. For text
+that is never submitted, use the web client's microphone button (see
+[voice input](web.md#sessions-view) in the web client docs).
+
 ## Accounts
 
 On the new-session naming form (`n`), press `ctrl+o` to choose an account for
@@ -103,7 +120,7 @@ matching the 1-9 jump keys; it was removed in #3023):
   confirm or `n`/`Esc` to cancel. The agent tab stays; use Delete session for it.
   Hiding a pane leaves its tab available; deletion requests runtime cleanup.
 - **`R`** opens a rename prompt for the focused tab, seeded with its current
-  name. Only tabs that display a name can be renamed — web, process, VS Code,
+  name selected: typing replaces it, and an arrow key keeps it to edit. Only tabs that display a name can be renamed — web, process, VS Code,
   and docs tabs. The agent tab always shows "Agent" and a Terminal tab always
   shows "Terminal", so they refuse; `af sessions tab-rename` is the CLI
   equivalent.
@@ -124,6 +141,12 @@ For a named long-running command or a web preview with a URL/port, use
 
 - **`e`** runs the repo's worktree hooks.
 - **`/`** searches; **`?`** shows the full, live help overlay.
+- **`f`** filters the session rail by state — Needs attention · Idle ·
+  Working · Waiting on a limit · Broken · Archived — with a count beside each.
+  `Space` toggles a state, `Enter` applies, `Esc` leaves the filter as it was.
+  Every state shows by default; while any is off, the **Sessions** header reads
+  "filtered · N hidden". Hidden sessions stay in search and in the attention
+  count, and the selected session is never hidden.
 
 ## Sessions, tasks, and other surfaces
 
@@ -145,8 +168,55 @@ For a named long-running command or a web preview with a URL/port, use
 </figure>
 
 - **`c`** retries a session that's parked on a [usage limit](usage-limits.md).
+- **`!`** dismisses the selected session's request for your attention — the
+  same `!` the row's status slot paints while the request stands. It clears
+  exactly the request shown, so a newer `af sessions attention` call survives
+  it. While any live session is asking, the **Sessions** header counts them
+  ("· N need attention"); inside a pane, the count moves to the status bar.
+  On a question row (below), `!` dismisses the request only: the question
+  stays open, in `af ask list`, and behind **`i`**.
+- **`i`** answers the selected session's open `af ask` question. An agent that
+  asked you a question keeps working; its row reads **`? <the question's
+  header>`** instead of "needs attention", and its pane leads with the same
+  line. `i` opens the question with its options and their descriptions:
+  `Enter` picks the highlighted option, or — on a multi-select — `Space` checks
+  options and `Enter` sends them. When the agent allowed free text, an
+  **Other** line takes a typed answer. The highlighted option's label always
+  shows in full, and on a short terminal the options scroll with the cursor.
+  `Esc` closes the form and changes nothing. The first answer stands: if someone answered first from the web or
+  `af ask answer`, the TUI shows that answer instead. The agent picks the
+  answer up with `af ask get`; nothing is typed into its pane.
+- **`I`** lists the selected session's answered `af ask` questions, newest
+  first, under **Answered questions (N)**. Each entry is one line — the
+  question's header, the answer, who answered and when — and `Enter` (or `→`)
+  expands the highlighted one to the whole question, the chosen options and
+  any free text. `Esc` closes the list. A session with no answered questions
+  gets a notice instead. Answered questions are kept forever, and the list
+  shows only what this session asked, even after it is renamed: a killed or
+  archived session's questions do not show up under a new session that reuses
+  its title. (A question asked before af recorded the asking session's id is
+  matched by title, so it stays with the title through a rename.)
+- **`p`** opens the selected session's proposals: every proposal of its
+  project, newest edit first, with its doc count and the sessions attached to
+  it. **New proposal…** asks for a name (lowercase letters, digits and dashes;
+  the dimmed `auth-rework` is only an example, so an empty name is refused)
+  and starts one from the doc templates; a proposal's row attaches the session
+  to it; **Detach** drops the session's attachment. Starting or attaching
+  opens the proposal's Docs tab beside the agent and briefs the agent with the
+  proposal's working rules — the status line says so if either did not happen.
+  The TUI does not edit docs: the agent edits them, and you edit them in the
+  web UI or with `$EDITOR` on `af proposal path <slug>`.
+- **`Enter`** (or **`o`**) on a proposal's **Proposal** tab opens its docs,
+  read-only, over the workspace: each doc rendered as markdown, with the
+  `> [!question]`, `> [!todo]` and `> [!decision]` callouts in the web editor's
+  colours, a strip of the proposal's docs in template order, and its count of
+  open questions. `←`/`→` move between docs, `↑`/`↓`, `PgUp`/`PgDn` and `g`/`G`
+  scroll, `r` reads the proposal again (the view does not follow edits live),
+  and `Esc` closes it. Nothing here edits a doc.
 - **`s`** opens the selected tab as a workspace pane; **`S`** commits an
-  active preview as another pane.
+  active preview as another pane. With more than one pane open, a preview
+  borrows the focused pane, and the status bar names the pane it covers;
+  `Esc` gives it back.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane
   has focus.
 - **`ctrl+u`** / **`ctrl+d`** scroll the selected tab's pane. In a full-screen attach the child program owns input and scrolling; these only work in AF's navigation mode.

@@ -21,12 +21,13 @@ import (
 // checkListedHosts reports each listed host's probe result.
 func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, health daemon.HealthStatus) {
 	reportHookCredentialOptIn(report, cfg)
+	reportPushTokenSources(report, cfg)
 	if cfg == nil || len(cfg.Hosts) == 0 {
 		return
 	}
 	if health.PingErr != nil {
 		report.Warn(sectionRemote, "hosts", fmt.Sprintf("%d listed host(s) were not probed: the daemon is not answering (%v)", len(cfg.Hosts), health.PingErr),
-			"start the daemon with `af daemon start`, then rerun `af doctor`", false)
+			"start the daemon (run `af`, or `af daemon install` to keep it supervised), then rerun `af doctor`", false)
 		report.markIncomplete("hosts")
 		return
 	}
@@ -96,7 +97,7 @@ func reportHookCredentialOptIn(report *Report, cfg *config.Config) {
 	}
 	if cfg.HookCredentials.Push {
 		report.Info(sectionRemote, "hook_credentials.push",
-			"on: provision_cmd hook sandboxes in a licensed project are lent the daemon's GitHub login for the session's own origin (the provision-time clone, git push, gh); a project may override it (`af config get --project <path> hook_credentials.push`)")
+			"on: provision_cmd hook sandboxes in a licensed project are lent a GitHub token for the session's own origin (the provision-time clone, git push, gh) — the project's push token source when one is set, else the daemon's GitHub login; a project may override it (`af config get --project <path> hook_credentials.push`)")
 	}
 }
 

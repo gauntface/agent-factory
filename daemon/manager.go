@@ -26,6 +26,9 @@ type Manager struct {
 	// which persists to instances.json, so a stop joins it by its deadline or
 	// exits holding the home (#7440). Zero-value safe.
 	reattachRuns joinedRuns
+	// moves tracks backend moves (#8656): which run in this process, and the
+	// retry state of the ones recovery is settling. Zero-value safe.
+	moves moveTracker
 	// cfg is the FROZEN startup config. It is read only by the keys that
 	// deliberately do NOT hot-reload: branch_prefix (the title-reservation
 	// helpers). The network listener keys used
@@ -85,6 +88,10 @@ type Manager struct {
 	// socket path (#5571 W3.4); nil or empty while it is not listening. The mint
 	// reads it instead of the client listener's address and auth posture.
 	sandboxEndpointSocket atomic.Pointer[string]
+	// sandboxEndpointDeath is why the endpoint stopped when its listener died
+	// rather than being closed (#8460); nil while bound or never bound. It is
+	// the reason the picker and the refused mint report.
+	sandboxEndpointDeath atomic.Pointer[string]
 
 	// previewSecret is the HMAC key from which the web-tab PREVIEW listener derives
 	// a PER-TAB credential (#1856 step 3): the origin label for (sessionID, tabID) is
@@ -125,8 +132,11 @@ type Manager struct {
 	editorLabels *editorLabelIndex
 
 	// editorPorts serves per-session editor origins to remote viewers from the
-	// network.editor_origin_ports pool (W5.2); see editor_port_origin.go.
+	// network.tab_origin_ports pool (W5.2); see editor_port_origin.go.
 	editorPorts *editorPortOrigins
+	// webTabBlocked rate-limits webtab.blocked events per tab (#8816); see
+	// webtab_blocked.go.
+	webTabBlocked webTabBlockedLimiter
 
 	// limitDetector is the resolved usage-limit matcher set (#1146), built from
 	// cfg.LimitPatterns (it compiles the override regexes) and reused across poll
@@ -153,7 +163,9 @@ type Manager struct {
 	// later barrier where scheduler, watcher, and status work may run.
 	lifecycle *daemonLifecycle
 
-	mu sync.Mutex
+	// mu is the daemon's main lock. It records its holder, so a hold past a
+	// second is logged by name (main_lock.go, #8861).
+	mu mainLock
 	// taskTargetMu makes the enabled-task snapshot and a session archive one
 	// transaction with respect to AddTask/UpdateTask. Archive/DeleteProject hold
 	// it through their lifecycle mutation; task writers hold it through validation
@@ -268,7 +280,10 @@ type Manager struct {
 	// reservedArchiveDestinations holds active archive moves by (repoID, path).
 	// The owning instance identifies both the refusal and the release authority.
 	reservedArchiveDestinations map[string]*session.Instance
-	worktreeMissingUndurable    map[string]struct{} // owed flag writes (#5102); guarded by mu — see worktree_missing_poll.go
+	worktreeMissingUndurable    map[string]bool // owed flag writes (#5102), true once announced; guarded by mu — see worktree_missing_poll.go
+	// worktreeMissingWriteBackoff holds, per repo, when a worktree-missing pass
+	// may next try a write that failed for the whole file (#6976); guarded by mu.
+	worktreeMissingWriteBackoff map[string]time.Time
 	// reservedRemoteNames holds in-flight remote-hook slug reservations, keyed by
 	// the BARE slug — deliberately global, unlike every other name a session owns.
 	//
@@ -337,12 +352,44 @@ type Manager struct {
 	// second concurrent teardown, duplicate operations are rejected, and project
 	// deletion can see a restore claim before the row changes lifecycle state.
 	killsInFlight map[string]struct{}
+	// archiveCleanupClaims marks the killsInFlight entries an archive cleanup
+	// command holds (#6316): lifecycle operations refuse with a message naming
+	// it, while prune of that session is admitted under it. Guarded by m.mu and
+	// never persisted.
+	archiveCleanupClaims map[string]*archiveCleanupClaim
 	// dispatchIdleSince times each OPEN dispatch's current idle streak, keyed
 	// by dispatch id — the in-memory half of the "idle without done" notice
 	// clock (#8235 PR 4). Deliberately in-memory: a restart re-arms the 20m
 	// window (delaying the notice), while the mail log's notice event is the
 	// once-ever dedupe. Guarded by m.mu; the poll sweep alone touches it.
 	dispatchIdleSince map[string]time.Time
+	// mailPumpBusy keeps the mail pump (mail_pump.go) to one pass at a time:
+	// a nudge waits on a pane, so the pass runs off the status tick.
+	mailPumpBusy atomic.Bool
+	// mailPumpWoke remembers, per paused target, the newest task mail the
+	// pump already spent a sandbox wake on, so a failing resume is not
+	// retried every poll. In-memory by design; guarded by m.mu.
+	mailPumpWoke map[string]string
+	// mailPumpHeld is, per session with task mail waiting on a nudge, why
+	// the nudge is held and since when — so the reason is logged once and
+	// named in the needs-you text (#8821). In-memory; guarded by m.mu.
+	mailPumpHeld map[string]*taskMailHold
+	// agentMailWake is, per recipient session key, wake-on-mail's timing
+	// state (#8235, mail_wake.go): the last agent-mail nudge, the last urgent
+	// bypass of the limit, and when a due nudge its composer held may next be
+	// tried. In-memory, so a restart allows one more; guarded by m.mu.
+	agentMailWake map[string]agentMailWakeState
+	// savePhase names the step the final save is in and when it and the save
+	// began (manager_storage.go), for the line logged if the save is abandoned
+	// at its deadline or runs long (#6976, #8861).
+	savePhase atomic.Pointer[savePhaseMark]
+	// mailFlagDisplaced records, by stable session id, that an af ask
+	// question replaced a LIVE task-mail needs-you request — the only case
+	// settleAskAttention may hand that request back. A request the user had
+	// already dismissed is never in it, so answering a later question cannot
+	// revive it. In-memory: after a restart a displaced flag is not handed
+	// back (it errs toward never resurrecting a dismissal). Guarded by m.mu.
+	mailFlagDisplaced map[string]bool
 
 	// killRetries paces finishUserKill's retry of a retained tombstone, keyed by
 	// daemon instance key. Without it the poll retried every second forever
@@ -563,10 +610,13 @@ type Manager struct {
 	// that began before a newer config apply cannot win the store with a
 	// stale answer — whoever computes under the lock sees the newest config.
 	handoffDiscoverMu sync.Mutex
-	// handoffMoveMu is the one-move-at-a-time rail (design R14): the live
-	// mover (slice 6) must hold it for the WHOLE move — swap, verification,
-	// recovery — and the tick must only ever TryLock, never Lock, so a busy
-	// mover skips the tick instead of queueing behind a minutes-long move.
+	// handoffMoveMu is the one-move-at-a-time rail (design R14). The tick
+	// takes it with TryLock and holds it for the WHOLE move — swap,
+	// verification, recovery — so a busy mover skips the next tick instead of
+	// queueing behind a minutes-long move. TryLock only, from inside the tick:
+	// code the tick reaches already runs under its hold and must never Lock
+	// it (sync.Mutex is not re-entrant, so that deadlocks the tick), and no
+	// other caller may Lock it either.
 	handoffMoveMu sync.Mutex
 	// sendReverifyRearmOnce runs the boot re-arm once on the first sweep: the
 	// watches are memory-only while their verdict rows are durable (#6590).
@@ -578,6 +628,8 @@ type Manager struct {
 	// mutate through this one Manager, so a single hub captures every change.
 	// Immutable after construction; the hub is internally synchronized.
 	events *eventsHub
+	// webNotify announces new requests to devices that opted in (#8796).
+	webNotify *webNotifier
 
 	// vscode owns the daemon-spawned VS Code editors behind TabKindVSCode tabs, one
 	// code-server per session (vscode_server.go): kill/archive/close-tab stop it and

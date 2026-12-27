@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -278,6 +279,93 @@ func hookProvisionHostPort(record *hookProvisionRecord) (string, int, error) {
 	return resolveSSHHostPort(record.Host, record.Port)
 }
 
+// hookProvisionPinTarget resolves, through `ssh -G`, the host name and port
+// OpenSSH will use for the known_hosts lookup when dialing record — because THIS
+// transport deliberately reads the operator's ssh_config (no -F none), and a
+// matching `Host` block can rewrite that lookup name with `HostName` (or override
+// it entirely with `HostKeyAlias`). A pin written under the record's own host is
+// then never consulted, so host-key verification fails on every dial of the
+// session (#2847) — the symptom reads like a wrong-key/MITM alarm on a machine
+// created seconds ago, rather than pointing at the config directive that caused
+// it.
+//
+// This is the same OpenSSH behavior the free-form sandbox backend already
+// accounts for via sandboxSSHEffectiveHost ("a config can remap its destination
+// with HostName"); the hook transport, which ALSO reads the config, got neither
+// the resolution nor the documentation.
+//
+// args mirror hookProvisionSSHCommand's destination spelling — the -p flag (so a
+// record port overrides a config Port) and the user@host target — so `ssh -G`
+// resolves exactly what the dial will look up. The -o pins the composed command
+// emits (KnownHostsCommand, RemoteCommand, …) do not change hostname/port/
+// hostkeyalias resolution, so they are not passed: ssh_config's Host/Match
+// patterns key on the destination name and -p alone for those three.
+//
+// The DIAL target is unchanged: the composed command still dials record.Host so
+// ssh_config's User/ProxyJump/HostName carry on resolving the connection. Only
+// the PIN's lookup name is resolved, to the name ssh will actually check.
+//
+// On any failure to resolve (ssh -G unavailable, no hostname reported), the
+// record's own host/port is returned unchanged so the connection is still
+// attempted with the verbatim pin — the prior behavior — and resolved is false
+// so the caller can warn that a config rewrite would defeat the pin. A bare
+// `HostKeyAlias` blanket in the composed command is NOT the fix: setting it
+// disables OpenSSH's no-port fallback, so a port-0 record whose port comes from
+// the operator's config would fail the [alias]:port lookup with no retry. The
+// sibling Port directive does NOT cause this: a bare-host pin is found via the
+// no-port fallback ssh runs whenever HostKeyAlias is unset — only a NAME rewrite
+// (HostName; an operator-set HostKeyAlias) makes the pin unreachable.
+func hookProvisionPinTarget(record *hookProvisionRecord) (host string, port int, resolved bool) {
+	host, port = record.Host, record.Port
+	args := []string{}
+	if record.Port != 0 {
+		args = append(args, "-p", strconv.Itoa(record.Port))
+	}
+	target := record.Host
+	if user := strings.TrimSpace(record.User); user != "" {
+		target = user + "@" + target
+	}
+	args = append(args, target)
+	ctx, cancel := context.WithTimeout(context.Background(), machineLookupTimeout)
+	defer cancel()
+	out, err := sshPrintConfig(ctx, "ssh", args)
+	if err != nil {
+		return host, port, false
+	}
+	effHost, effPort, alias := "", port, ""
+	for _, line := range strings.Split(out, "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch strings.ToLower(k) {
+		case "hostname":
+			effHost = strings.TrimSpace(v)
+		case "port":
+			if p, perr := strconv.Atoi(strings.TrimSpace(v)); perr == nil && p != 0 {
+				effPort = p
+			}
+		case "hostkeyalias":
+			alias = strings.TrimSpace(v)
+		}
+	}
+	// HostKeyAlias, when set, REPLACES the hostname as the known_hosts lookup key,
+	// so the pin must be keyed on it instead — pinning under the resolved hostname
+	// would be just as unreachable as pinning under the verbatim record host.
+	// OpenSSH uses the alias VERBATIM: unlike a plain hostname, it does NOT spell
+	// the lookup as [alias]:port on a non-default port, so decorating the pin with
+	// the port would make it never match and verification would fail. Suppress the
+	// port here so hookProvisionKnownHosts writes the bare alias — the exact
+	// spelling ssh looks up. (This also keeps the prior behavior for a record whose
+	// host equals its HostKeyAlias with a config-supplied Port: a bare pin, not a
+	// bracketed one.)
+	if alias != "" {
+		effHost = alias
+		effPort = 0
+	}
+	if effHost == "" {
+		return host, port, false
+	}
+	return effHost, effPort, true
+}
+
 // provisionHostOrReap runs the ssh-host contract end to end, reaping via
 // delete_cmd on any failure exactly as the endpoint contract does.
 //
@@ -304,6 +392,13 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// The sandbox runtime rejects this up front for the same reason.
 	if p.spec.CloneURL == "" {
 		return ProvisionResult{}, missingOriginError(BackendHook, p.spec.RepoRoot)
+	}
+	if p.spec.RecordHookCleanup != nil {
+		cleanup := p.cleanupData()
+		cleanup.HasKnownHostsDir = true
+		if err := p.spec.RecordHookCleanup(&RuntimeCleanupData{Hook: cleanup}); err != nil {
+			return ProvisionResult{}, fmt.Errorf("backend=hook: recording the sandbox's cleanup identity before provision_cmd: %w", err)
+		}
 	}
 	record, err := p.runProvisionCmd()
 	if err != nil {
@@ -352,7 +447,25 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	knownHosts, err := hookProvisionKnownHosts(dir, host, port, record.HostKey)
+	// The pin must be written under the name ssh will actually look up in
+	// known_hosts, not the record's own host. THIS command deliberately reads the
+	// operator's ssh_config (no -F none), so a `Host` block can rewrite that lookup
+	// name with `HostName` (or override it with `HostKeyAlias`) — and a pin under
+	// the record's verbatim host is then never consulted, failing host-key
+	// verification on every dial of the session (#2847). Only the PIN's lookup
+	// name is resolved: the dial still goes to record.Host so ssh_config's
+	// User/ProxyJump/HostName carry on resolving the connection. See
+	// hookProvisionPinTarget, which mirrors the sandbox backend's
+	// sandboxSSHEffectiveHost resolution.
+	pinHost, pinPort, pinResolved := hookProvisionPinTarget(&pinned)
+	if !pinResolved {
+		log.WarningLog.Printf("backend=hook: could not resolve the ssh_config-effective destination for the per-session host-key pin (ssh -G failed or reported no hostname); pinning under the record's own host %q. A ssh_config HostName that rewrites %q would make host-key verification fail on every dial of this session — see docs/remote-hooks.md",
+			pinHost, pinned.Host)
+	}
+	if pinPort == 0 {
+		pinPort = sshDefaultPort
+	}
+	knownHosts, err := hookProvisionKnownHosts(dir, pinHost, pinPort, record.HostKey)
 	if err != nil {
 		return ProvisionResult{}, fmt.Errorf("backend=hook: %w", err)
 	}
@@ -366,7 +479,9 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// provisioning from transport.
 	sp := newHookSandboxProvisioner(p.spec, hookProvisionSSHCommand(knownHosts, &pinned), afBin, p.program)
 	sp.sandboxBinary = p.sandboxBinary
-	sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
+	if p.spec.MoveOverlay == "" {
+		sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
+	}
 	res, err := sp.provision()
 	if err != nil {
 		// sp owns LOCAL state the hook cleanup cannot touch: a tunnel child whose
@@ -434,7 +549,13 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		// leaves the SEED's lease declining every later session forever.
 		hb.cleanup.WorkspaceSeed = sp.spec.WorkspaceSeed
 		hb.cleanup.SeedLeaseHeld = sp.seedLeaseHeld
-		hb.cleanup.SeedLeaseBranch = sp.seedLeaseBranch
+		// seedLeaseBranchOf(), not the raw seedLeaseBranch field: the field is
+		// only ever populated at restore (#8262), so a LIVE hook provision
+		// leaves it empty — persisting it here would drop the branch (omitempty
+		// hides the loss), and the post-restart release guard rebuilt from ""
+		// could never match the on-disk lease. The sandbox lane persists the
+		// derived value for the same reason (backend_sandbox.go).
+		hb.cleanup.SeedLeaseBranch = sp.seedLeaseBranchOf()
 		if sp.account != nil {
 			// The account workspace's half of the same record (#5571 hook
 			// lane): restore rebuilds the write-back channel and re-reads
@@ -582,7 +703,7 @@ func (p *hookProvisioner) runProvisionCmd() (*hookProvisionRecord, error) {
 	for _, name := range p.spec.SessionEnvPassthrough {
 		args = append(args, "--session-env", name)
 	}
-	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, p.hooks.ProvisionCmd,
+	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, true, p.hooks.ProvisionCmd,
 		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, args...)
 	p.launchStarted = cmd != nil && cmd.Process != nil
 	p.launchPgid = 0

@@ -181,7 +181,7 @@ var testHookSandboxAfterAuthorize func()
 func (s *controlServer) sendPromptScoped(ctx context.Context, req SendPromptRequest, resp *SendPromptResponse) error {
 	owner, ok := sandboxOwner(ctx)
 	if !ok {
-		return s.SendPrompt(req, resp)
+		return s.sendPrompt(ctx, req, resp, nil)
 	}
 	proj, inst, err := s.manager.authorizeSandboxSession(owner, req.ID, req.Title)
 	if err != nil {
@@ -199,7 +199,7 @@ func (s *controlServer) sendPromptScoped(ctx context.Context, req SendPromptRequ
 	// Addressed by the authorized session's ID, never re-resolved by title, and
 	// re-validated under the target's op lock on the instance the send reaches:
 	// authorization is atomic with the action.
-	return s.sendPrompt(req, resp, s.manager.sandboxSessionGuard(inst.ID, proj.repoID))
+	return s.sendPrompt(ctx, req, resp, s.manager.sandboxSessionGuard(inst.ID, proj.repoID))
 }
 
 func (s *controlServer) archiveSessionScoped(ctx context.Context, req *ArchiveSessionRequest, resp *ArchiveSessionResponse) error {
@@ -484,7 +484,7 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		// operator's own rules would not lend to must not launder that
 		// authority through a session it creates and then prompts.
 		if verdict, applies := s.manager.hookVerdictForSandboxCreate(req, proj.path); applies {
-			if verdict != nil && hookPushLicenceForRoot(proj.path) {
+			if verdict != nil && hookPushLicenceForRoot(ctx, proj.path) {
 				return verdict
 			}
 			req.creatorPushEligible = verdict == nil
@@ -516,10 +516,14 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 // own pick, and the create's post-create guard (api/sessions.go) audits what came
 // BACK against it — withholding it here would report a false "daemon did not record
 // host" skew failure for every sandbox-credentialed create.
+//
+// BackendNote is withheld: it is about the host user's own default_backend,
+// which a sandboxed session did not set and cannot change.
 func projectSandboxCreateResponse(resp *CreateSessionResponse) {
 	host := resp.Instance.Host
 	resp.Instance = sandboxSafeInstanceData(resp.Instance)
 	resp.Instance.Host = host
+	resp.BackendNote = ""
 }
 
 // --- tasks -------------------------------------------------------------------
@@ -613,6 +617,7 @@ func sandboxSafeTask(t task.Task) task.Task {
 		TargetSession:           t.TargetSession,
 		MaxConcurrentRuns:       t.MaxConcurrentRuns,
 		OnComplete:              t.OnComplete,
+		Deliver:                 t.Deliver,
 		Host:                    t.Host,
 		Program:                 t.Program,
 		Enabled:                 t.Enabled,

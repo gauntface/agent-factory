@@ -67,6 +67,8 @@ func (s *controlServer) Ping(_ PingRequest, resp *PingResponse) error {
 	resp.HostPick = true
 	resp.DeliverHostPick = true
 	resp.TaskHost = true
+	resp.TaskDeliverMail = true
+	resp.TaskDeliverPrompt = true
 	resp.ConfigHostsEdit = true
 	resp.Version = Version()
 	resp.PID = os.Getpid()
@@ -587,6 +589,9 @@ func (s *controlServer) createSession(ctx context.Context, req CreateSessionRequ
 		return err
 	}
 	resp.Instance = data.ForClients()
+	if repo, rerr := config.RepoFromPath(req.RepoPath); rerr == nil {
+		resp.BackendNote = createBackendNote(req, repo.WorkspacePath())
+	}
 	return nil
 }
 

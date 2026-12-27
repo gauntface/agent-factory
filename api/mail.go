@@ -206,7 +206,7 @@ var callMailRoute = func(method string, req, resp any) error {
 	if apiclient.IsRemoteTarget() {
 		return remoteMailCall(method, req, resp)
 	}
-	if method != "CheckMail" {
+	if !mailRouteWaits(method, req) {
 		return daemon.CallMail(method, req, resp)
 	}
 	if err := daemon.EnsureDaemon(); err != nil {
@@ -239,6 +239,18 @@ var callMailRoute = func(method string, req, resp any) error {
 	}
 }
 
+// mailRouteWaits reports whether a call can hold its handler for minutes —
+// CheckMail always may, and a GetQuestion with a wait (`af ask wait`) does —
+// so it must ride the HTTP socket, whose handler context dies with the
+// connection, rather than the uncancellable gob one.
+func mailRouteWaits(method string, req any) bool {
+	if method == "CheckMail" {
+		return true
+	}
+	r, ok := req.(daemon.GetQuestionRequest)
+	return ok && r.WaitMs > 0
+}
+
 // mailCheckAdmissionWait bounds how long a cold-starting daemon gets to
 // finish binding its HTTP listener and restoring sessions before `af mail
 // check` reports the refusal; mailCheckAdmissionPoll is the retry cadence.
@@ -260,7 +272,10 @@ func remoteMailCall(method string, req, resp any) error {
 	}
 	defer c.CloseIdleConnections()
 	var floor time.Duration
-	if r, ok := req.(daemon.CheckMailRequest); ok {
+	switch r := req.(type) {
+	case daemon.CheckMailRequest:
+		floor = time.Duration(r.WaitMs)*time.Millisecond + mailRemoteWaitSlack
+	case daemon.GetQuestionRequest:
 		floor = time.Duration(r.WaitMs)*time.Millisecond + mailRemoteWaitSlack
 	}
 	err = c.CallMailWait(floor, method, req, resp)
@@ -303,7 +318,7 @@ func (e *mailUsageError) Error() string { return e.msg }
 func mailUsage(msg string) error { return &mailUsageError{msg} }
 
 // mailExitCode maps a failure to its documented exit code (api.md "Errors"):
-// 3 the 10,000-unhandled cap, 2 request refusals (unknown recipient, empty
+// 3 a full mailbox (the 10,000-unhandled cap per recipient), 2 request refusals (unknown recipient, empty
 // group, over-limit or malformed input, foreign mailbox), 1 transport and
 // daemon-level failures (the daemon-unreachable guidance is a 1).
 //
@@ -359,6 +374,14 @@ var mailRefusalLeads = []string{
 	mail.ErrNotFound.Error(),
 	mail.ErrNotRecipient.Error(),
 	mail.ErrUnknownType.Error(),
+	// af ask (#8448).
+	daemon.AskNoSuchQuestionLead,
+	daemon.AskOwnQuestionLead,
+	daemon.AskBadAddresseeLead,
+	mail.ErrInvalidQuestion.Error(),
+	mail.ErrInvalidAnswer.Error(),
+	mail.ErrNotQuestion.Error(),
+	mail.ErrAlreadyAnswered.Error(),
 }
 
 // mailCommitted reports a committed send/finish as success-with-warning: the
@@ -420,6 +443,7 @@ var (
 	mailSendBodyFileFlag string
 	mailSendPayloadFlag  string
 	mailSendReplyToFlag  string
+	mailSendNoWakeFlag   bool
 
 	mailCheckTypesFlag []string
 	mailCheckFromFlag  string
@@ -447,7 +471,13 @@ var mailSendCmd = &cobra.Command{
 		"receipt — there is no delivered or read state to wait on.\n\n" +
 		"--to is a session title, human, or a group: @idle, @program:<name>. A message " +
 		"body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon " +
-		"stamps the sender from the caller's identity; there is no --from.",
+		"stamps the sender from the caller's identity; there is no --from.\n\n" +
+		"A direct message to one session wakes it once it is idle: af types one line " +
+		"telling it to run af mail check, after the mail has been quiet for a minute and at " +
+		"most once every 10 minutes per recipient (done, failed and blocked skip the 10-minute " +
+		"limit). Group sends, --type status and mail to yourself never wake anyone, nor does " +
+		"mail over an hour old or a recipient with more than 50 unhandled messages. " +
+		"--no-wake leaves this message out.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runMail(func() (any, error) {
@@ -503,6 +533,7 @@ var mailSendCmd = &cobra.Command{
 				Body:      body,
 				ReplyTo:   mailSendReplyToFlag,
 				Payload:   payload,
+				NoWake:    mailSendNoWakeFlag,
 			}, &resp)
 			resp.Recipients = mailListOrEmpty(resp.Recipients)
 			return resp, mailCommitted(&resp.MutationOutcome, err)
@@ -611,7 +642,7 @@ func mailFinishCmd(kind mail.Type) *cobra.Command {
 			"a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload "+
 			"convention is {\"pr\": <n>, \"head\": \"<sha>\", \"report\": \"<path>\"} — documented, "+
 			"not enforced.\n\n"+
-			"Run inside an af session; outside one there is no report_to and the verb is refused "+
+			"Run inside an af session (or as one a sandbox callback credential is bound to); outside one there is no report_to and the verb is refused "+
 			"(use `af mail send --to <addr>` to mail an address directly).", kind),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -722,6 +753,7 @@ func init() {
 	mailSendCmd.Flags().StringVar(&mailSendBodyFileFlag, "body-file", "", "Read the message body from a file; - reads stdin")
 	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable `json` object (max 8 KiB)")
 	mailSendCmd.Flags().StringVar(&mailSendReplyToFlag, "reply-to", "", "Message id this answers")
+	mailSendCmd.Flags().BoolVar(&mailSendNoWakeFlag, "no-wake", false, "Do not wake the recipient for this message; it waits for the next af mail check")
 	mailSendCmd.MarkFlagsMutuallyExclusive("body", "body-file")
 
 	mailCheckCmd.Flags().StringSliceVar(&mailCheckTypesFlag, "type", nil, "Only these message types, comma-separated")

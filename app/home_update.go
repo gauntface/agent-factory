@@ -14,8 +14,11 @@ import (
 	"github.com/sachiniyer/agent-factory/ui/layout"
 )
 
-func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 	defer m.persistTUIViewStateAfter(msg)
+	// The terminal title (#8449 TP-5) follows the needs-you count; every message
+	// flows through here, and terminalTitleCmd writes only on a change.
+	defer func() { titled = m.withTerminalTitle(titled) }()
 	// The double-click tracker is only valid within an unbroken run of
 	// stateDefault: any modal/overlay excursion between two clicks must
 	// invalidate a pre-modal press so it can't pair with a post-modal press
@@ -80,6 +83,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// no reschedule here: re-arming from snapshotFetchedMsg keeps exactly one
 		// fetch in flight.
 		detachTraceMark("tickRefreshExternalMessage-handler-entry")
+		m.snapshotNextAttempt = time.Time{} // the attempt is now, and in flight
 		return m, m.fetchSnapshotCmd()
 	case snapshotFetchedMsg:
 		// Reconcile the sidebar to the daemon's authoritative snapshot on the
@@ -103,7 +107,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// rest of the message is dropped below.
 		m.remote.apply(msg.remote, msg.remoteSeq)
 		if msg.repoID != m.repoID {
-			return m, tickRefreshExternalCmd
+			return m, m.armSnapshotTick()
 		}
 		if isRemoteTarget() {
 			// The poll's own task list was computed before any mutation this
@@ -131,7 +135,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			changed = true
 		}
 		detachTrace(tickStart, "snapshotFetchedMsg-reconcile-returned")
-		cmds := []tea.Cmd{tickRefreshExternalCmd}
+		cmds := []tea.Cmd{m.armSnapshotTick()}
 		// A save since the last poll dropped a draft whose task was deleted;
 		// say so once (#4798). Do not consume the notice while the recovery
 		// screen shadows the notice bar: the save that drops a draft can
@@ -311,6 +315,13 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handoffCmd(msg.request)
 	case handoffDoneMsg:
 		return m.handleHandoffDone(msg)
+	case moveCheckedMsg:
+		return m.handleMoveChecked(msg)
+	case startMoveMsg:
+		// The confirm action resolved the target on this same tick.
+		return m, m.moveCmd(msg.request)
+	case moveDoneMsg:
+		return m.handleMoveDone(msg)
 	case webListenerNoticeMsg:
 		return m.handleWebListenerNotice(msg)
 	case instanceRestoredMsg:
@@ -334,6 +345,22 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleRebindConflictSnapshot(msg)
 	case limitRetriedMsg:
 		return m.handleLimitRetried(msg)
+	case attentionDismissedMsg:
+		return m.handleAttentionDismissed(msg)
+	case questionLoadedMsg:
+		return m.handleQuestionLoaded(msg)
+	case questionAnsweredMsg:
+		return m.handleQuestionAnswered(msg)
+	case answeredQuestionsLoadedMsg:
+		return m.handleAnsweredQuestionsLoaded(msg)
+	case proposalsLoadedMsg:
+		return m.handleProposalsLoaded(msg)
+	case proposalActedMsg:
+		return m.handleProposalActed(msg)
+	case docsDetailMsg:
+		return m.handleDocsDetail(msg)
+	case docsTextMsg:
+		return m.handleDocsText(msg)
 	case handoffDeliveryConfirmedMsg:
 		return m.handleHandoffDeliveryConfirmed(msg)
 	case configAgentSpawnedMsg:
@@ -562,6 +589,25 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(accountSkew, tea.WindowSize(), m.selectionChanged())
 		}
 
+		// Re-pin the sidebar cursor onto the started session after the swap,
+		// mirroring the snapshot-reconcile swap path's pre-pin in app/sync.go.
+		// ReplaceInstance silently re-points the display binding to the
+		// replacement and then re-sorts by the daemon-assigned CreatedAt
+		// (#1144), which can move the row off the cursor's stale flat index
+		// when another session was created during the RPC flight. The
+		// cursor-follow (followCursorRow) searches by pointer only, so the
+		// swapped-out placeholder misses and the stale flat index is left
+		// naming a neighbor — which the trailing selectionChanged()'s
+		// pushSelection would then commit as the display binding, drifting
+		// the preview target, menu hints, rail highlight, and row-verb
+		// resolution onto a session the user never selected. SelectInstance
+		// re-pins the cursor through moveCursorToInstance and feeds the
+		// trailing sync a correct selection instead of the drifted one.
+		// Gated on userStillWatching so a cursor that genuinely moved
+		// elsewhere is not yanked back (the rule ReplaceInstance's silent
+		// re-point was written for).
+		m.store.SelectInstance(started)
+
 		m.menu.SetState(ui.StateDefault)
 		// A fresh session with an empty workspace opens its agent pane
 		// (#1088): the pre-N-pane TUI showed the new session immediately, and
@@ -647,6 +693,13 @@ func (m *home) handleMenuHighlighting(msg tea.KeyMsg) (cmd tea.Cmd, returnEarly 
 			name = keys.KeySetAccount
 			if m.pendingAccount != ambientAccount {
 				name = keys.KeyEditAccount
+			}
+		case "ctrl+t":
+			// The checkout toggle (#8449) flips on this key, so highlight the
+			// variant the bar is about to show.
+			name = keys.KeyEditInPlace
+			if m.pendingInPlace {
+				name = keys.KeySetInPlace
 			}
 		case "esc":
 			name = keys.KeyCancelName
@@ -739,6 +792,18 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		return m.handleStateSelectHandoffAgent(msg)
 	case stateSelectHandoffResolve:
 		return m.handleStateSelectHandoffResolve(msg)
+	case stateFilterRail:
+		return m.handleStateFilterRail(msg)
+	case stateAnswerQuestion:
+		return m.handleStateAnswerQuestion(msg)
+	case stateAnsweredQuestions:
+		return m.handleStateAnsweredQuestions(msg)
+	case stateSelectProposal:
+		return m.handleStateSelectProposal(msg)
+	case stateNameProposal:
+		return m.handleStateNameProposal(msg)
+	case stateDocsView:
+		return m.handleStateDocsView(msg)
 	case stateSelectBackend:
 		return m.pinningNamingNotice(func() (tea.Model, tea.Cmd) { return m.handleStateSelectBackend(msg) })
 	case stateSelectAccount:

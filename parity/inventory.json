@@ -26,11 +26,11 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:388 ListBackends -> web/src/backends.ts renders the picker"
+        "pointer": "web/src/api.ts:513 ListBackends -> web/src/backends.ts renders the picker"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_backends.go:19 sessionsBackendsCmd -> daemon/control_client.go:567 ListBackends"
+        "pointer": "api/sessions_backends.go:25 sessionsBackendsCmd -> api/sessionsremote.go:166 routedListBackends -> daemon/backends.go:211 ListBackends"
       },
       "verdict": "parity",
       "notes": "POST /v1/ListBackends (#1968) serves config.SupportedBackends per-repo with a tri-state answer (available / unavailable+reason / unknown+reason). CLI half CLOSED by #2584: `af sessions backends` prints that catalog verbatim, reaching the SAME controlServer.ListBackends the web's picker calls over /v1/ListBackends (daemon/httproutes.go wires the route to that method; the gob control socket exposes it), so the surfaces cannot describe a repo's backends differently and a backend added server-side reaches all of them with no client change (pinned by TestSessionsBackends_PassesThroughAnUnknownBackendName). It resolves the project through the same resolveRepo `sessions create` uses, so it describes the create it predicts, and the --backend flag help names it. TUI half CLOSED by #1933's create-form backend field, which is exactly the flip #2584's note anticipated ('this cell flips to yes with that picker, not before'): the TUI reaches the same catalog over apiclient.ListBackends and renders the daemon's labels/statuses/reasons rather than deriving availability locally — which would answer about the CLIENT's host, since apiclient.NewTargeted may point at a REMOTE daemon. Note what 'yes' means uniformly here: on both UIs this capability IS the create-time picker rendering availability, not a standalone catalog view — a catalog with no way to act on it would be a dead-end read. The CLI's standalone verb is the shape that fits a scripting surface. Three surfaces, one catalog, one implementation: parity."
@@ -67,7 +67,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:645-646,755 --json (persistent on sessions/tasks/projects); per-command on config/token/daemon/api/bug-report"
+        "pointer": "api/api.go:803-804,940 --json (persistent on sessions/tasks/projects); per-command on config/token/daemon/api/bug-report"
       },
       "verdict": "deliberate",
       "notes": "An output FORMAT for scripts consuming stdout, not a product capability. The UIs render the same data as pixels; there is nothing for --json to mean there."
@@ -95,11 +95,11 @@
       "title": "Open the config agent (the default agent, briefed to help configure af)",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:319 (C) -> app/config_agent.go:98 handleConfigAgent"
+        "pointer": "keys/keys.go:395 (C) -> app/config_agent.go:98 handleConfigAgent"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/config.ts:1118 'Configure with assistant' -> web/src/config_assistant.ts openConfigAssistant -> web/src/api.ts:1599 spawnConfigAssistant (af POST /v1/config-assistant) -> daemon/configassistant_hub.go -> Manager.SpawnConfigAgent"
+        "pointer": "web/src/config.ts:1118 'Configure with assistant' -> web/src/config_assistant.ts openConfigAssistant -> web/src/api.ts:1611 spawnConfigAssistant (af POST /v1/config-assistant) -> daemon/configassistant_hub.go -> Manager.SpawnConfigAgent"
       },
       "cli": {
         "status": "no",
@@ -132,15 +132,15 @@
       "title": "Read global config",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:320 (,) config_editor -> ui/config_target.go:61 ReadConfigForEditor (the local manifest, or the targeted daemon's GetConfig)"
+        "pointer": "keys/keys.go:396 (,) config_editor -> ui/config_target.go:67 ReadConfigForEditor (the local manifest, or the targeted daemon's GetConfig)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:1164 GetConfig"
+        "pointer": "web/src/api.ts:1504 GetConfig"
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/configcmd.go:280,410 config get/list"
+        "pointer": "commands/configcmd_read.go:191,290 config get/list"
       },
       "verdict": "parity",
       "notes": "#1960 added a config editor to the TUI (`,`, over the config manifest) and the web (GetConfig/SetConfigValue), so reading global config is now at parity across all three surfaces — the earlier 'is config a UI concern?' question is answered yes. #3708 routed the TUI read through the daemon's GetConfig when --daemon-url/AF_DAEMON_URL names one, so all three surfaces now answer about the SAME machine; `af config get`/`list` stay local-only by #3661's decision, which is about what those verbs claim to resolve rather than about what the daemon serves."
@@ -223,15 +223,15 @@
       "title": "Set a global config key",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:320 (,) config_editor -> ui/config_target.go:113 applyingConfigSet (the local control socket, or the targeted daemon's SetConfigValue)"
+        "pointer": "keys/keys.go:396 (,) config_editor -> ui/config_target.go:190 applyingConfigSet (the local control socket, or the targeted daemon's SetConfigValue)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:1176 SetConfigValue"
+        "pointer": "web/src/api.ts:1521 SetConfigValue"
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/configcmd.go:506 config set"
+        "pointer": "commands/configcmd.go:109 config set"
       },
       "verdict": "parity",
       "notes": "#1960: the TUI config editor (`,`) writes config.toml through the same path `af config set` uses; the web writes via SetConfigValue. Setting a config key is now at parity. Since #3231 all three go through the daemon's admission-gated SetConfigValue while a daemon runs, and since #3708 the TUI's write follows --daemon-url/AF_DAEMON_URL exactly as `af config set` has since #3679 — together with its read, which had to move at the same time or the editor would write values it never read."
@@ -286,7 +286,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/daemoncmd.go:27,70,87,371,402; commands/daemonadoptcmd.go:45"
+        "pointer": "commands/daemoncmd.go:75,101,453,413; commands/daemonadoptcmd.go:45"
       },
       "verdict": "deliberate",
       "notes": "Both UIs are clients OF the daemon: the web is served BY it (a web button to stop the daemon would kill the page), and the TUI needs it running to render. Host-lifecycle control belongs to the CLI."
@@ -296,7 +296,7 @@
       "title": "Point a client at a remote daemon (URL + bearer token)",
       "tui": {
         "status": "yes",
-        "pointer": "commands/root.go:386,393 persistent --daemon-url/--token (inherited by the TUI launch)"
+        "pointer": "internal/afcli/rootflags.go:61,72 persistent --daemon-url/--token (bound at commands/root.go:425; inherited by the TUI launch)"
       },
       "web": {
         "status": "n/a",
@@ -304,7 +304,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/root.go:386,393 --daemon-url/--token"
+        "pointer": "internal/afcli/rootflags.go:61,72 --daemon-url/--token"
       },
       "verdict": "deliberate",
       "notes": "The web is SERVED BY the daemon it talks to, so it has no 'point me elsewhere' knob by construction — it is already at the only daemon it can reach. The TUI and CLI are separate processes that must be told where the daemon is, so the flags are persistent on root for both."
@@ -350,15 +350,15 @@
       "title": "Offer the full set of agent programs af supports",
       "tui": {
         "status": "yes",
-        "pointer": "app/handle_input.go:247-249 reads tmux.SupportedPrograms"
+        "pointer": "app/handle_input.go:341 reads tmux.SupportedPrograms"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/programs.ts renders the served ListPrograms catalog (modals.ts + tasks.ts pickers)"
+        "pointer": "web/src/programs.ts renders the served ListPrograms catalog (modals.ts + task_form.ts pickers)"
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/root.go:362 + api/api.go:651 advertise tmux.SupportedProgramsString()"
+        "pointer": "commands/root.go:422 + api/api.go:809 advertise tmux.SupportedProgramsString()"
       },
       "verdict": "parity",
       "notes": "RESOLVED by #1970. A third drift dimension under verbs and fields: the VALUES a surface offers for a field. The TUI and CLI read tmux.SupportedPrograms (session/tmux/session.go); the web kept its own copy in two pickers, so adding an agent server-side would have left the web silently offering the old set with every field-level check green. The fix is structural rather than a re-sync: the daemon SERVES the enum (POST /v1/ListPrograms, daemon/programs.go) and the web renders the response (web/src/programs.ts), so a seventh agent reaches the web with no edit under web/src — the acceptance criterion, pinned by TestListPrograms_NewProgramReachesClientsWithNoClientChange and its web twin. TestWebProgramEnumMatchesWire (the interim 'is the copy current?' guard) is replaced by TestWebHardcodesNoAgentEnum, which asserts the stronger property that NO copy exists. The reported default comes from the same decision function the create path uses (defaultProgramFor), so the picker's 'repo default' label cannot disagree with the program a real create picks."
@@ -450,7 +450,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "commands/reset.go:170"
+        "pointer": "commands/reset.go:176"
       },
       "verdict": "deliberate",
       "notes": "Destroys the state both UIs are rendering, daemon included. Owner-locked as a typed-confirmation CLI op (#1736)."
@@ -478,7 +478,7 @@
       "title": "Discover version, keys, API catalog, debug paths, and built-in help",
       "tui": {
         "status": "partial",
-        "pointer": "keys/keys.go:275 (?) help overlay"
+        "pointer": "keys/keys.go:345 (?) help overlay; app/help.go:434 helpVersionFooter (af and daemon versions)"
       },
       "web": {
         "status": "partial",
@@ -489,7 +489,7 @@
         "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
-      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
+      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. The TUI's ? overlay ends on an 'af <version>' line, naming the daemon's version too when it differs (#8449 TP-13); it offers no debug or API discovery, so it stays partial as well. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
     },
     {
       "id": "meta.internal",
@@ -507,7 +507,7 @@
         "pointer": "commands/docs_gen.go:29 (hidden); commands/docs_gen.go:61 (--plugin-root); commands/agentservercmd.go:34; commands/legacy_tmuxguardcmd.go"
       },
       "verdict": "deliberate",
-      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal git-credential and af internal gh-shim are hidden for the same reason (#5571 W7.8): git runs the first as the credential helper a sandbox workspace's repo-local config names, and the gh shim on the session's PATH runs the second; each asks the daemon for the session's own push credential over its own callback, so no person invokes them. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
+      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal git-credential and af internal gh-shim are hidden for the same reason (#5571 W7.8): git runs the first as the credential helper a sandbox workspace's repo-local config names, and the gh shim on the session's PATH runs the second; each asks the daemon for the session's own push credential over its own callback, so no person invokes them. af internal claude-session-start is hidden for the same reason (#8670): Claude Code runs it as the SessionStart hook in the plugin af passes an agent tab, so af follows the conversation that tab's Claude is on; no person invokes it. af internal plan-tap is hidden too: it is the Claude Code status line command af injects into the Claude sessions it launches, so Claude Code runs it, not a person; it records plan usage and runs the user's own status line. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
     },
     {
       "id": "task.path-validate",
@@ -590,15 +590,15 @@
       "title": "Delete a project (archive its sessions, drop the grouping)",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:305 (D on projects focus) -> app/switch_project.go:602"
+        "pointer": "keys/keys.go:375 (D on projects focus) -> app/handle_overlay.go:256 -> app/delete_project.go:114 handleDeleteProject"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:663 deleteProject"
+        "pointer": "web/src/api.ts:834 deleteProject"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/projects.go:125 projectsDeleteCmd"
+        "pointer": "api/projects.go:151 projectsDeleteCmd"
       },
       "verdict": "parity",
       "notes": ""
@@ -646,7 +646,7 @@
       "title": "Ask the user for attention",
       "tui": {
         "status": "yes",
-        "pointer": "ui/tree/render.go attentionIcon/showAttention/attentionText — a static ! in the theme attention role replaces the status glyph on live rows, and 'needs attention: <reason>' leads the row detail; the row reads the same Instance.Attention projection the web rail reads"
+        "pointer": "ui/tree/render.go attentionIcon/AttentionShown/attentionText — a static ! in the theme attention role replaces the status glyph on live rows, and 'needs attention: <reason>' leads the row detail; the row reads the same Instance.Attention projection the web rail reads. `!` (keys.KeyDismissAttention → app/handle_attention.go handleDismissAttention) sends the keyed clear — daemon.SetAttentionRequest{clear, set_at} — the web chip ×'s exact contract. The fleet count (#8449 TP-4) rides the Sessions header in navigation mode and the status bar in interactive mode (ui/sidebar_render.go renderHeader, ui/menu.go attentionCount, app/scroll_ownership.go syncAttentionHint)."
       },
       "web": {
         "status": "yes",
@@ -654,18 +654,37 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_attention.go newSessionsAttentionCmd (af sessions attention) → daemon SetAttention RPC"
+        "pointer": "api/sessions_attention.go newSessionsAttentionCmd (af sessions attention) → daemon SetAttention RPC; --clear is keyed like the chip × and `!` — it sends the set_at of the request the resolved row shows (attentionClearKey), and in a sandbox that row is the credential-bound one, which carries its own request (daemon sandboxSafeOwnInstanceData)"
       },
       "verdict": "parity",
       "issue": "#5461",
-      "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies, and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), the dismiss control in the web session header (web/src/components.ts terminalChrome), or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
+      "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies — exported as tree.AttentionShown so the mark, the dismiss hint, and the fleet count share one rule — and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), `!` on the TUI row or the dismiss control in the web session header (web/src/components.ts terminalChrome) — both keyed to the request shown — or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
+    },
+    {
+      "id": "session.attention.signal",
+      "title": "Signal that sessions need you while the app is out of sight",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/terminal_title.go terminalTitleCmd (written from home.Update only on a change, via tea.SetWindowTitle) → ui/terminal_title.go TerminalTitle: the terminal title reads '(N) af · <project>' while N sessions need you and 'af · <project>' at zero, N being app/terminal_title.go liveAttentionCount, the Sessions header's count, and <project> the rail chip's name or, at launch, the scoped repo (titleProject). app/app.go Run pushes the user's title (CSI 22;0t) and pops it (CSI 23;0t) on exit, the signal guard included (app/terminal_exit.go exitOnSignal)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/project_color.ts applyProjectFavicon (the favicon swaps its colors every FAVICON_BLINK_MS while attention is true) ← web/src/ui.ts (any session in the selected project with hasAttention)"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "the CLI runs a verb and exits; it has no window or tab to badge"
+      },
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "#8449 TP-5, owner decision 2026-12-17: the terminal title, on by default, no bell. The TUI's analogue of the web's blinking favicon is a static title (the TUI has no animation, #1766), which a terminal tab, a window list or a tmux status line shows while af is out of sight. Inside tmux the OSC 2 sets the pane title; a terminal without OSC titles or the xterm title stack ignores all three sequences. No config key: the TUI has no display-preferences section to hold an opt-out. Nothing is written while a full-screen attach holds the terminal, and the title is written again once the TUI takes it back."
     },
     {
       "id": "project.color",
       "title": "Give a project a display color",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "ui/project_swatch.go ProjectSwatch, drawn by ui/sidebar_render.go:322 renderTitleChip (rail title chip), ui/projects.go:302 projectRow (Projects section) and ui/overlay/projectPickerOverlay.go:572 renderRow (ctrl+p picker)"
       },
       "web": {
         "status": "yes",
@@ -676,22 +695,22 @@
         "pointer": "api/projects_color.go projectsColorCmd (af projects color) → daemon SetProjectColor RPC"
       },
       "verdict": "deliberate",
-      "notes": "The color exists to find a project's browser tab or window: the web paints the session frame and the favicon with it. The TUI runs inside a terminal it does not own, so it has no favicon or window chrome to paint; the CLI can still set the color for the web. config.SetProjectColor is the single writer; it stores the color in an appearance.json sidecar beside project.json."
+      "notes": "The color exists to find a project's browser tab or window: the web paints the session frame and the favicon with it. The TUI runs inside a terminal it does not own, so it has no favicon or window chrome to paint, but it does draw project names, and since #8449 TP-11 it carries the same 'which project is this' signal there: a ■ in the registry color beside the name in the rail title chip, the Projects section and the ctrl+p picker. No color, or a colourless terminal (NO_COLOR, TERM=dumb), draws no swatch. Setting the color stays with the web and `af projects color`, which is why the TUI is partial. config.SetProjectColor is the single writer; it stores the color in an appearance.json sidecar beside project.json."
     },
     {
       "id": "project.switch",
       "title": "Scope the view to one project",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:321 (ctrl+p)"
+        "pointer": "keys/keys.go:397 (ctrl+p) -> app/switch_project.go:25 showProjectPickerOverlay"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/ui.ts:2039 switchProject"
+        "pointer": "web/src/ui.ts:2478 switchProject"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:637-638 --repo (per-invocation scoping)"
+        "pointer": "api/api.go:795-796 --repo (per-invocation scoping)"
       },
       "verdict": "parity",
       "notes": "The CLI expresses this as per-command --repo scoping rather than sticky state."
@@ -732,7 +751,7 @@
       },
       "verdict": "deliberate",
       "issue": "#6776",
-      "notes": "The durable rails (#6776 slice 5): the mover halt record (on_failure), refusal backoffs, and the recent-move ledger the switch-loop rail and anti-pile-on credits count — keyed by stable session identity, never titles. `af accounts handoff status` serves the same HandoffStatus RPC answer on every transport; `af accounts handoff reset` clears exactly the one record the operator names (halt | backoff | moves, --session scoping the latter two), never silently clearing sibling rails. A halt is never silent (R16): it rides the served mover line on QuotaReport, so the TUI and web render it in their Usage sections alongside `af quota` — partial here because a dedicated sidebar badge lands with the live-mover slice, when the badge has a mover to report on; HandoffStatus already serves the field it will read. reset stays CLI-only by design: it is the operator's repair verb over fleet rails, and POST /v1/HandoffReset|HandoffStatus are deliberately not sandboxAllowed — like QuotaReport the records name the operator's session identities and account names with no session owner to narrow to."
+      "notes": "The durable rails (#6776 slice 5): the mover halt record (on_failure), refusal backoffs, and the recent-move ledger the switch-loop rail and anti-pile-on credits count — keyed by stable session identity, never titles. `af accounts handoff status` serves the same HandoffStatus RPC answer on every transport; `af accounts handoff reset` clears exactly the one record the operator names (halt | backoff | moves | quarantine, --session scoping backoff and moves, --path scoping quarantine to one carried file or account home), never silently clearing sibling rails. Status also lists the carry quarantine. A halt is never silent (R16): it rides the served mover line on QuotaReport, so the TUI and web render it in their Usage sections alongside `af quota` — partial here because a dedicated sidebar badge lands with the live-mover slice, when the badge has a mover to report on; HandoffStatus already serves the field it will read. reset stays CLI-only by design: it is the operator's repair verb over fleet rails, and POST /v1/HandoffReset|HandoffStatus are deliberately not sandboxAllowed — like QuotaReport the records name the operator's session identities and account names with no session owner to narrow to."
     },
     {
       "id": "session.account-login",
@@ -776,15 +795,15 @@
       "title": "Archive a session (restorable)",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:260 (a) -> app/handle_actions.go:305"
+        "pointer": "keys/keys.go:325 (a) -> app/handle_actions.go:517 handleArchive"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:494 archiveSession"
+        "pointer": "web/src/api.ts:653 archiveSession"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_lifecycle.go:78 sessionsArchiveCmd"
+        "pointer": "api/sessions_lifecycle.go:168 sessionsArchiveCmd"
       },
       "verdict": "parity",
       "notes": "Reachable everywhere. Restorable everywhere too as of #1932 — see session.restore, which closed the web's archive-only one-way door."
@@ -794,33 +813,33 @@
       "title": "Attach to a session's terminal",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:256 (o) -> app/handle_actions.go:828"
+        "pointer": "keys/keys.go:321 (o) -> app/handle_attach.go:251 handleAttach"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/stream_endpoint.ts:38 sessionStreamEndpoint + web/src/terminal.ts:1272-1274 (WS /v1/sessions/{id}/stream)"
+        "pointer": "web/src/stream_endpoint.ts:38 sessionStreamEndpoint + web/src/terminal.ts:1518-1531 connect (WS /v1/sessions/{id}/stream)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/sessions.go:737 sessionsAttachCmd"
       },
       "verdict": "parity",
-      "notes": ""
+      "notes": "A managed-but-inert row (startup not confirmed, account swap in progress) is not openable on either UI, and both say why before the gesture in the same words: the web's row hover title (web/src/ui.ts inertRowReason), the TUI's row detail line (truncated at rail width) and, in full, its pane's fallback, which its Enter refusal repeats (session/inert_reason.go InertReason, app/handle_attach.go interactiveGuard; #8449 TP-10)."
     },
     {
       "id": "session.create",
       "title": "Create a session",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:258 (n) -> app/handle_input.go:339"
+        "pointer": "keys/keys.go:323 (n) -> app/handle_input.go:485 startNewInstance"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:414 createSession"
+        "pointer": "web/src/api.ts:541 createSession"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:372 sessionsCreateCmd"
+        "pointer": "api/sessions.go:423 sessionsCreateCmd"
       },
       "verdict": "parity",
       "notes": "The verb is at parity; the OPTIONS are not. See the session.create.opt.* rows — no surface is a superset of another."
@@ -834,15 +853,34 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:265 createSession sends `backend` when picked (via ListBackends), built as a body variable; the browser's exact wire path is proven end-to-end by integration/web_remote_hook_test.go TestWebCreateSessionOnHookBackend, and the modal-to-createSession seam by web/selftest/web-driver.spec.ts's create test — it submits the + New modal with hook selected against the real coder-launch.sh provisioner in scripts/container/web-selftest-entry.sh. Rendering the remote row needed session/instance_data.go ToInstanceData to keep Worktree.RepoPath for sandbox backends (the #1933 fix)"
+        "pointer": "web/src/api.ts:541 createSession sends `backend` when picked (via ListBackends), built as a body variable; the browser's exact wire path is proven end-to-end by integration/web_remote_hook_test.go TestWebCreateSessionOnHookBackend, and the modal-to-createSession seam by web/selftest/web-driver.spec.ts's create test — it submits the + New modal with hook selected against the real coder-launch.sh provisioner in scripts/container/web-selftest-entry.sh. Rendering the remote row needed session/instance_data.go ToInstanceData to keep Worktree.RepoPath for sandbox backends (the #1933 fix)"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:242,328 --backend local|docker|ssh|sandbox|hook"
+        "pointer": "api/api.go:818 --backend local|docker|ssh|sandbox|hook -> api/sessions.go:487"
       },
       "verdict": "parity",
       "issue": "#5290",
       "notes": "The TUI half is CLOSED: the naming form has a backend field (ctrl+r) whose list is the daemon's ListBackends catalog — the same RPC the web picker reads, reached through apiclient.ListBackends — and the choice rides sessionStartRequest.Backend to CreateSessionRequest.Backend, the field `af sessions create --backend` fills. It is a control and not merely a reachable field: the picker offers exactly the backends the daemon named (no enum in app/), refuses an `unavailable`/`unknown` row with the daemon's own reason rather than promising it, and its 'repo default' row sends NO backend so the repo config still decides. The hint sheds below ~93 columns (ui/menu.go hintDropOrder); the help overlay names the field at every width. The web cell was `partial` rather than `yes` for one reason: nobody had shown a WORKING remote session created over the browser's request path — #1968 watched provisioning succeed and the session then time out waiting for its program, cause unresolved. That evidence now exists and is executable: TestWebCreateSessionOnHookBackend (integration/web_remote_hook_test.go) POSTs the modal's verbatim body — title_base/repo_path/program/prompt/backend='hook' — to /v1/CreateSession against a repo carrying remote_hooks but NO backend key (so the field, not repo config, does the routing), watches launch_cmd's agent-server come up and the daemon's readiness wait complete over the remote pane, attaches /v1/sessions/{id}/stream and reads typed input echoed back, then observes KillSession -> MsgExit -> delete_cmd reaping. Green on a PR Validation probe. The browser-level run DID reproduce the class of failure #1968 saw, with two root causes found and handled: (1) a remote session whose program_overrides point at a non-agent binary can never satisfy readiness — resolvedAgentLocked has no remote tmux binding, falls back to the config name, and demands a glyph the override never prints; filed as #5108, worked around in the fixture by having the fake agent emit `❯` like every integration fixture; (2) the settled projection dropped Worktree.RepoPath for sandbox backends, so the web rail scoped the remote row out of every project and cleared its selection — invisible sessions, the actual #1933 symptom; fixed in session/instance_data.go. The web-driver selftest then covers the seams the wire-level test cannot see — the modal actually SENDING the picked backend and the row staying visible/attachable — by submitting + New with hook selected and attaching the remote session through the browser UI. See docs/dev/surface-parity.md 'reachable != user-settable'."
+    },
+    {
+      "id": "session.create.default_backend",
+      "title": "See which backend a new session gets by default and why, and set that default (default_backend)",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/backend_picker.go backendChoicesFrom labels the default row 'Default (<backend> · <ListBackends.default_source>)' and shows default_note on choosing it; the key is set in the `,` config editor (ui/config_target.go applyingConfigSet)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/backends.ts backendChoices labels the default row from default/default_source and carries default_note as its notice; the key is set through SetConfigValue (web/src/api.ts)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_backends.go `af sessions backends` prints default/default_source/default_note; api/sessionsremote.go routedCreateSession prints the create's backend_note; commands/configcmd.go `af config set [--project] default_backend`"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W10.6, explicit only (owner decision 2026-12-23). One resolver, session.resolveBackendKind in the daemon: --host/--backend, then the repo's checked-in backend when set, then default_backend (personal project over global), then local. ListBackends reports the effective default with default_source and default_note, and CreateSession returns backend_note when the repo's backend overrode the user's default. Per-project values are CLI-only, like every personal project write (see config.write-project). Task-started creates ignore the key."
     },
     {
       "id": "session.create.opt.host",
@@ -867,19 +905,20 @@
       "id": "session.create.opt.inplace",
       "title": "Attach a session to the repo's existing working tree (--here)",
       "tui": {
-        "status": "no",
-        "pointer": "no InPlace assignment anywhere in app/ (grep-verified)"
+        "status": "yes",
+        "pointer": "app/inplace_toggle.go toggleInPlace: the naming form's ctrl+t toggle -> sessionStartRequest.InPlace -> daemon.CreateSessionRequest.InPlace (app/session_control.go)"
       },
       "web": {
-        "status": "no",
-        "pointer": "web/src/api.ts:536-566 never sends in_place"
+        "status": "yes",
+        "pointer": "web/src/modals.ts newSessionModal 'Work in the project checkout' checkbox -> web/src/api.ts createSession in_place"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:784-785 --here / --in-place"
+        "pointer": "api/api.go --here / --in-place"
       },
-      "verdict": "unclear",
-      "notes": "CLI-only. Plausibly deliberate: --here is a scripting affordance for 'run an agent right here in my checkout', and the TUI/web are worktree-oriented session managers. Needs an owner call before filing."
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "Owner decided 2026-12-17 to offer it on every create surface. Off by default everywhere, so an untouched form still creates a new worktree and branch. The daemon owns every refusal (an off-box backend, a branch another live session holds) and each surface shows it verbatim; the TUI asks session.InPlaceBackendConflict before submit so the backend clash keeps the draft open."
     },
     {
       "id": "session.create.opt.parent",
@@ -904,15 +943,15 @@
       "title": "Choose the agent program at create time",
       "tui": {
         "status": "yes",
-        "pointer": "app/handle_input.go:245-259 (Tab -> stateSelectProgram)"
+        "pointer": "app/handle_input.go:336-361 (Tab -> stateSelectProgram)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/modals.ts:133 programSelect"
+        "pointer": "web/src/modals.ts:138 programSelect"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:651 --program"
+        "pointer": "api/api.go:809 --program"
       },
       "verdict": "parity",
       "notes": ""
@@ -926,11 +965,11 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/modals.ts:370 promptArea -> web/src/api.ts:419"
+        "pointer": "web/src/modals.ts:388 promptArea -> web/src/api.ts:541"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:650 --prompt"
+        "pointer": "api/api.go:808 --prompt"
       },
       "verdict": "parity",
       "issue": "#1936",
@@ -949,7 +988,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:589 --backend hook"
+        "pointer": "api/api.go:818 --backend hook"
       },
       "verdict": "parity",
       "issue": "#5291",
@@ -978,15 +1017,15 @@
       "title": "Set the new session's title",
       "tui": {
         "status": "yes",
-        "pointer": "app/handle_input.go:279-303 (typed during stateNew)"
+        "pointer": "app/handle_input.go:464 appendToNamingTitle (typed during stateNew)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/modals.ts:100 titleInput"
+        "pointer": "web/src/modals.ts:105 titleInput"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:649 --name (required)"
+        "pointer": "api/api.go:807 --name (alternative to positional <title>)"
       },
       "verdict": "parity",
       "notes": "All three surfaces set the title but answer a collision differently: the web sends title_base so the daemon auto-suffixes and returns the resolved title; the TUI's naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and sends exact title, keeping the user editing; the CLI sends title and errors on collision. The earlier 'TUI/web send title_base' claim was wrong about the TUI — sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty; the dead forward was removed and the absence declared in field_coverage."
@@ -1004,7 +1043,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:301 sessionsGetCmd"
+        "pointer": "api/sessions.go:348 sessionsGetCmd"
       },
       "verdict": "deliberate",
       "notes": "A scripting read-verb. The TUI and web render the whole projection continuously, so 'get one record' has no UI analogue — the row is already on screen. Its payload is the same self-describing session object `list` emits (see session.list; #3631 added status_name/liveness_name/tabs[].kind_name), and the ambiguity-widening `warnings` member of the --json form rides beside it."
@@ -1033,15 +1072,15 @@
       "title": "Permanently destroy a session",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:259 (D) -> app/handle_actions.go:166"
+        "pointer": "keys/keys.go:324 (D) -> app/handle_actions.go:240 handleKill"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:485 killSession"
+        "pointer": "web/src/api.ts:625 killSession"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_lifecycle.go:20 sessionsKillCmd"
+        "pointer": "api/sessions_lifecycle.go:22 sessionsKillCmd"
       },
       "verdict": "parity",
       "notes": "The delete confirm of every surface names a branch af does not own that the worktree is on and says it is kept (#6233): TUI via assessKillLoss, web via the WorkspaceFacts read (web/src/api.ts fetchKeptBranch), CLI via kept_branch/note in the kill result."
@@ -1051,7 +1090,7 @@
       "title": "Resume a session blocked at a usage-limit wall",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:262 (c) -> app/handle_actions.go:495 handleLimitRetry -> app/session_control.go:197"
+        "pointer": "keys/keys.go:327 (c) -> app/handle_limit_retry.go:28 handleLimitRetry -> app/session_control.go:456 resumeFromLimitThroughDaemon"
       },
       "web": {
         "status": "yes",
@@ -1064,6 +1103,25 @@
       "verdict": "parity",
       "issue": "#1934",
       "notes": "Closed across all three surfaces. #1934 promoted ResumeFromLimit into the public catalog and added the web Retry action; `af sessions retry-limit <title>` closes the remaining CLI half using the same daemon controlServer and Manager.resumeFromLimit action. The CLI follows the established repo-scoped title contract and leaves stable-id addressing to the all-project web client (wire.id-addressing). Every surface therefore shares the daemon-owned respawn, pending-prompt delivery, and durable liveness transition instead of implementing recovery client-side."
+    },
+    {
+      "id": "session.handoff.backend",
+      "title": "Move a session to another backend (local to a provision_cmd hook sandbox and back), keeping its row",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/handle_handoff_move.go — the hand-off picker's last row, \"Move back to local\" (InstanceData.MoveTo) or \"Move to a hook sandbox\" (the backend catalog's move_target) -> CheckSessionMove when the confirmation opens -> HandoffSessionBackend"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/move_modal.ts moveModal — the Handoff action on a session the daemon marks move_to=local, or the handoff modal's \"Move to …\" button once the backend catalog marks a move_target (web/src/index.ts openMoveModal) -> checkSessionMove (CheckSessionMove) when the dialog opens -> moveSession (HandoffSessionBackend)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_handoff.go handoffBackend — `af sessions handoff <title> --backend hook|local [--discard-ignored]` -> daemon.HandoffSession -> the version-bound HandoffSessionBackend method"
+      },
+      "verdict": "parity",
+      "issue": "#8656",
+      "notes": "Closed across all three surfaces by the split on #8656: the CLI (`af sessions handoff --backend hook|local`, PRs 2b and 5b), the TUI's hand-off picker (PR 7a) and the web's move dialog (PR 7b) all send HandoffSessionBackend, and the two dialogs ask the read-only CheckSessionMove first. The gate is the daemon's: InstanceData.MoveTo for a move back, the backend catalog's move_target for a move to a hook sandbox; neither surface re-derives it."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -1112,14 +1170,52 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:305 fetchSnapshot"
+        "pointer": "web/src/api.ts:427 fetchSnapshot"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:234 sessionsListCmd"
+        "pointer": "api/sessions.go:258 sessionsListCmd"
       },
       "verdict": "parity",
       "notes": "Every surface renders the same daemon Snapshot. The CLI half is the SCRIPTING shape of it, so #3631 made that payload self-describing: `status`, `liveness` and `tabs[].kind` keep their integer types (external scripters already decode them as numbers, and retyping a public field is not a bug fix) and each gained an always-present string twin — `status_name`, `liveness_name`, `tabs[].kind_name` — derived at encode time from the SAME vocabulary tables the `--status` filter and `tab_kinds[].kind` already used (session/state_names.go). The TUI and web are unaffected by construction: they render state as glyphs and rows from the typed struct, never from these words, so this is a wire-shape property of one shared payload rather than a capability a surface can lack."
+    },
+    {
+      "id": "session.rail-kind",
+      "title": "Classify a rail row by the operator's next action (working / needs you / waiting on a limit / broken / archived)",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/tree/render.go status-glyph switch — the LiveReady arm consults session.IdleReason.RailKind (session/rail_kind.go) and draws deadIcon/limitIcon over the green dot; the liveness arms are the same switch's LiveLost/LiveDead/LiveLimitReached cases; the legend row lives in ui/tree/status_glyphs.go"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/status.ts operatorKind + rowDot (a Ready row whose idle_reason is prompt-not-delivered/process-exited draws the dead circle, usage-limit the limit diamond)"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "`af sessions list` prints the mechanical fields verbatim (liveness_name, idle_reason); the operator grouping is a rail-scan vocabulary and the CLI's scripting shape deliberately carries the ungrouped facts a scripter composes on"
+      },
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "The classification exists so a row the evidence says is NOT waiting for input never wears the healthy waiting mark: a Ready row whose prompt provably never delivered is broken, not green — invisible on a collapsed row until #8449 TP-3. One shared Go table, session.IdleReason.RailKind (session/rail_kind.go), owns the idle_reason arms of the web's operatorKind verbatim ('broken', 'waiting-limit'), and parity/operator_kind_test.go pins the mirror in both directions — a reason re-bucketed on one surface alone fails the build. The liveness/op/attention arms need no table: both rails already render them from the same Snapshot fields (the web's rowStatus and the TUI's TOTAL liveness switch are mirrored structures pinned by their own tests), and operatorKind's remaining returns are rowKind reads, not new classes. On the TUI the only reachable re-bucketed Ready row is prompt-not-delivered — IdleReasonFor derives usage-limit/process-exited only under their own livenesses — while the web reads the wire's idle_reason defensively, so the table names all three arms to keep the contract whole."
+    },
+    {
+      "id": "session.rail-filter",
+      "title": "Filter the session rail by state, with per-state counts",
+      "tui": {
+        "status": "yes",
+        "pointer": "f (keys.KeyFilterRail) opens a multi-select ui/overlay/selectionOverlay.go listing tree.RailStates with counts (app/handle_rail_filter.go); ui/sidebar_filter.go hides the switched-off states' rows and the Sessions header reads 'filtered · N hidden'; the classifier is ui/tree/rail_state.go RailStateOf"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/filter.ts (FILTER_KINDS, kindCounts, hiddenCount) + the rail-head menu in web/src/ui.ts"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "a client-side view control over the rail; the CLI's query shape is session.list.filters"
+      },
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "A display filter, not a query: the daemon still sends every session and both clients still reconcile the whole Snapshot, so a hidden row is not dropped (the reason session.list.filters keeps the rail unbounded still holds). Both surfaces partition by the bucket the row DISPLAYS — the web's operatorKind, mirrored in Go as tree.RailStateOf on the shared session.IdleReason.RailKind table — and parity/rail_state_test.go pins the state list, its order and its labels to web/src/filter.ts + OPERATOR_KIND_LABELS. Defaults differ on purpose: the web hides archived by default because its rail has no folder; the TUI shows every state by default because its Archived folder already folds the archive away, so the default hides nothing a user saw before. The TUI keeps the choice for the life of the process beside its folder state rather than in durable storage; the web keeps it in localStorage. The TUI never hides the selected row or the create flow's naming draft, and moves the cursor off the selected row when the user's own change hides it."
     },
     {
       "id": "session.list.filters",
@@ -1153,10 +1249,10 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:582 sessionsPreviewCmd"
+        "pointer": "api/sessions.go:607 sessionsPreviewCmd"
       },
       "verdict": "parity",
-      "notes": "The CLI uses the internal Preview RPC; the UIs get the same content off the live stream. POST /v1/PreviewSession is the public, read-only short form for scripts: the last 1-40 lines of the agent tab as plain text, by stable id (#6284)."
+      "notes": "The CLI uses the internal Preview RPC; the UIs get the same content off the live stream. POST /v1/PreviewSession is the public, read-only short form for scripts: the last 1-40 lines of the agent tab as plain text, by stable id (#6284). Both UIs lead the selected session's view with its standing warnings in full — archive-incomplete, callback unavailable, skipped agent config, setup hook failed, account refresh: the web's banner above the terminal (web/src/status.ts sessionWarningText), the TUI's ⚠ banner between an open pane's header and its live terminal or capture (ui/teardown_fallback.go warningBanner, ui/tabbed_window_banner.go; #8449 TP-6), where the rail's own ⚠ lines truncate."
     },
     {
       "id": "session.preview-full",
@@ -1235,7 +1331,7 @@
       "title": "Restore an archived, Lost, or Dead session",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:261 (r) -> app/session_control.go:237"
+        "pointer": "keys/keys.go:326 (r) -> app/handle_actions.go:603 handleRestore -> app/session_control.go:385 restoreSessionThroughDaemon"
       },
       "web": {
         "status": "yes",
@@ -1243,7 +1339,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_lifecycle.go:185 sessionsRestoreCmd"
+        "pointer": "api/sessions_lifecycle.go:461 sessionsRestoreCmd"
       },
       "verdict": "parity",
       "notes": "Reachable everywhere as of #1932, which closed the archive-only one-way door. The retained TUI and web actions send RestoreSession's stable id so a confirmation/background command cannot retarget a same-title replacement; the one-shot CLI deliberately keeps its repo-scoped title contract. RestoreSession also recovers Lost/Dead rows, giving every surface the same recovery off-ramp."
@@ -1253,15 +1349,15 @@
       "title": "Send a prompt to an existing session",
       "tui": {
         "status": "yes",
-        "pointer": "interactive mode types straight into the pane (app/interactive.go:147)"
+        "pointer": "interactive mode types straight into the pane (app/interactive.go:208 handleInteractiveKey)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/terminal.ts:673 onData + :691 attachCustomKeyEventHandler"
+        "pointer": "web/src/terminal.ts:898 onData + :916 attachCustomKeyEventHandler"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_sendprompt.go:103 sessionsSendPromptCmd"
+        "pointer": "api/sessions_sendprompt.go:105 sessionsSendPromptCmd"
       },
       "verdict": "parity",
       "notes": "The TUI and web reach this by typing into the live terminal rather than via the SendPrompt RPC; same user capability, different transport. In the agent tab, the web maps bare Shift+Enter to LF/Ctrl+J for a multiline composer while plain Enter remains the submitting CR; shell/process tabs retain xterm's native Enter handling."
@@ -1279,7 +1375,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:811-813 --all/--all-repos (--include-root is a deprecated no-op since #8247)"
+        "pointer": "api/api.go:843-844 --all/--all-repos (--include-root is a deprecated no-op since #8247)"
       },
       "verdict": "deliberate",
       "notes": "A fan-out scripting verb with no interactive analogue: broadcasting to every live session is a batch operation, and both UIs are single-selection by construction."
@@ -1289,15 +1385,15 @@
       "title": "Close a tab",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:282 (w) -> app/handle_tabs.go:186"
+        "pointer": "keys/keys.go:352 (w) -> app/handle_tabs.go:279 handleCloseTab"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:844 closeTab"
+        "pointer": "web/src/api.ts:1123 closeTab"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:208 tab-delete"
+        "pointer": "api/sessions_tabs.go:236 tab-delete"
       },
       "verdict": "parity",
       "notes": "The agent tab (index 0) is refused on every surface."
@@ -1311,11 +1407,11 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:793 createTab (shell)"
+        "pointer": "web/src/api.ts:1072 createTab (shell)"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:39 tab-create"
+        "pointer": "api/sessions_tabs.go:41 tab-create"
       },
       "verdict": "parity",
       "notes": "All three gate off-box backends. The web keeps a visible explanation where the create control would be, while its close controls stay withdrawn; the TUI refuses before opening the picker. Both mirror the daemon's Capabilities().TabManagement."
@@ -1329,7 +1425,7 @@
       },
       "web": {
         "status": "partial",
-        "pointer": "web/src/api.ts:1063,1086 sets shell/kind but never command/name"
+        "pointer": "web/src/api.ts:1072,1095 sets shell/kind but never command/name"
       },
       "cli": {
         "status": "yes",
@@ -1343,11 +1439,11 @@
       "title": "Spawn a bare $SHELL tab with no command",
       "tui": {
         "status": "yes",
-        "pointer": "app/session_action_target.go:142-146 Shell:true"
+        "pointer": "app/session_action_target.go:171 Shell:true"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:797 shell:true"
+        "pointer": "web/src/api.ts:1076 shell:true"
       },
       "cli": {
         "status": "yes",
@@ -1365,7 +1461,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:816 createVSCodeTab"
+        "pointer": "web/src/api.ts:1095 createVSCodeTab"
       },
       "cli": {
         "status": "yes",
@@ -1393,6 +1489,24 @@
       "notes": "Documented in code: 'A web tab is deliberately absent: its target comes from whatever an agent is running, so it stays CLI/API-created' (web/src/ui.ts:145-148, docs/web.md). Both UIs RENDER existing web tabs; only creation is CLI/API-scoped."
     },
     {
+      "id": "session.tab.web.own-origin",
+      "title": "Show a local web tab on an origin of its own, and say why when it is on the shared mirror",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/tab_origin.ts:401 ownOrigin; web/src/split.ts:1928 webTabBlocked"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "config/configset_keys.go:107 af config set network.tab_origin_ports"
+      },
+      "verdict": "deliberate",
+      "notes": "#8816. A web tab is rendered only by the web UI (the TUI shows a placeholder: a terminal cannot frame a page), so where the page runs, and what the pane says about it, is a web-only surface. The web UI puts a local web tab on a port of network.tab_origin_ports (POST /v1/tab-origin, daemon/tab_port_origin.go:215) or the *.localhost preview origin, else on the shared /v1/webtab/ mirror, and shows a static, dismissible notice when the pool is full, its port is not reachable from this browser, or the page's own requests are refused on the mirror (the webtab.blocked event, daemon/webtab_blocked.go:116). The CLI half is the pool's config key; a CLI user opens the tab's address in their own browser."
+    },
+    {
       "id": "session.tab.rename",
       "title": "Rename a tab",
       "tui": {
@@ -1405,7 +1519,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:273 tab-rename (+ tabs rename)"
+        "pointer": "api/sessions_tabs.go:303 tab-rename (+ tabs rename)"
       },
       "verdict": "parity",
       "notes": "#1904 added tab rename to the CLI (tab-rename --new-name) and web (RenameTab). TUI half CLOSED: `R` opens a prompt seeded with the current name of the tab the user is looking at — the focused pane's effective binding, else the tree's active tab, the same target `w` closes — and submits daemon.Manager.RenameTab over the same /v1/RenameTab route the web calls. The request carries stable ids (session ID + TabID) captured at prompt-open, matching the #2358 rule every retained TUI action follows; a pre-#1738 id-less tab is protected by the captured roster generation, the same rule delete consent applies. The daemon's own guards hold on every surface: only kinds that DISPLAY their name are renameable (session.TabKindRenameable — web, process, VS Code), so the agent tab and shell tabs refuse before the prompt opens with the same reason the RPC would give. The resolved (sanitized, collision-suffixed) name is reflected on the local projection and reported in the status bar."
@@ -1419,11 +1533,11 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:911 ReorderTab"
+        "pointer": "web/src/api.ts:1190 ReorderTab"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_tabs.go:348 tab-reorder (+ tabs reorder)"
+        "pointer": "api/sessions_tabs.go:379 tab-reorder (+ tabs reorder)"
       },
       "verdict": "parity",
       "notes": "#1904 added reorder to the CLI (tab-reorder --index) and web (ReorderTab, drag in the tab bar); the TUI had no affordance and the owner call was deferred alongside session.tab.rename — resolved when #4570 grew the TUI's tab-mutation surface. The TUI now exposes it as the rebindable </> pair on the focused tab, routing through the SAME daemon ReorderTab RPC (agent tab pinned at slot 0 in both directions, identity carried by stable session id + tab id, no local persistence — the projection applies the daemon's resolved index and the shared slot resolver carries panes/selection across the permutation). Like t/w it is offered only on live locally-managed rosters: off-box backends skip ReconcileTabsFromData (app/sync.go), and the daemon freezes archived rosters for restore)."
@@ -1459,7 +1573,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions.go:785 sessionsWhoamiCmd"
+        "pointer": "api/sessions.go:807 sessionsWhoamiCmd"
       },
       "verdict": "deliberate",
       "notes": "Only meaningful to an agent running INSIDE a session's shell. Neither UI runs inside a session."
@@ -1469,15 +1583,15 @@
       "title": "Add a task",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go:517-518 (n inside the tasks overlay)"
+        "pointer": "ui/task_pane.go:344 EnterCreateMode (n inside the tasks overlay)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts:1068 addTaskModal -> web/src/api.ts:1108 addTask"
+        "pointer": "web/src/task_form.ts addTaskModal -> web/src/api.ts:1432 addTask"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:133 tasksAddCmd"
+        "pointer": "api/tasks.go:134 tasksAddCmd"
       },
       "verdict": "parity",
       "notes": ""
@@ -1487,15 +1601,15 @@
       "title": "Edit an existing task's name/prompt/trigger/target/program",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go:509-511 (enter) -> ui/task_pane_edit.go form"
+        "pointer": "ui/task_pane.go:893 EnterEditSelected (enter) -> ui/task_pane_edit.go form"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts editTaskModal (seeded from the task) -> web/src/index.ts openEditTask sends a field-level TaskUpdate patch via api.ts updateTask"
+        "pointer": "web/src/task_form.ts editTaskModal (seeded from the task) -> web/src/index.ts openEditTask sends a field-level TaskUpdate patch via api.ts updateTask"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:408 tasksUpdateCmd (7 fields)"
+        "pointer": "api/tasks.go:436 tasksUpdateCmd"
       },
       "verdict": "parity",
       "notes": "Closed by #1935: the Edit action opens the add-task form seeded from the task and submits the changed fields to UpdateTask. project_path is now in the web TS TaskUpdate (web/src/types.ts) and sent by the edit call site, so every field the create form collects is editable."
@@ -1509,7 +1623,7 @@
       },
       "web": {
         "status": "n/a",
-        "pointer": "web/src/tasks.ts editTaskModal edits prompt text directly"
+        "pointer": "web/src/task_form.ts editTaskModal edits prompt text directly"
       },
       "cli": {
         "status": "yes",
@@ -1523,15 +1637,15 @@
       "title": "Change which project a task belongs to",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane_edit.go:153 edits ProjectPath; the patch is task.DiffTask over the edited task.Task (ui/task_pane_state.go:238)"
+        "pointer": "ui/task_pane_edit.go editPath field edits ProjectPath (validated at :75); the patch is task.DiffTask over the edited task.Task (ui/task_pane_state.go:255 ConsumeDirty)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts editTaskModal project picker (seeded, editable) -> web/src/index.ts openEditTask sends update.project_path"
+        "pointer": "web/src/task_form.ts editTaskModal project picker (seeded, editable) -> web/src/index.ts openEditTask sends update.project_path"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:787 --project-path -> api/tasks.go:578 patch.ProjectPath = strPtr(taskUpdateProjectPathFlag) -> routedUpdateTask (local socket, or the targeted daemon's UpdateTask when --daemon-url names one, #3730)"
+        "pointer": "api/api.go:975 --project-path -> api/tasks.go:612 patch.ProjectPath = strPtr(taskUpdateProjectPathFlag) -> routedUpdateTask (local socket, or the targeted daemon's UpdateTask when --daemon-url names one, #3730)"
       },
       "verdict": "parity",
       "notes": "The web half was subsumed by #1935: its seeded project picker sends update.project_path. The CLI now sends the same TaskUpdate.ProjectPath patch with `af tasks update --project-path`; `--repo` remains the authorization scope for the task's current project, so `--repo old --project-path new` is unambiguous. This also supplies a repair path for the wrong-project automation incident in #1891 without duplicating the daemon's rebind and RepoID logic."
@@ -1549,7 +1663,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:304 tasksGetCmd"
+        "pointer": "api/tasks.go:331 tasksGetCmd"
       },
       "verdict": "deliberate",
       "notes": "Scripting read-verb; both UIs render the task list continuously."
@@ -1578,11 +1692,11 @@
       "title": "List tasks",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:302 (m) -> app/handle_overlay.go:292"
+        "pointer": "keys/keys.go:372 (m) -> app/handle_overlay.go:345 showTasksOverlay"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:1090 listTasks"
+        "pointer": "web/src/api.ts:1409 listTasks"
       },
       "cli": {
         "status": "yes",
@@ -1604,7 +1718,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:862 af tasks add/update --max-concurrent-runs"
+        "pointer": "api/api.go:954,972 af tasks add/update --max-concurrent-runs"
       },
       "verdict": "parity",
       "notes": "Surfaced on both UIs in #4180, following the on_complete gated-field pattern exactly: a text input on watch/no-target shapes, the daemon's own reason in place of it otherwise. Both UIs ask ONE predicate — task.CapUnavailableReason, with the web's twin pinned by task/testdata/cap_vectors.json — and parse input by the shared task.ParseCapInput rule (empty = 0 = unlimited; negatives, non-integers, and values above the safe-integer ceiling refused identically)."
@@ -1646,6 +1760,24 @@
       "notes": "Both halves shipped: #3960 added the TUI On done selector and #3961 added the web add/edit picker, closing #3959. All surfaces offer task.OnCompleteValues() in canonical order; the web receives values and shared task.OnCompleteHint consequences through ListOnComplete, and the TUI uses the same hint function. Create and update send the selected verb, with the task store canonicalizing keep to empty. Target-session tasks render the inapplicability reason instead of a live selector. The web preserves an existing policy on catalog failure and shows the failure beneath the field."
     },
     {
+      "id": "task.deliver",
+      "title": "Choose how a targeted task's prompt arrives: the default, af mail, or typed",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/task_pane.go taskFocusDeliver + editDeliver/deliverValue -> ui/task_pane_edit.go renderDeliverSelector (the \"Deliver:\" row); a create lands via app/home_tasks.go task.Task{Deliver: draft.Deliver}, an edit via task.DiffTask -> TaskUpdate.Deliver"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/tasks.ts the Delivery select in taskFormModal and buildTask; web/src/index.ts openEditTask sends a `deliver` patch only when it changed"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/api.go af tasks add/update --deliver; api/tasks_show.go Delivery row"
+      },
+      "verdict": "parity",
+      "notes": "Every surface offers the default (empty on disk, resolved per run by task.ResolveDelivery: mail for a claude or codex target, typed otherwise), mail and prompt, and refuses mail without a target session with the same rule task.validateDeliver applies. The CLI and TUI check the daemon's task_deliver_mail capability before sending mail and task_deliver_prompt before sending prompt, so an older daemon cannot silently keep typing or erase an explicit prompt."
+    },
+    {
       "id": "task.host",
       "title": "Place the sessions a task creates on a listed host (global `hosts`)",
       "tui": {
@@ -1669,15 +1801,15 @@
       "title": "Remove a task",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go:506-507 (D)"
+        "pointer": "ui/task_pane.go:805 DeleteTask (D, confirmed via app/handle_overlay.go:386)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:1151 removeTask"
+        "pointer": "web/src/api.ts:1484 removeTask"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:263 tasksRemoveCmd"
+        "pointer": "api/tasks.go:290 tasksRemoveCmd"
       },
       "verdict": "parity",
       "notes": ""
@@ -1695,7 +1827,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:386 tasksRestartCmd"
+        "pointer": "api/tasks.go:392 tasksRestartCmd"
       },
       "verdict": "deliberate",
       "notes": "This is an operator workflow after editing an external script file, which neither UI owns. Both task UIs already expose the enabled toggle; its daemon update is synchronous and therefore remains a safe manual cycle. The dedicated one-command restart belongs in the scripting CLI."
@@ -1705,33 +1837,33 @@
       "title": "Enable / disable a task",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go:503-504 (x)"
+        "pointer": "ui/task_pane.go toggleSelectedTask (x); ui/task_pane_unsaved.go draftLabel marks the pending toggle"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/index.ts:2315 toggleTask"
+        "pointer": "web/src/index.ts:3351 toggleTask"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:788 --enabled"
+        "pointer": "api/api.go:976 --enabled"
       },
       "verdict": "parity",
-      "notes": ""
+      "notes": "The web writes the toggle through at once; the TUI tasks overlay saves on close, so until then the toggled row (and its edit form's title and footer) reads `· unsaved` and the rail keeps the durable value (#8535)."
     },
     {
       "id": "task.trigger",
       "title": "Trigger a task now",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go:514-515 (r)"
+        "pointer": "ui/task_pane.go:854 runSelectedTask (r)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/api.ts:1142 triggerTask"
+        "pointer": "web/src/api.ts:1469 triggerTask"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/tasks.go:330 tasksRunCmd"
+        "pointer": "api/tasks.go:357 tasksRunCmd"
       },
       "verdict": "parity",
       "notes": "All three refuse watch-backed tasks; the web additionally hides the button (web/src/tasks.ts:92-94)."
@@ -1741,7 +1873,7 @@
       "title": "Move around the TUI (cursor, focus, sections, scroll, search, help, quit)",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:249-325 (up/down/collapse/expand/focus/sections/scroll/search/help/quit)"
+        "pointer": "keys/keys.go:314-401 (up/down/collapse/expand/focus/sections/scroll/search/help/quit)"
       },
       "web": {
         "status": "partial",
@@ -1759,7 +1891,7 @@
       "title": "Open / split / hide / focus workspace panes",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:307-311 (s, S, x, left/right)"
+        "pointer": "keys/keys.go:377-386 (s, S, x, left/right)"
       },
       "web": {
         "status": "yes",
@@ -1781,7 +1913,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/components.ts:142,145 terminalChrome A-/A+ buttons -> web/src/terminal-font.ts:183 stepTerminalFontSize (0.5px phone / 1px desktop, clamp [4,32], debounced save through SetConfigValue) -> web/src/terminal.ts:1542-1546 re-applies xterm fontSize on change"
+        "pointer": "web/src/components.ts:225,228 terminalChrome A-/A+ buttons -> web/src/terminal-font.ts:183 stepTerminalFontSize (0.5px phone / 1px desktop, clamp [4,32], debounced save through SetConfigValue) -> web/src/terminal.ts:1702-1712 re-applies xterm fontSize on change"
       },
       "cli": {
         "status": "n/a",
@@ -1814,7 +1946,7 @@
       "title": "Edit a repo's post-worktree hooks",
       "tui": {
         "status": "yes",
-        "pointer": "keys/keys.go:318 (e) -> app/handle_actions.go:86 -> app/handle_overlay.go:504 showHooksOverlay"
+        "pointer": "keys/keys.go:389 (e) -> app/handle_actions.go:88 -> app/handle_overlay.go:504 showHooksOverlay"
       },
       "web": {
         "status": "no",
@@ -1831,8 +1963,8 @@
       "id": "proposal.agent-workflow",
       "title": "Start or attach a session to a proposal and sync its edits",
       "tui": {
-        "status": "n/a",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "p (keys.KeyProposal) on a session row → app/handle_proposal.go: ListProposals by session_id opens the picker (ui/proposal_picker.go ProposalPickerRows) — New proposal… (a name field, proposal.ValidateSlug) → StartProposal, a proposal row → AttachProposal, Detach → DetachProposal, the start/attach with deliver_rules; the outcome names a Docs tab that did not open or rules that did not reach the agent (ui.ProposalOutcome)"
       },
       "web": {
         "status": "yes",
@@ -1842,16 +1974,16 @@
         "status": "yes",
         "pointer": "api/proposals.go proposalStartCmd/proposalAttachCmd/proposalDetachCmd/proposalChangesCmd/proposalCheckpointCmd → POST /v1/{Start,Attach,Detach}Proposal, PullProposalChanges, CheckpointProposal (daemon/proposals.go)"
       },
-      "verdict": "deliberate",
+      "verdict": "parity",
       "issue": "#6753",
-      "notes": "The web's Proposal modal (the session Actions menu) starts a proposal, attaches the session to an existing one over ListProposals, or detaches it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay unwebbed on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web addresses the project by session_id like every proposal route it calls (field_coverage.web_rpcs). The tui cell is n/a rather than a gap: goals.md's non-goals state 'The TUI does not get an editor. The Docs tab is web only.', so the TUI has no proposal-editing analogue by design; future.md's read-only TUI view is a different, later capability, not this one. The web's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
+      "notes": "The web's Proposal modal (the session Actions menu) and the TUI's proposal picker (`p`, #8449 TP-8, owner decision 2026-12-17) start a proposal, attach the session to an existing one over ListProposals, or detach it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay off both UIs on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web and the TUI address the project by session_id for every proposal route they call (field_coverage). goals.md's non-goal ('The TUI does not get an editor') scopes out editing docs, not these verbs: the TUI starts, attaches and detaches, and the docs are edited by agents and through the web. The web's and the TUI's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read. An off-box session's own af reaches AttachProposal, DetachProposal, ReadProposalDoc, PullProposalChanges and CheckpointProposal through its sandbox callback credential, bound to that session (#8654): AttachProposal and CheckpointProposal take working_copy (and the checkpoint docs) for the in-sandbox working copy, which only that af keeps, so the web and the TUI never send them."
     },
     {
       "id": "proposal.docs",
       "title": "List, read and edit the docs of a proposal",
       "tui": {
-        "status": "n/a",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "app/handle_docs_view.go + ui/docs_view.go: the read-only Docs view lists a proposal's docs (GetProposal) and reads each (ReadProposalDoc) by the Docs tab's session_id; it adds, removes and saves nothing"
       },
       "web": {
         "status": "yes",
@@ -1863,14 +1995,14 @@
       },
       "verdict": "deliberate",
       "issue": "#5848",
-      "notes": "The web Docs tab (step 2b) now reads, adds, removes and saves docs over the same daemon routes the CLI uses, so no cell is missing: the one n/a is the TUI, and it is deliberate. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's analogue of an existing docs tab is the placeholder that hands the user `af proposal path <slug>`. The web addresses a proposal by session_id and the daemon resolves its repo, so it never sends repo_id or repo_path (see field_coverage.web_rpcs). SaveProposalDoc, the three-way human save, has no CLI verb: it is for the editor. It carries writer and seq (the per-writer fence, #6311), which only the web editor has a use for. Re-open if the read-only TUI view in future.md lands: that would flip the tui cell to partial for the read half."
+      "notes": "The web Docs tab (step 2b) now reads, adds, removes and saves docs over the same daemon routes the CLI uses, so no cell is missing. The TUI is partial, deliberately: its read-only Docs view (#8449 TP-9) lists and reads the docs over GetProposal and ReadProposalDoc, and the write half is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor.') — agents and the web edit the docs. The web addresses a proposal by session_id and the daemon resolves its repo, so it never sends repo_id or repo_path (see field_coverage.web_rpcs). SaveProposalDoc, the three-way human save, has no CLI verb: it is for the editor. It carries writer and seq (the per-writer fence, #6311), which only the web editor has a use for."
     },
     {
       "id": "proposal.docs-tab",
       "title": "Open the Docs tab of a proposal beside the agent",
       "tui": {
-        "status": "n/a",
-        "pointer": "ui/tab_pane.go:582 docsTabPlaceholder"
+        "status": "yes",
+        "pointer": "Enter or o on a Docs tab (TabKindDocs) → app/handle_docs_view.go openDocsViewIfDocsTab → ui/docs_view.go DocsView: the proposal's docs rendered as markdown (ui/markdown.go RenderMarkdown), the web's doc strip in template order and its open-question count, scrolled with ↑/↓ pgup/pgdn g/G, docs switched with ←/→, r reloads; the pane itself shows ui/tab_placeholder.go docsTabPlaceholder, which names the key and the web UI for editing"
       },
       "web": {
         "status": "yes",
@@ -1880,9 +2012,9 @@
         "status": "yes",
         "pointer": "api/sessions_tabs.go --kind docs --proposal; api/proposals.go start/attach create it"
       },
-      "verdict": "deliberate",
+      "verdict": "parity",
       "issue": "#5848",
-      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view — the surface's designed analogue, not a missing editor."
+      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor; the TUI renders it as a read-only Docs view (#8449 TP-9, owner decision 2026-12-17): the same docs, the same doc strip and open-question count, rendered as markdown with the proposal callouts in the editor's colours. goals.md's non-goal ('The TUI does not get an editor') stands — the TUI view writes nothing; the docs are edited by agents, in the web UI, or with $EDITOR on `af proposal path <slug>`, which the pane placeholder names. The TUI view re-reads on r rather than following proposal.changed events live."
     },
     {
       "id": "mail.mailbox",
@@ -1892,8 +2024,8 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "web/src/mail_list.ts MailList/readHumanMail: the read-only 'Mail from agents' list behind the session top bar's button (web/src/components.ts terminalChrome mail, web/src/ui.ts mountMail) → POST /v1/ListMail as human, scoped by repo_path"
       },
       "cli": {
         "status": "yes",
@@ -1901,7 +2033,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8235",
-      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
+      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'partial' by the owner's decision of 2026-12-27: the web reads, and only reads, the human's mail in the project on screen (ListMail with no session_id, so the daemon reads as human), leaving out the daemon's own notices (from daemon) and questions, which have their own cards; it never checks, marks handled, sends or replies. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
     },
     {
       "id": "mail.completion",
@@ -1921,6 +2053,82 @@
       "verdict": "deliberate",
       "issue": "#8235",
       "notes": "PR 4 of the agent-mailbox epic: af mail done/failed/blocked close the calling session's open dispatch and mail its finish to the effective report_to — a session-only verb (a sessionless caller has no report_to and is refused naming `af mail send --to`). PR 7 admitted FinishDispatch to the sandbox callback scope with the mailbox routes: a bound credential reports and closes only its own session's dispatch. The web cell is 'no' for the same reason mail.mailbox's is — a browser caller reaches it only after the epic's web milestone binds the caller identity."
+    },
+    {
+      "id": "ask.question",
+      "title": "Ask the human a structured question without blocking, and poll for the answer",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/ask.go runAsk/askGetCmd/askWaitCmd → POST /v1/{Ask,Get}Question (daemon/ask.go); the gob control socket carries the same methods via daemon.CallMail, and a waiting GetQuestion rides HTTP (api/mail.go mailRouteWaits)"
+      },
+      "verdict": "deliberate",
+      "issue": "#8448",
+      "notes": "PR 1 of #8448. Asking is an agent's verb: an agent in a pane reaches af only through the CLI, so the asker side has no TUI or web analogue — the operator's side of the same question (list, read, answer) is ask.answer, where the UIs do belong. The asker is daemon-stamped from the caller identity exactly as mail's sender is (daemon/mail.go resolveMailCaller), so field_coverage records no request-supplied asker. Asking human raises \"needs you\" on the asking session with Origin ask:<id>; that is the attention axis the TUI and web already render, so the flag itself needs no new UI."
+    },
+    {
+      "id": "ask.answer",
+      "title": "See and answer the questions agents asked the human",
+      "tui": {
+        "status": "yes",
+        "pointer": "the asking row's detail line reads '? <header>' and the pane banner leads with it (tree.QuestionShown, from the attention request's ask:<id> origin; ui/pane_question.go); i (keys.KeyAnswerQuestion) opens ui/overlay/answerOverlay.go — options with descriptions, single or multi select, an Other line under allow_other — and enter sends POST /v1/AnswerQuestion as the sessionless operator via apiclient.AnswerQuestion (app/handle_answer_question.go); a refusal reads the question back and shows the standing answer. ! dismisses only the attention request and leaves the question open and answerable"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/question_card.ts questionCard/QuestionPanel (the card on the asking session) + web/src/questions_sync.ts QuestionsSync → POST /v1/ListQuestions, /v1/AnswerQuestion, /v1/GetQuestion on 409; an open question marks its session as needing the user (web/src/questions.ts markOpenQuestions, status.ts hasAttention)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/ask.go askListCmd/askShowCmd/askAnswerCmd → POST /v1/{List,Get,Answer}Question (daemon/ask.go); the gob control socket carries the same methods via daemon.CallMail"
+      },
+      "verdict": "parity",
+      "issue": "#8448",
+      "notes": "PR 1 of #8448 lands the contract and the CLI; the owner decided (2026-12-14) that the human answers from the CLI, the web and the TUI. PR 2 lands the web question card and PR 3 the TUI answer overlay, so all three surfaces answer. Only the human caller answers a question to human (the daemon refuses an agent session, daemon/ask.go AskHumanOnlyLead); the web and TUI reach the routes as the sessionless operator, which is that caller. On a 409 both read the question back and show the answer that stands."
+    },
+    {
+      "id": "ask.history",
+      "title": "Review a session's answered questions",
+      "tui": {
+        "status": "yes",
+        "pointer": "I (keys.KeyAnsweredQuestions, [keys] answered_questions) on the selected session opens ui/overlay/answeredOverlay.go, 'Answered questions (N)': one line per question newest first, enter expands the question, the chosen labels and free text, who answered and when (app/handle_answered_questions.go → POST /v1/ListQuestions with from_session_id, from, since, limit, order newest)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/answered_sync.ts + web/src/question_card.ts: a collapsed 'Answered questions (N)' <details> in the selected session's question panel, hidden at zero (web/src/questions.ts listAnsweredQuestions → POST /v1/ListQuestions with from_session_id, from, since, limit, order newest)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/ask.go askListCmd --state answered --from-session <id> --from <session> --since <created_at> --limit <n> --newest → POST /v1/ListQuestions (daemon/ask.go boundQuestionList)"
+      },
+      "verdict": "parity",
+      "issue": "#8448",
+      "notes": "Owner decision 2026-12-17: view per session, retention forever (mail/ask.go keepForQuestion keeps a structured question and its settling answer through compaction). #8668: a question records its asker's session id (mail.QuestionPayload.from_session_id) and every surface reads by it, so the history follows a session renamed to free its title and never shows on a later holder of the title. A question stored before that records only the title, so every surface also passes the title as from and the session's own created_at as since: such questions an earlier holder of the title asked are older than the session and drop out."
+    },
+    {
+      "id": "web.notifications",
+      "title": "Phone notifications and an app-icon badge when a session needs the user",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/notifications.ts NotificationsControl (button + dialog, five states) -> POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest; web/src/sw.js push + notificationclick; web/src/index.ts setBadge"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "verdict": "deliberate",
+      "issue": "#8796",
+      "notes": "#8796 slice 1 adds the daemon half: Web Push (internal/webpush, RFC 8291/8292 on the standard library) and POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest. A request is announced once, from daemon/web_notify.go, to devices that opted in. Slice 2 adds the web button, the service worker's push and notificationclick handlers and the badge. It is deliberately web-only: a push subscription belongs to a browser's service worker, and the TUI and CLI already run on the machine with the sessions, where the attention count is on screen."
     }
   ],
   "ledger": {
@@ -1964,6 +2172,7 @@
       "af internal plan-tap": "meta.internal",
       "af internal git-credential": "meta.internal",
       "af internal gh-shim": "meta.internal",
+      "af internal claude-session-start": "meta.internal",
       "af keys": "meta.discovery",
       "af projects add": "project.add",
       "af projects delete": "project.delete",
@@ -2035,7 +2244,13 @@
       "af mail show": "mail.mailbox",
       "af mail done": "mail.completion",
       "af mail failed": "mail.completion",
-      "af mail blocked": "mail.completion"
+      "af mail blocked": "mail.completion",
+      "af ask": "ask.question",
+      "af ask get": "ask.question",
+      "af ask wait": "ask.question",
+      "af ask list": "ask.answer",
+      "af ask show": "ask.answer",
+      "af ask answer": "ask.answer"
     },
     "routes": {
       "GET /v1/health": "-",
@@ -2105,20 +2320,34 @@
       "POST /v1/CheckMail": "mail.mailbox",
       "POST /v1/ListMail": "mail.mailbox",
       "POST /v1/GetMail": "mail.mailbox",
-      "POST /v1/FinishDispatch": "mail.completion"
+      "POST /v1/FinishDispatch": "mail.completion",
+      "POST /v1/AskQuestion": "ask.question",
+      "POST /v1/GetQuestion": "ask.question",
+      "POST /v1/ListQuestions": "ask.answer",
+      "POST /v1/AnswerQuestion": "ask.answer",
+      "POST /v1/NotificationsKey": "web.notifications",
+      "POST /v1/NotificationsSubscribe": "web.notifications",
+      "POST /v1/NotificationsUnsubscribe": "web.notifications",
+      "POST /v1/NotificationsTest": "web.notifications"
     },
     "tui_bindings": {
+      "answer_question": "ask.answer",
+      "answered_questions": "ask.history",
       "archive": "session.archive",
       "attach": "session.attach",
       "close_tab": "session.tab.close",
       "collapse": "tui.navigation",
       "config_agent": "config-agent",
       "config_editor": "config.write",
+      "dismiss_attention": "session.attention",
       "down": "tui.navigation",
       "error_details": "tui.navigation",
       "expand": "tui.navigation",
+      "filter": "session.rail-filter",
       "fixed:account": "session.accounts",
       "fixed:account ✓": "session.accounts",
+      "fixed:project checkout": "session.create.opt.inplace",
+      "fixed:project checkout ✓": "session.create.opt.inplace",
       "fixed:backend": "session.create.opt.backend",
       "fixed:backend ✓": "session.create.opt.backend",
       "fixed:cancel": "session.create",
@@ -2152,6 +2381,7 @@
       "pane_next": "tui.panes",
       "pane_prev": "tui.panes",
       "prev_section": "tui.navigation",
+      "proposal": "proposal.agent-workflow",
       "quit": "tui.navigation",
       "rename_tab": "session.tab.rename",
       "restore": "session.restore",
@@ -2164,7 +2394,15 @@
       "up": "tui.navigation"
     },
     "web_rpcs": {
+      "ListMail": "mail.mailbox",
+      "NotificationsKey": "web.notifications",
+      "NotificationsSubscribe": "web.notifications",
+      "NotificationsTest": "web.notifications",
+      "NotificationsUnsubscribe": "web.notifications",
       "SetAttention": "session.attention",
+      "AnswerQuestion": "ask.answer",
+      "GetQuestion": "ask.answer",
+      "ListQuestions": "ask.answer",
       "AccountLogin": "session.account-login",
       "ListAccounts": "session.accounts",
       "RegisterAccount": "session.accounts",
@@ -2178,6 +2416,8 @@
       "GetConfig": "config.read",
       "ExplainConfig": "config.explain",
       "HandoffSessionV2": "session.handoff",
+      "CheckSessionMove": "session.handoff.backend",
+      "HandoffSessionBackend": "session.handoff.backend",
       "KillSession": "session.kill",
       "ListBackends": "backend.list",
       "ListDirectory": "project.browse",
@@ -2227,6 +2467,7 @@
       "af accounts handoff --help": "meta.discovery",
       "af accounts handoff reset --help": "meta.discovery",
       "af accounts handoff reset --json": "cli.json-envelope",
+      "af accounts handoff reset --path": "handoff.mover-rails",
       "af accounts handoff reset --session": "handoff.mover-rails",
       "af accounts handoff status --help": "meta.discovery",
       "af accounts handoff status --json": "cli.json-envelope",
@@ -2308,6 +2549,7 @@
       "af internal git-credential --session-dir": "meta.internal",
       "af internal gh-shim --help": "meta.internal",
       "af internal gh-shim --session-dir": "meta.internal",
+      "af internal claude-session-start --help": "meta.internal",
       "af keys --help": "meta.discovery",
       "af keys --json": "cli.json-envelope",
       "af projects --help": "meta.discovery",
@@ -2348,6 +2590,7 @@
       "af sessions --help": "meta.discovery",
       "af sessions --json": "cli.json-envelope",
       "af sessions --repo": "project.switch",
+      "af sessions archive --force": "session.archive",
       "af sessions archive --help": "meta.discovery",
       "af sessions archive --push": "session.archive",
       "af sessions archive --self": "session.archive",
@@ -2369,7 +2612,10 @@
       "af sessions create --report-to": "session.create.opt.report_to",
       "af sessions get --help": "meta.discovery",
       "af sessions handoff --account": "session.handoff",
+      "af sessions handoff --backend": "session.handoff.backend",
       "af sessions handoff --brief": "session.handoff",
+      "af sessions handoff --discard-ignored": "session.handoff.backend",
+      "af sessions handoff --dry-run": "session.handoff.backend",
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
       "af sessions kill --force": "session.kill",
@@ -2391,6 +2637,7 @@
       "af sessions prune --all": "session.prune",
       "af sessions prune --apply": "session.prune",
       "af sessions prune --forget-record": "session.prune",
+      "af sessions prune --id": "session.prune",
       "af sessions prune --yes": "session.prune",
       "af sessions prune --help": "meta.discovery",
       "af sessions prune --older-than": "session.prune",
@@ -2449,6 +2696,7 @@
       "af tasks --json": "cli.json-envelope",
       "af tasks --repo": "project.switch",
       "af tasks add --cron": "task.add",
+      "af tasks add --deliver": "task.deliver",
       "af tasks add --help": "meta.discovery",
       "af tasks add --budget-gated": "task.budget-gated",
       "af tasks add --host": "task.host",
@@ -2467,6 +2715,7 @@
       "af tasks restart --help": "meta.discovery",
       "af tasks trigger --help": "meta.discovery",
       "af tasks update --cron": "task.edit",
+      "af tasks update --deliver": "task.deliver",
       "af tasks update --enabled": "task.toggle",
       "af tasks update --help": "meta.discovery",
       "af tasks update --budget-gated": "task.budget-gated",
@@ -2531,6 +2780,7 @@
       "af mail send --body": "mail.mailbox",
       "af mail send --body-file": "mail.mailbox",
       "af mail send --help": "meta.discovery",
+      "af mail send --no-wake": "mail.mailbox",
       "af mail send --payload": "mail.mailbox",
       "af mail send --reply-to": "mail.mailbox",
       "af mail send --subject": "mail.mailbox",
@@ -2548,7 +2798,31 @@
       "af mail blocked --help": "meta.discovery",
       "af mail blocked --summary": "mail.completion",
       "af mail blocked --summary-file": "mail.completion",
-      "af mail blocked --payload": "mail.completion"
+      "af mail blocked --payload": "mail.completion",
+      "af ask --help": "meta.discovery",
+      "af ask --json": "cli.json-envelope",
+      "af ask --repo": "project.switch",
+      "af ask --question": "ask.question",
+      "af ask --option": "ask.question",
+      "af ask --multi": "ask.question",
+      "af ask --header": "ask.question",
+      "af ask --no-other": "ask.question",
+      "af ask --to": "ask.question",
+      "af ask get --help": "meta.discovery",
+      "af ask wait --help": "meta.discovery",
+      "af ask wait --timeout": "ask.question",
+      "af ask list --help": "meta.discovery",
+      "af ask list --all": "ask.answer",
+      "af ask list --state": "ask.answer",
+      "af ask list --from": "ask.history",
+      "af ask list --from-session": "ask.history",
+      "af ask list --since": "ask.history",
+      "af ask list --limit": "ask.history",
+      "af ask list --newest": "ask.history",
+      "af ask show --help": "meta.discovery",
+      "af ask answer --help": "meta.discovery",
+      "af ask answer --choice": "ask.answer",
+      "af ask answer --text": "ask.answer"
     }
   },
   "field_coverage": {
@@ -2572,9 +2846,9 @@
     ],
     "requests": {
       "SetAttentionRequest": {
-        "cli": {
-          "set_at": {
-            "ok": "The CLI clears whatever request is current: `af sessions attention --clear` is an explicit ask to remove it. Only the web, which clears on sight, names the request it saw."
+        "tui": {
+          "reason": {
+            "ok": "`!` is a keyed dismiss (clear + set_at naming the request the row showed), the web chip ×'s exact contract — it never raises a request, so it never carries a reason. `af sessions attention` owns the raise path on this surface too (bound sessions run it in-pane)."
           }
         }
       },
@@ -2698,12 +2972,6 @@
           "force_remote": {
             "ok": "Compatibility-only wire selector; the TUI uses the creation form backend field instead (#4017)."
           },
-          "validate_first": {
-            "ok": "Opt-in for clients that cannot run the host-owned create checks themselves (the remote CLI). The TUI validates account and preflight client-side on the daemon's own host, so it does not ask the daemon to repeat them (#5744)."
-          },
-          "in_place": {
-            "gap": "session.create.opt.inplace"
-          },
           "title_base": {
             "ok": "The naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and keeps the user editing — an interactive surface surfaces the conflict rather than silently creating '<title>-2', so it sends exact `title` like the CLI. sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty and the audit read the forward as a reach; the dead field was removed so this absence is a real non-send. See session.create.opt.title."
           }
@@ -2713,6 +2981,9 @@
         "tui": {
           "push": {
             "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+          },
+          "force": {
+            "ok": "An override, not a choice (#8654): the TUI shows the refusal that names a sandbox's uncheckpointed proposal files and never drops them; dropping them anyway is the explicit CLI `sessions archive --force`."
           }
         }
       },
@@ -2721,12 +2992,22 @@
           "deliver_rules": {
             "ok": "Web-only (#6755). `af proposal attach` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's attach never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
           }
+        },
+        "tui": {
+          "working_copy": {
+            "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy."
+          }
         }
       },
       "StartProposalRequest": {
         "cli": {
           "deliver_rules": {
             "ok": "Web-only (#6755). `af proposal start` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's start never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
+          }
+        },
+        "tui": {
+          "docs": {
+            "ok": "The TUI starts a proposal from the built-in templates — the daemon's default for an empty docs list, and the CLI's default --docs set — as the web's form does; it asks only for the name. Docs are added later by agents, the web or `af proposal add-doc`."
           }
         }
       },
@@ -3000,6 +3281,9 @@
           },
           "update.on_complete": {
             "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's On-done row (ui/task_pane_edit.go renderOnCompleteSelector) writes task.Task.OnComplete and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
+          },
+          "update.deliver": {
+            "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's Deliver row (ui/task_pane_edit.go renderDeliverSelector) writes task.Task.Deliver and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
           }
         },
         "cli": {
@@ -3109,6 +3393,9 @@
       },
       "HandoffSessionRequest": {
         "cli": {
+          "discard_ignored_paths": {
+            "ok": "The CLI has no confirmation step to bind a list to: the refusal prints the list, and the user who then passes --discard-ignored (discard_ignored) decides with it in front of them. The confirmed list is for the TUI and web dialogs, which show the list and send it back (#8656 PR 7)."
+          },
           "id": {
             "ok": "The CLI resolves sessions by title under --repo scoping, exactly as kill/archive/send-prompt do; the stable id is the web client's collision-proof key. Adding it here would be a new CLI concept, not a parity fix."
           }
@@ -3148,9 +3435,129 @@
       "CheckMailRequest": {},
       "ListMailRequest": {},
       "GetMailRequest": {},
-      "FinishDispatchRequest": {}
+      "FinishDispatchRequest": {},
+      "AskQuestionRequest": {},
+      "GetQuestionRequest": {
+        "tui": {
+          "session_id": {
+            "ok": "The TUI answers as the sessionless operator — the one caller the daemon lets answer a question to human — so it names no session: a session id would make it that agent, which the daemon refuses."
+          },
+          "repo_path": {
+            "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          },
+          "wait_ms": {
+            "ok": "The TUI reads a question back only after a refused answer, to show the answer that stands; it never waits on one. Waiting is the asker's verb (`af ask wait`)."
+          }
+        }
+      },
+      "ListQuestionsRequest": {
+        "tui": {
+          "session_id": {
+            "ok": "The TUI answers as the sessionless operator — the one caller the daemon lets answer a question to human — so it names no session: a session id would make it that agent, which the daemon refuses."
+          },
+          "repo_path": {
+            "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          },
+          "all_projects": {
+            "ok": "The answer key acts on the selected row, whose questions live in the project the TUI is showing; a cross-project list is `af ask list --all`'s job."
+          }
+        }
+      },
+      "AnswerQuestionRequest": {
+        "tui": {
+          "session_id": {
+            "ok": "The TUI answers as the sessionless operator — the one caller the daemon lets answer a question to human — so it names no session: a session id would make it that agent, which the daemon refuses."
+          },
+          "repo_path": {
+            "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          }
+        }
+      },
+      "ListProposalsRequest": {
+        "tui": {
+          "repo_id": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          },
+          "repo_path": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          }
+        }
+      },
+      "GetProposalRequest": {
+        "tui": {
+          "repo_id": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          },
+          "repo_path": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          }
+        }
+      },
+      "ReadProposalDocRequest": {
+        "tui": {
+          "repo_id": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          },
+          "repo_path": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          }
+        }
+      }
     },
     "web_rpcs": {
+      "ListMail": {
+        "from": {
+          "ok": "The list shows every agent's mail to the human; it filters out the daemon's notices in the browser, which a single from value cannot express."
+        },
+        "limit": {
+          "ok": "ListMail's limit keeps the oldest matching messages, and most of a busy project's mail to human is daemon notices the list leaves out, so a limit before the filter could show an empty list; the web reads all and filters (web/src/mail_list.ts)."
+        },
+        "repo_id": {
+          "ok": "The web names the project by the repo root its session rows carry (worktree.repo_path); the daemon resolves it to the same id."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon reads the human's own mailbox."
+        },
+        "since": {
+          "ok": "The list shows all of the human's stored mail; handled mail is compacted after 30 days anyway."
+        },
+        "to": {
+          "ok": "A caller reads only its own mailbox, and the web's is human, the default."
+        },
+        "unhandled": {
+          "ok": "The list is read-only and shows mail whether or not it was handled; nothing in the web marks mail handled."
+        }
+      },
+      "AnswerQuestion": {
+        "repo_path": {
+          "ok": "The web names the question's project by the repo_id the question view carries, which is exact; a path would only be resolved back to that id."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon stamps it as human, the only caller that may answer a question to human (daemon/ask.go)."
+        }
+      },
+      "GetQuestion": {
+        "repo_path": {
+          "ok": "The web names the question's project by the repo_id the question view carries."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon stamps it as human, the only caller that may answer a question to human (daemon/ask.go)."
+        },
+        "wait_ms": {
+          "ok": "wait_ms is the asker's long-poll (`af ask wait`). The web reads a question once, after a 409, to show the answer that stands."
+        }
+      },
+      "ListQuestions": {
+        "all_projects": {
+          "ok": "The web reads per project with repo_path — the root its session rows carry — so each question is tied to the right session even when titles repeat across projects; all_projects returns repo ids the rows do not carry."
+        },
+        "repo_id": {
+          "ok": "The web scopes by repo_path, the session rows' own project key; the snapshot carries no repo id to send."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon stamps it as human, the only caller that may answer a question to human (daemon/ask.go)."
+        }
+      },
       "SetAttention": {
         "reason": {
           "ok": "The web only clears a request (clear: true). A reason belongs to setting one, which agents do with `af sessions attention --self`."
@@ -3229,19 +3636,16 @@
         "session_id": {
           "ok": "Caller-identity claim the daemon uses to stamp parent_id (#8235 PR 3): only the CLI can run inside a session's pane, so only it has a caller session to claim; the web's creates are correctly top-level."
         },
-        "in_place": {
-          "gap": "session.create.opt.inplace"
-        },
         "force_remote": {
           "ok": "The web reaches the hook backend explicitly via backend='hook' — its picker never emits force_remote, and the explicit backend wins over the legacy selector (session/instance_factory.go). Same reason the CLI's force_remote cell is `ok`."
-        },
-        "validate_first": {
-          "ok": "Opt-in used by the remote CLI, which cannot run the host-owned account and preflight checks itself; the web's pickers offer only accounts and backends the daemon already reported, so it does not need the daemon to repeat them (#5744)."
         }
       },
       "ArchiveSession": {
         "push": {
           "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+        },
+        "force": {
+          "ok": "An override, not a choice (#8654): an archive that removes a sandbox refuses while its proposal working copy holds uncheckpointed text, and every surface shows that refusal with the files it names. Dropping the text anyway is the explicit CLI `sessions archive --force`; the TUI and web archive actions never drop it, so their user checkpoints in the session first."
         }
       },
       "CreateTab": {
@@ -3408,6 +3812,11 @@
       "StartProposal": {
         "docs": {
           "ok": "The web start form takes only the slug: the daemon's empty docs IS the CLI's no-flag default (the full built-in template set), and no route serves the template enum for a picker to offer subsets — hardcoding a doc list in the client is exactly the drift the enum derivations exist to prevent."
+        }
+      },
+      "AttachProposal": {
+        "working_copy": {
+          "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy."
         }
       }
     }

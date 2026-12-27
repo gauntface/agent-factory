@@ -23,20 +23,23 @@ func resetAfter(t *testing.T) {
 // users who want them can restore them through [keys].
 func TestDefaultMapsMatchApprovedKeymap(t *testing.T) {
 	defaultStrings := map[string]KeyName{
-		"up":        KeyUp,
-		"k":         KeyUp,
-		"down":      KeyDown,
-		"j":         KeyDown,
-		"ctrl+u":    KeyShiftUp,
-		"ctrl+d":    KeyShiftDown,
-		"enter":     KeyEnter,
-		"o":         KeyAttach,
-		"n":         KeyNew,
-		"D":         KeyKill,
-		"a":         KeyArchive,
-		"r":         KeyRestore,
-		"c":         KeyLimitRetry,
-		"F":         KeyHandoff,
+		"up":     KeyUp,
+		"k":      KeyUp,
+		"down":   KeyDown,
+		"j":      KeyDown,
+		"ctrl+u": KeyShiftUp,
+		"ctrl+d": KeyShiftDown,
+		"enter":  KeyEnter,
+		"o":      KeyAttach,
+		"n":      KeyNew,
+		"D":      KeyKill,
+		"a":      KeyArchive,
+		"r":      KeyRestore,
+		"c":      KeyLimitRetry,
+		"F":      KeyHandoff,
+		// !: the TUI's attention-dismiss verb (#8449 TP-1) — the glyph itself is
+		// the mark the row paints while the request stands.
+		"!":         KeyDismissAttention,
 		"q":         KeyQuit,
 		"E":         KeyErrorDetails,
 		"tab":       KeyTab,
@@ -58,6 +61,10 @@ func TestDefaultMapsMatchApprovedKeymap(t *testing.T) {
 		"x":      KeyHidePane,
 		"m":      KeyTaskList,
 		"/":      KeySearch,
+		"f":      KeyFilterRail,
+		"i":      KeyAnswerQuestion,
+		"I":      KeyAnsweredQuestions,
+		"p":      KeyProposal,
 		"e":      KeyHooks,
 		"C":      KeyConfigAgent,
 		",":      KeyConfigEditor,
@@ -722,5 +729,26 @@ func TestEffectiveKeysShareSpaceDisplayWithHelp(t *testing.T) {
 			}
 			t.Fatal("new action missing")
 		})
+	}
+}
+
+// The answered-questions list (#8448 follow-up) is a rebindable [keys] action
+// like the answer key beside it.
+func TestAnsweredQuestionsIsRebindable(t *testing.T) {
+	resetAfter(t)
+	if got := GlobalKeyStringsMap["I"]; got != KeyAnsweredQuestions {
+		t.Fatalf("I should dispatch KeyAnsweredQuestions by default, got %v", got)
+	}
+	if err := ApplyOverrides(map[string][]string{"answered_questions": {"ctrl+y"}}); err != nil {
+		t.Fatalf("ApplyOverrides: %v", err)
+	}
+	if got := GlobalKeyStringsMap["ctrl+y"]; got != KeyAnsweredQuestions {
+		t.Fatalf("ctrl+y should dispatch KeyAnsweredQuestions, got %v", got)
+	}
+	if _, still := GlobalKeyStringsMap["I"]; still {
+		t.Fatal("I must be unbound after the override")
+	}
+	if got := GlobalKeyBindings[KeyAnsweredQuestions].Help().Key; got != "ctrl+y" {
+		t.Fatalf("help label must reflect the rebind, got %q", got)
 	}
 }

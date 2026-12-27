@@ -139,11 +139,68 @@ type fakeStopper struct {
 	blind bool
 	err   error
 	calls int
+	// leftovers counts the calls that took the #8851 leftover-clearing close.
+	leftovers int
+	// onClose runs while the stop is in progress.
+	onClose func()
 }
 
 func (f *fakeStopper) CloseAndWaitForPaneExitReportingBlindness() (tmux.PaneState, bool, error) {
 	f.calls++
+	if f.onClose != nil {
+		f.onClose()
+	}
 	return f.state, f.blind, f.err
+}
+
+func (f *fakeStopper) CloseAndWaitForPaneExitClearingOwnLeftovers() (tmux.PaneState, bool, error) {
+	f.leftovers++
+	return f.CloseAndWaitForPaneExitReportingBlindness()
+}
+
+// A capture bound to the agent a relaunch stopped must record nothing from
+// the confirmed stop on, one already mid-poll included: the stopped agent's
+// rollout landing after the respawn planned a fresh start would be resumed by
+// the next restore as though it were the running conversation (#8581). A write
+// during the stop may land: it is there when the plan is made, which resumes it.
+func TestRelaunchRetiresTheStoppingAgentsCapture(t *testing.T) {
+	inst, old := codexInstanceWithCapture(t)
+	stopped := AgentConversationData{Agent: tmux.ProgramCodex, ID: "stopped-conversation"}
+	later := AgentConversationData{Agent: tmux.ProgramCodex, ID: "found-after-the-stop"}
+	var duringStop, duringRespawn bool
+	stopper := &fakeStopper{state: tmux.PaneStateKnown, onClose: func() {
+		duringStop = inst.SetAgentConversationForRuntime(old, stopped)
+	}}
+	require.NoError(t, stopThenRespawn("t", stopper, true, inst.noteAgentRuntimeReplaced, func() error {
+		duringRespawn = inst.SetAgentConversationForRuntime(old, later)
+		return nil
+	}))
+	assert.True(t, duringStop, "a write before the stop is confirmed belongs to the agent still running")
+	assert.False(t, duringRespawn, "the stopped agent's capture recorded a conversation during the respawn")
+	assert.Equal(t, stopped.ID, inst.AgentConversation().ID)
+}
+
+// A stop that refuses leaves the agent it could not stop running, so its
+// capture must still be able to record the conversation it is in.
+func TestRefusedRelaunchStopLeavesTheCaptureRecording(t *testing.T) {
+	inst, old := codexInstanceWithCapture(t)
+	stuck := &fakeStopper{state: tmux.PaneStateUnknown, err: errors.New("kill failed")}
+	require.Error(t, stopThenRespawn("t", stuck, true, inst.noteAgentRuntimeReplaced, func() error {
+		t.Fatal("a refused stop must not respawn")
+		return nil
+	}))
+	assert.True(t, inst.SetAgentConversationForRuntime(old, AgentConversationData{Agent: tmux.ProgramCodex, ID: "live"}),
+		"a refused stop retired the surviving agent's capture")
+}
+
+// codexInstanceWithCapture is a Codex instance with an agent tab and the
+// runtime token a capture of its current agent holds.
+func codexInstanceWithCapture(t *testing.T) (*Instance, AgentRuntimeToken) {
+	t.Helper()
+	inst, err := NewInstance(InstanceOptions{Title: "t", Path: t.TempDir(), Program: tmux.ProgramCodex})
+	require.NoError(t, err)
+	inst.Tabs = []*Tab{newRemoteAgentTab()}
+	return inst, inst.AgentRuntimeToken()
 }
 
 // The agent's tmux session is gone but a child it spawned survives: the stop's
@@ -154,7 +211,7 @@ func TestRelaunchStopsADeadSessionAndRefusesWhenAChildSurvives(t *testing.T) {
 	survivor := &fakeStopper{state: tmux.PaneStateUnknown, blind: true,
 		err: errors.New("pane processes 4242 are still alive after bounded teardown")}
 	respawned := 0
-	err := stopThenRespawn("t", survivor, false, func() error { respawned++; return nil })
+	err := stopThenRespawn("t", survivor, false, func() {}, func() error { respawned++; return nil })
 	require.Error(t, err)
 	assert.Equal(t, 1, survivor.calls, "the stop (and its survivor sweep) must run even though the session is gone")
 	assert.Zero(t, respawned, "no replacement may start beside a surviving child")
@@ -163,7 +220,7 @@ func TestRelaunchStopsADeadSessionAndRefusesWhenAChildSurvives(t *testing.T) {
 func TestRelaunchOfADeadSessionWithNoSurvivorsRespawns(t *testing.T) {
 	clean := &fakeStopper{state: tmux.PaneStateKnown, blind: true} // vanished, sweep found nothing
 	respawned := 0
-	require.NoError(t, stopThenRespawn("t", clean, false, func() error { respawned++; return nil }))
+	require.NoError(t, stopThenRespawn("t", clean, false, func() {}, func() error { respawned++; return nil }))
 	assert.Equal(t, 1, clean.calls)
 	assert.Equal(t, 1, respawned)
 }
@@ -171,12 +228,12 @@ func TestRelaunchOfADeadSessionWithNoSurvivorsRespawns(t *testing.T) {
 func TestRelaunchOfARunningAgentRefusesAnUnobservedVanish(t *testing.T) {
 	vanished := &fakeStopper{state: tmux.PaneStateKnown, blind: true}
 	respawned := 0
-	err := stopThenRespawn("t", vanished, true, func() error { respawned++; return nil })
+	err := stopThenRespawn("t", vanished, true, func() {}, func() error { respawned++; return nil })
 	require.ErrorContains(t, err, "detached child")
 	assert.Zero(t, respawned)
 
 	stuck := &fakeStopper{state: tmux.PaneStateKnown, err: errors.New("kill failed")}
-	require.Error(t, stopThenRespawn("t", stuck, true, func() error { respawned++; return nil }))
+	require.Error(t, stopThenRespawn("t", stuck, true, func() {}, func() error { respawned++; return nil }))
 	assert.Zero(t, respawned)
 }
 
@@ -291,4 +348,115 @@ func TestRemoteRelaunchRepaintsAClientThatStaysConnected(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, 2, dials, "the upstream must be re-dialled, not left on the old pane's socket")
 	require.Empty(t, sinces[1], "a cursor into the old pane's ring means nothing to the replacement")
+}
+
+// #8851: only an agent that was already gone is stopped with the close that
+// clears its own leftovers. A running agent keeps the strict close, so a
+// relaunch of a live agent behaves exactly as before.
+func TestRelaunchClearsLeftoversOnlyForAnAgentAlreadyGone(t *testing.T) {
+	gone := &fakeStopper{state: tmux.PaneStateKnown, blind: true}
+	require.NoError(t, stopThenRespawn("t", gone, false, func() {}, func() error { return nil }))
+	assert.Equal(t, 1, gone.leftovers, "a vanished agent's stop must clear its own leftovers")
+
+	live := &fakeStopper{state: tmux.PaneStateKnown}
+	require.NoError(t, stopThenRespawn("t", live, true, func() {}, func() error { return nil }))
+	assert.Zero(t, live.leftovers, "a running agent's stop must keep the strict close")
+	assert.Equal(t, 1, live.calls)
+}
+
+// #8851: a refused relaunch reaches web and phone users as the session's
+// restore failure, so its first sentence says what they can do; the evidence
+// follows for an operator.
+func TestRefusedRelaunchLeadsWithWhatTheUserCanDo(t *testing.T) {
+	stuck := &fakeStopper{state: tmux.PaneStateUnknown, blind: true, err: errors.New("pid 4242 cannot be proven a member")}
+	err := stopThenRespawn("my-task", stuck, false, func() {}, func() error { return nil })
+	require.Error(t, err)
+	first, rest, _ := strings.Cut(err.Error(), ". ")
+	assert.Equal(t, `"my-task" was not restarted: af retries for a few minutes; if it still fails, `+
+		`stop the leftover processes named after this from a shell tab in this session, if it still opens one, then restore the session`, first)
+	second, _, _ := strings.Cut(rest, ". ")
+	assert.Equal(t, "Killing the session clears them too, but any work in its sandbox that was not pushed is lost", second,
+		"kill advice must warn that unpushed work is lost")
+	assert.Contains(t, err.Error(), "pid 4242", "the evidence still follows")
+}
+
+// #8851: Launch starts a tmux session under this session's name, so it holds
+// agentOpMu and never runs beside a relaunch, whose leftover sweep relies on
+// no same-name replacement appearing mid-call.
+func TestLaunchWaitsForARelaunchInFlight(t *testing.T) {
+	be := NewFakeBackend()
+	inst, err := NewInstance(InstanceOptions{Title: "serial", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	inst.SetBackend(be)
+	s := &localAgentServer{inst: inst}
+
+	relaunching := make(chan struct{})
+	release := make(chan struct{})
+	relaunched := make(chan error, 1)
+	go func() {
+		relaunched <- s.relaunchWith(func() error {
+			close(relaunching)
+			<-release
+			return nil
+		})
+	}()
+	<-relaunching
+	launched := make(chan error, 1)
+	go func() { launched <- s.Launch(false) }()
+	select {
+	case <-be.StartCalled():
+		t.Fatal("Launch ran beside a relaunch in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-relaunched)
+	select {
+	case <-be.StartCalled():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Launch never ran after the relaunch finished")
+	}
+	be.CompleteStart()
+	require.NoError(t, <-launched)
+}
+
+// #8851: the adopted launch respawns under this session's name too, so it
+// holds the same agentOpMu as Launch and a relaunch.
+func TestLaunchAdoptedWaitsForARelaunchInFlight(t *testing.T) {
+	inst, err := NewInstance(InstanceOptions{Title: "adopted", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	inst.SetBackend(&LocalBackend{})
+	s, ok := inst.AgentServer().(*localAgentServer)
+	require.True(t, ok)
+
+	respawned := make(chan struct{})
+	prev := adoptedRespawn
+	adoptedRespawn = func(*LocalBackend, *Instance) error { close(respawned); return nil }
+	t.Cleanup(func() { adoptedRespawn = prev })
+
+	relaunching := make(chan struct{})
+	release := make(chan struct{})
+	relaunched := make(chan error, 1)
+	go func() {
+		relaunched <- s.relaunchWith(func() error {
+			close(relaunching)
+			<-release
+			return nil
+		})
+	}()
+	<-relaunching
+	launched := make(chan error, 1)
+	go func() { launched <- inst.LaunchAdopted(nil) }()
+	select {
+	case <-respawned:
+		t.Fatal("LaunchAdopted respawned beside a relaunch in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-relaunched)
+	require.NoError(t, <-launched)
+	select {
+	case <-respawned:
+	default:
+		t.Fatal("LaunchAdopted never respawned")
+	}
 }

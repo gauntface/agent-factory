@@ -89,6 +89,7 @@ function stage(): Stage {
     loadProjectChoice: () => null,
     projectRoots: () => [],
     optimisticSessions: { reset() {}, snapshotFence() { return 0; } },
+    questionsSync: { reset() {} }, answeredSync: { reset() {} },
     pickSelection: () => null,
     archiveFromSnapshot: () => ({}), emptyArchive: () => ({}),
     applySessions() {},

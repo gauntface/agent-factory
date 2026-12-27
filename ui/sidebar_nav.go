@@ -65,6 +65,7 @@ func (s *Sidebar) syncFromStore() {
 // single-threaded event loop; nothing else can write between).
 func (s *Sidebar) afterCursorMove() {
 	s.pushSelection()
+	s.maintainRailPin()
 	s.seenSig = s.structureSig()
 	s.seenSelSeq = s.proj.SelectionSeq()
 }
@@ -179,6 +180,7 @@ func (s *Sidebar) pushSelection() {
 	inst := instances[sel.ItemIndex]
 	prev := s.proj.GetSelectedInstance()
 	s.proj.SetSelectedInstance(inst)
+	s.railReleased = nil
 	s.lastCursorInstanceID = inst.ID
 	if sel.IsTab {
 		s.proj.SetActiveTab(sel.TabIndex)
@@ -278,8 +280,9 @@ func (s *Sidebar) rebuildVisibleItems() {
 	// Partition projection indices into live and archived (#1028), preserving
 	// order. ItemIndex stays a projection index in both sections so every
 	// downstream resolve (GetSelectedInstance, render) indexes GetInstances()
-	// uniformly.
-	live, archived := partitionByArchived(instances)
+	// uniformly. The status filter (#8449 TP-2) leaves its hidden rows out of
+	// both sections here, the one place the row list is derived.
+	live, archived, _ := s.shownPartition()
 
 	var items []SidebarItem
 	for _, sec := range s.sections {
@@ -362,7 +365,7 @@ type sidebarNavStop struct {
 // their existing selection behavior.
 func (s *Sidebar) liveTabStops() []sidebarTabStop {
 	instances := s.proj.GetInstances()
-	live, _ := partitionByArchived(instances)
+	live, _, _ := s.shownPartition()
 	stops := make([]sidebarTabStop, 0, len(live))
 	for _, idx := range live {
 		inst := instances[idx]
@@ -595,7 +598,7 @@ func (s *Sidebar) collapseArchivedSectionForNav() {
 }
 
 func (s *Sidebar) expandArchivedSectionForNav() bool {
-	_, archived := partitionByArchived(s.proj.GetInstances())
+	_, archived, _ := s.shownPartition()
 	if len(archived) == 0 {
 		return false
 	}
@@ -766,6 +769,19 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 	if idx < 0 || idx >= len(instances) {
 		return
 	}
+	// A target the status filter hides (#8449 TP-2) — a search pick, a restore
+	// selection — is exempt from the moment it is asked for: the rebuilds below
+	// run while the store still selects the old row, so without the pin the
+	// target's row would not exist for the cursor to land on. pushSelection
+	// makes a LIVE target the store's selection, whose own exemption takes over;
+	// an ARCHIVED target never reaches the store binding (pushSelection writes
+	// only live SectionInstances rows), so its exemption must outlive this call.
+	// afterCursorMove's maintainRailPin hands the pin off: it keeps it pointed at
+	// the archived row the cursor rests on, and clears it once the cursor leaves,
+	// so a hidden archived pick stays on the rail across the syncs the pick
+	// handler itself fires instead of evaporating and drifting the cursor onto a
+	// neighboring live row.
+	s.railPin = instances[idx]
 	// Expand whichever section holds the target so its row is part of visibleItems;
 	// otherwise the search below would silently no-op (#1210: ShownArchived match).
 	if instances[idx].ShownArchived() {
@@ -837,17 +853,22 @@ func (s *Sidebar) SyncCursorToActiveTab() {
 	if pre.Kind != SectionInstances || pre.IsHeader || !pre.IsTab {
 		return
 	}
-	instances := s.proj.GetInstances()
-	if pre.ItemIndex < 0 || pre.ItemIndex >= len(instances) {
+	// pre.ItemIndex indexes the list the rows were BUILT from (rowInstances),
+	// not the projection's current list: a same-title swap's sortInstances can
+	// re-order the projection between the last rebuild and this call (within
+	// one reconcile pass), so resolving the parent against GetInstances() would
+	// pin the cursor on a re-sorted neighbor (#7229). Resolve it through the
+	// build-time snapshot instead, mirroring builtCursorRow.
+	if pre.ItemIndex < 0 || pre.ItemIndex >= len(s.rowInstances) {
 		return
 	}
 	// Key the parent instance by pointer: the rebuild below re-derives the row
-	// list of an unchanged instance list, and flat/instance indices are only
-	// stable across it by identity. A title could match another row that
-	// carries it (#7060).
-	parent := instances[pre.ItemIndex]
+	// list of the instance list, and flat/instance indices are only stable
+	// across it by identity. A title could match another row that carries it
+	// (#7060).
+	parent := s.rowInstances[pre.ItemIndex]
 	s.rebuildVisibleItems()
-	instances = s.proj.GetInstances()
+	instances := s.proj.GetInstances()
 	found := false
 	for j, item := range s.visibleItems {
 		if item.Kind == SectionInstances && !item.IsHeader && item.IsTab &&

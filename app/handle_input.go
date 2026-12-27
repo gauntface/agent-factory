@@ -39,6 +39,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.pendingBackend, m.pendingHost = "", ""
 		m.backendPickerPending = false
 		m.pendingAccount = ""
+		m.setPendingInPlace(false)
 		m.pendingProgramChosen = false
 		m.remoteDefaultPending = false
 		m.remoteProgramCatalog = nil
@@ -142,6 +143,10 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			Backend: session.BackendKind(m.pendingBackend),
 			Host:    m.pendingHost,
 		}, instance.Path)
+		// The checkout toggle cannot ride an off-box backend (#8449).
+		if err := m.inPlaceClientRefusal(instance.Path); err != nil {
+			return m, m.handleNotice(err)
+		}
 		if backendKindErr == nil && backendKind == session.BackendHook {
 			if !session.RemoteHookTitleHasSpecificSlug(title) {
 				return m.refuseNamingTitle(fmt.Errorf(
@@ -260,6 +265,8 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// reason — sendAccount already captured its value above.
 		m.pendingAccount = ""
 		m.pendingAccountChosen = false
+		inPlace := m.pendingInPlace
+		m.setPendingInPlace(false)
 		m.pendingProgramChosen = false
 		m.remoteDefaultPending = false
 		m.remoteProgramCatalog = nil
@@ -305,6 +312,9 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				Account:       sendAccount,
 				ProgramChosen: programChosen,
 				AccountChosen: accountChosen,
+				// The checkout toggle (#8449), forwarded as
+				// CreateSessionRequest.InPlace — `af sessions create --here`.
+				InPlace: inPlace,
 			}
 			started, err := start(instance, req)
 			return instanceStartedMsg{
@@ -344,7 +354,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				selectedIdx = i
 			}
 		}
-		m.selectionOverlay = overlay.NewSelectionOverlay("Select program", items)
+		m.selectionOverlay = overlay.NewSelectionOverlay("Select program", m.programPickerLabels(items))
 		m.selectionOverlay.SetWidth(40)
 		m.selectionOverlay.SetSelectedIndex(selectedIdx)
 		m.layoutSelectionOverlay()
@@ -368,6 +378,9 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// registry lives in the DAEMON's home, so the keypress starts a fetch and the
 		// overlay opens when it lands — see openAccountPicker.
 		return m.openAccountPicker()
+	case tea.KeyCtrlT:
+		// The checkout toggle (#8449): no overlay, so it flips in place.
+		return m, m.toggleInPlace()
 	case tea.KeyRunes:
 		// Bracketed paste arrives as ONE KeyRunes message and may contain
 		// newlines or other control runes. Titles are sidebar rows, so keep only
@@ -405,6 +418,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.pendingBackend, m.pendingHost = "", ""
 		m.backendPickerPending = false
 		m.pendingAccount = ""
+		m.setPendingInPlace(false)
 		m.pendingProgramChosen = false
 		m.remoteDefaultPending = false
 		m.remoteProgramCatalog = nil
@@ -500,6 +514,7 @@ func (m *home) startNewInstance() (tea.Model, tea.Cmd) {
 	// covers a create that ended by any route other than Enter/Esc/ctrl+c.
 	m.pendingPrompt = ""
 	m.pendingBackend, m.pendingHost = "", ""
+	m.setPendingInPlace(false)
 	m.pendingProgramChosen = false
 	m.remoteDefaultPending = false
 	m.remoteProgramCatalog = nil
@@ -685,6 +700,15 @@ func (m *home) setNamingInstance(inst *session.Instance) {
 	// and a closed or submitted one cannot leak its arming into the next.
 	m.namingTitleRejected.Store(false)
 	m.store.SetNaming(inst)
+}
+
+// namingRows is 1 while the create form's naming row is in the store, else 0:
+// the rail's draft row, which is not yet a session.
+func (m *home) namingRows() int {
+	if draft := m.store.Naming(); draft != nil && m.store.ContainsInstance(draft) {
+		return 1
+	}
+	return 0
 }
 
 // clearNamingPlaceholder drops the autocreate-name shadow text (#2470) from both

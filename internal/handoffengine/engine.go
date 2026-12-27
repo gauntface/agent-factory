@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,6 +41,7 @@ type SessionInput struct {
 	Title    string
 	RepoID   string // report_to resolution (slice PR3)
 	RepoRoot string // resolved-config root
+	Worktree string // with RepoRoot, the folders whose codex trust rows count
 	Agent    string // accountSwapAgent's answer: configured, pinned, or ambient
 	Account  string // "" = ambient default login
 	Auto     bool   // af chose the account; false = explicit pin
@@ -72,8 +74,13 @@ type SessionInput struct {
 	// refusal skips that candidate and the next choice is asked (requireCarry,
 	// #7282). Nil reads as handoff.CarryUnconfirmed.
 	CarryCheckTo func(target string) string
-	HomeDir      string // the runtime-bound account home (codex), "" elsewhere
-	Program      string // the recorded launch command (RuntimeProgram); the
+	// TranscriptWall reads what the session's own transcript proves about
+	// its wall (session.ClaudeTranscriptWall) — Claude's only evidence, since
+	// it writes no usage reading. It reads the transcript, so the engine asks
+	// it only for a walled Claude session. Nil reads as not read.
+	TranscriptWall func(now time.Time) handoff.TranscriptWall
+	HomeDir        string // the runtime-bound account home (codex), "" elsewhere
+	Program        string // the recorded launch command (RuntimeProgram); the
 	// drift compare asks whether its words could change the sandbox mode or
 	// profile — anything beyond af's own injected args answers "yes" (#6902)
 	LimitAccount   string    // parked-on account, from instance limit facts
@@ -113,9 +120,13 @@ type Deps struct {
 	// the agentaccount helper (incomparable=false, key="" for other agents).
 	// program is the session's recorded launch command, whose command-line
 	// overrides settle the effective mode before the configs do (#6902).
-	DriftKey   func(agent, sourceDir, targetDir, program string) (key string, incomparable bool)
+	// folders: the session's worktree and repository root (#8716 review).
+	DriftKey   func(agent, sourceDir, targetDir, program string, folders []string) (key string, incomparable bool)
 	DetectWall func(content, agent string) bool
 	WriteRows  func(rows []handoff.EventRow) error
+	// SeedRows reads back today's logged rows once, so a restart within the
+	// day writes nothing for a verdict that has not changed (#6776). Optional.
+	SeedRows func(day time.Time) ([]handoff.EventRow, error)
 	// DeliverReport hands one report_to recipient's emitted rows to the
 	// delivery path — spec included so the worker can drop digests whose
 	// mode or target changed since emission (#6818 review). It must never
@@ -132,10 +143,37 @@ type Deps struct {
 // Engine holds the per-daemon wiring: injected deps, the edge tracker, and
 // nothing else — Facts are rebuilt fresh every tick.
 type Engine struct {
-	deps  Deps
-	edges *handoff.EdgeTracker
-	warnf func(format string, args ...any)
+	deps   Deps
+	edges  *handoff.EdgeTracker
+	warnf  func(format string, args ...any)
+	seeded bool
+	// held is a refused write's rows, retried first on the next tick, at most
+	// heldRowsCap and never past their own day (#6776).
+	held []handoff.EventRow
+	lost int // rows a refused-write episode dropped, reported once
+	// unwritten names sessions whose current verdict's row is not on disk: a
+	// refused write holds it, or the cap or the day's end dropped it. Such a
+	// session's move is never offered until a write carries its verdict.
+	unwritten map[string]bool
+	moves     []Move
 }
+
+// Move is a move the last tick decided whose decision row is on disk: the
+// only kind a live mover may act on, because the log is how an operator
+// learns why a session changed accounts (#6776 PR 6).
+type Move struct {
+	Key        string
+	To         string
+	Candidates []string
+}
+
+// Moves returns the last tick's moves whose decision rows were written. A
+// refused write yields none; a held move is offered once a retry writes it,
+// and only if that tick still decides to move; a dropped one never is.
+func (e *Engine) Moves() []Move { return e.moves }
+
+// heldRowsCap bounds the rows a refused write keeps in memory for retry.
+const heldRowsCap = 512
 
 // New returns an engine; a nil LogWarn falls back to the package logger.
 func New(deps Deps) *Engine {
@@ -169,13 +207,15 @@ type namespace struct {
 }
 
 // Tick runs one shadow pass over the sessions the daemon fed. It returns the
-// count of sessions whose resolved config opted into shadow — the daemon's
-// poll-observation gate keys off it (#6817 review). It exits before touching
+// count of live sessions whose resolved config opted into shadow (#6817
+// review). It exits before touching
 // state, registry, evidence, or disk unless at least one session's resolved
 // config opts into mode="shadow" — the "does nothing unless" contract the
 // lane's tests pin.
 func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	now := e.deps.Now()
+	e.moves = nil
+	e.dropPastDays(now)
 
 	// Resolve config once per repo root; keep only sessions opting into
 	// shadow. A resolution error skips that root's sessions — fail closed —
@@ -186,6 +226,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	resolved := map[string]*config.ResolvedConfig{}
 	resolutionFailed := false
 	var gov []governed
+	specs := map[string]bool{}
 	for _, in := range sessions {
 		if in.Persisted {
 			continue // ambiguity evidence only — never governed (#6818 review)
@@ -205,6 +246,16 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 		if cfg == nil || cfg.AccountHandoff.Mode != config.AccountHandoffModeShadow {
 			continue
 		}
+		if cfg.AccountHandoff.ReportTo != "" {
+			specs[cfg.AccountHandoff.ReportTo] = true
+		}
+		// A dead, archived or unstarted row is never governed: Decide could
+		// only answer "ignored: not-live", and an archive fleet re-announcing
+		// that every heartbeat filled the day's log (#6776). It stays an
+		// input for occupancy and report_to resolution below.
+		if !in.Started || !in.Live {
+			continue
+		}
 		gov = append(gov, governed{in: in, cfg: cfg})
 	}
 	liveKeys := map[string]bool{}
@@ -218,6 +269,11 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	// Pruning commits immediately — a dropped edge is the safe direction
 	// (the returning session re-announces rather than staying suppressed).
 	e.edges.Prune(liveKeys)
+	for key := range e.unwritten {
+		if !liveKeys[key] {
+			delete(e.unwritten, key)
+		}
+	}
 	if len(gov) == 0 {
 		return 0, nil
 	}
@@ -231,17 +287,20 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	}
 
 	// Retention: prune the rails file once per tick, with the WIDEST window
-	// any governed session resolved — a project that narrows the window
-	// must not erase records a wider one still counts. Unbounded wins:
-	// window <= 0 means records never age out anywhere. A root whose config
-	// failed to resolve has an unknown window: pruning at the resolved
-	// roots' bound could erase moves it still counts, so the pass waits
-	// for a fully resolved tick (#6776 review).
+	// any shadow root resolved, archived-only roots included — a project
+	// that narrows the window must not erase records a wider one still
+	// counts. Unbounded wins: window <= 0 means records never age out
+	// anywhere. A root whose config failed to resolve has an unknown window:
+	// pruning at the resolved roots' bound could erase moves it still
+	// counts, so the pass waits for a fully resolved tick (#6776 review).
 	if e.deps.PruneRails != nil && !resolutionFailed {
 		maxWindow := time.Duration(0)
 		unbounded := false
-		for _, g := range gov {
-			w, werr := time.ParseDuration(g.cfg.AccountHandoff.MaxMovesWindow)
+		for _, cfg := range resolved {
+			if cfg == nil || cfg.AccountHandoff.Mode != config.AccountHandoffModeShadow {
+				continue
+			}
+			w, werr := time.ParseDuration(cfg.AccountHandoff.MaxMovesWindow)
 			switch {
 			case werr != nil || w <= 0:
 				// Parse is config-validated, so a failure or non-positive
@@ -325,17 +384,22 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	// Edges filter on a pending clone and commit only after the log write
 	// succeeds — a failed append must not suppress the verdict's retry on
 	// the next tick (#6817 review).
+	if !e.seeded && e.deps.SeedRows != nil {
+		seed, err := e.deps.SeedRows(now)
+		if err != nil {
+			e.warnf("read back today's decision log: %v (unchanged verdicts may be logged again)", err)
+		}
+		e.edges.Seed(seed)
+	}
+	e.seeded = true
 	pending := e.edges.Clone()
 
 	var rows []handoff.EventRow
+	var decided []Move
 	reportRows := map[string][]handoff.EventRow{} // report_to spec → emitted rows
 	specByKey := map[string]string{}
-	specs := map[string]bool{}
 	for _, g := range gov {
 		specByKey[g.in.Key] = g.cfg.AccountHandoff.ReportTo
-		if g.cfg.AccountHandoff.ReportTo != "" {
-			specs[g.cfg.AccountHandoff.ReportTo] = true
-		}
 	}
 	// A halt is a MOVER-level event (#6818 round-2 review): one row while
 	// the rails say stopped — edge-triggered on the mover key, so a
@@ -351,12 +415,15 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 				"halted_at":   snap.State.Halted.At.UTC().Format(time.RFC3339),
 			},
 		}
-		for _, ev := range pending.Filter(moverRowKey, []handoff.Event{ev}, now, Reannounce) {
+		events, changed := pending.FilterEdge(moverRowKey, []handoff.Event{ev}, now, Reannounce)
+		for _, ev := range events {
 			row := handoff.EventRow{
 				TS: now, Kind: ev.Kind, SessionKey: moverRowKey,
 				ReasonCode: ev.Reason, Params: ev.Params, Mode: "shadow",
 			}
-			rows = append(rows, row)
+			if changed {
+				rows = append(rows, row)
+			}
 			for spec := range specs {
 				reportRows[spec] = append(reportRows[spec], row)
 			}
@@ -365,7 +432,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	for _, g := range gov {
 		// The leaf's Phase-A scope gates run here BEFORE any evidence read:
 		// a pinned session excluded by include_pinned=false, an
-		// exclude_sessions entry, a dead/archived row, an unsupported agent,
+		// exclude_sessions entry, an unsupported agent,
 		// or an ambient seat the config ignores never touches the account
 		// registry or a usage file (#6817 review). It still reaches Decide —
 		// on empty accounts — so its pinned-ineligible edge can fire.
@@ -380,29 +447,37 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			facts = e.factsFor(g, ns, occupancy, snap, now, readUsage)
 		}
 		decision := requireCarry(g.in, facts, handoff.Decide(facts))
-		events := pending.Filter(g.in.Key, decision.Events, now, Reannounce)
+		if decision.Kind == handoff.KindMove {
+			decided = append(decided, Move{Key: g.in.Key, To: decision.To, Candidates: decision.Candidates})
+		}
+		// The log records changes; a heartbeat re-announcement of an unchanged
+		// verdict goes to report_to only (#6776).
+		events, changed := pending.FilterEdge(g.in.Key, decision.Events, now, Reannounce)
 		for _, ev := range events {
 			row := handoff.EventRow{
 				TS: now, Kind: ev.Kind, SessionKey: g.in.Key, Agent: g.in.Agent,
 				Title: g.in.Title, From: ev.From, To: ev.To,
 				ReasonCode: ev.Reason, Params: ev.Params, Mode: "shadow",
 			}
-			rows = append(rows, row)
+			if changed {
+				rows = append(rows, row)
+			}
 			if spec := specByKey[g.in.Key]; spec != "" {
 				reportRows[spec] = append(reportRows[spec], row)
 			}
 		}
 	}
-	if len(rows) > 0 {
-		if err := e.deps.WriteRows(rows); err != nil {
-			return len(gov), fmt.Errorf("write shadow rows: %w", err)
+	writeErr := e.writeRows(rows, pending)
+	e.edges = pending
+	for _, m := range decided {
+		if !e.unwritten[m.Key] {
+			e.moves = append(e.moves, m)
 		}
 	}
-	e.edges = pending
 	// report_to delivery happens after the log write — the durable record is
 	// the primary artifact — and on the wiring's own async path (R15).
 	if e.deps.DeliverReport == nil {
-		return len(gov), nil
+		return len(gov), writeErr
 	}
 	// Every resolved recipient is excluded from EVERY payload, not only its
 	// own spec's (#6818 round-2 review): with two projects pointed at each
@@ -448,7 +523,91 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			}
 		}
 	}
-	return len(gov), nil
+	return len(gov), writeErr
+}
+
+// dropPastDays drops held rows whose day has passed and forgets their
+// sessions' edges, so this tick writes each standing verdict to the new day's
+// file instead of it going unlogged until it changes (#8752 review). It runs
+// before the edge filter, and on every tick, governed sessions or not.
+func (e *Engine) dropPastDays(now time.Time) {
+	today := now.UTC().Format("20060102")
+	kept := e.held[:0]
+	var dropped []handoff.EventRow
+	for _, r := range e.held {
+		if r.TS.UTC().Format("20060102") == today {
+			kept = append(kept, r)
+		} else {
+			dropped = append(dropped, r)
+		}
+	}
+	e.held = kept
+	forgetDropped(e.edges, dropped, kept)
+	if e.lost += len(dropped); e.lost > 0 && len(kept) == 0 {
+		e.warnf("decision log: %d row(s) the day's file refused were dropped at the day's end", e.lost)
+		e.lost = 0
+	}
+}
+
+// forgetDropped forgets the edge of each session a dropped row belonged to,
+// unless a row of it is still held, so its verdict is written again.
+func forgetDropped(edges *handoff.EdgeTracker, dropped, held []handoff.EventRow) {
+	still := map[string]bool{}
+	for _, r := range held {
+		still[r.SessionKey] = true
+	}
+	for _, r := range dropped {
+		if !still[r.SessionKey] {
+			edges.Forget(r.SessionKey)
+		}
+	}
+}
+
+// writeRows writes a tick's rows after any rows a refused write held. A
+// refused write holds the batch for the next tick, at most heldRowsCap rows
+// with decisions first, instead of re-deriving every verdict each tick, and
+// reports only an episode's first refusal. Rows cut past the cap forget their
+// edges in pending, so the next tick writes those verdicts again; the count
+// is reported once, when a write succeeds (#6776).
+func (e *Engine) writeRows(rows []handoff.EventRow, pending *handoff.EdgeTracker) error {
+	episode := len(e.held) > 0
+	batch := append(e.held, rows...)
+	e.held = nil
+	if len(batch) == 0 {
+		return nil
+	}
+	err := e.deps.WriteRows(batch)
+	if e.unwritten == nil {
+		e.unwritten = map[string]bool{}
+	}
+	for _, r := range batch {
+		if err == nil {
+			delete(e.unwritten, r.SessionKey)
+		} else {
+			e.unwritten[r.SessionKey] = true
+		}
+	}
+	if err == nil {
+		if e.lost > 0 {
+			e.warnf("decision log: %d row(s) past the %d held for retry were dropped", e.lost, heldRowsCap)
+			e.lost = 0
+		}
+		return nil
+	}
+	// Decisions first, so ignored rows never take a held decision's place.
+	sort.SliceStable(batch, func(i, j int) bool {
+		return batch[i].Kind != handoff.EventIgnored && batch[j].Kind == handoff.EventIgnored
+	})
+	if over := len(batch) - heldRowsCap; over > 0 {
+		e.lost += over
+		forgetDropped(pending, batch[heldRowsCap:], batch[:heldRowsCap])
+		batch = batch[:heldRowsCap]
+	}
+	e.held = batch
+	if episode {
+		return nil
+	}
+	return fmt.Errorf("write shadow rows (held for retry): %w", err)
 }
 
 // outOfScope reproduces the leaf's Phase-A scope gates — the cheap checks
@@ -465,23 +624,12 @@ func outOfScope(g governed) bool {
 		return true
 	case !in.SwapCapable:
 		return true
-	case excludedTitle(cfg.ExcludeSessions, in.Title):
+	case handoff.ExcludedSession(cfg.ExcludeSessions, in.Title):
 		return true
 	case in.Account != "" && !in.Auto && !cfg.IncludePinned:
 		return true
 	case in.Account == "" && cfg.DefaultLogin != config.AccountHandoffDefaultLoginMove:
 		return true
-	}
-	return false
-}
-
-// excludedTitle mirrors decide.go's exclude_sessions match: exact title after
-// trimming the configured entry.
-func excludedTitle(excludes []string, title string) bool {
-	for _, entry := range excludes {
-		if strings.TrimSpace(entry) == title {
-			return true
-		}
 	}
 	return false
 }
@@ -664,6 +812,9 @@ func (e *Engine) factsFor(g governed, ns *namespace, occupancy map[string]int, s
 		s.WallBanner = e.deps.DetectWall(in.Content, in.Agent)
 		s.Draft, s.DraftCertain = tmux.ComposerDraftPresent(in.Content)
 	}
+	if in.Agent == tmux.ProgramClaude && in.TranscriptWall != nil && (s.Parked || s.WallBanner) {
+		s.TranscriptWall = in.TranscriptWall(now)
+	}
 	// The session's own reading: codex identity homes only — the home the
 	// runtime command bound, never the configured enum (#6817 review).
 	// (#6794: codex alone writes the rate_limits record).
@@ -727,7 +878,7 @@ func (e *Engine) factsFor(g governed, ns *namespace, occupancy map[string]int, s
 			af.Reading = readUsage(dir, carried)
 			if srcDir == "" {
 				af.Drift = driftUnverifiable
-			} else if key, incomparable := e.deps.DriftKey(in.Agent, srcDir, dir, in.Program); incomparable {
+			} else if key, incomparable := e.deps.DriftKey(in.Agent, srcDir, dir, in.Program, []string{in.Worktree, in.RepoRoot}); incomparable {
 				af.Drift = driftUnverifiable
 			} else {
 				af.Drift = key

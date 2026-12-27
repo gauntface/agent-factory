@@ -37,7 +37,7 @@ import (
 // generated plugin artifacts must never carry a verbatim copy of the "you are
 // running inside af" opening, which is false for the audience that installed
 // them.
-const afUsageReference = afUsageIntroInside + "\n\n" + afUsageDispatched + "\n\n" + afUsageBody + "\n\n" + afUsageProposalsInside + "\n\n" + afUsageAttentionInside + "\n\n" + afUsageOutroInside + "\n\n" + afUsageOutro
+const afUsageReference = afUsageIntroInside + "\n\n" + afUsageDispatched + "\n\n" + afUsageBody + "\n\n" + afUsageProposalsInside + "\n\n" + afUsageAttentionInside + "\n\n" + afUsageAskInside + "\n\n" + afUsageOutroInside + "\n\n" + afUsageOutro
 
 // afUsageReferenceCallbackless replaces afUsageReference for an instance that
 // has NO af callback — a sandbox session whose credential could not be minted
@@ -59,7 +59,7 @@ The af CLI is NOT reachable from this session: af could not deliver a callback c
 // plugin does not install), and a closing that tells it how to leave the
 // sessions it created behind. It is what the generated per-agent plugin
 // artifacts carry (see `af gen-docs --plugin-root`).
-const AfPluginUsageReference = afUsageIntroPlugin + " " + afUsageBody + "\n\n" + afUsageOutroPlugin + "\n\n" + afUsageOutro
+const AfPluginUsageReference = afUsageIntroPlugin + " " + afUsageBody + "\n\n" + afUsageAskPlugin + "\n\n" + afUsageOutroPlugin + "\n\n" + afUsageOutro
 
 // afUsageIntroInside frames the body for an agent af launched: it IS an instance.
 // It leads with the model and the terms (instance/session/tab/pane) because an
@@ -76,12 +76,14 @@ const afUsageIntroInside = `You are an AI coding agent running inside Agent Fact
 Drive af with the "af" CLI, and prefer its native mechanisms over unrelated or global tools. In particular, to put a web page, running dev server, or editor in front of the user, add a tab to your own session (see Tabs) — not a separate browser or editor tool, which opens somewhere the user cannot see.`
 
 // afUsageDispatched is the inside-only guidance for an agent another instance
-// dispatched: the parent watches the GitHub issue/PR, not this terminal, so a
-// blocker must be surfaced there — never in a local interactive prompt/picker the
-// parent cannot see, and never by guessing silently or idling. Several lanes got
-// stuck invisibly for exactly this reason (#2473). Not in the shared body: the
-// plugin audience installed af itself and is not a dispatched sub-instance.
-const afUsageDispatched = `When another instance dispatched you (your task came from a parent agent or lane, not a person at this terminal): the parent watches the relevant GitHub issue or PR, not your screen. If you hit a question or decision you cannot resolve, raise it there — post it plainly on that issue or PR. Never fall back on a local interactive prompt, picker, or menu: it renders only in your own terminal, so the parent never sees it and you block invisibly. Never guess silently, and never sit idle waiting — an unraised blocker is a stuck lane no one can help.`
+// dispatched. A lane's question goes to the human by default with "af ask"
+// (#8448, agreeing with afUsageAskInside), and is also noted on the issue/PR,
+// because the parent watches GitHub, not this terminal. Never a local
+// interactive prompt/picker the parent cannot see, and never guessing silently
+// or idling: several lanes got stuck invisibly for exactly this reason (#2473).
+// Not in the shared body: the plugin audience installed af itself and is not a
+// dispatched sub-instance.
+const afUsageDispatched = `When another instance dispatched you (your task came from a parent agent or lane, not a person at this terminal): the parent watches the relevant GitHub issue or PR, not your screen. If you hit a question or decision you cannot resolve, ask the user with "af ask" (see Asking the user a question) and also note the open question plainly on that issue or PR, so the parent sees it too. Keep working on whatever does not depend on the answer, and check "af ask get <id>" before you finish. Never fall back on a local interactive prompt, picker, or menu: it renders only in your own terminal, so no one sees it and you block invisibly. Never guess silently, and never sit idle waiting — an unraised blocker is a stuck lane no one can help.`
 
 // afUsageIntroPlugin frames the body for an agent that is not an af session —
 // the plugin/skill audience. It states the two facts that framing changes:
@@ -131,10 +133,14 @@ Sessions (one agent per isolated worktree):
   af sessions archive --self                            Archive your OWN session (resolved via whoami); no title needed
   af sessions attention --self [--reason <text>]        Tell the user you need them (a blinking dot on your row in the web UI); clears when they reply
   af sessions handoff <title> [--to <agent>] [--account <name>]  Continue under another agent, account, or both
+  af sessions handoff <title> --backend hook           Move an idle local session to a provision_cmd sandbox (claude/codex conversation carried, takes minutes)
+  af sessions handoff <title> --backend local          Move an idle hook session back to a local worktree (conversation installed or saved; --discard-ignored drops ignored files)
   af sessions retry-limit <title>                      Retry a usage-limit resume or an inspected, unconfirmed handoff
   af sessions retry-limit <title> --delivered           Mark an inspected handoff mission delivered (no resend); only after confirming it landed
   af sessions restore <title>                          Restore an archived, lost, or dead session
   af sessions prune --older-than <dur> [--all] [--apply [--yes]]  List reclaimable archived worktrees (dry run); --apply deletes them, keeping the branch
+
+With no af daemon running, "af sessions watch" never reports idle: the status on disk is not being observed, so it waits until --timeout.
 
 Never rebind an af worktree to another lane's branch with "git checkout -B", "git switch -C", or a direct ref/HEAD write. Those commands bypass Git's ordinary worktree collision refusal and can turn the other lane's unchanged index into a staged revert when the branch moves. Use "af sessions handoff --to <agent> -- <title>" to continue in the existing worktree, or create a session on a different branch.
 
@@ -143,12 +149,12 @@ Never rebind an af worktree to another lane's branch with "git checkout -B", "gi
 Tasks (deliver a prompt on a cron schedule, or whenever a long-running watch script prints a stdout line; exactly one of --cron/--watch-cmd per task):
   af tasks list [--all]                                List this project's tasks (--all spans every project)
   af tasks get <id-or-name>                            Fetch one task
-  af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title>] [--program <agent>]
-  af tasks add --name <n> --watch-cmd <cmd> [--prompt "... {{line}} ..."] [--target-session <title>] [--program <agent>]
-  af tasks update <id-or-name> [--cron ...|--watch-cmd ...] [--prompt ...] [--target-session ...] [--project-path <repo>] [--program ...] [--enabled true|false]
+  af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title> [--deliver mail|prompt]] [--program <agent>]
+  af tasks add --name <n> --watch-cmd <cmd> [--prompt "... {{line}} ..."] [--target-session <title> [--deliver mail|prompt]] [--program <agent>]
+  af tasks update <id-or-name> [--cron ...|--watch-cmd ...] [--prompt ...] [--target-session ...] [--deliver mail|prompt] [--project-path <repo>] [--program ...] [--enabled true|false]
   af tasks trigger <id-or-name>                        Run a cron task immediately
   af tasks remove <id-or-name>
-Without --target-session each run creates a fresh session; {{line}} in a watch prompt is replaced by the emitted stdout line. On update, setting one trigger clears the other, --target-session "" reverts to session-per-run, and --project-path moves the task to another project (--repo still scopes its current project). A task is bound to one project at creation and "tasks add" echoes the binding as project_path — check it matches the project you meant, and never create a task from a scratch clone of a repo, which binds the automation to the clone instead of the real project. The background daemon runs all schedules; "af daemon install" / "af daemon uninstall" manage its login autostart.
+Without --target-session each run creates a fresh session; {{line}} in a watch prompt is replaced by the emitted stdout line. A watch command is started again on every daemon start (upgrades and crash recovery included) and af does not dedupe its lines, so it must print only new events and keep its own cursor in a file. With no --deliver, a --target-session task's run is mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt). Mail stores each run's prompt as af mail from task:<id>; the session is told "You have N new af messages. Run: af mail check" once it is idle, and that command prints the prompts. Mail between sessions wakes the same way: a direct "af mail send --to <title>" of type message, question, answer, done, failed or blocked to an idle claude session af can wake the same way gets that one-line nudge after a minute with no newer mail, at most once per 10 minutes per recipient (done, failed and blocked skip that limit). Status mail, group sends, mail to yourself, mail over an hour old and a recipient with more than 50 unhandled messages never wake; --no-wake leaves a message out. --deliver mail or --deliver prompt fixes the mode, and --deliver prompt is the way back to typing every run as before; --deliver "" on update returns to the default. On update, setting one trigger clears the other, --target-session "" reverts to session-per-run, and --project-path moves the task to another project (--repo still scopes its current project). A task is bound to one project at creation and "tasks add" echoes the binding as project_path — check it matches the project you meant, and never create a task from a scratch clone of a repo, which binds the automation to the clone instead of the real project. The background daemon runs all schedules; "af daemon install" / "af daemon uninstall" manage its login autostart.
 
 Creating or prompting a session: the prompt is the entire contract, because the receiving agent inherits no context from your conversation. State everything it needs, including the expected output shape, e.g. "Open a PR titled X, link it back, do not merge" or "Write a report to <file> and stop; no code changes".`
 
@@ -156,6 +162,11 @@ Creating or prompting a session: the prompt is the entire contract, because the 
 // printed by af proposal start and attach, so they can change without a
 // skill update. Proposal commands need a session, so plugins do not get it.
 const afUsageProposalsInside = `Proposals: when the user asks to make a proposal (a plan or design written as docs you edit together), run "af proposal start <slug>" with a short lowercase-dashed slug. When the user asks you to work on an existing proposal, run "af proposal list" to find it and "af proposal attach <slug>". Both print the proposal's path and a "rules" field: follow those rules for the rest of the work. Do not write proposal docs into the repository yourself; af keeps them outside the worktree.`
+
+// afUsageProposalsSandbox replaces afUsageProposalsInside in a sandbox
+// session (#8654): its af keeps a working copy of the proposal, and its
+// credential cannot start or list proposals.
+const afUsageProposalsSandbox = `Proposals: when the user asks you to work on an existing proposal, run "af proposal attach <slug>" with the slug the user gives you; this sandbox cannot start or list proposals, so ask the user to start one if it does not exist. attach copies the docs into this sandbox and prints their path and a "rules" field: follow those rules for the rest of the work. Do not write proposal docs into the repository yourself; af keeps them outside the worktree.`
 
 // afSkillDescriptionInside is AfSkillDescription for an agent inside an af
 // session, where proposal commands work.
@@ -165,6 +176,19 @@ const afSkillDescriptionInside = "Manage Agent Factory (af) sessions, tabs, sche
 // skill body only when the request matches its description, and "make a
 // proposal" does not match a description about sessions and tasks.
 const afProposalTrigger = "Use when the user asks to make, write, draft, or start a proposal, plan, spec, or design doc, or to work on, continue, review, or update an existing proposal"
+
+// afUsageAskInside is inside-only (#8448): an agent af launched asks the user
+// through af, never through a blocking prompt in its own pane — the user is
+// watching many sessions and may not be looking at this one, and a prompt
+// there blocks the agent until they do. The answer comes back by polling;
+// nothing is injected into the pane.
+const afUsageAskInside = `Asking the user a question: when you need the user to choose between options or give a short answer, ask with "af ask --question '<question>' --option '<label>' --option '<label>: <description>' ..." (1 to 8 options; add --multi to allow several choices, --header '<short chip>', or --no-other to refuse a free-text answer) instead of a blocking prompt in this pane, such as an interactive question tool. It prints {"id": ...} at once and marks your session as needing the user; they answer from the web UI, the TUI or their own terminal, and nothing is typed into your pane. Keep working on whatever does not depend on the answer, and check with "af ask get <id>" at natural checkpoints and always before you finish: "state" is "open" until it is answered, then "answer" holds "choices" (the option labels picked) and any free "text". Only when nothing else can proceed, block with "af ask wait <id> --timeout 30m". "af ask list" shows your own questions. Never answer a question meant for the user yourself.`
+
+// afUsageAskPlugin is the plugin audience's side of `af ask` (#8448): an agent
+// driving af for a person sees the questions sessions asked that person, and
+// must carry them to the person rather than answer in their place — af cannot
+// tell a person at a terminal from an agent running there.
+const afUsageAskPlugin = `Questions from sessions: agents running in af ask the user structured questions with "af ask". "af ask list" (add --all for every project) shows the open ones with the asking session in "from", and "af ask show <id>" prints one with its options. Put them in front of the user and answer with "af ask answer <id> --choice '<label>'" (repeat --choice when the question allows several) or "--text '<answer>'" only with the user's own answer — never decide for them.`
 
 // afUsageAttentionInside is inside-only: the user scans many sessions at once,
 // and an agent that stops to wait gives no other sign that it needs them.

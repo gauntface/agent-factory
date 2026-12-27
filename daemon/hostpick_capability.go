@@ -58,3 +58,36 @@ func (s HostPickSurface) Require(label string, resp PingResponse, pingErr error,
 	return fmt.Errorf("the daemon (%s) does not support %s here: it would ignore %q and %s. "+
 		"Upgrade it and run `af daemon restart`, then retry; nothing was created or changed", version, label, host, s.Ignored)
 }
+
+// RequireTaskDeliver returns nil only when the daemon affirmed it keeps the
+// task deliver mode a client is about to send; no choice ("") needs nothing.
+// An older daemon would drop "mail", so every run would keep typing into the
+// target, or store "prompt" as no choice, which a later daemon mails. Either
+// way the user's choice is lost, so "could not verify" refuses too, like a
+// host pick.
+func RequireTaskDeliver(label, mode string, resp PingResponse, pingErr error) error {
+	var supported bool
+	var lost string
+	switch mode {
+	case "mail":
+		supported, lost = resp.TaskDeliverMail, "store the task without it, so every run would keep typing its prompt into the session"
+	case "prompt":
+		supported, lost = resp.TaskDeliverPrompt, "store it as no choice, and the task would switch to af mail once the daemon is upgraded"
+	default:
+		return nil
+	}
+	if pingErr != nil {
+		return fmt.Errorf("%s %s was not sent: could not confirm the daemon keeps that delivery mode for tasks: %v", label, mode, pingErr)
+	}
+	if supported {
+		return nil
+	}
+	version := resp.Version
+	if version == "" {
+		version = "an unknown version that predates version reporting"
+	} else {
+		version = "v" + version
+	}
+	return fmt.Errorf("the daemon (%s) does not support %s %s: it would %s. "+
+		"Upgrade it and run `af daemon restart`, then retry; nothing was created or changed", version, label, mode, lost)
+}

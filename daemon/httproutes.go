@@ -1,11 +1,8 @@
 package daemon
 
 import (
-	"encoding/json"
 	"net/http"
 	"reflect"
-	"strings"
-	"time"
 )
 
 // The HTTP surface catalog (#1029 PR 5). httpRoutes is the SINGLE SOURCE OF
@@ -57,8 +54,9 @@ type HTTPRoute struct {
 	// config writes (GetConfig, SetConfigValue, UnsetConfigValue), host trust
 	// administration (ResetPushTrust), project registry mutations
 	// (RegisterProject, RebindProject, DeleteProject, SetProjectColor), the
-	// proposal surface, the mailbox (local only by contract), and the
-	// attach-coordination internals parked in internalHTTPRoutes.
+	// proposal surface beyond the five verbs an off-box session's working copy
+	// needs (#8654), and the attach-coordination internals parked in
+	// internalHTTPRoutes.
 	//
 	// THE CONTRACT is two conditions, not one:
 	//
@@ -291,7 +289,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
 		Path:           "/v1/HandoffSession",
-		Description:    "Continue a session in place under a different agent (to), another account for the same agent (account), or both (to and account). Keep its worktree and branch, and deliver a mission brief with the goal and existing work to the replacement conversation. Omit to to keep the current agent.",
+		Description:    "Continue a session in place under a different agent (to), another account for the same agent (account), or both (to and account). Keep its worktree and branch, and deliver a mission brief with the goal and existing work to the replacement conversation. Omit to to keep the current agent. A request that sets backend is refused here: a backend move has its own version-bound route.",
 		requestType:    reflect.TypeOf(HandoffSessionRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.handoffSessionScoped) },
 	},
@@ -323,7 +321,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		Path:           "/v1/SetAttention",
 		sandboxAllowed: true,
-		Description:    "Set (with an optional reason) or clear a session's attention request — the agent's explicit ask for the user. It clears when the user submits a line in the agent pane, dismisses it in the web UI, or when the agent starts work again after it went idle.",
+		Description:    "Set (with an optional reason) or clear a session's attention request — the agent's explicit ask for the user. It clears when the user submits a line in the agent pane, presses ! on the row in the TUI, dismisses it in the web UI, or when the agent starts work again after it went idle.",
 		requestType:    reflect.TypeOf(SetAttentionRequest{}),
 		// rpcHandlerCtx, not rpcHandler: a sandbox caller is constrained to its
 		// own session, like Snapshot's owner narrowing (#3056).
@@ -456,14 +454,14 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/HandoffStatus",
-		Description: "Report the auto-handoff rails: the resolved mode, whether the engine is observing, the durable halt record, refusal backoffs, and the recent-move ledger the switch-loop rail and move credits count.",
+		Description: "Report the auto-handoff rails: the resolved mode, whether the engine is observing, the durable halt record, refusal backoffs, the recent-move ledger the switch-loop rail and move credits count, and the carry quarantine.",
 		requestType: reflect.TypeOf(HandoffStatusRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffStatus) },
 	},
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/HandoffReset",
-		Description: "Clear one named auto-handoff rail record — halt, backoff, or moves — optionally scoped to one stable session identity.",
+		Description: "Clear one named auto-handoff rail record — halt, backoff, moves, or quarantine — optionally scoped to one stable session identity (backoff, moves) or one carried file or account home (quarantine).",
 		requestType: reflect.TypeOf(HandoffResetRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffReset) },
 	},
@@ -512,7 +510,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/UnsetConfigValue",
-		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, editor_origin_ports, require_token, require_loopback_token, allow_unauthenticated_network, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh, sandbox.binary) — exactly as `af config unset` does (both alias spellings, atomically).",
+		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, tab_origin_ports, require_token, require_loopback_token, allow_unauthenticated_network, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh, sandbox.binary, sandbox.push_credentials) — exactly as `af config unset` does (every alias spelling, atomically).",
 		requestType: reflect.TypeOf(UnsetConfigValueRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.UnsetConfigValue) },
 	},
@@ -539,18 +537,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.StartProposal) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/AttachProposal",
-		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
-		requestType: reflect.TypeOf(AttachProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AttachProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AttachProposal",
+		Description:    "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery). A sandbox credential must set working_copy, and gets no path or rules back.",
+		requestType:    reflect.TypeOf(AttachProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.attachProposalScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/DetachProposal",
-		Description: "Remove the session's proposal attachment and cursor, and close its Proposal tab.",
-		requestType: reflect.TypeOf(DetachProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.DetachProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/DetachProposal",
+		Description:    "Remove the session's proposal attachment and cursor, and close its Proposal tab.",
+		requestType:    reflect.TypeOf(DetachProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.detachProposalScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -567,11 +567,12 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RemoveProposalDoc) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ReadProposalDoc",
-		Description: "Read a proposal doc and the commit it is at, after committing its uncommitted edits as external.",
-		requestType: reflect.TypeOf(ReadProposalDocRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ReadProposalDoc) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ReadProposalDoc",
+		Description:    "Read a proposal doc and the commit it is at, after committing its uncommitted edits as external.",
+		requestType:    reflect.TypeOf(ReadProposalDocRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.readProposalDocScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -588,18 +589,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.WriteProposalDoc) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PullProposalChanges",
-		Description: "Return the edits to the session's proposal that it has not seen, then move its cursor.",
-		requestType: reflect.TypeOf(PullProposalChangesRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PullProposalChanges) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/PullProposalChanges",
+		Description:    "Return the edits to the session's proposal that it has not seen, then move its cursor.",
+		requestType:    reflect.TypeOf(PullProposalChangesRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.pullProposalChangesScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CheckpointProposal",
-		Description: "Commit the session's edits to its proposal as its own and move its cursor past them.",
-		requestType: reflect.TypeOf(CheckpointProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CheckpointProposal",
+		Description:    "Commit the session's edits to its proposal as its own and move its cursor past them. With working_copy, an off-box session's working copy is checkpointed instead: only the docs sent are committed, each merged with others' edits since its base commit, and one whose edits overlap comes back as a conflict and is not committed. A sandbox credential must set working_copy.",
+		requestType:    reflect.TypeOf(CheckpointProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkpointProposalScoped) },
 	},
 	// Agent mailbox (epic #8235 PR 2; design docs in the agent-mailbox
 	// proposal). Admitted to the sandbox scope in PR 7: a sandbox credential
@@ -648,6 +651,72 @@ var httpRoutes = []HTTPRoute{
 		Description:    "Close the calling session's current dispatch and mail its finish type (done|failed|blocked), summary and payload to the session's effective report_to, reply_to naming the dispatch. A sessionless caller is refused — it has no report_to. For a sandbox credential the calling session is the bound one.",
 		requestType:    reflect.TypeOf(FinishDispatchRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.finishDispatchScoped) },
+	},
+	// Structured questions (#8448, `af ask`): questions and answers are mail
+	// messages, so they carry the mailbox's identity rules and its sandbox
+	// admission — a bound credential asks, reads and answers as its bound
+	// session, in that session's project, exactly as a local session does.
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AskQuestion",
+		Description:    "Store a structured question (question, header, 1–8 options, multi, allow_other) and return its id at once — the asker polls GetQuestion. `to` is human (the default) or one session title; the asker is daemon-stamped from the caller. A question to human raises \"needs you\" on the asking session.",
+		requestType:    reflect.TypeOf(AskQuestionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.askQuestionScoped) },
+	},
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/GetQuestion",
+		Description:    "Return one question with its state (open or answered) and answer. wait_ms holds the request, bounded, until it is answered. Only the asker and the addressee may read it.",
+		requestType:    reflect.TypeOf(GetQuestionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getQuestionScoped) },
+	},
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListQuestions",
+		Description:    "List the questions the caller asked or must answer, oldest first (order newest reverses it); state is open (default), answered or all. from keeps one asker by title and from_session_id by session id (a question stored before ids were recorded falls back to from and since), since keeps questions asked at or after a time, and limit keeps the newest n (total counts every match). all_projects spans every project's mailbox and is for the human caller only.",
+		requestType:    reflect.TypeOf(ListQuestionsRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listQuestionsScoped) },
+	},
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AnswerQuestion",
+		Description:    "Answer a question with choices (option labels) and/or free text. Only the addressee answers: a question to human only the human caller, never an agent session; no one answers their own. The first answer stands — a second is refused (409). Answering clears the \"needs you\" request that question raised, and only that one.",
+		requestType:    reflect.TypeOf(AnswerQuestionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.answerQuestionScoped) },
+	},
+	// Web notifications (#8796). Not sandboxAllowed: a sandbox's callback
+	// credential never reaches them.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsKey",
+		Description: "Return the daemon's VAPID public key (base64url) for a browser to subscribe to web notifications with. Generates the key on first use; contacts nothing.",
+		requestType: reflect.TypeOf(NotificationsKeyRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsKey) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsSubscribe",
+		Description: "Turn web notifications on for one device: its PushSubscription endpoint (https, public address) and keys. Repeating it for the same endpoint refreshes the keys and keeps the opt-in time; requests already open then are not announced to it.",
+		requestType: reflect.TypeOf(NotificationsSubscribeRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsSubscribe) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsUnsubscribe",
+		Description: "Turn web notifications off for the device with this endpoint. Unknown endpoints are ignored.",
+		requestType: reflect.TypeOf(NotificationsUnsubscribeRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsUnsubscribe) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsTest",
+		Description: "Send one test notification to the device with this endpoint, and only to it. Reports whether the push service accepted it, and if not, a fixed error class.",
+		requestType: reflect.TypeOf(NotificationsTestRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsTest) },
 	},
 	// Tasks.
 	{
@@ -749,6 +818,23 @@ var internalHTTPRoutes = []HTTPRoute{
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.handoffSessionScoped) },
 	},
 	{
+		// Not sandbox-allowed: a session inside a sandbox cannot move a session
+		// between backends (#8656).
+		Method:      http.MethodPost,
+		Path:        "/v1/" + BackendMoveHandoffMethod,
+		Description: "Version-bound transport for a backend move (HandoffSession with backend). Not served to sandbox callers.",
+		requestType: reflect.TypeOf(HandoffSessionRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSessionBackend) },
+	},
+	{
+		// Not sandbox-allowed, like the move it previews (#8656).
+		Method:      http.MethodPost,
+		Path:        "/v1/" + CheckSessionMoveMethod,
+		Description: "Check whether a session can move to a backend now, moving nothing: every refusal, and a move back's ignored files. Not served to sandbox callers.",
+		requestType: reflect.TypeOf(HandoffSessionRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckSessionMove) },
+	},
+	{
 		Method:      http.MethodPost,
 		Path:        "/v1/Preview",
 		Description: "Capture a session tab's content (daemon-sole-capturer render path for the TUI: remote/scroll/preview).",
@@ -774,6 +860,17 @@ var internalHTTPRoutes = []HTTPRoute{
 	// to the sandbox scope, and its handler answers only the caller's own session,
 	// only over the dedicated sandbox endpoint, and only for that session's own
 	// origin (push_credential.go).
+	// af's Claude SessionStart hook reports the conversation the agent tab is
+	// on (#8670); internal, as af's own hook is the only caller. A sandbox
+	// reports for its own session, forwarded to the agent-server owning the pane.
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/FollowClaudeConversation",
+		Description:    "Record the conversation a Claude session's agent tab reports from af's SessionStart hook. The report must come from that tab's pane generation; a sandbox credential reports only for its own session. retry asks the hook to report again once an operation settles.",
+		requestType:    reflect.TypeOf(FollowClaudeConversationRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.followClaudeConversationScoped) },
+	},
 	{
 		Method:         http.MethodPost,
 		Path:           "/v1/GitCredential",
@@ -862,90 +959,4 @@ func HTTPRoutes() []HTTPRoute {
 	out := make([]HTTPRoute, len(httpRoutes))
 	copy(out, httpRoutes)
 	return out
-}
-
-// maxRequestNestDepth bounds the recursive walk. Request payloads are shallow;
-// this only stops a self-referential type from looping.
-const maxRequestNestDepth = 3
-
-// jsonFieldPaths returns a request struct's JSON field paths in declaration
-// order, descending into struct-typed fields and joining with ".".
-//
-// Slices and maps are NOT descended: their element shape is a separate question
-// from "what keys does this body take", and rendering `tasks[].id` in a
-// reference that has no array syntax elsewhere would invent notation. Pointers
-// are followed, since a *T body field is the same object shape as T.
-func jsonFieldPaths(t reflect.Type, depth int) []string {
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t == nil || t.Kind() != reflect.Struct || depth > maxRequestNestDepth {
-		return nil
-	}
-	var paths []string
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.PkgPath != "" { // unexported
-			continue
-		}
-		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		paths = append(paths, name)
-
-		ft := f.Type
-		for ft.Kind() == reflect.Pointer {
-			ft = ft.Elem()
-		}
-		if ft.Kind() != reflect.Struct || isOpaqueJSONStruct(ft) {
-			continue
-		}
-		for _, nested := range jsonFieldPaths(ft, depth+1) {
-			paths = append(paths, name+"."+nested)
-		}
-	}
-	return paths
-}
-
-// isOpaqueJSONStruct reports structs that marshal as a single value despite being
-// structs, so their internals are not keys a caller sets. time.Time is the one
-// that matters here; anything implementing json.Marshaler is treated the same,
-// because whatever it emits is not its field layout.
-func isOpaqueJSONStruct(t reflect.Type) bool {
-	if t == reflect.TypeOf(time.Time{}) {
-		return true
-	}
-	marshaler := reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	return t.Implements(marshaler) || reflect.PointerTo(t).Implements(marshaler)
-}
-
-// jsonFields returns the JSON body field names of an RPC request struct in
-// declaration order, deriving the catalog's request_fields straight from the
-// wire structs so they can never drift from what the server decodes. Unexported
-// fields (net/rpc's gob and encoding/json both skip them) and json:"-" fields
-// are omitted.
-func jsonFields(t reflect.Type) []string {
-	if t == nil {
-		return nil
-	}
-	var fields []string
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.PkgPath != "" { // unexported
-			continue
-		}
-		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		fields = append(fields, name)
-	}
-	return fields
 }

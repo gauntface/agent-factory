@@ -202,11 +202,10 @@ func startHTTPServer(manager *Manager, scheduler *taskScheduler, watchers *watch
 	var sandboxEP *sandboxEndpoint
 	if epPath, pathErr := SandboxEndpointSocketPath(); pathErr != nil {
 		log.WarningLog.Printf("daemon sandbox callback endpoint disabled: %v", pathErr)
-	} else if ep, epErr := startSandboxEndpoint(mux, &manager.sandboxTokens, epPath); epErr != nil {
+	} else if ep, epErr := manager.startSandboxCallbackEndpoint(mux, epPath); epErr != nil {
 		log.WarningLog.Printf("daemon sandbox callback endpoint disabled: %v", epErr)
 	} else {
 		sandboxEP = ep
-		manager.setSandboxEndpointSocket(epPath)
 	}
 
 	var closeOnce sync.Once
@@ -294,6 +293,8 @@ func newHTTPMux(cs *controlServer) *http.ServeMux {
 	// W5.2: the operator-token-authenticated mint of a session's editor-origin
 	// bootstrap URL for remote viewers. POST, not GET: it allocates.
 	mux.HandleFunc("POST /v1/editor-origin", cs.editorOriginHandler)
+	// #8816: the same mint for one local web tab's own origin on the shared pool.
+	mux.HandleFunc("POST /v1/tab-origin", cs.tabOriginHandler)
 
 	// The web-tab reverse proxy: not a JSON-envelope RPC (it relays a dev
 	// server's raw HTTP/asset/WS traffic), so it is registered directly here like

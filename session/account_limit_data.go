@@ -80,6 +80,14 @@ type AccountSwapData struct {
 	// to be launched again gives up on the resume rather than retrying it
 	// forever: the new account may be unable to run it.
 	CarriedLaunchStarted bool `json:"carried_launch_started,omitempty"`
+	// RequireCarry marks a swap made under require_carry (#6776) and records
+	// the identity and conversation it left. Every path after the checkpoint
+	// that would start the replacement on a fresh conversation — a copy that
+	// can no longer land, a carried launch that died — returns the session to
+	// this origin instead (RevertRequiredCarry). Durable, so a daemon restart
+	// honours it. Nil on every other swap and on records older than the
+	// field, which keep the stated fresh start.
+	RequireCarry *AccountSwapOrigin `json:"require_carry,omitempty"`
 	// LaunchedConversationID binds the replacement's started-panes proof to
 	// the id the panes started on: markAccountSwapReplacementPanesStarted
 	// stamps ConversationID there when they spawn (CarriedConversationID for
@@ -108,6 +116,11 @@ type AccountSwapData struct {
 	// predates this field and cannot be re-verified; the operator exits still
 	// apply.
 	MissionDeliveryAttemptAt time.Time `json:"mission_delivery_attempt_at,omitempty"`
+	// RecoveryFailures counts the committed swap's retries that started from a
+	// recorded death and failed with the runtime still gone (#8498). Durable
+	// so a daemon restart cannot grant a fresh budget: at the daemon's budget
+	// the swap fails terminally instead of sitting Lost with nothing retrying.
+	RecoveryFailures int `json:"recovery_failures,omitempty"`
 	// OriginalStartupStateUnknown preserves the real lifecycle value while
 	// ForStorage projects a pending replacement through the startup-unknown
 	// fence understood by the immediately previous release. A current reader

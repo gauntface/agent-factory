@@ -112,6 +112,9 @@ func (m *home) handleEnter() (tea.Model, tea.Cmd) {
 	if err := interactiveGuard(selected); err != nil {
 		return m, m.handleGuardResult(err)
 	}
+	if cmd, ok := m.openDocsViewIfDocsTab(selected, m.store.ActiveTab()); ok {
+		return m, cmd
+	}
 	if err := webTabAttachGuard(selected, m.store.ActiveTab()); err != nil {
 		return m, m.handleNotice(err)
 	}
@@ -158,11 +161,22 @@ func interactiveGuard(inst *session.Instance) error {
 		}
 		return fmt.Errorf("session '%s' was killed and is pending deletion", inst.Title)
 	}
-	if inst.GetInFlightOp() == session.OpRestoring {
-		// Restore in flight (#1210/#1300): archived rows are re-homed into
-		// Instances while the daemon moves/spawns, and Lost/Dead rows keep their
-		// unavailable liveness until recovery completes.
-		return fmt.Errorf("session '%s' is being restored", inst.Title)
+	if reason := inst.InertReason(); reason != "" {
+		// A managed-but-inert row (#4394): an unconfirmed startup, or a
+		// committed account swap whose own retry owns the runtime. The web
+		// refuses to open these; the TUI refuses with the same words its
+		// selected row already shows (#8449 TP-10), rather than letting an
+		// unconfirmed startup fall through to the liveness probe below.
+		return fmt.Errorf("session '%s' %s", inst.Title, reason)
+	}
+	if err := inFlightOpNotice(inst); err != nil {
+		// Every other in-flight op owns the runtime Enter/attach would bind
+		// (#8766): a restore re-homes the row (#1210/#1300); a handoff, resume or
+		// move stops and starts it. The web fences all of them; refuse with the
+		// copy the other row verbs use. OpCreating and the teardown ops are
+		// answered above. A new op must be added to inFlightOpNotice, which
+		// returns nil for an op it does not name.
+		return err
 	}
 	if inst.GetLiveness() == session.LiveLost {
 		// Lost (#1108): the backing tmux session vanished with no kill on
@@ -285,6 +299,9 @@ func (m *home) handleAttach() (tea.Model, tea.Cmd) {
 	if err := interactiveGuard(selected); err != nil {
 		return m, m.handleGuardResult(err)
 	}
+	if cmd, ok := m.openDocsViewIfDocsTab(selected, m.store.ActiveTab()); ok {
+		return m, cmd
+	}
 	if err := webTabAttachGuard(selected, m.store.ActiveTab()); err != nil {
 		return m, m.handleNotice(err)
 	}
@@ -310,7 +327,9 @@ func webTabAttachGuard(inst *session.Instance, tabIdx int) error {
 	case session.TabKindVSCode:
 		return fmt.Errorf("this is a VS Code tab — view it in the web UI; a terminal can't render the editor")
 	case session.TabKindDocs:
-		return fmt.Errorf("this is a Proposal tab — the proposal editor is web only; view it in the web UI")
+		// Reached only for a Docs tab that names no proposal: every other one
+		// opens the read-only Docs view before this guard runs (#8449 TP-9).
+		return fmt.Errorf("this Proposal tab names no proposal — edit proposals in the web UI")
 	default:
 		return nil
 	}

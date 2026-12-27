@@ -71,6 +71,8 @@ var keyEffectClasses = map[string]EffectClass{
 	"remote_env":                     EffectAppliedLive,
 	"on_archive_command":             EffectAppliedLive,
 	"move_cmd":                       EffectAppliedLive,
+	"archive_cleanup_command":        EffectAppliedLive,
+	"archive_cleanup_after":          EffectAppliedLive,
 	"sandbox_agent_config":           EffectAppliedLive,
 	"worktree_root":                  EffectAppliedLive,
 	"projects_root":                  EffectAppliedLive,
@@ -91,6 +93,7 @@ var keyEffectClasses = map[string]EffectClass{
 	"sandbox.push_credentials":       EffectAppliedLive,
 	"hosts":                          EffectAppliedLive,
 	"default_host":                   EffectAppliedLive,
+	"default_backend":                EffectAppliedLive,
 	// The network listener keys apply live since #2480 PR2: require_token /
 	// require_loopback_token / cors_allowed_origins are read per request
 	// (livePosture), and listen_addr / preview_listen_addr rebind in place
@@ -99,9 +102,13 @@ var keyEffectClasses = map[string]EffectClass{
 	// the success case; the runtime outcome overrides the notice on failure.
 	"network.listen_addr":         EffectAppliedLive,
 	"network.preview_listen_addr": EffectAppliedLive,
-	// The editor-origin pool is read when a session's editor origin is first
-	// allocated and its listener bound; listeners already up keep serving.
-	"network.editor_origin_ports":    EffectNextDaemonStart,
+	// The tab-origin pool is read from the live config on every allocation
+	// (tabPortFor), and the web UI asks for a tab's origin on every load, so a
+	// saved pool, the first one included, is used at each tab's next load with
+	// no restart (#8816). Listeners bound for an earlier pool stay up until the
+	// daemon restarts. ApplyConfig checks the new ports can be bound and reports
+	// those that cannot; when none can, the key is reported as not in effect.
+	"network.tab_origin_ports":       EffectAppliedLive,
 	"network.require_token":          EffectAppliedLive,
 	"network.require_loopback_token": EffectAppliedLive,
 	// The #5137 opt-in is posture, not an address, but reconcile consults it on
@@ -500,5 +507,11 @@ func EffectNotice(key string, outcome ApplyOutcome) string {
 // the wrong sentence — or forget that this sentence exists. The wording itself is
 // unchanged; it is user-visible.
 func listenerRebindDeferredNotice(key string) string {
+	if key == "network.tab_origin_ports" {
+		// No socket was rebound: the pool is read per allocation, so it is in
+		// force, but no port of it can be bound now, and a port that frees up is
+		// used with no restart.
+		return "Saved — no port in network.tab_origin_ports can be bound on loopback right now, so no tab gets an origin of its own until one is free (see the warning for the reason)."
+	}
 	return fmt.Sprintf("Saved — %s could not be applied to the running daemon; it takes effect on the next daemon start (see the warning for the reason).", key)
 }

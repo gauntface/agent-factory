@@ -3,6 +3,7 @@ package tree
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,9 +66,54 @@ func TestStatusGlyphLegendCoversEveryStatusIcon(t *testing.T) {
 		}
 	}
 
+	// A settled Ready row also re-buckets by its mechanical idle reason
+	// (#8449 TP-3): the reason swaps the drawn glyph without touching the
+	// enums above, so sweep every prompt-delivery status — with and without
+	// pane churn, which is what derives each ready-row reason — the same way.
+	attemptedAt := time.Now().Add(-time.Minute)
+	for _, status := range []session.PromptDeliveryStatus{
+		session.PromptDelivered,
+		session.PromptNotDelivered,
+		session.PromptSentUnverified,
+		session.PromptCouldNotConfirm,
+		session.PromptDeliveryStatus("unforeseen-future"),
+	} {
+		for _, churn := range []bool{false, true} {
+			inst := newInst()
+			inst.SetStatusForTest(session.Ready)
+			require.True(t, inst.RecordPromptAttempt(status, attemptedAt))
+			if churn {
+				_, epoch := inst.InFlightOpAndEpoch()
+				require.True(t, inst.RecordPaneChurnAtEpoch(attemptedAt.Add(time.Second), epoch))
+			}
+			if tail := statusTail(t, inst); tail != "e" {
+				assert.Truef(t, icons[tail],
+					"idle reason from delivery status %q (churn=%v) draws %q — missing from StatusGlyphs()",
+					status, churn, tail)
+			}
+		}
+	}
+
 	// The needs-you mark outranks the liveness glyph on a live row.
 	att := attentionInstance(t, session.Ready, "probe")
 	assert.Equal(t, strings.TrimSpace(AttentionIcon), statusTail(t, att))
 	assert.True(t, icons[strings.TrimSpace(AttentionIcon)],
 		"the attention mark is missing from StatusGlyphs()")
+}
+
+// TestStatusGlyphLegendNamesEachIconOnce is #8568: dead and broken drew the
+// same ○ on two legend rows, a distinction the legend could not show. Each
+// icon gets one row; the shared ○ names every state it covers and where the
+// row says which one it is.
+func TestStatusGlyphLegendNamesEachIconOnce(t *testing.T) {
+	seen := map[string]bool{}
+	for _, g := range StatusGlyphs() {
+		require.Falsef(t, seen[g.Icon], "icon %q has more than one legend row", g.Icon)
+		seen[g.Icon] = true
+		if g.Icon == strings.TrimSpace(deadIcon) {
+			for _, want := range []string{"dead", "broken", "process exited", "kill pending", "prompt not delivered", "detail line"} {
+				assert.Containsf(t, g.Meaning, want, "the ○ row must name %q", want)
+			}
+		}
+	}
 }

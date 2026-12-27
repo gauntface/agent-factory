@@ -75,7 +75,7 @@ var (
 // target has detached (#1586). Var so tests can shrink it.
 var cronDeferPollInterval = 1 * time.Second
 
-// deliverTaskPrompt delivers one rendered prompt for a task and returns the
+// deliverTaskPromptRun delivers one rendered prompt for a task and returns the
 // status string to record on it. With TargetSession empty it creates a fresh
 // session per run (the historical task behavior, status "started"). With
 // TargetSession set it sends the prompt into that session (status "sent"), or
@@ -90,22 +90,6 @@ var cronDeferPollInterval = 1 * time.Second
 // StatusDeferredAttached instead of pasting into the user's in-progress input
 // (#1586). Callers that can catch up a held delivery pass true; a forced final
 // attempt passes false.
-func deliverTaskPrompt(t *task.Task, prompt string, deferWhileAttached bool) (string, error) {
-	status, _, err := deliverTaskPromptOutcome(t, prompt, deferWhileAttached)
-	return status, err
-}
-
-// deliverTaskPromptOutcome adds the one fact a watch task needs beyond the
-// public run status: whether a newly parked session already retained this exact
-// prompt for resume. Such a prompt must not also enter the watch replay queue.
-func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bool) (string, bool, error) {
-	var run task.RunKey
-	return deliverTaskPromptRun(t, prompt, deferWhileAttached, &run)
-}
-
-// deliverTaskPromptRun is deliverTaskPromptOutcome that also reports the run's
-// identity through run when the delivery created a session (zero for a send
-// into a target session): the key its status write must carry (#5661).
 func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, run *task.RunKey) (string, bool, error) {
 	_, err := config.LoadConfig()
 	if err != nil {
@@ -212,6 +196,11 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 		// attached to the target so it never pastes into and submits the user's
 		// in-progress input (#1586). The caller decides how a hold is handled.
 		DeferWhileAttached: deferWhileAttached,
+		// The stored choice: mail stores the prompt as af mail from task:<id>
+		// (daemon/task_mail.go), prompt types it, and no choice is resolved
+		// against the target under the delivery lock (resolveTaskDelivery).
+		Deliver:     t.DeliveryMode(),
+		MailSubject: task.MailSubject(*t),
 	})
 	if err != nil {
 		// A committed auto-create is a durable mutation, not a clean delivery
@@ -235,6 +224,16 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 			return "", false, err
 		}
 		wrapped := fmt.Errorf("failed to deliver prompt to target session %q: %w", target, err)
+		// A watch event's refusal re-queues for replay rather than failing a
+		// run, so the row would otherwise never say the mail was refused —
+		// the body bound and the unhandled cap must fail visibly, not hide
+		// behind a replay (cron records its errored run in RunTask's defer).
+		if t.IsWatch() && isTaskMailRefusal(err) {
+			now := nowFunc()
+			if _, serr := updateWatchTaskStatus(t.ID, &now, "errored: "+err.Error(), target); serr != nil {
+				log.ErrorLog.Printf("task %s: failed to record the mail refusal: %v", t.ID, serr)
+			}
+		}
 		// A refusal because the target is Lost or Dead counts toward the task's
 		// consecutive-refusal run (#8150): the recording lives on the row, so it
 		// survives a daemon restart, and crossing the threshold stamps
@@ -303,6 +302,13 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 	// here, at the status write's owner, rather than "started" — the same
 	// verdict the create-per-run branch already reports. Without this a
 	// provably-undelivered auto-created run reads as healthy.
+	if status == TaskStatusMailed {
+		if mark, ok := taskParkedDeliveries.end(t.ID); ok {
+			log.InfoLog.Printf("task %s: parked delivery to target session %q ended (%s)", t.ID, mark.target, status)
+		}
+		log.InfoLog.Printf("task %s mailed its prompt to target session %q", t.ID, target)
+		return status, false, nil
+	}
 	if result.sessionID != "" && result.lastPromptDeliveryStatus == session.PromptNotDelivered {
 		log.InfoLog.Printf("task %s auto-created target session %q but its prompt provably did not land", t.ID, target)
 		return taskStatusErroredPromptUndelivered, false, nil
@@ -332,7 +338,7 @@ func taskParkedLogMessage(taskID, title string) string {
 	return fmt.Sprintf("task %s parked at a usage limit as instance %q; waiting for the limit window to reset", taskID, title)
 }
 
-// deliverCronTaskPrompt delivers a cron task's prompt, waiting out a #1586
+// deliverCronTaskPromptRun delivers a cron task's prompt, waiting out a #1586
 // deferral (a TUI is attached to the target) so the occurrence is caught up on
 // detach rather than silently skipped — cron has no durable event queue the way
 // watch does. It re-attempts on cronDeferPollInterval with the deferral ALWAYS
@@ -346,13 +352,8 @@ func taskParkedLogMessage(taskID, title string) string {
 // daemon's pause lease auto-expires if the TUI dies (statusPollLease), so a
 // crashed/stale client can never wedge the delivery — it lands on the next poll
 // once the lease lapses.
-func deliverCronTaskPrompt(t *task.Task, prompt string) (string, error) {
-	var run task.RunKey
-	return deliverCronTaskPromptRun(t, prompt, &run)
-}
-
-// deliverCronTaskPromptRun is deliverCronTaskPrompt that also reports the run's
-// identity (see deliverTaskPromptRun).
+//
+// run reports the delivery's run identity (see deliverTaskPromptRun).
 func deliverCronTaskPromptRun(t *task.Task, prompt string, run *task.RunKey) (string, error) {
 	for {
 		status, _, err := deliverTaskPromptRun(t, prompt, true, run)

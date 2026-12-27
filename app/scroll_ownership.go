@@ -81,4 +81,15 @@ func (m *home) syncPaneScrollOwners() {
 func (m *home) syncScrollHint() {
 	w, _ := m.focusedContentPane()
 	m.menu.SetScrollAvailable(w != nil && w.ScrollOwner() == ui.ScrollOwnerHostHistory)
+	m.syncAttentionHint()
+}
+
+// syncAttentionHint feeds the interactive status bar's fleet attention count
+// (#8449 TP-4): while keys forward into a pane the rail is hidden, so the bar
+// carries the count the web's drawer owns ("· N need attention"). It counts
+// with tree.AttentionShown — the predicate the row's "!" mark paints from —
+// over the same live partition the Sessions header counts, so the bar's claim
+// and the rail's marks never disagree.
+func (m *home) syncAttentionHint() {
+	m.menu.SetAttentionCount(m.liveAttentionCount())
 }

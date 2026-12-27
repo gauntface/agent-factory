@@ -152,8 +152,11 @@ code, never by `error.message`, whose wording may change.
 
 `error.code: "mail_refusal"` and `error.code: "mail_unhandled_cap"` (always
 with `daemon_rejected: true`) are the mail routes' refusal categories — the
-same classes `af mail`'s exit codes map: `mail_unhandled_cap` is the
-10,000-unhandled store cap (status `507`); every other `mailError` is
+same classes `af mail`'s exit codes map: `mail_unhandled_cap` is a full
+recipient mailbox (status `507`): one recipient of the message already holds
+10,000 messages it has not handled. Only that mailbox's mail is refused, and
+the message names it; the recipient makes room by running `af mail check`.
+Every other `mailError` is
 `mail_refusal`. A sandbox credential's response scrub may replace
 `error.message`, so the code — not the text — is the contract a remote
 caller classifies by.
@@ -298,7 +301,10 @@ not list. They fall into three groups:
   `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff transport),
   `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
   confirmations: the off-box TUI's remote measurement of what a kill destroys,
-  and the web client's local kept-branch lookup), and `POST /v1/GitCredential`
+  and the web client's local kept-branch lookup), `POST /v1/FollowClaudeConversation`
+  (the report af's Claude `SessionStart` hook sends when a Claude session's agent
+  tab starts or moves to a conversation; a sandbox credential reports only for its
+  own session), and `POST /v1/GitCredential`
   (the push credential a sandbox session's own git credential helper asks for).
   `GitCredential` answers only a sandbox
   session's own callback credential, only on the dedicated sandbox callback
@@ -315,13 +321,23 @@ not list. They fall into three groups:
   bound session IS the caller — `from` is always its title (a request `from` is
   refused), the mailbox read is always its own, and the project is always its
   own — the same rules a local session lives under, with nothing narrower.
+  The question routes (`AskQuestion`, `GetQuestion`, `ListQuestions`,
+  `AnswerQuestion`) follow the same rule: the bound session asks and answers as
+  itself, so it can never answer a question to `human` (see
+  [Questions](#questions-af-ask)). Five proposal routes (`AttachProposal`,
+  `DetachProposal`, `ReadProposalDoc`, `PullProposalChanges`,
+  `CheckpointProposal`) are in that scope for an off-box session's working copy
+  of its proposal: the bound session attaches, reads only its attached
+  proposal, pulls and checkpoints as itself, in its own project, and gets no
+  daemon-host path back (see "Sandbox credential" in
+  `docs/dev/proposals/proposal-mode/api.md`).
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
   account-login stream `GET /v1/account-login/stream` (bare-session PTY WebSockets
   that serve no Instance); `GET /v1/auth-info`, the tokenless probe that reports
   whether this peer must present a token (see
-  [remote daemon access](remote-http-auth.md)); `GET /v1/preview-auth`; `POST /v1/editor-origin`, which mints a session's editor-origin bootstrap URL for a remote viewer (see [Web UI](web.md#per-session-editor-origins-for-remote-viewers)); and the
+  [remote daemon access](remote-http-auth.md)); `GET /v1/preview-auth`; `POST /v1/editor-origin`, which mints a session's editor-origin bootstrap URL for a remote viewer (see [Web UI](web.md#per-tab-origins-for-remote-viewers)); `POST /v1/tab-origin?session=<id>&tab=<tab id>`, the same for one local web tab, which answers `409` with error code `port_pool_full` when every pool port belongs to a live tab; and the
   web-tab reverse proxy under `/v1/webtab/`.
 - **The profiling endpoint**, `GET /v1/debug/pprof/{profile}`, when it is switched
   on. It is **off by default**, is served on **this socket only** and never on
@@ -343,7 +359,7 @@ never empty text. For other tabs, scrollback, or raw escapes, use
 `af sessions preview`.
 
 **Response shapes.** These are not part of the generated request-field catalog,
-so they are documented here. `CreateSession` returns `{ "instance": <session> }`;
+so they are documented here. `CreateSession` returns `{ "instance": <session>, "backend_note"?: "…" }` — `backend_note` is present when the repo's checked-in `backend` overrode the caller's `default_backend`, and says where the session actually runs; `ListBackends` reports the same as `default_note`, beside `default_source` (why `default` is the default);
 `Snapshot` returns `{ "instances": [<session>…] }`;
 `ArchiveSession` returns `{ "ok": true, "archived_path": "…", "instance": <session> }` — `instance` is the committed post-archive row (the same projection `Snapshot` serves), so `status_name`/`liveness_name` read `archived` without a second read; `archived_workspace` names where an off-box session's work went, absent for a local archive.
 `RestoreArchived` returns `{ "ok": true, "worktree_path": "…" }`;
@@ -351,6 +367,10 @@ so they are documented here. `CreateSession` returns `{ "instance": <session> }`
 `sent-unverified` means the paste and Enter were accepted while a readable pane
 did not render exact prompt content; `could-not-confirm` means the pane observer
 itself was unavailable. Neither status claims delivery.
+A send the session's host refuses at the dial is held for up to 5 minutes while
+af reconnects the host, then either goes through or fails with an error saying
+nothing was sent, so a `SendPrompt` client needs a longer timeout; nothing is
+sent once the client gives up.
 `PruneSessions` returns
 `{ "ok": true, "older_than": "<duration>", "archived_before": "<rfc3339>", "candidates": [<entry>…], "skipped"?: [<entry>…], "reclaimable_bytes": <int>, "warnings"?: [<string>…] }`:
 without `"apply"` it is the read-only dry run for the archived-session
@@ -466,6 +486,9 @@ same value, so a payload can be read without consulting Go source:
 | `liveness` | `liveness_name` | `running`, `ready`, `lost`, `dead`, `archived`, `limit-reached` |
 | `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode`, `docs` |
 
+`liveness` alone is not "is it idle": a row being created already reads
+`ready`. See **`in_flight_op`** below for the rule.
+
 The twins are **always present** — never omitted, even when the integer beside
 them is (`liveness` carries `omitempty`) — and they are derived by whichever
 binary encodes the payload rather than stored, so a record read off disk or
@@ -522,7 +545,7 @@ work. The vocabulary is closed:
 | `process-exited` | The agent process is gone — the row's liveness is Lost or Dead. |
 | `restore-gave-up` | The process is gone and automatic Lost-session recovery has stopped — it exhausted its failed-attempt budget, it confirmed enough restore-and-die cycles to conclude the agent cannot stay up, or a requested archive left the row fenced because the user asked for the session to stop. See `lost_restore_failure` below for the verdicts. |
 | `restore-waiting-on-environment` | The process is gone and automatic Lost-session recovery is parked on an environmental failure — a condition outside the session itself, such as a full disk, not a session defect — and retries on a capped backoff without spending the structural attempt budget. See `lost_restore_wait` below. |
-| `prompt-not-delivered` | The last prompt send observed that the prompt did not arrive. |
+| `prompt-not-delivered` | The prompt from the last send did not reach the agent — proven at send time, or by a post-reconnect settlement that read the prompt still staged in the composer. |
 | `delivery-unconfirmed` | The last send ended `sent-unverified` or `could-not-confirm` (uncertainty, not failure — see `SendPrompt` above), and no pane change has been observed since. |
 | `no-pane-change-since-delivery` | The last prompt was delivered, and the pane has not changed since. |
 | `settled-after-pane-change` | The row settled back to Ready, and the pane changed *after* the last prompt attempt. When later churn resolves an unconfirmed send, this is all af reports — it never retroactively claims delivery (#3162). |
@@ -554,13 +577,20 @@ before it existed):
   `archive did not finish — retry the archive, or restore the session to
   resume it`. The session stays down until the archive is retried or the
   session is restored; the automatic loop never restarts it.
+- **`account-swap-did-not-finish`** — a committed account swap's replacement
+  kept dying after the runtime was lost, so af retired the swap without
+  delivering its handoff notice (#8498). `attempts` counts the failed
+  relaunches (3), and `error` begins `account swap from … to … did not
+  finish`. The session keeps the incoming account; it stays down until it is
+  restored, and the automatic loop never restarts it.
 
 The confirmed-flap count is in-memory evidence only: it does not survive a
 daemon restart the way this record does, and a restart re-opens the count at
 zero while the durable verdict stands.
 
 Clients that render a row detail should prefer the verdict-aware form: for
-`kind: "archive-did-not-finish"` show `error` as written; for absent or
+`kind: "archive-did-not-finish"` or `kind: "account-swap-did-not-finish"` show
+`error` as written; for absent or
 unknown `kind` show `restore gave up after N attempt(s): error`. Rows with an
 unrecognized `kind` are still terminal fences — the verdict vocabulary is
 open, the fence semantics are not.
@@ -604,13 +634,24 @@ row, not a state to filter or branch lifecycle decisions on.
 **`in_flight_op`** (integer, omitted when `0`) — the client/executor operation
 overlaid on the row's liveness right now: `1` creating, `2` killing,
 `3` archiving, `4` restoring, `5` a handoff between its outgoing and incoming
-runtime, `6` a limit resume re-spawning the runtime. It is process-local by
-design — disk writers scrub it before persistence, so a record read off disk or
-a row after a daemon restart reports none even when a recovery is genuinely
-mid-flight — and it can legitimately disagree with a request the client just
+runtime, `6` a limit resume re-spawning the runtime, `7` a backend move between
+its source and destination runtimes. It is process-local by design — disk
+writers scrub it before persistence, so a record read off disk or a row after a
+daemon restart reports none even when a recovery is genuinely mid-flight (the
+exceptions are rebuilt from the row's durable records on load, so a restarted
+row still reports them: `7`, from its move record, and `5`, from a pending
+handoff mission whose delivery the daemon still owns) — and it can legitimately
+disagree with a request the client just
 sent, since the op may have been raised after the snapshot was taken. Read it
 to explain why a row is ignoring a gesture; never read its absence as proof
 that nothing is in flight.
+
+**Read `liveness` together with `in_flight_op`.** A non-zero `in_flight_op`
+means the row is in motion whatever its `liveness` says: a session still being
+created reports `liveness: 2` (`ready`) until its create confirms the agent
+live, and a row mid-restore or mid-handoff keeps its last liveness. Treat a row
+as idle only when `liveness_name` is `ready` **and** `in_flight_op` is `0` — the
+rule `af sessions watch` applies (#8317).
 
 **`pending_account_swap`** (object, omitted when absent) — an account swap
 whose replacement runtime still owes the session its notice and stored task.
@@ -640,11 +681,16 @@ matches the session's account selection. A committed dead row on an unsupported
 backend or with selection drift, like an uncommitted dead row whose `to` never
 landed, instead reaches the restore refusal, which names `--delivered` (while
 still confirmable) and `kill`, never `handoff --account`. `--delivered` excludes
-`PromptNotDelivered`, and on a recorded-dead row that verdict does not belong
-to automatic recovery — status refresh skips recorded-gone pending swaps and
-the limit scheduler never auto-resumes a recorded-dead row — so a committed
-dead row needs an explicit `restore` and an uncommitted one's refusal leaves
-only `kill`.
+`PromptNotDelivered`. Status refresh skips recorded-gone pending swaps, but the
+limit scheduler owns a **committed** dead row whose verdict permits a resend
+(never attempted, or positively not delivered): it retries the committed swap
+with backoff, and after 3 relaunches that leave the runtime gone it retires
+the swap without its notice, leaving the row Lost with a
+`lost_restore_failure` of kind `account-swap-did-not-finish` (#8498). The
+plain `af sessions restore <title>` then resumes it under the committed
+account. A committed dead row whose verdict may already have landed still
+needs an explicit `restore` or `--delivered`, and an uncommitted one's refusal
+leaves only `kill`.
 The object's `to` names the intended target account and `from` the outgoing one
 (omitted for the ambient identity); `to` equal to the session's `account` is
 the proof the identity checkpoint landed. The rest is recovery bookkeeping —
@@ -689,6 +735,22 @@ after a daemon restart reports `paused` only.
 Any operation that needs the remote — attach, preview, send-prompt, tab ops,
 task or mail delivery, handoff, restore, archive — waits for a resumed row
 before proceeding; `kill` is the exception and never resumes first.
+
+### Setup running
+
+**`setup_running`** (object, omitted when nothing is running) — an off-box
+session's `post_worktree_commands` are still running in its sandbox (#5571
+W2.6): `{ "since": "<RFC 3339>", "output": ["<line>", …] }`. `since` is on
+the daemon's clock, derived from the elapsed time the host reports, so a host
+clock that disagrees does not skew it. `output` holds the last lines (at most
+five) of the running entry's output log, with recognised credentials redacted.
+The field is present from the moment the run is seen, including on the pending
+row of a create still waiting for its agent. While it is present, the agent's
+readiness budget waits for the run, as it does for a local session, for up to
+ten minutes. Like `resuming`, it is process-local: a row read off disk or after
+a daemon restart omits it. A sandbox credential never reads it, for any session
+including its own, and a bug report replaces each line with a marker. An entry
+that fails puts its note on `setup_hook_failed` (below).
 
 ### Pending kill
 
@@ -742,7 +804,12 @@ a session's non-blocking daemon-side setup did not fully run: a
 because the project config could not be resolved (a read that timed out
 (#7079) or a config the repo answered as invalid (#7084)), or because the
 durable run list for the post-worktree hooks could not be persisted before
-starting. For the `setup_commands` case, the note is produced once the setup
+starting, or — for an off-box session — a `post_worktree_commands` entry that
+failed in the sandbox: `post_worktree_commands entry "<command>" failed:
+<status> (full output: <log on the host>) — last output: <lines joined by
+" | ">`, with recognised credentials redacted. Once these notes fill about
+4 KiB, a further note keeps its entry, status and log path and drops the quoted
+output. For the `setup_commands` case, the note is produced once the setup
 pipeline is running: when the staging root is unusable, when a staging
 directory cannot be created, when a Docker payload transfer or
 worktree-overlay step fails, or when an entry fails, times out, cannot
@@ -781,6 +848,14 @@ no value by construction — the field is the only form of a resolved variable
 any API or stored row is allowed to show, and `af sessions get` prints it
 unchanged. See
 [configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
+**`continued_origin_branch`** (boolean, omitted when false) — set at create
+when the session's branch already existed on `origin` with work its default
+branch does not contain, so the session continues that work instead of
+starting from the default branch (#5571 W8.7). `af sessions create` also prints
+a note on stderr. A merged leftover of the same name (contained in the default
+branch, or squash-merged so merging it changes nothing) is not continued, nor
+is a branch already deleted on `origin`, and the field stays omitted.
 
 ### Config reads
 
@@ -838,6 +913,167 @@ row — so read `GetConfig` with the same `repo_path` again after a write rather
 than assuming either way. Seed an edit field from `global_value` on a scoped
 row, and say on screen that the edit is global. The TUI's `,` editor and the
 web Config view both do this.
+
+### Questions (`af ask`)
+
+An agent asks the human a structured question and keeps working; the human
+answers when they get to it, and the agent picks the answer up the next time it
+checks. Nothing is injected into the agent's pane — the agent polls. Questions
+and answers are mail messages (type `question` and type `answer`, the answer's
+`reply_to` naming the question), so they are stored durably per project and
+carry the mailbox's identity rules: every request names its caller with
+`session_id`, or nothing for the sessionless `human`, plus `repo_id` or
+`repo_path` for a sessionless caller's project. The asker and the answerer are
+stamped by the daemon from that identity, never taken from the request.
+
+| Route | Request | Response `data` |
+|-------|---------|-----------------|
+| `POST /v1/AskQuestion` | `to` (`human` when empty, or one session title in the caller's project — groups are refused), `question` (required, ≤ 1000 characters), `header` (optional chip; longer than 40 characters is cut to fit), `options` (1–8 `{label, description?}`, labels unique ignoring case, label ≤ 80 and description ≤ 300 characters, single line), `multi`, `allow_other` | `{id, from, to, created_at, attention}` — returns at once |
+| `POST /v1/GetQuestion` | `id`, `wait_ms` (optional, ≤ 30 minutes: hold until answered) | a question view |
+| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects`, optional `from` (asker title), `from_session_id` (asker session id), `since` (RFC 3339), `limit`, `order` (`oldest` when empty, or `newest`) | `{questions: [question view…], total}`, oldest first unless `order` is `newest`; `total` counts every match before `limit` |
+| `POST /v1/AnswerQuestion` | `id`, `choices` (option labels, spelled exactly as listed), `text` (≤ 2000 characters) | the question view, now answered |
+
+When `GetQuestion` returns an answered question to its **asker**, the answer
+mail is marked handled for the asker — reading the answer through
+`af ask get`/`wait` is reading it, so it does not linger in the asker's
+`af mail` as unread. It is idempotent, and the addressee's reads mark nothing.
+
+A **question view** is `{id, repo_id, from, from_session_id, to, created_at,
+question, header, options, multi, allow_other, state, answer}`:
+`from_session_id` is the asking session's id, omitted for `human` and for a
+question stored before af recorded it. `state` is `open` or `answered`,
+and `answer` is `null` while open, then `{id, from, created_at, choices,
+text}`. `allow_other` is not defaulted on the wire — send `true` to accept a
+free-text answer (`af ask` sends it unless `--no-other`).
+
+**Who may do what.**
+
+- An id the caller may not touch — one that does not exist, or a question
+  (or any mail) the caller neither asked nor was asked — gets one refusal,
+  `404` with the same message either way, on `GetQuestion` and
+  `AnswerQuestion` alike, so no caller can learn from a refusal whether an id
+  exists or whose it is.
+- Only the asker and the addressee can read a question (`GetQuestion`), and
+  `ListQuestions` lists only questions the caller asked or must answer.
+  `all_projects` lists every project's questions to `human` and is refused for a
+  session caller.
+- One session's history is `from_session_id` set to its id, `from` set to its
+  title, `since` set to its `created_at`, `state: "answered"`, `order:
+  "newest"` and a `limit`. A question records its asker's session id and is
+  matched on it alone, so it stays in its session's history after that
+  session is renamed and never shows in another session's under the same
+  title. A question stored before af recorded the id is matched by `from` and
+  `since` instead: a killed session's title can be reused, and `since` keeps a
+  previous holder's questions out of the new session's history. With no
+  `from_session_id`, `from` and `since` apply to every question.
+- Only the addressee answers. A question to `human` is answered only by the
+  sessionless human caller — a terminal outside any af session, or the web UI
+  or TUI as the operator — so an agent session, local or sandboxed, can never
+  answer it. A question to a session is answered only by that session. Nobody
+  answers their own question.
+- **The first answer stands.** A second answer is refused with `409` and the
+  first is kept; the check and the write are one step, so two racing answers can
+  never both land.
+
+**An answer must fit its question:** every choice is one of the labels; a
+question without `multi` takes one choice, or the free text instead; free text
+needs `allow_other`; and an answer says something.
+
+**"Needs you."** Asking `human` from a session raises an attention request on
+the asking session, with the question's header (or its first line) as the
+reason; `attention` in the response says whether it was raised. It is not
+raised over a request the daemon raised for its own reasons (a held launch
+dialog). Answering clears that request only while it is still the one this
+question raised — never one the agent or the daemon raised since — and, if the
+session has another open question to `human`, raises it again for the newest
+one. Unlike the agent's own request, it does not clear when the agent resumes
+work after an idle spell — the agent is meant to keep working while it waits.
+It does clear when the user replies in the agent's pane or dismisses it; the
+question itself stays open until it is answered.
+
+Only a structured answer settles a question. A plain mail of type `answer`
+replying to it (`af mail send --type answer --reply-to <id>`) is ordinary mail:
+the question stays open and `AnswerQuestion` still accepts the real answer.
+
+Refusals are `mail_refusal` envelopes: `400` for a malformed question or an
+answer that does not fit, `403` for the asker answering its own question,
+`404` for an id the caller may not touch (see above), `409` for a second
+answer.
+
+A structured question is never compacted out of the mailbox, whatever its
+age: open, its asker is still polling; answered, it is kept forever together
+with the answer that settled it, as the session's history of answered
+questions. Ordinary mail keeps the 30-day rule for handled messages. A plain
+mail of type `question` (sent with `af mail send`), and a plain `answer` reply
+that did not settle a question, compact like any other mail. Kept questions
+and answers that every recipient has handled do not count against any
+mailbox's 10,000 unhandled-message cap.
+
+### Web notifications
+
+A device that opts in from the web app gets a notification when a session
+starts to need the user, and the app's icon shows how many do (#8796). The
+daemon sends them itself with Web Push (RFC 8291 encryption, RFC 8292 VAPID):
+the push service (Apple, Google, Mozilla) carries the message encrypted for
+the device and sees neither the title nor the text. Nothing is contacted until
+a device opts in.
+
+| Route | Request | Response `data` |
+|-------|---------|-----------------|
+| `POST /v1/NotificationsKey` | `{}` | `{public_key}`: the VAPID key a browser subscribes with, base64url. Made on first use. |
+| `POST /v1/NotificationsSubscribe` | `endpoint`, `keys: {p256dh, auth}` (a browser's `PushSubscription.toJSON()`) | `{}`. Repeating it for the same endpoint refreshes the keys and keeps the opt-in time. At most 20 devices. |
+| `POST /v1/NotificationsUnsubscribe` | `endpoint` | `{}`. An unknown endpoint is ignored. |
+| `POST /v1/NotificationsTest` | `endpoint` | `{sent, error?}`: one test notification, to that device only. `error` is a fixed class such as `timeout` or `refused address`. |
+
+These take the same authentication as every other mutation and are refused to
+a sandbox's callback credential.
+
+**When one is sent.** A request is what the web marks as needing you: an
+attention request on a live session, which includes an open `af ask` question
+to the human. It is announced when it is raised, once:
+
+- A request is a session's `attention.set_at`. The daemon records each one it
+  announces, in its state file, before sending, and never announces a
+  recorded one again — not after a restart, an upgrade or a restore. The
+  record is kept for as long as the request is open.
+- Requests already open when a device opts in are not sent to it.
+- Requests within three seconds of each other become one notification
+  ("2 sessions need you"); one answered within those seconds is left out.
+- A session is announced at most once a minute; a newer request is held, not
+  dropped. A request af raises itself (a held launch dialog, unread task
+  mail) that is re-stamped while still open is the same request and is not
+  announced again.
+
+The notification carries the session's id, its title and the reason or the
+question's summary, cut to fit and with control characters removed, plus
+the badge count: the sessions that need the user, by the app's rule (an
+attention request or an open question to the human, on a ready or working
+row). Every push must show a notification, so a request answered
+elsewhere cannot lower the badge on its own: it is corrected when the app is
+opened or becomes visible, and with the next notification.
+
+**Sending.** A worker sends, never the request that raised it, the poll loop
+or anything holding a lock. Each device is sent to on its own, so one whose
+push service is unreachable delays neither the others nor the next request:
+a 10 s timeout, at most two retries honouring `Retry-After` and only while a
+request in the notification is still open, and a device the push service
+reports gone (404/410) is removed. A send in flight ends when the daemon
+stops. The endpoint comes from the client, so the daemon only calls an
+`https` URL, follows no redirect, uses no proxy, and judges the address it
+dials, after DNS: an IPv4 address must not be loopback, private,
+link-local, CGNAT or the tailnet's; an IPv6 address must be global unicast
+(`2000::/3`, less Teredo and documentation ranges), and a form that carries an
+IPv4 address (mapped, NAT64 `64:ff9b::/96`, 6to4) is judged by that address.
+The token's `aud` is the endpoint's exact origin.
+
+**State.** `<AF home>/web-notifications.json`, mode 0600: the VAPID private
+key, the devices and the record. If the file cannot be read, notifications
+stay off and the log and the routes name the file; turning notifications on
+after repairing or removing it works without a restart. If the stored key
+cannot be read, a new one is made and every device must turn notifications
+on again. The key, endpoints and device keys are
+secrets. Logs name a device only by a short hash, errors never quote an
+endpoint, and `af bug-report` does not collect the file.
 
 ## Examples
 
@@ -910,3 +1146,23 @@ the first option. Send `on_complete` on the task in `AddTask`, or on `update` in
 `UpdateTask`; send the selected verb unchanged. The store canonicalizes keep to
 empty on both create and update. Completion policies apply only to spawned
 sessions, so tasks with `target_session` must use empty.
+
+### Task delivery mode
+
+A task's `deliver` field is `"mail"`, `"prompt"`, or absent (empty) for the default. Send
+it on the task in `AddTask`, or on `update` in `UpdateTask`, where `""` returns a task to
+the default. The store keeps each value as sent, refuses an unknown mode, and refuses
+`"mail"` on a task without a `target_session` that can receive mail. The default resolves
+at each run: mail when the target's launch command (with `program_overrides`) runs claude
+or codex, the session is on the daemon's machine or holds a live af callback, it can own a
+mailbox and the prompt fits the 64 KiB body limit, and a typed prompt otherwise. An
+explicit `"mail"` to an existing target that cannot call back is refused. A mailed run stores its prompt
+as mail from `task:<id>` to the target session and records `last_run_status: "mailed"`;
+see [Delivering as mail](tasks.md#delivering-as-mail) for the full list of targets, the
+wake and the needs-you flag.
+
+A client must see `task_deliver_mail: true` on `/v1/health` (or, for a sandbox
+credential, in `Snapshot`'s `capabilities`) before it sends `"mail"`: a daemon without
+it drops the field and keeps typing the prompt. It must see `task_deliver_prompt: true`
+before it sends `"prompt"`: a daemon without it stores prompt as the default, which a
+later daemon mails.

@@ -208,8 +208,10 @@ var sensitiveJSONKeys = map[string]bool{
 	//     path marks it, so the field drops wholesale here.
 	//   - account_refresh names the account and can quote a credential path or
 	//     the token endpoint's error text (#8340); the typed path marks it.
+	//   - setup_running quotes a running setup entry's output (#5571 W2.6);
+	//     the typed path marks each line, so the object drops wholesale here.
 	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true, "account_refresh": true,
-	"name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
+	"setup_running": true, "name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
 	// The usage-limit swap's account labels (#3127), mirrored here for the reason
 	// every entry above is: a record the typed decode REJECTS must never be less
 	// private than one it accepts. "account" already covers the label nested in
@@ -247,7 +249,8 @@ var sensitiveJSONKeys = map[string]bool{
 	"runtime_cleanup": true,
 	// tmux_name and session_name mirror the typed-path redaction
 	// (redactInstanceData drops TmuxName, Worktree.SessionName,
-	// Tabs[].TmuxName, and PendingTabCleanup[].TmuxName): each carries the
+	// Tabs[].TmuxName, PendingTabCleanup[].TmuxName, and
+	// PendingRemoteTabClose[].TmuxName): each carries the
 	// free-text session title. Without them the fallback path leaked titles
 	// the typed path already scrubs, including the nested tabs[].tmux_name
 	// and worktree.session_name the recursive walk below reaches (#1680).
@@ -325,6 +328,10 @@ var sensitiveJSONKeys = map[string]bool{
 	// so "this row had a placement / an archived workspace / a prune intent"
 	// survives for triage while the locators and nonces inside do not.
 	"placement": true, "archived_workspace": true, "prune_intent": true,
+	// move (#8656) is dropped wholesale for the same reason: the typed path keeps
+	// only its phase and backends, and the worktrees and cleanup handles inside
+	// it are the same locators as runtime_cleanup and worktree.
+	"move": true,
 	// host is the listed host a session was placed on (#5571 W6.3). The operator
 	// names it, and the name can carry an internal hostname, so it never reaches
 	// a shared bundle verbatim. The typed path digests it to a stable
@@ -379,6 +386,35 @@ var sensitiveJSONKeys = map[string]bool{
 	// instance id like id, classified verbatim in verbatimInstanceFields), and
 	// this key match is exact so "parent" does not touch "parent_id".
 	"parent": true, "report_to": true,
+	// last_cause and remedy are the pending-kill tombstone's two free-text
+	// fields (#8381). redactInstanceData blanks both — LastCause is the last
+	// teardown error, whose ssh error text names the internal host, user, port
+	// and can carry a key path; Remedy is built by KillForgetRemedy, which
+	// embeds the session title and --repo <repoPath> inside a shell command.
+	// A record the typed decode rejects must ship neither: the same
+	// operator-private infrastructure detail the accepted record has blanked.
+	// State, Since and Failures stay — they are the bounded enum, the age and
+	// the count triage reads, and like every structural field above they are
+	// absent from this map so the key-driven walk passes them through
+	// unchanged (then the residual text scrub runs over them harmlessly).
+	"last_cause": true, "remedy": true,
+	// refusal is the needs-operator mark's free-text refusal (#8265).
+	// redactInstanceData scrubs it via scrubDiagnostic — the same class as
+	// LostRestoreFailure.Error and kill_pending.last_cause above — because it is
+	// af-authored refusal text that QUOTES the recorded path and the observed
+	// occupant, and the cleanup and identity refusals both render the session
+	// title inside their remedies (the af sessions kill %q forms and the
+	// worktree path). scrubDiagnostic's family consults r.titles and the tmux
+	// names; the fallback's scrubJSON runs the GENERIC family
+	// (genericBaseTextSpans), which does neither, so a title the typed path
+	// scrubs in place ships verbatim on a record this path could not parse.
+	// Blanking the scalar mirrors last_cause/remedy's per-field treatment
+	// rather than dropping kill_needs_operator wholesale: Kind is a bounded
+	// enum, Occupant is a branch ref or af-minted occupant kind, and At is a
+	// timestamp — the same structural fields the typed path keeps verbatim —
+	// and Path is already covered by the "path" entry above. A record the
+	// typed decode rejects must never be less private than one it accepts.
+	"refusal": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any

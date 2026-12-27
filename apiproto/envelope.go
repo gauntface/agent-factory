@@ -88,6 +88,11 @@ const ErrorCodeDeadlineExceeded = "deadline_exceeded"
 // exactly as it does the resource/deadline classes above.
 const ErrorCodeTabGone = "tab_gone"
 
+// ErrorCodePortPoolFull says every port in network.tab_origin_ports belongs to a
+// live tab, so the tab stays on the shared address (#8816). The web UI keys its
+// "the pool is full" notice on it rather than on the message text.
+const ErrorCodePortPoolFull = "port_pool_full"
+
 // ErrorCodeProjectRebound says a RebindProject request carrying expected_root
 // was refused because the project's recorded root no longer matched it:
 // another rebind landed first (#4822). Nothing was written; the caller should
@@ -100,8 +105,10 @@ const ErrorCodeProjectRebound = "project_rebound"
 // the code carries the class for a remote caller.
 const ErrorCodeMailRefusal = "mail_refusal"
 
-// ErrorCodeMailUnhandledCap says the mailbox's 10,000-unhandled cap refused
-// the store — the distinct exit-3 class api.md's error table fixes.
+// ErrorCodeMailUnhandledCap says a recipient's mailbox is full: it already
+// holds 10,000 messages that recipient has not handled, so the store refused
+// the message (#8833). The cap is per mailbox, not per project. It is the
+// distinct exit-3 class api.md's error table fixes.
 const ErrorCodeMailUnhandledCap = "mail_unhandled_cap"
 
 // Success wraps a payload as a successful Envelope (Error nil).

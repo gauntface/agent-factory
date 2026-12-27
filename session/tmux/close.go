@@ -166,10 +166,43 @@ func (t *TmuxSession) Close() (PaneState, error) {
 	return state, err
 }
 
+// closeOwnershipRefusal is the home check a teardown makes before it reads,
+// captures or kills anything by this session's name (#8109): the name carries
+// no af home, so a same-named session of another home answers to it. nil lets
+// the close proceed — the marker proves this home, or there is none (logged, as
+// the one guess this check makes), or the read failed because the session is
+// provably gone, which leaves nothing to kill and keeps the idempotent close
+// (#967). Anything else is a refusal the caller reports as PaneStateUnknown.
+func (t *TmuxSession) closeOwnershipRefusal() error {
+	unmarked, err := homeOwnershipRefusal(t.cmdExec, ExactTarget(t.sanitizedName), t.sanitizedName)
+	if err == nil {
+		if unmarked {
+			log.InfoLog.Printf("tmux session %s carries no %s marker (a pre-marker af build or tmux < 3.2); closing it as this home's own",
+				t.sanitizedName, EnvMarkerHome)
+		}
+		return nil
+	}
+	if errors.Is(err, ErrTmuxTimeout) {
+		return err
+	}
+	exists, known, probeErr := probeSessionStrict(t.cmdExec, t.sanitizedName)
+	if known && !exists {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("%w; the session was not killed", err), probeErr)
+}
+
 // close is the single tmux/process teardown implementation. waitForProcesses is
 // false for interactive teardown (the captured-tree reaper remains asynchronous)
 // and true only when a caller will mutate the worktree immediately afterward.
 func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProcessOutcome) {
+	// closeAndWaitForPaneExit, the only waiting caller, has already made this
+	// check before its own pane read.
+	if !waitForProcesses {
+		if err := t.closeOwnershipRefusal(); err != nil {
+			return PaneStateUnknown, err, closeProcessOutcome{}
+		}
+	}
 	// Every af-initiated teardown of a tracked session routes here, so marking
 	// before kill-session runs is what lets the status monitor tell "af asked"
 	// from "vanished on its own" (#4472). A capture already in flight during
@@ -404,7 +437,7 @@ var paneExitWait = 3 * time.Second
 // which is the property daemon.KillSession needs, since it holds a per-session
 // kills-in-flight guard across this call with no deadline of its own.
 func (t *TmuxSession) CloseAndWaitForPaneExit() (PaneState, error) {
-	state, _, err := t.closeAndWaitForPaneExit(false)
+	state, _, err := t.closeAndWaitForPaneExit(false, "")
 	return state, err
 }
 
@@ -422,7 +455,7 @@ func (t *TmuxSession) CloseAndWaitForPaneExit() (PaneState, error) {
 // tab is closed: tabs of one instance share a worktree, so a scan run while a
 // sibling is still live reports that sibling.
 func (t *TmuxSession) CloseAndWaitForPaneExitReportingBlindness() (PaneState, bool, error) {
-	return t.closeAndWaitForPaneExit(false)
+	return t.closeAndWaitForPaneExit(false, "")
 }
 
 // CloseAndWaitForPaneExitTrustingOwnGeneration is
@@ -442,10 +475,45 @@ func (t *TmuxSession) CloseAndWaitForPaneExitReportingBlindness() (PaneState, bo
 // caller keeps using the two methods above, and #3309's protection for them is
 // unchanged.
 func (t *TmuxSession) CloseAndWaitForPaneExitTrustingOwnGeneration() (PaneState, bool, error) {
-	return t.closeAndWaitForPaneExit(true)
+	return t.closeAndWaitForPaneExit(true, "")
 }
 
-func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneState, bool, error) {
+// CloseAndWaitForPaneExitClearingOwnLeftovers is
+// CloseAndWaitForPaneExitReportingBlindness for the sandbox's in-place relaunch
+// of an agent whose session had already vanished (#8851), and for no other
+// caller. Its caller holds agentOpMu across the stop and the respawn, and
+// every operation that can start a session under this name takes that lock
+// too, so no same-name replacement can appear while it runs.
+//
+// On the vanished-session sweep it admits, besides everything the strict sweep
+// admits, a leftover of this session's own last launch: a process carrying
+// this AF_HOME, this session name and EXACTLY the generation this TmuxSession
+// recorded from the live session (launchGeneration), whose ancestry reads all
+// the way up with no tmux server on it that does not itself carry those
+// markers — the shape Claude leaves when a background command it started
+// detached (setsid) is reparented to init. A marked process with any other
+// generation, or none, is still refused and nothing is signalled. With no
+// recorded generation this is exactly the strict close.
+func (t *TmuxSession) CloseAndWaitForPaneExitClearingOwnLeftovers() (PaneState, bool, error) {
+	return t.closeAndWaitForPaneExit(false, t.LaunchGeneration())
+}
+
+// LaunchGeneration is the generation recorded by noteLaunchGeneration, or ""
+// when no pane resolution has answered with one in this process.
+func (t *TmuxSession) LaunchGeneration() string {
+	if g := t.launchGeneration.Load(); g != nil {
+		return *g
+	}
+	return ""
+}
+
+func (t *TmuxSession) noteLaunchGeneration(generation string) {
+	if generation != "" {
+		t.launchGeneration.Store(&generation)
+	}
+}
+
+func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool, leftoverGeneration string) (PaneState, bool, error) {
 	// Invalidate any prior closed-conclusively proof before starting a fresh close
 	// attempt. A previously latched true persists through a blind refusal or a
 	// PaneStateUnknown return — neither of those re-routes through the flag
@@ -454,6 +522,10 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 	// a live pane (#703b4a70 follow-up). Clear here and re-latch below only on
 	// conclusive non-blind success.
 	t.setClosedConclusively(false)
+	if err := t.closeOwnershipRefusal(); err != nil {
+		log.WarningLog.Printf("tmux session %s: %v; refusing teardown and worktree cleanup", t.sanitizedName, err)
+		return PaneStateUnknown, false, err
+	}
 	row, pidErr := t.panePID()
 	pid := row.pid
 	var (
@@ -522,7 +594,7 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 	var vanishedSurvivors error
 	blind := processes.captureErr != nil && sessionGoneWithNoPaneObserved(processes.captureErr, pidErr)
 	if blind {
-		vanishedSurvivors = t.sweepVanishedSessionProcesses(trustLiveGeneration)
+		vanishedSurvivors = t.sweepVanishedSessionProcesses(trustLiveGeneration, leftoverGeneration)
 	}
 
 	refuse := func(why error) (PaneState, bool, error) {
@@ -673,7 +745,10 @@ func sessionGoneWithNoPaneObserved(captureErr, pidErr error) bool {
 //
 // trustLiveGeneration is threaded straight from closeAndWaitForPaneExit's own
 // caller (#3413): see CloseAndWaitForPaneExitTrustingOwnGeneration.
-func (t *TmuxSession) sweepVanishedSessionProcesses(trustLiveGeneration bool) error {
+//
+// leftoverGeneration is CloseAndWaitForPaneExitClearingOwnLeftovers' recorded
+// generation, "" for every other caller (#8851).
+func (t *TmuxSession) sweepVanishedSessionProcesses(trustLiveGeneration bool, leftoverGeneration string) error {
 	ownHome, err := afHomeDir()
 	if err != nil {
 		return fmt.Errorf("tmux session %s is gone and its surviving processes cannot be attributed to this "+
@@ -716,6 +791,7 @@ func (t *TmuxSession) sweepVanishedSessionProcesses(trustLiveGeneration bool) er
 	if server, ok := t.ServerEvidence(); ok {
 		membership.OwnServer = server
 	}
+	membership.LeftoverGeneration = leftoverGeneration
 	return reapVanishedSessionProcesses(t.sanitizedName, ownHome, nil, nil, membership, trustLiveGeneration)
 }
 

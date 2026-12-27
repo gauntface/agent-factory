@@ -4,11 +4,47 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // AttentionOriginDialogHold marks a request the daemon raised for a launch
 // dialog the trust gate holds (#7635).
 const AttentionOriginDialogHold = "dialog-hold"
+
+// AttentionOriginAskPrefix marks a request an open `af ask` question raised
+// (#8448): Origin is this prefix plus the question id. Such a request stands
+// for "a question is waiting for you", which stays true while the agent keeps
+// working — the whole point of a non-blocking question — so the agent
+// resuming work never clears it; its answer does (or the user dismissing it,
+// or replying in the pane).
+const AttentionOriginAskPrefix = "ask:"
+
+// AttentionOriginTaskMail marks a request the mail pump raised because task
+// mail sat unhandled past its window (daemon/mail_pump.go). Like a question,
+// it stands for something still waiting — unread mail — which the agent
+// resuming unrelated work does not settle; handling the mail does (or the
+// user dismissing it).
+const AttentionOriginTaskMail = "task-mail"
+
+// QuestionID is the id of the open `af ask` question that raised this
+// request, or "" when the agent or another daemon path raised it. Origin is a
+// fact the daemon records, so a request an agent raised for itself can never
+// read as a question.
+func (a *Attention) QuestionID() string {
+	if a == nil {
+		return ""
+	}
+	id, ok := strings.CutPrefix(a.Origin, AttentionOriginAskPrefix)
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+// clearedByWork reports whether the agent's own evidence of work may clear a.
+func clearedByWork(a *Attention) bool {
+	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix) && a.Origin != AttentionOriginTaskMail
+}
 
 // ErrAttentionNotLive rejects an attention request on a session whose agent is
 // not running or waiting: Lost, Dead, Archived, or stopped at a usage limit.
@@ -26,8 +62,8 @@ const attentionAnswerIdle = 10 * time.Second
 
 // Attention is an agent's explicit request for the user, set with
 // `af sessions attention --self`. It clears when the user submits a line in
-// the agent pane, dismisses it in the web UI, or when the agent starts work
-// again after it was idle for attentionAnswerIdle.
+// the agent pane, presses ! on the row in the TUI, dismisses it in the web UI,
+// or when the agent starts work again after it was idle for attentionAnswerIdle.
 type Attention struct {
 	Reason string    `json:"reason,omitempty"`
 	SetAt  time.Time `json:"set_at"`
@@ -58,9 +94,16 @@ func cloneAttention(a *Attention) *Attention {
 	return &c
 }
 
-// NormalizeAttentionReason trims the reason and caps its length in runes.
+// NormalizeAttentionReason trims the reason, strips any control characters
+// (newlines, ANSI escapes, tabs, ...) so a reason an agent sets cannot corrupt
+// the single-line TUI sidebar row it is embedded in or inject terminal escapes,
+// and caps its length in runes. Mirrors the discipline session titles and the
+// other row-embedded diagnostics already apply (#2640, sanitizeRowDiagnostic).
 func NormalizeAttentionReason(reason string) string {
 	reason = strings.TrimSpace(reason)
+	if strings.IndexFunc(reason, unicode.IsControl) >= 0 {
+		reason = sanitizeRowDiagnostic(reason, "")
+	}
 	if r := []rune(reason); len(r) > MaxAttentionReasonLen {
 		reason = string(r[:MaxAttentionReasonLen])
 	}
@@ -194,6 +237,12 @@ func (i *Instance) noteAttentionLivenessLocked() {
 	if i.attention == nil {
 		return
 	}
+	before := *i.attention
+	defer func() {
+		if i.attention == nil || *i.attention != before {
+			i.attentionUnpersisted = true
+		}
+	}()
 	switch i.liveness {
 	case LiveReady:
 		if !i.attention.SeenIdle {
@@ -201,12 +250,33 @@ func (i *Instance) noteAttentionLivenessLocked() {
 			i.attention.IdleSince = instanceNow().UTC()
 		}
 	case LiveRunning:
-		if i.attentionAnsweredByWorkLocked() {
+		if clearedByWork(i.attention) && i.attentionAnsweredByWorkLocked() {
 			i.attention = nil
 		}
 	case LivenessUnset:
 	default:
 		i.attention = nil
+	}
+}
+
+// AttentionUnpersisted reports that a liveness change advanced or cleared the
+// attention request and no whole-row write has carried it yet. The status poll
+// writes such a change even when the flip itself would not be written (#6976):
+// the request is not re-derived from the pane after a restart.
+func (i *Instance) AttentionUnpersisted() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.attentionUnpersisted
+}
+
+// MarkAttentionPersisted records that a whole-row write carrying written has
+// landed. It clears the flag only when written is the request now held, so a
+// change that landed after the written snapshot is written on the next tick.
+func (i *Instance) MarkAttentionPersisted(written *Attention) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if (written == nil && i.attention == nil) || (written != nil && i.attention != nil && *written == *i.attention) {
+		i.attentionUnpersisted = false
 	}
 }
 
@@ -238,7 +308,7 @@ func (i *Instance) attentionAnsweredByWorkLocked() bool {
 func (i *Instance) AttentionAnsweredByWork(epoch uint64) (time.Time, bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.attention == nil || epoch < i.attention.setEpoch {
+	if i.attention == nil || epoch < i.attention.setEpoch || !clearedByWork(i.attention) {
 		return time.Time{}, false
 	}
 	if i.attentionAnsweredByWorkLocked() {

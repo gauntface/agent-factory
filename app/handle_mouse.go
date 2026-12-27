@@ -712,6 +712,49 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 	// so the same click routing. Its rows are the two answers to "delivery was
 	// not confirmed", and a list that answers the keyboard and ignores the mouse
 	// is the #1819 class.
+	// The rail filter (#8449 TP-2) is the same overlay as a checkbox list: a
+	// click toggles the row it lands on, and enter still applies — a click
+	// that applied the whole filter would leave no way to toggle two states.
+	// The answer form (#8448): a click moves to the row it lands on and
+	// toggles a checkbox, but never submits — the first answer stands, so
+	// only enter sends one.
+	case stateAnswerQuestion:
+		if m.answerOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.answerOverlay.Toggle(idx)
+			return m, nil
+		}
+	// The answered-questions list: a click highlights the entry it lands on
+	// and expands it, or collapses it when it already is — read-only, so a
+	// click can do no more than enter does.
+	case stateAnsweredQuestions:
+		if m.answeredOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.answeredOverlay.Toggle(idx)
+			return m, nil
+		}
+	// The proposal picker (#8449 TP-8) is the same overlay again: a click
+	// submits the row it lands on, as on the new-tab picker.
+	case stateSelectProposal:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.SetSelectedIndex(idx)
+			return m.handleStateSelectProposal(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+	case stateFilterRail:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.Toggle(idx)
+			return m, nil
+		}
 	case stateSelectHandoffResolve:
 		if m.selectionOverlay == nil {
 			return m, nil
@@ -845,7 +888,7 @@ func (m *home) paneByRegion(region string) (*store.OpenPane, *ui.TabbedWindow) {
 // GlobalKeyStringsMap the keyboard press would. The fallback switch still
 // covers the un-bound specials a hint can advertise WITHOUT being in
 // GlobalKeyStringsMap: ctrl+] the interactive-mode exit, the naming form's
-// ctrl+r/ctrl+o, and the diff-only shift+up/shift+down.
+// ctrl+r/ctrl+o/ctrl+t, and the diff-only shift+up/shift+down.
 func keyMsgFromString(s string) (tea.KeyMsg, bool) {
 	if _, ok := keys.GlobalKeyStringsMap[s]; ok {
 		if msg, ok := keys.KeyMsgForString(s); ok {
@@ -887,6 +930,10 @@ func keyMsgFromString(s string) (tea.KeyMsg, bool) {
 	// The account hint (#3844), for the same reason.
 	case "ctrl+o":
 		return tea.KeyMsg{Type: tea.KeyCtrlO}, true
+	// The checkout toggle (#8449), for the same reason: clicking its hint flips
+	// the toggle exactly as pressing ctrl+t does.
+	case "ctrl+t":
+		return tea.KeyMsg{Type: tea.KeyCtrlT}, true
 	case "ctrl+]":
 		return tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}, true
 	}

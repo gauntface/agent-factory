@@ -19,8 +19,6 @@ import {
   fetchSessionSnapshot,
   fetchSessionsById,
   fetchSnapshot,
-  fetchEditorPortOrigin,
-  fetchPreviewOrigin,
   handoffSession,
   isMutationCommittedError,
   isMutationOutcomeUncertain,
@@ -47,6 +45,8 @@ import {
   triggerTask,
   updateTask,
 } from "./api.js";
+// Moved to the tab-origin chunk with the pool (#8816); its contract is unchanged.
+import { fetchPreviewOrigin } from "./tab_origin.js";
 import type { TaskData } from "./types.js";
 
 interface Captured {
@@ -98,18 +98,12 @@ afterEach(() => {
 // this header a newer SPA against an older daemon fails on every Snapshot that carries
 // `lazy_archive`/`statuses`/`ids` — the additive fallback the rest of this file's
 // comments presuppose. The header's PRESENCE is the discriminator; the value is
-// diagnostics only. Under tsx the source literal placeholder ("__AF_CLIENT_VERSION__")
-// is what af() reads, since build.mjs stamps the real content hash into dist/af-web.js
-// only at build time; the literal is non-empty so the daemon's presence check still
-// accepts it, exactly as the Go apiclient's "unknown" sentinel does apiclient-side.
+// a constant.
 
 test("af() marks every request as an af client via X-AF-Client-Version", async () => {
   const cap = stubFetch();
   await fetchSnapshot("tok");
-  // Under tsx the source literal placeholder is the value af() reads (build.mjs stamps
-  // the real content hash into dist/af-web.js); the literal is non-empty, which is the
-  // whole point — the daemon's presence check accepts it pre- or post-stamp.
-  assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+  assert.equal(cap.clientVersion, "web",
     "af() must send X-AF-Client-Version so the daemon uses its tolerant decoder, not DisallowUnknownFields");
   assert.equal(cap.url, "/v1/Snapshot");
   assert.equal(cap.auth, "Bearer tok");
@@ -126,12 +120,12 @@ test("af() sends X-AF-Client-Version on the additive Snapshot-family calls that 
   ]) {
     const cap = stubFetch();
     await call();
-    assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+    assert.equal(cap.clientVersion, "web",
       `${cap.url} must send X-AF-Client-Version so its additive fields degrade, not 400`);
   }
   const cap = stubFetch();
   await fetchSessionsById("tok", ["id-1", "id-2"]);
-  assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+  assert.equal(cap.clientVersion, "web",
     "/v1/Snapshot (by id) must send X-AF-Client-Version so `ids` is tolerated by an older daemon");
   assert.deepEqual(cap.body.ids, ["id-1", "id-2"]);
 });
@@ -143,7 +137,7 @@ test("af() sends X-AF-Client-Version even when no token is set (loopback sentine
   // much as an authed one.
   const cap = stubFetch();
   await fetchSnapshot("");
-  assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+  assert.equal(cap.clientVersion, "web",
     "af() must send X-AF-Client-Version on the no-token path too");
   assert.equal(cap.auth, undefined, "the empty-token sentinel still sends no Authorization");
 });
@@ -287,9 +281,31 @@ test("a scoped create carries a name and nothing else new", async () => {
 
   assert.deepEqual(
     Object.keys(cap.body).sort(),
-    ["account", "program", "prompt", "repo_path", "title_base"],
+    ["account", "program", "prompt", "repo_path", "title_base", "validate_first"],
     "the account field adds a name to the request and nothing that could carry a secret",
   );
+});
+
+// #6404: the web create asks the daemon to refuse a missing agent before it
+// creates anything, the same check `af sessions create` and the TUI run.
+test("createSession asks the daemon to validate before creating", async () => {
+  const cap = stubFetch();
+  await createSession(createInput(), "tok");
+  assert.equal(cap.body.validate_first, true);
+});
+
+// The checkout-on-create contract (#8449): `af sessions create --here`.
+test("createSession sends in_place only when the user asks for the project checkout", async () => {
+  const on = stubFetch();
+  await createSession(createInput({ inPlace: true }), "tok");
+  assert.equal(on.body.in_place, true, "the checkout option must reach the daemon as in_place, as --here does");
+  assert.equal("backend" in on.body, false, "the option picks no backend: the repo's config still decides, as with --here");
+
+  for (const inPlace of [false, undefined]) {
+    const off = stubFetch();
+    await createSession(createInput({ inPlace }), "tok");
+    assert.equal("in_place" in off.body, false, "an untouched option must send no in_place key");
+  }
 });
 
 test("listBackends asks the daemon for the picked repo's catalog", async () => {
@@ -904,6 +920,64 @@ for (const echoed of ["", "work"]) {
     assert.doesNotMatch(err.message, /ambient identity/);
   });
 }
+
+test("handoffSession surfaces an off-box indeterminate swap's warning without the older-daemon mismatch", async () => {
+  // The daemon's committed off-box indeterminate shape (#5945): the swap's
+  // host response was lost, so the daemon asserts NEITHER account, leaves the
+  // row fenced, and reports its own accurate warning. The client must surface
+  // that warning alone — not append the "older daemon did not honor the
+  // requested account" diagnosis, which is false here (the daemon served
+  // HandoffSessionV2 and tried the account; the outcome is unknown, not
+  // refused) and contradicts the daemon's warning in the same message.
+  const warning = 'handing "worker" off to account "personal": the host\'s account could not be established after the swap: the account scope on the host is in an unknown state (the call failed: context deadline exceeded) — the row stays fenced until a daemon restart reconciles the swap or `af sessions kill worker` removes it; no other verb lifts this fence (#7797)';
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      // handoffAccountOffBox returns a zero response: no from, to or to_account.
+      data: { ok: true, code: "mutation_committed", warning },
+      error: null,
+    }),
+  });
+
+  const err = await handoffSession("id", "worker", "claude", "tok", "personal").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.status, 200);
+  assert.equal(err.code, "mutation_committed");
+  assert.equal(isMutationCommittedError(err), true);
+  assert.equal(err.message, warning);
+  assert.doesNotMatch(err.message, /did not honor the requested account/);
+  assert.doesNotMatch(err.message, /older daemon/);
+  assert.doesNotMatch(err.message, /resulting credential identity is unknown/);
+  assert.doesNotMatch(err.message, /runtime was already restarted/);
+});
+
+test("handoffSession keeps the account mismatch on a committed warning that names a swap", async () => {
+  // A response that names a swap but not the requested account is still the
+  // mismatch, warning or not; only a response naming no swap asserts nothing.
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      data: { ok: true, from: "claude", to: "claude", code: "mutation_committed", warning: "pending settlement" },
+      error: null,
+    }),
+  });
+
+  const err = await handoffSession("id", "worker", "claude", "tok", "personal").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.code, "mutation_committed");
+  assert.match(err.message, /pending settlement/);
+  assert.match(err.message, /did not honor the requested account/);
+});
 
 test("restoreSession surfaces a successful response's durable archive warning", async () => {
   stubFetchResponse({
@@ -1736,43 +1810,3 @@ test("handoffSession sends an operator-selected account with optional agent", as
  assert.equal(cap.body.to, "");
 });
 
-// --- fetchEditorPortOrigin (W5.2) -------------------------------------------
-
-test("fetchEditorPortOrigin POSTs with the bearer and returns origin and bootstrap URL", async () => {
-  const cap: { url: string; method?: string; auth?: string; contentType?: string; body?: unknown } = { url: "" };
-  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit): Promise<Response> => {
-    cap.url = url;
-    cap.method = init.method;
-    cap.auth = (init.headers as Record<string, string> | undefined)?.Authorization;
-    cap.contentType = (init.headers as Record<string, string> | undefined)?.["Content-Type"];
-    cap.body = init.body;
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({
-        data: { origin: "https://box.ts.net:9100", bootstrap_url: "https://box.ts.net:9100/_af/editor-bootstrap?t=x" },
-        error: null,
-      }),
-    } as unknown as Response;
-  };
-  const got = await fetchEditorPortOrigin("sess 1", "tok");
-  assert.deepEqual(got, {
-    origin: "https://box.ts.net:9100",
-    bootstrapUrl: "https://box.ts.net:9100/_af/editor-bootstrap?t=x",
-  });
-  assert.equal(cap.url, "/v1/editor-origin?session=sess%201");
-  assert.equal(cap.method, "POST", "minting allocates, so it must not be a GET");
-  assert.equal(cap.auth, "Bearer tok");
-  assert.equal(cap.contentType, "application/json", "the daemon's TCP listener refuses an untyped POST");
-  assert.equal(cap.body, "{}");
-});
-
-test("fetchEditorPortOrigin is null when the feature is off or the call fails", async () => {
-  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> =>
-    ({ ok: false, status: 404, json: async () => ({ error: "off" }) }) as unknown as Response;
-  assert.equal(await fetchEditorPortOrigin("s", ""), null);
-  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> => {
-    throw new Error("network");
-  };
-  assert.equal(await fetchEditorPortOrigin("s", ""), null);
-});
