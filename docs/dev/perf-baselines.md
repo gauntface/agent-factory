@@ -103,8 +103,8 @@ under the `perf-baselines` artifact.
 | lazy_gzip_bytes | 129634.000 | 129634.000–129634.000 | 0.000 | 136115.700 |
 | codeblocks_raw_bytes | 321641.000 | 321641.000–321641.000 | 0.000 | 337723.050 |
 | codeblocks_gzip_bytes | 125499.000 | 125499.000–125499.000 | 0.000 | 131773.950 |
-| taskform_raw_bytes | 23648.000 | 23648.000–23648.000 | 0.000 | 24830.400 |
-| taskform_gzip_bytes | 7768.000 | 7768.000–7768.000 | 0.000 | 8156.400 |
+| taskform_raw_bytes | 24864.000 | 24864.000–24864.000 | 0.000 | 26107.200 |
+| taskform_gzip_bytes | 8203.000 | 8203.000–8203.000 | 0.000 | 8613.150 |
 | movemodal_raw_bytes | 11263.000 | 11263.000–11263.000 | 0.000 | 11826.150 |
 | movemodal_gzip_bytes | 4649.000 | 4649.000–4649.000 | 0.000 | 4881.450 |
 | maillist_raw_bytes | 4954.000 | 4954.000–4954.000 | 0.000 | 5201.700 |
@@ -183,6 +183,14 @@ samples, margin baseline x 0.05, same as the other byte budgets. About 1.8 KB
 of the chunk's minified bytes are pure-data copies of `components.ts` and
 `nav.ts` that `modalChrome` pulls in. No other baseline moves. Not recorded
 with `make perf-container`; the figures are byte-exact.
+
+### Fork budget switch in the task form
+
+This fork's budget switch adds 708 raw bytes to the task form chunk, which
+upstream had already grown to 24,156. Together they passed the 24,830.4 raw
+and 8,156.4 gzip budgets. The `taskform_*` baselines are now **24,864 raw /
+8,203 gzip**, measured by `make perf-container` over the rebuilt `web/dist`,
+margin baseline x 0.05. No other baseline moves.
 
 ### Move dialog lazy chunk provenance (#8656)
 

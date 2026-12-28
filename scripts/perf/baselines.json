@@ -139,24 +139,24 @@
         "margin": 6274.95
     },
     "taskform_raw_bytes": {
-        "baseline": 23648,
+        "baseline": 24864,
         "samples": [
-            23648,
-            23648,
-            23648
+            24864,
+            24864,
+            24864
         ],
         "stddev": 0,
-        "margin": 1182.4
+        "margin": 1243.2
     },
     "taskform_gzip_bytes": {
-        "baseline": 7768,
+        "baseline": 8203,
         "samples": [
-            7768,
-            7768,
-            7768
+            8203,
+            8203,
+            8203
         ],
         "stddev": 0,
-        "margin": 388.4
+        "margin": 410.15
     },
     "movemodal_raw_bytes": {
         "baseline": 11263,
