@@ -126,13 +126,30 @@ on a limit · Broken · Archived**. Archived sessions start hidden. The filter a
 selected project and is remembered by this browser; a dot on the funnel marks a
 non-default filter. If it hides everything, the empty state reports hidden rows.
 
+The rail is a tree. A session you created sits at the top layer; a session an
+agent created sits under the session that created it, one indent step per
+level (capped at three steps on a phone so titles stay readable). Rows below
+another are folded by default. The button at the right of a row with sessions
+below it opens or folds them, and this browser remembers which rows you opened.
+A folded row shows how many sessions are below it and, when one of them needs
+you, the same needs-you mark a row of its own would show; the page title, the
+badge and the header chip keep counting sessions at any depth. Selecting a
+session, following a link to one, or narrowing the filter opens the rows above
+it without changing what is remembered. While a session's parent is archived,
+it shows under the nearest ancestor that is not; archived rows stay flat in
+their own group. To move a session, with everything below it, choose **Move
+under…** in its **…** menu and pick another session of the project or **Top
+layer**; a move the daemon refuses keeps the dialog open with its reason.
+
 On a phone, selecting a terminal gives it the screen: one compact row holds
 **Toggle sessions**, the truncating session title, the
 **Terminal** and **VS Code** icon buttons, and **…**. The menu contains project
 choices, Sessions · Tasks · Config, session actions and tabs. Escape closes it and returns focus.
 **Toggle sessions** opens the rail drawer; selecting a session or tapping its
 backdrop closes it. Opening the drawer leaves the terminal in place at the same
-size. Tasks and Config keep their phone layouts.
+size. On a phone the drawer's heading is the project's name: tap
+it to unfold the project list in place, and tap a project to switch to it; the
+drawer stays open on that project's sessions. Tasks and Config keep their phone layouts.
 
 While the terminal owns the keyboard, one bottom row provides Ctrl, Alt, Esc,
 Tab, **^C**, **Paste** and **Arrows**, with 44px targets. Arrows replaces that row with arrow
@@ -154,6 +171,29 @@ number in [4, 32]) so the size survives a reload and follows every browser
 attached to this daemon.
 
 ![Session-first phone terminal](assets/design/3981/after-phone-session-390.png)
+
+**Pasting an image.** A terminal carries text only, so af sends an image you
+give a session to the daemon, saves it on the machine where the agent runs, and
+pastes the saved file's path into the tab you gave it to: the agent's input box,
+or the command line of a shell tab. Claude Code and Codex attach an image when a
+paste is nothing but its path. Other agents and shells get the path as text. The
+path is never submitted, and text you already typed stays.
+
+- **Desktop:** press Ctrl+V (Cmd+V on a Mac) with an image on the clipboard, or
+  drop image files on the terminal. A clipboard that holds text and an image
+  pastes the text, exactly as before.
+- **Phone:** the **Paste** key pastes an image from the clipboard where the
+  browser lets a page read one. Otherwise, and on browsers that cannot read
+  the clipboard, its sheet has **Choose photo**.
+- **Several images:** each image is uploaded in turn, and its path is pasted
+  as a paste of its own, in order — also across quick pastes into one tab. A path that needs quoting (a folder with a
+  space or an apostrophe) is quoted as one shell word; a plain path stays bare.
+
+af takes PNG, JPEG, GIF and WebP up to 10 MiB, checked by content, and says so
+when a file is not an image or is too large. It works for local sessions and
+sandboxes; a sandbox running an older af that cannot take a file is named as
+one. The file is saved outside the worktree, readable by you only, and removed
+with the session (see [pasted images](sessions.md#local-and-remote)).
 
 **Voice input.** The microphone button types what you say into the session: in
 the top bar beside **Keys** on a desktop, and beside the attention chip in the
@@ -516,6 +556,7 @@ through to the agent unless a modal or menu handles them.
 | Key | Action |
 | --- | --- |
 | `j` · `k`, `↓` · `↑` | Move the Sessions rail selection without attaching |
+| `→` · `←` | Show · fold the sessions under the selected rail row |
 | `Enter` | Attach the selected session in navigation mode |
 | `Ctrl+]` | Detach the terminal and return to navigation |
 | `Escape` | Close an open modal or menu; otherwise pass through to an attached agent |
@@ -576,19 +617,34 @@ need you, over all projects; turning them off clears it.
 It works with the app closed, and the phone does not need to be on your
 tailnet to receive one, only to open the session.
 
-Turn it on per device: **Notifications** in the app bar (under **⋯** on a
-phone), then **Turn on**, and allow notifications when the browser asks. The
-same dialog sends a test notification and turns them off. Nothing is sent
-anywhere until a device turns them on. Each request is announced once; a
-request already open when you turn notifications on is not.
+Notifications are **on by default**. A browser lets a site ask for permission
+only from a tap, so on a device that never chose, Agent Factory asks once, at
+your first tap in the app after signing in; the tap still does what you meant
+it to. A device that turned them on subscribes again without asking if its
+subscription is lost. A device with no record whose browser already allows
+notifications but holds no subscription is treated as having turned them off,
+since that is what it looked like before notifications were on by default. Nothing is sent anywhere until the browser allows it. Each
+request is announced once; a request already open when a device turns
+notifications on is not.
 
-The button shows one of these states:
+Turning them off, refusing the browser's question or dismissing it is
+remembered on that device, and Agent Factory does not ask again. A device that
+had turned notifications off before they were on by default stays off.
+
+**Configuration → This browser → Notifications on this device** shows the
+state and is the way back: **Turn on**, **Send a test** (to this device only)
+and **Turn off**. Agent Factory does not ask where notifications cannot work:
+a page not on HTTPS or localhost, an iPhone or iPad browser tab outside the
+home screen, or a browser without web push.
+
+The row shows one of these states:
 
 | State | What it means |
 |---|---|
-| **Off** | Available; turn it on from the dialog. |
+| **Not asked yet** | This device never chose; Agent Factory asks at your next tap. |
+| **Off** | Turned off, or the question was dismissed; **Turn on** asks again. |
 | **On** | This device is notified. |
-| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the dialog. |
+| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the row. |
 | **Blocked** | You denied permission. Allow notifications for the site in the browser's settings. |
 | **Needs the home screen** | An iPhone or iPad browser tab; see below. |
 | **Not available** | The browser has no web push, or the page is not on HTTPS or localhost. |
@@ -600,14 +656,15 @@ screen and opened from there, over HTTPS:
 
 1. Open Agent Factory in the browser over HTTPS.
 2. Tap **Share**, then **Add to Home Screen**.
-3. Open Agent Factory from the home screen, then turn notifications on there.
+3. Open Agent Factory from the home screen; it asks for permission at your
+   first tap there.
 
 The app on the home screen may ask you to sign in again: iOS can keep its
 storage apart from the browser's. Signing out or in again does not change
 notifications: a device stays subscribed until it is turned off there.
 
 Whether another iOS browser's **Add to Home Screen** gives a full web app
-depends on the browser; the button reads **Needs the home screen** until it
+depends on the browser; the row reads **Needs the home screen** until it
 does.
 
 #### Why the count can be one too high
@@ -884,6 +941,29 @@ valid key for the port, as a frame reloaded from the URL it was first given does
 just as the first use did, so without the key the URL is worth nothing. Keys are in memory, so a daemon restart means the next editor open
 bootstraps again. The path `/_af/editor-bootstrap` is reserved on these ports.
 
+**On an install that needs no token, a web tab's own address just opens.** When
+`network.require_token` is off (the default, and not held on by an upgrade in progress) and the
+web UI is being served (`network.listen_addr` is set, bound and not refused), the web UI opens with no login and the shared `/v1/webtab/` address already serves every tab to anyone
+who can reach the daemon. A web tab's port then lets a browser in without a key: opening the
+tab's address in another browser, a Home Screen app or on another device works, and so does a
+tab left open across a daemon restart. The port sets its key cookie, clears storage left by a
+previous tab on that port (as above), and goes on to the page you asked for. Only a page load
+gets in this way; the page's own requests then carry the cookie. If another website sent you
+there, or the browser cannot tell where the visit started (a plain-HTTP address sends no such
+signal), you get a page with a link to open the tab instead. A browser that refuses cookies gets a
+notice saying so. Behind `tailscale serve` every visitor looks like loopback, so
+`network.require_loopback_token` changes nothing here; with `network.require_token` on, every tab
+needs the key from the web UI as before, and turning it on applies to the next request. Editor
+ports always need the key: they serve a shell.
+
+The web UI addresses allowed to frame a tab are kept with its port, and the ports of live local
+web tabs listen again when the daemon starts on such an install (or soon after the web UI's own
+listener comes up, or `network.require_token` is turned off), so an open pane keeps working
+after a restart. A port that cannot be bound then is logged, and that tab waits for the web UI
+to ask for it again.
+A tab that was closed, archived or pointed at a target off this machine says so on its port;
+reloading the web UI does not bring it back.
+
 **A reassigned port never shows a previous session's storage.** Browser storage belongs to the
 origin, and an origin is a port, so when a full pool hands the port of an archived or gone
 session to a new one, every browser that visited the old editor still holds its localStorage,
@@ -947,8 +1027,9 @@ is the same site, so:
 
 - a pool port may be framed only by itself and by the web UI addresses that opened it
   (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
-  editor and overlay it. The one exception is the "address expired" notice, which any page
-  may frame: it is what a pane shows once its key went stale, and it holds nothing. A web UI
+  editor and overlay it. The exceptions are af's notices ("address expired", "web tab
+  closed", "cookies are off"), which any page may frame: they are what a pane shows once its
+  key went stale, its tab is gone or its cookie was refused, and they hold nothing. A web UI
   opened at an IPv6 literal gets no tab addresses at all, since a `frame-ancestors` policy
   cannot name one: open it at a host name or an IPv4 address;
 - the web UI itself may be framed only by itself and by the origins in
