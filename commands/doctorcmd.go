@@ -27,7 +27,8 @@ var doctorRun = doctor.Run
 // processes, runaway CPU children, leaked af_ tmux sessions, stale temp
 // agent-factory homes, daemons running a binary no install owns, directories
 // holding nothing but a dead daemon socket (#3845), and daemon problems.
-// Read-only by default; --fix applies only the remediations whose ancestry is
+// Read-only by default — the listed-host probe aside, whose ssh can learn a
+// host key under accept-new; --fix applies only the remediations whose ancestry is
 // verified (killing marked orphans of dead sessions, removing abandoned temp
 // homes, killing daemons whose home was deleted or whose binary is a temp-dir
 // build). Anything ambiguous is reported, never touched.
@@ -86,6 +87,21 @@ accumulate silently on a machine running agent-factory:
     no session owns it — live, archived, mid-kill and awaiting-teardown
     sessions all count — and removes nothing at all when any part of that
     inventory cannot be read
+  - listed host readiness: one row per host in the global hosts list (ready,
+    blocked by a prerequisite problem, unknown, or unreachable) when the
+    daemon can complete the host check. Silent when no host is listed; a
+    daemon that is not answering emits one aggregate warning instead of
+    per-host rows and marks the check incomplete rather than a pass — the
+    daemon runs the probe, doctor does not dial the host. The probe is the
+    one thing a default run can write: under accept-new host-key
+    verification its ssh can pin a newly learned key
+  - disk free space on the filesystems backing the AF home and the session
+    worktree parent (one row per filesystem — a home and a worktree parent on
+    the same mount fold into one row naming both). The row warns when free
+    drops below 15% or 20 GiB and fails when it drops below 5% or 5 GiB; the
+    fail contributes to the exit code. A missing directory or a mount that
+    does not answer the bounded probe surfaces as an advisory warn rather
+    than a false clean bill
 
 The version-skew check exists because a skewed daemon fails quietly: it keeps
 answering while rejecting fields a newer client sends, which surfaces as
@@ -105,10 +121,9 @@ exit code: 1 means unresolved actionable issues remain or a check did not finish
 looking. Advisory warnings alone do not fail the run.
 
 Rows can also carry INFO: a deliberate unknown — something visible but not
-comparable, like a root session the daemon adopted rather than launched, whose
-resolved runtime command therefore was never recorded. An INFO row is neither a
-problem nor an unfinished check; it appears in the report and in summary.info
-in --json output, and never contributes to the exit code.
+comparable. An INFO row is neither a problem nor an unfinished check; it
+appears in the report and in summary.info in --json output, and never
+contributes to the exit code.
 
 A check that stops early — for example, the temp-home sweep hits a candidate
 budget on a machine with a very large temp dir — now exits 1 even if it found
@@ -127,7 +142,8 @@ thousands on a busy machine. Use --verbose to show each item behind those
 summaries. A summary from a check that did not finish reads "at least N … a
 lower bound" in its own row, so its count is never mistaken for the total.
 
-Read-only by default. With --fix, applies the safe remediations — killing
+Read-only by default — apart from the listed-host probe, whose ssh can
+learn a host key under accept-new. With --fix, applies the safe remediations — killing
 orphans whose ancestry markers prove they came from a dead af session, removing
 stale temp homes, stopping daemons proven to be running a temp-dir binary,
 removing directories holding nothing but a dead daemon socket, and removing the
@@ -139,7 +155,20 @@ non-empty. Exits 0 when no actionable issues remain and no checks are incomplete
 (advisory warnings may still be present).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
-		defer log.Close()
+		// Close mode-aware so the success path matches the os.Exit path
+		// below and the api.jsonOut precedent (#3169): in --json stderr
+		// must stay machine-parseable, so log.CloseQuiet suppresses the
+		// "wrote logs to <path>" hint that log.Close prints when the run
+		// recorded a WARNING/ERROR (dirty=true, log/log.go:564). stdout and
+		// the exit code are unchanged; only the os.Stderr bookkeeping line
+		// differs by mode.
+		defer func() {
+			if doctorJSONFlag {
+				log.CloseQuiet()
+			} else {
+				log.Close()
+			}
+		}()
 		// Doctor reports config warnings as findings; echoing them on stderr
 		// too would say everything twice (#4599).
 		config.SetInteractiveWarningWriter(nil)
@@ -160,7 +189,7 @@ non-empty. Exits 0 when no actionable issues remain and no checks are incomplete
 			// printing a redundant error line.
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
-			// os.Exit does not run the deferred log.Close() above
+			// os.Exit does not run the deferred close above
 			// (https://pkg.go.dev/os#Exit), so the plain-mode "wrote logs
 			// to <path>" hint that log.Close prints when the run recorded a
 			// WARNING/ERROR (dirty=true, log/log.go:564) would be lost on

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -27,9 +26,6 @@ type Detail struct {
 	Templates        []string `json:"templates"`
 	OpenQuestions    int      `json:"open_questions"`
 	AttachedSessions []string `json:"attached_sessions"`
-	// Push is the push status of the requesting session; nil without a
-	// session, or when the session is not attached to this proposal.
-	Push *PushStatus `json:"push"`
 }
 
 var questionCallout = regexp.MustCompile(`(?im)^[ \t]*>[ \t]*\[!question\]`)
@@ -42,8 +38,8 @@ func CountOpenQuestions(text string) int {
 // Head returns the store's HEAD commit, or "" when the store has no repository
 // yet.
 func (s *Store) Head() (string, error) {
-	if !s.initialized() {
-		return "", nil
+	if ok, err := s.present(); err != nil || !ok {
+		return "", err
 	}
 	return s.head()
 }
@@ -68,11 +64,11 @@ func (s *Store) Detail(slug string) (*Detail, error) {
 		name := strings.TrimSuffix(f, ".md")
 		used[name] = true
 		d.Docs = append(d.Docs, DocRef{Name: name, File: f})
-		data, err := os.ReadFile(filepath.Join(d.Path, f))
-		if err != nil {
-			return nil, err
+		// A doc af cannot read still belongs in the list, so the user can
+		// find and repair it.
+		if data, err := s.readDoc(slug, f); err == nil {
+			d.OpenQuestions += CountOpenQuestions(string(data))
 		}
-		d.OpenQuestions += CountOpenQuestions(string(data))
 	}
 	names, err := TemplateNames()
 	if err != nil {
@@ -114,25 +110,24 @@ func TemplateNames() ([]string, error) {
 // ReadAt returns an existing doc together with the commit it is at. It first
 // commits uncommitted edits of that doc as external, so the text is exactly the
 // doc at the returned commit and can serve as the base of a later Save.
-func (s *Store) ReadAt(slug, doc string) (text, file, commit string, err error) {
+// snapshotted is true when it made that external commit.
+func (s *Store) ReadAt(slug, doc string) (text, file, commit string, snapshotted bool, err error) {
 	err = s.withLock(func() error {
-		path, f, err := s.docPath(slug, doc)
+		_, f, err := s.docPath(slug, doc)
 		if err != nil {
 			return err
 		}
 		file = f
-		if _, err := s.commitPaths("snapshot external edits", AuthorExternal, "", slug+"/"+f); err != nil {
-			return err
-		}
-		if commit, err = s.head(); err != nil {
-			return err
-		}
-		data, err := os.ReadFile(path)
+		snap, err := s.commitPaths("snapshot external edits", AuthorExternal, "", slug+"/"+f)
 		if err != nil {
 			return err
 		}
-		text = string(data)
-		return nil
+		snapshotted = snap != ""
+		if commit, err = s.head(); err != nil {
+			return err
+		}
+		text, err = s.fileAt(commit, slug+"/"+f)
+		return err
 	})
-	return text, file, commit, err
+	return text, file, commit, snapshotted, err
 }

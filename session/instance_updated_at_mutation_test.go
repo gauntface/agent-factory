@@ -40,7 +40,9 @@ func TestUpdatedAtMutations(t *testing.T) {
 		{"restore", func(t *testing.T, i *Instance) { i.liveness = LiveArchived }, func(t *testing.T, i *Instance) { require.NoError(t, i.Transition(BeginRestore())) }},
 		{"liveness", nil, func(t *testing.T, i *Instance) { require.NoError(t, i.Transition(ObserveLiveness(LiveRunning))) }},
 		{"limit", nil, func(t *testing.T, i *Instance) { i.SetLimitReached(clock.Add(time.Hour)) }},
-		{"limit at epoch", nil, func(t *testing.T, i *Instance) { i.SetLimitReachedAtEpoch(clock.Add(time.Hour), i.stateEpoch) }},
+		{"limit at epoch", nil, func(t *testing.T, i *Instance) {
+			i.SetLimitReachedAtEpoch(clock.Add(time.Hour), "", LimitBanner{}, i.stateEpoch)
+		}},
 		{"limit reset", nil, func(t *testing.T, i *Instance) { i.SetLimitResetAt(clock.Add(time.Hour)) }},
 		{"clear limit", func(t *testing.T, i *Instance) { i.liveness = LiveLimitReached }, func(t *testing.T, i *Instance) { i.ClearLimitReached() }},
 		{"repark limit", func(t *testing.T, i *Instance) { i.inFlightOp = OpRespawning }, func(t *testing.T, i *Instance) { require.NoError(t, i.ReparkLimitUnderResumeFence(clock)) }},
@@ -61,8 +63,6 @@ func TestUpdatedAtMutations(t *testing.T) {
 		{"restore wait snapshot", nil, func(t *testing.T, i *Instance) {
 			i.ReconcileLostRestoreWait(&LostRestoreWait{Attempts: 2, Error: "enospc"})
 		}},
-		{"root context", nil, func(t *testing.T, i *Instance) { i.ReconcileRootRecreateContext(RootRecreateContextFresh) }},
-		{"root acknowledgement", func(t *testing.T, i *Instance) { i.rootRecreateContext = RootRecreateContextFresh }, func(t *testing.T, i *Instance) { i.AcknowledgeRootRecreateContext() }},
 		{"conversation", nil, func(t *testing.T, i *Instance) {
 			i.SetAgentConversation(AgentConversationData{Agent: "claude", ID: "new"})
 		}},
@@ -78,9 +78,11 @@ func TestUpdatedAtMutations(t *testing.T) {
 			i.Account = "work"
 			i.accountAgent = "codex"
 		}, func(t *testing.T, i *Instance) {
-			require.NoError(t, i.RestoreAccountSelectionUnderResumeFence("personal", "claude", false, AgentConversationData{}))
+			require.NoError(t, i.RestoreAccountSelectionUnderResumeFence("personal", "claude", false, AgentConversationData{}, nil))
 		}},
 		{"clear account swap", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{From: "old", To: "new"} }, func(t *testing.T, i *Instance) { i.ClearPendingAccountSwap("old", "new") }},
+		{"note swap recovery failure", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{From: "old", To: "new"} }, func(t *testing.T, i *Instance) { i.NoteCommittedAccountSwapRecoveryFailure("old", "new") }},
+		{"fail account swap", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{From: "old", To: "new"} }, func(t *testing.T, i *Instance) { i.FailCommittedAccountSwap("old", "new", "failed") }},
 		{"account panes", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{} }, func(t *testing.T, i *Instance) { require.NoError(t, i.markAccountSwapReplacementPanesStarted()) }},
 		{"add tab", nil, func(t *testing.T, i *Instance) { i.AddTabForTest("extra", TabKindShell) }},
 		{"add web tab fixture", nil, func(t *testing.T, i *Instance) { i.AddWebTabForTest("extra", "https://example.com") }},
@@ -98,11 +100,6 @@ func TestUpdatedAtMutations(t *testing.T) {
 		{"backend", nil, func(t *testing.T, i *Instance) { i.SetBackend(&LocalBackend{}) }},
 		{"worktree fixture", nil, func(t *testing.T, i *Instance) { i.SetGitWorktreeForTest(&git.GitWorktree{}) }},
 		{"tmux binding", nil, func(t *testing.T, i *Instance) { i.SetTmuxSession(tmux.NewTmuxSession("updated-at", "claude")) }},
-		{"root note", func(t *testing.T, i *Instance) { i.carriedRecreateNotice = RootRecreateContextFresh }, func(t *testing.T, i *Instance) { i.NoteRecreateContext() }},
-		{"root refresh", func(t *testing.T, i *Instance) {
-			i.rootRecreateContext = RootRecreateContextUnknown
-			i.carriedRecreateNotice = RootRecreateContextFresh
-		}, func(t *testing.T, i *Instance) { i.RefreshRecreateContext() }},
 		{"restore failure observation", func(t *testing.T, i *Instance) {
 			i.lostRestoreFailure = LostRestoreFailure{Attempts: 3, Error: "gone"}
 			i.agentObservationGeneration.Store(1)

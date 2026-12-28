@@ -145,19 +145,29 @@ func TestAfUsageReferenceJoints(t *testing.T) {
 			want: "no one can help.\n\nCommands print JSON on stdout;",
 		},
 		{
-			// body + "\n\n" + attention: a blank line, a new paragraph.
-			name: "body to attention",
-			want: "no code changes\".\n\nAsking for the user:",
+			// body + "\n\n" + proposals: a blank line, a new paragraph.
+			name: "body to proposals",
+			want: "no code changes\".\n\nProposals: when the user asks",
 		},
 		{
-			// attention + "\n\n" + proposals: a blank line, a new paragraph.
-			name: "attention to proposals",
-			want: "if you no longer need them.\n\nProposals: when the user asks",
+			// tasks + "\n\n" + prompt-creation guidance, inside the body.
+			name: "tasks to prompt guidance",
+			want: "manage its login autostart.\n\nCreating or prompting a session:",
 		},
 		{
-			// proposals + "\n\n" + outro: a blank line, a new paragraph.
-			name: "proposals to inside outro",
-			want: "af keeps them outside the worktree.\n\nFinishing up: when the user confirms",
+			// proposals + "\n\n" + attention: a blank line, a new paragraph.
+			name: "proposals to attention",
+			want: "af keeps them outside the worktree.\n\nAsking for the user:",
+		},
+		{
+			// attention + "\n\n" + ask: a blank line, a new paragraph.
+			name: "attention to ask",
+			want: "if you no longer need them.\n\nAsking the user a question:",
+		},
+		{
+			// ask + "\n\n" + outro: a blank line, a new paragraph.
+			name: "ask to inside outro",
+			want: "meant for the user yourself.\n\nFinishing up: when the user confirms",
 		},
 		{
 			// outro + "\n\n" + tail.
@@ -186,8 +196,12 @@ func TestAfPluginUsageReferenceJoints(t *testing.T) {
 			want: `"af daemon status" reports it. Commands print JSON on stdout;`,
 		},
 		{
-			name: "body to plugin outro",
-			want: "no code changes\".\n\nFinishing up: the sessions you create",
+			name: "body to plugin ask",
+			want: "no code changes\".\n\nQuestions from sessions:",
+		},
+		{
+			name: "plugin ask to plugin outro",
+			want: "never decide for them.\n\nFinishing up: the sessions you create",
 		},
 		{
 			name: "plugin outro to maintenance",

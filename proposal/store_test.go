@@ -49,7 +49,7 @@ func editOnDisk(t *testing.T, s *Store, slug, file, text string) {
 
 func mustChanges(t *testing.T, s *Store, id string) *Changes {
 	t.Helper()
-	c, err := s.Changes(id)
+	c, err := s.ChangesOf(id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestDetach(t *testing.T) {
 	if out, _ := s.gitTrim("for-each-ref", "refs/af/"); out != "" {
 		t.Fatalf("detach left refs:\n%s", out)
 	}
-	if _, err := s.Changes(sessA); err != ErrNotAttached {
+	if _, err := s.ChangesOf(sessA, ""); err != ErrNotAttached {
 		t.Fatalf("Changes after detach = %v, want ErrNotAttached", err)
 	}
 	if _, err := s.Checkpoint(sessA); err != ErrNotAttached {
@@ -457,7 +457,7 @@ func TestReattachSameSlugRepairsMissingCursor(t *testing.T) {
 	if _, err := s.git(nil, "update-ref", "-d", cursorRefPrefix+sessA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Changes(sessA); err == nil {
+	if _, err := s.ChangesOf(sessA, ""); err == nil {
 		t.Fatal("changes without a cursor must fail")
 	}
 	if err := s.Attach("p", sessA); err != nil {
@@ -484,16 +484,12 @@ func TestCreateRemovesFolderOnFailure(t *testing.T) {
 	}
 }
 
-func TestRulesAskForAttention(t *testing.T) {
+func TestRulesExplainEditsArriveByPull(t *testing.T) {
 	r := Rules("p", "/x/p")
-	if !strings.Contains(r, `run "af sessions attention --self --reason '<the question>'" as the last step`) {
-		t.Fatalf("rule 4 must ask for attention:\n%s", r)
+	if !strings.Contains(r, `run "af proposal changes"`) {
+		t.Fatalf("rule 2 must tell the agent to pull the user's edits:\n%s", r)
 	}
-}
-
-func TestRulesExplainPushedEdits(t *testing.T) {
-	r := Rules("p", "/x/p")
-	if !strings.Contains(r, `arrive as a prompt that starts with "Proposal p:"`) || !strings.Contains(r, `you do not need to run "af proposal changes" first`) {
-		t.Fatalf("rule 2 must explain pushed edits:\n%s", r)
+	if strings.Contains(r, "arrive as a prompt") || strings.Contains(r, "Proposal p:") {
+		t.Fatalf("the rules must not promise the user's edits arrive as a prompt:\n%s", r)
 	}
 }

@@ -52,10 +52,31 @@ func (r *redactor) noteUnknownJSONRecord(v any) {
 				case titleJSONKeys[key]:
 					titles[s] = struct{}{}
 					r.noteTitle(s)
-				case key == "tmux_name":
+				case key == "tmux_name" || key == "sandbox_tmux":
 					r.noteTmuxName(s)
 				case key == "repo_path":
 					repoPaths[s] = struct{}{}
+				case key == "parent":
+					// parent is the resolved parent session TITLE (#8235 PR 3) —
+					// the same user-chosen text title carries. Register it for the
+					// log-tail scrub the way noteSession does (r.noteTitle(d.Parent)),
+					// but do NOT add it to the worktree-title set: a parent title
+					// does not appear in a worktree path, so the worktree-path
+					// derivation below (noteWorktreeTitle/noteWorktreeSubdirectoryTitle)
+					// is not its business — the typed path does not pass Parent to
+					// them either.
+					r.noteTitle(s)
+				case key == "report_to":
+					// report_to is a mail address that is either the reserved
+					// literal "human" or a session title (#8235 PR 3). Register it
+					// for the log-tail scrub the way noteSession does
+					// (r.noteTitle(d.ReportTo) unless d.ReportTo == "human"),
+					// matching the typed path's exception: "human" is never
+					// user-authored. As with parent above, do not add it to the
+					// worktree-title set.
+					if s != "human" {
+						r.noteTitle(s)
+					}
 				}
 			}
 		case []any:
@@ -179,8 +200,18 @@ var sensitiveJSONKeys = map[string]bool{
 	//   - error is af-authored diagnostic text that quotes tmux and git, so it
 	//     names titles and worktrees; the typed path scrubs it, and scrubbing
 	//     needs the typed record's titles.
-	"alternate_path": true, "archive_warning": true,
-	"name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
+	//   - agent_config_skipped entries quote the declared file's path under the
+	//     operator's agent home in their reasons (#6337); the typed path marks
+	//     each entry, so the list drops wholesale here.
+	//   - setup_hook_failed quotes the retained hook log's path under the
+	//     operator's AF home and can carry an output tail (#6667); the typed
+	//     path marks it, so the field drops wholesale here.
+	//   - account_refresh names the account and can quote a credential path or
+	//     the token endpoint's error text (#8340); the typed path marks it.
+	//   - setup_running quotes a running setup entry's output (#5571 W2.6);
+	//     the typed path marks each line, so the object drops wholesale here.
+	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true, "account_refresh": true,
+	"setup_running": true, "name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
 	// The usage-limit swap's account labels (#3127), mirrored here for the reason
 	// every entry above is: a record the typed decode REJECTS must never be less
 	// private than one it accepts. "account" already covers the label nested in
@@ -200,6 +231,9 @@ var sensitiveJSONKeys = map[string]bool{
 	// masks — a record the typed decode rejected must not publish a value the
 	// accepted record would have hidden (#4703's account_scope parity rule).
 	"account_agent": true,
+	// proposal is a Docs tab's user-chosen proposal slug, which redactTabData
+	// blanks on the typed path.
+	"proposal": true,
 	// path_bytes is the durable form of a path that is not valid UTF-8, and JSON
 	// carries it BASE64-ENCODED. Blanking "path" alone left the real name in the
 	// bundle in a form the closing text scrub cannot recognize as a path, a home
@@ -215,14 +249,15 @@ var sensitiveJSONKeys = map[string]bool{
 	"runtime_cleanup": true,
 	// tmux_name and session_name mirror the typed-path redaction
 	// (redactInstanceData drops TmuxName, Worktree.SessionName,
-	// Tabs[].TmuxName, and PendingTabCleanup[].TmuxName): each carries the
+	// Tabs[].TmuxName, PendingTabCleanup[].TmuxName, and
+	// PendingRemoteTabClose[].TmuxName): each carries the
 	// free-text session title. Without them the fallback path leaked titles
 	// the typed path already scrubs, including the nested tabs[].tmux_name
 	// and worktree.session_name the recursive walk below reaches (#1680).
 	// This walk is key-driven and depth-agnostic, which is why it kept
 	// covering pending_tab_cleanup[].tmux_name for the whole window the typed
 	// path did not (#2776) — the fallback is the broader net by design.
-	"tmux_name": true, "session_name": true,
+	"tmux_name": true, "sandbox_tmux": true, "session_name": true,
 	// conversation and agent_conversation mirror the typed-path redaction
 	// (redactInstanceData clears Tabs[].Conversation.ID and
 	// AgentConversation.ID): the provider conversation id resumes an agent
@@ -248,6 +283,138 @@ var sensitiveJSONKeys = map[string]bool{
 	// free-text prompt/goal verbatim, the same sensitivity class as prompt. A
 	// record that fails the typed decode must still drop it (#2419).
 	"pending_handoff_mission": true,
+	// off_box_swap_in_flight is the durable swap record (#7793), dropped
+	// WHOLESALE like pending_account_swap above: on a shape this path could not
+	// parse its per-field layout is not worth relying on, and the record now
+	// also carries notice — the same takeover-brief free text as
+	// pending_handoff_mission, which no other key here reaches inside it. The
+	// marker keeps "a swap was in flight" for triage.
+	"off_box_swap_in_flight": true,
+	// evidence and limit_reset_evidence are the reset clause a stored wall
+	// parsed from — provider free text that can embed the rendered timezone
+	// name, the operator's locale. The typed path marks both
+	// (AccountLimitObservations[].Evidence mirrors LimitResetEvidence), so the
+	// fallback masks both keys wherever a rejected record carries them: the
+	// per-observation spelling inside account_limit_observations and the
+	// live-claim spelling beside it (#6959).
+	"evidence": true, "limit_reset_evidence": true,
+	// limit_banner_prefix and banner_prefix are pane content captured above a
+	// usage-limit banner — the anchor the stale-read decision compares (#6959).
+	// last_limit_wall drops the shadow claim wholesale: on a record this path
+	// could not parse its per-field layout is not worth relying on, and the
+	// marker still tells triage a wall claim was recorded.
+	"limit_banner_prefix": true, "banner_prefix": true, "last_limit_wall": true,
+	// attention mirrors the typed path, which blanks Attention.Reason: the agent
+	// writes it as free text about the user's work. The whole object goes here
+	// because a record the typed decode rejected may hold the reason elsewhere.
+	"attention": true,
+	// dialog_hold_flagged mirrors the typed path: the key of a held pane is a
+	// host-authored digest of pane content (#7635), blanked wherever it sits.
+	"dialog_hold_flagged": true,
+	// The #5571 off-box workstream, #5189 prune intent, #5105 missing worktree,
+	// and #5459 push mode all added typed-path redactions in redactInstanceData
+	// and redactTabData without mirroring them here. A record the typed decode
+	// REJECTS must never be less private than one it accepts, so each field the
+	// typed path redacts gets the fallback's treatment too: wholesale object
+	// drops where the typed path nils the struct, whole-value blanking for
+	// scalars — the same two conventions every entry above follows.
+	//
+	// placement, archived_workspace, and prune_intent are dropped WHOLESALE,
+	// matching how runtime_cleanup, remote_meta, and attention are handled
+	// above: the typed path nils each struct (d.Placement = nil,
+	// d.ArchivedWorkspace = nil, and every sensitive field inside PruneIntent is
+	// redacted), and on a shape this path could not parse the per-field layout
+	// is not worth relying on. The marker replaces the VALUE and leaves the KEY,
+	// so "this row had a placement / an archived workspace / a prune intent"
+	// survives for triage while the locators and nonces inside do not.
+	"placement": true, "archived_workspace": true, "prune_intent": true,
+	// move (#8656) is dropped wholesale for the same reason: the typed path keeps
+	// only its phase and backends, and the worktrees and cleanup handles inside
+	// it are the same locators as runtime_cleanup and worktree.
+	"move": true,
+	// host is the listed host a session was placed on (#5571 W6.3). The operator
+	// names it, and the name can carry an internal hostname, so it never reaches
+	// a shared bundle verbatim. The typed path digests it to a stable
+	// [host:<8 hex>] placeholder; this path cannot digest (it has no record to
+	// key on), so it blanks the value wholesale.
+	"host": true,
+	// callback_unavailable is the reason a session has no af callback (#5571
+	// W3.1) — mint refusals and revalidation failures can embed the operator's
+	// configured callback endpoint or sandbox host detail, the same class of
+	// user-chosen text as Account. The typed path replaces it with the marker.
+	"callback_unavailable": true,
+	// archive_nonce is the occupant nonce stamped into the archived worktree's
+	// registration leaf (#5189). It is an unguessable occupancy proof, so a
+	// shared bundle does not carry it. The typed path replaces it with the
+	// marker; this path does the same.
+	"archive_nonce": true,
+	// tombstone_path, leaf_name, leaf_nonce, and nonce are the prune intent's
+	// durable locators and occupancy proofs (#5189). prune_intent is dropped
+	// wholesale above, but these keys are mirrored individually too — a legacy
+	// or hand-edited record may carry them at a different level, and the map
+	// is deliberately broad and fail-safe. The typed path collapses
+	// tombstone_path via collapsePathField and replaces the nonces and leaf
+	// name with the marker; this path blanks each value.
+	"tombstone_path": true, "leaf_name": true, "leaf_nonce": true, "nonce": true,
+	// missing_reason is the operator-facing explanation behind
+	// worktree.Missing (#5102) — it embeds the worktree path, a user-meaningful
+	// repo location, in an af-authored sentence. The typed path rebuilds it
+	// from af's own forms or collapses it whole; this path blanks it.
+	"missing_reason": true,
+	// push_mode is a retired docs tab wire key (proposal push, #7442) that
+	// legacy or hand-edited records may still carry. A value af did not write
+	// cannot carry user text into a shared report, so this path blanks it
+	// wholesale — on a shape it could not parse it cannot distinguish the two
+	// enum words from a hand-edited string.
+	"push_mode": true,
+	// runtime_server_socket is the tmux server socket path redactInstanceData
+	// collapses via collapsePathField (#7469): it sits under TMUX_TMPDIR and
+	// can carry a username and a lane scratch dir — user-chosen text the
+	// residual text scrub cannot reach on an arbitrary /tmp path (the scrub
+	// matches only registered roots and $HOME, not /tmp or TMPDIR text). It
+	// takes Path's trade: the pid/StartID pair and tmux's machine-minted
+	// session id beside it are structural keys absent from this map, so they
+	// survive here exactly as they survive verbatim on the typed path; only
+	// the socket scalar is blanked, the same whole-value treatment path and
+	// path_bytes give the other collapsePathField-collapsed scalars.
+	"runtime_server_socket": true,
+	// parent and report_to are the tree's two title-shaped fields (#8235 PR 3):
+	// parent is the resolved parent session TITLE, and report_to is a mail
+	// address that is either the reserved literal "human" or a session title.
+	// redactInstanceData blanks both, so a record the typed decode rejects
+	// must not ship them either. parent_id stays structural (it is a minted
+	// instance id like id, classified verbatim in verbatimInstanceFields), and
+	// this key match is exact so "parent" does not touch "parent_id".
+	"parent": true, "report_to": true,
+	// last_cause and remedy are the pending-kill tombstone's two free-text
+	// fields (#8381). redactInstanceData blanks both — LastCause is the last
+	// teardown error, whose ssh error text names the internal host, user, port
+	// and can carry a key path; Remedy is built by KillForgetRemedy, which
+	// embeds the session title and --repo <repoPath> inside a shell command.
+	// A record the typed decode rejects must ship neither: the same
+	// operator-private infrastructure detail the accepted record has blanked.
+	// State, Since and Failures stay — they are the bounded enum, the age and
+	// the count triage reads, and like every structural field above they are
+	// absent from this map so the key-driven walk passes them through
+	// unchanged (then the residual text scrub runs over them harmlessly).
+	"last_cause": true, "remedy": true,
+	// refusal is the needs-operator mark's free-text refusal (#8265).
+	// redactInstanceData scrubs it via scrubDiagnostic — the same class as
+	// LostRestoreFailure.Error and kill_pending.last_cause above — because it is
+	// af-authored refusal text that QUOTES the recorded path and the observed
+	// occupant, and the cleanup and identity refusals both render the session
+	// title inside their remedies (the af sessions kill %q forms and the
+	// worktree path). scrubDiagnostic's family consults r.titles and the tmux
+	// names; the fallback's scrubJSON runs the GENERIC family
+	// (genericBaseTextSpans), which does neither, so a title the typed path
+	// scrubs in place ships verbatim on a record this path could not parse.
+	// Blanking the scalar mirrors last_cause/remedy's per-field treatment
+	// rather than dropping kill_needs_operator wholesale: Kind is a bounded
+	// enum, Occupant is a branch ref or af-minted occupant kind, and At is a
+	// timestamp — the same structural fields the typed path keeps verbatim —
+	// and Path is already covered by the "path" entry above. A record the
+	// typed decode rejects must never be less private than one it accepts.
+	"refusal": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any

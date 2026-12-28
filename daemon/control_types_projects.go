@@ -12,11 +12,9 @@ import (
 // DeleteProjectRequest asks the daemon to delete a project — a repo grouping of
 // sessions (#1735). Every regular live session is archived (worktree relocated,
 // branch/state preserved, restorable via RestoreArchived); in-place/external
-// sessions are torn down. The repo's root_agents opt-in is removed, as is any
-// durable registration whose root matches RepoPath, and the always-on root agent
-// (if any) is stopped. The user's real git repo is never touched. Restoring an
-// archived session makes the repo active again, but does not restore its
-// registration or root opt-in.
+// sessions are torn down, as is any durable registration whose root matches
+// RepoPath. The user's real git repo is never touched. Restoring an archived
+// session makes the repo active again, but does not restore its registration.
 //
 // RepoPath is the repo root (the stable project id clients group by:
 // worktree.repo_path). RepoID is the precomputed id; when either is omitted the
@@ -47,8 +45,8 @@ type DeleteProjectResponse struct {
 	// ArchivedCount is how many live sessions were archived (restorable).
 	ArchivedCount int `json:"archived_count"`
 	// KilledCount is how many live sessions could not be archived and were torn
-	// down instead — only in-place/external worktrees (the root agent, `--here`
-	// sessions), whose kill never touches the user's tree or branch.
+	// down instead — only in-place/external worktrees (`--here` sessions),
+	// whose kill never touches the user's tree or branch.
 	KilledCount int `json:"killed_count"`
 	// Deregistered reports whether the durable project record was removed.
 	Deregistered bool `json:"deregistered"`
@@ -75,8 +73,16 @@ type DeleteProjectResponse struct {
 // `af projects add` does this (see api/projects.go), and the web only ever
 // supplies daemon-host paths. Registration is idempotent: a known checkout is a
 // no-op success that returns the existing identity.
+//
+// URL is the alternative to Path (W9.10): a git URL the DAEMON clones, on its own
+// host and with its own credentials, under the configured projects_root, and
+// then registers. Exactly one of Path and URL is given. The URL is validated on
+// the daemon (https, ssh and scp-like forms only; never file://, a path, or a
+// value that could be read as an option), because it may come from a remote
+// client.
 type RegisterProjectRequest struct {
 	Path string `json:"path"`
+	URL  string `json:"url,omitempty"`
 }
 
 // RegisterProjectResponse carries the durable identity the registration
@@ -111,6 +117,16 @@ type RegisterProjectResponse struct {
 type RebindProjectRequest struct {
 	ID   string `json:"id"`
 	Path string `json:"path"`
+	// ExpectedRoot, when set, is the root the caller last saw the project bound
+	// to. ExpectedCheckoutID is the checkout marker that row carried — the pair
+	// is the precondition the daemon compares under the registry lock (#4822
+	// spec): a reclone at the same path mints a new marker, so the root
+	// spelling alone cannot see the checkout the caller read being replaced.
+	// Guarded clients always send both; a request carrying only one is still
+	// guarded, and a record that cannot satisfy both halves refuses rather
+	// than applying the half it got.
+	ExpectedRoot       string `json:"expected_root,omitempty"`
+	ExpectedCheckoutID string `json:"expected_checkout_id,omitempty"`
 }
 
 // RebindProjectResponse carries the re-bound durable identity: the same ID,

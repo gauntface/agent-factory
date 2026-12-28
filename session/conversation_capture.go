@@ -1,24 +1,16 @@
 package session
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/fsprobe"
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
-
-var codexRolloutFileRE = regexp.MustCompile(`(?i)^rollout-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$`)
 
 var (
 	// ErrPromptReceiptUnavailable means the provider exposes no receiver-side
@@ -34,6 +26,17 @@ var (
 	// appeared after the snapshot. Prompt text cannot identify which process owns
 	// which rollout, even when only one has recorded it so far (#2228 review).
 	ErrPromptReceiptAmbiguous = errors.New("prompt receipt ambiguous")
+	// ErrPromptReceiptUndecidable means the wait expired while a NEW rollout
+	// existed whose session_meta never became classifiable, or the prompt
+	// itself cannot produce a receipt verdict. In the first case the file
+	// could still be the launched process's own rollout mid-write, so a
+	// never-arrived verdict must not claim it (#5471 review). In the second,
+	// a prompt empty after trimming the whitespace Codex strips from a
+	// recorded turn would degrade the substring matcher to an empty needle —
+	// which matches every rollout — so it is refused up front (#5488). It is
+	// a recognized unconfirmed outcome — callers that keep observing on
+	// ErrPromptReceiptNotObserved keep observing on this too.
+	ErrPromptReceiptUndecidable = errors.New("prompt receipt undecidable")
 )
 
 // errCodexCaptureUndecided marks a retryable observation in which at least one
@@ -42,8 +45,6 @@ var (
 // timeout) from "evidence exists and is still being written" (bounded by
 // codexSessionMetaSettleTimeout on top). Both refuse if their bound expires.
 var errCodexCaptureUndecided = errors.New("codex conversation capture undecided")
-
-const promptReceiptPollInterval = 50 * time.Millisecond
 
 // codexSessionMetaSettleTimeout bounds how much longer capture keeps polling
 // past its base timeout when a new rollout file exists but its session_meta
@@ -65,11 +66,62 @@ type ConversationCaptureSnapshot struct {
 	codexHome   string
 	workingDir  string
 	codexBefore map[string]struct{}
+	// codexBeforeErr is set when the before-image scan itself failed: the map
+	// can no longer distinguish "new" from "pre-existing" inside the capture
+	// window, and every check against this snapshot must surface that failure
+	// instead of guessing.
+	codexBeforeErr error
+	// scopeErr is set when the working directory the snapshot binds discovery
+	// to did not resolve: the lookup did not answer within its bound, or
+	// failed (#7292). Correlating against it would be a guess, so while it
+	// stands the snapshot decides nothing: the diff scan and the held query
+	// report the channel unavailable, and a receipt pool is unscoped. Each
+	// decision retries the resolution of scopeDir first (rescoped), so a
+	// transient non-answer does not outlive the mount's recovery (#7298
+	// review).
+	scopeErr error
+	// scopeDir is the launch dir as given, kept while scopeErr stands.
+	scopeDir string
+	// poolScopePending marks a receipt pool tracked while scopeErr stood: it
+	// could scope nothing, so it holds the whole store. When the scope first
+	// resolves, rescoped filters it to the members a scoped pool would hold,
+	// keeping their offsets (#7299).
+	poolScopePending bool
+	// receiptUntracked marks a receipt wait whose tracking could not look at
+	// a rollout the launch could append to (#7378): a pool member's or the
+	// pinned target's stat did not answer within its bound, or the store
+	// listing that finds them did not answer or failed. That rollout may hold
+	// the receipt too, so no check of this wait may confirm a lone match
+	// (#7384 review R2, R5).
+	receiptUntracked bool
+	// receiptState carries the scan memoization across the separate
+	// WaitForPromptReceipt calls that share one snapshot — the config agent's
+	// initial, escalation, and five-minute windows are three different calls
+	// re-reading the same rollout files every poll.
+	receiptState *codexReceiptState
+	// receiptPaths are rollout files outside the new-file set that receipt
+	// checks must still scan — a `codex resume` target, whose file predates
+	// the snapshot and so can never appear among observed new rollouts even
+	// though it is exactly where the resumed session records its turns (#5471
+	// review).
+	receiptPaths []trackedReceiptPath
 	// carried is the conversation a same-agent account swap copied into this
 	// store and resumes (#4367). Its rollout is recorded in codexBefore even
 	// though the copy lands after the snapshot, so capture only ever reports a
 	// thread Codex itself minted.
 	carried AgentConversationData
+	// runtime is the process generation this capture attributes rollouts to.
+	// Armed snapshots are bound to their instance's live pane at arm time
+	// (BindConversationCaptureRuntime); an unbound snapshot attributes
+	// nothing and adopts nothing — a rollout's appearance inside the window
+	// is not evidence of which process wrote it (#6847).
+	runtime *codexRuntimeAttribution
+	// scopeOnly marks a snapshot that binds a store and launch directory but
+	// took no before-image (SessionCodexCaptureScope): it serves the held
+	// query and the follow check, which need no baseline, and the
+	// new-since-baseline diff refuses it — with no before-set, every file in
+	// the window would read as new (#7120 review).
+	scopeOnly bool
 }
 
 // expectCarriedCodexRollout tells capture that path holds conv's rollout,
@@ -90,6 +142,11 @@ func cloneConversationCaptureSnapshot(snap ConversationCaptureSnapshot) Conversa
 			copy.codexBefore[path] = struct{}{}
 		}
 	}
+	// A clone is a new observation: it must identify its own rollout rather
+	// than inherit the source's scan memoization. Tracked receipt paths are
+	// launch knowledge, not observation state, so they carry over.
+	copy.receiptState = newCodexReceiptState()
+	copy.receiptPaths = append([]trackedReceiptPath(nil), snap.receiptPaths...)
 	return copy
 }
 
@@ -109,6 +166,22 @@ func BeginConversationCaptureAtCodexHome(home string) ConversationCaptureSnapsho
 	return beginConversationCaptureAtCodexHomeAndWorkingDir(home, "")
 }
 
+// LaunchCaptureWorkingDir is the directory a conversation capture must correlate
+// rollouts against: the directory the launch command actually runs the agent in
+// as af composed it, which an `env -C DIR codex` command moves away from the
+// worktree (#5861). It is the modeled command-environment cwd when that is
+// established entirely through the launch directory and modeled env -C options;
+// when it is not provable (an arbitrary prefix, `cd … &&`, a dynamic chdir) it
+// returns "", which leaves correlation unscoped rather than keying on a
+// directory the agent may not be in.
+func LaunchCaptureWorkingDir(program, workDir string) string {
+	launch, err := tmux.CommandEnvironmentFromCommand(program, workDir)
+	if err != nil || !launch.WorkingDirKnown() {
+		return ""
+	}
+	return launch.WorkingDir
+}
+
 // BeginConversationCaptureAtCodexHomeAndWorkingDir snapshots an exact Codex
 // store and binds later discovery to one launch directory. Account-scoped
 // runtimes share a provider store, so the directory correlation keeps another
@@ -118,15 +191,49 @@ func BeginConversationCaptureAtCodexHomeAndWorkingDir(home, workingDir string) C
 }
 
 func beginConversationCaptureAtCodexHomeAndWorkingDir(home, workingDir string) ConversationCaptureSnapshot {
-	if workingDir != "" {
-		workingDir = pathutil.ResolveForCompare(workingDir)
-	}
+	workingDir, scopeErr := resolveCaptureWorkingDir(workingDir)
+	startedAt := time.Now()
+	// The baseline is bounded to the same capture window the diff scan uses:
+	// a rollout directory provably older than the snapshot can hold nothing
+	// this session minted, so its contents neither help nor are owed the
+	// fail-closed guarantee a window inside the scan gets (#6845).
+	before, beforeErr := codexRolloutFilesSince(home, codexRolloutScanFloor(startedAt))
 	return ConversationCaptureSnapshot{
-		startedAt:   time.Now(),
-		codexHome:   home,
-		workingDir:  workingDir,
-		codexBefore: codexRolloutFiles(home),
+		startedAt:      startedAt,
+		codexHome:      home,
+		workingDir:     workingDir,
+		codexBefore:    before,
+		codexBeforeErr: beforeErr,
+		scopeErr:       scopeErr,
+		scopeDir:       scopeDirFor(workingDir, scopeErr),
+		receiptState:   newCodexReceiptState(),
 	}
+}
+
+// CapturesCodex reports whether this snapshot binds a Codex store at all —
+// false for the empty snapshot a non-Codex or unresolvable launch produces,
+// which a deferred arming must not confuse for a real baseline (#6769).
+func (s *ConversationCaptureSnapshot) CapturesCodex() bool {
+	return s != nil && strings.TrimSpace(s.codexHome) != ""
+}
+
+// BaselineFree reports whether the snapshot binds a store without a
+// before-image (SessionCodexCaptureScope): only the held query may answer from
+// it, never the new-since-baseline diff.
+func (s *ConversationCaptureSnapshot) BaselineFree() bool {
+	return s != nil && s.scopeOnly
+}
+
+// CodexBaselineErr reports why the snapshot's before-image scan failed, or nil
+// when it held or the snapshot took none. A failed before-image can no longer
+// distinguish "new" from "pre-existing" inside the capture window, so the
+// new-since-baseline diff can never answer from it and must not be asked —
+// only the held query, which needs no baseline, can (#7123).
+func (s *ConversationCaptureSnapshot) CodexBaselineErr() error {
+	if s == nil {
+		return nil
+	}
+	return s.codexBeforeErr
 }
 
 // CaptureAgentConversation waits until a supported provider exposes the
@@ -141,70 +248,6 @@ func CaptureAgentConversation(agent string, snap ConversationCaptureSnapshot, ti
 	}
 }
 
-// WaitForPromptReceipt waits for the agent's own durable conversation store to
-// record prompt as a user turn. This is deliberately receiver-side: successful
-// tmux load-buffer, paste-buffer and send-keys calls establish only that af's
-// input path did not error, not that a modal/composer accepted a turn (#2220).
-//
-// Codex is currently the only provider with a local receipt af can correlate to
-// a just-spawned process. Callers must take snap before spawning the pane. Other
-// providers return ErrPromptReceiptUnavailable rather than manufacturing an
-// acknowledgement from pane pixels.
-func WaitForPromptReceipt(
-	ctx context.Context,
-	agent string,
-	snap ConversationCaptureSnapshot,
-	prompt string,
-	timeout time.Duration,
-) error {
-	if agent != tmux.ProgramCodex {
-		return fmt.Errorf("%w for agent %q", ErrPromptReceiptUnavailable, agent)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	deadline := time.Now().Add(timeout)
-	for {
-		received, err := codexPromptReceiptOnce(snap, prompt)
-		if err != nil {
-			return err
-		}
-		if received {
-			return nil
-		}
-		if timeout <= 0 || !time.Now().Before(deadline) {
-			return fmt.Errorf("%w in Codex rollout within %s", ErrPromptReceiptNotObserved, timeout)
-		}
-
-		wait := promptReceiptPollInterval
-		if remaining := time.Until(deadline); remaining < wait {
-			wait = remaining
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func codexHomeDir() string {
-	if home := strings.TrimSpace(os.Getenv("CODEX_HOME")); home != "" {
-		return home
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".codex")
-	}
-	return ""
-}
-
 func captureCodexConversation(snap ConversationCaptureSnapshot, timeout time.Duration) (AgentConversationData, error) {
 	if snap.codexHome == "" {
 		return AgentConversationData{}, nil
@@ -212,9 +255,26 @@ func captureCodexConversation(snap ConversationCaptureSnapshot, timeout time.Dur
 	if snap.carried.HasID() {
 		return captureCarriedCodexConversation(snap)
 	}
+	if snap.runtimeEvidence() != nil {
+		// The bound runtime has no verified agent process, so no candidate can
+		// be attributed however long this waits: end the attempt rather than
+		// re-walk the store and re-read every new rollout's header for the
+		// whole absent window (#7124 review F2). Nothing found is an answer
+		// every caller already handles — the loop asks the held query, which
+		// says why, and the swap defers to its post-delivery capture. A carried
+		// confirmation, above, needs no attribution and is unaffected.
+		return AgentConversationData{}, nil
+	}
 	start := time.Now()
 	absentDeadline := start.Add(timeout)
 	settleDeadline := start.Add(timeout + codexSessionMetaSettleTimeout)
+	// extended latches the settle window once any poll has seen evidence in
+	// flight. A later "not this session's" observation — a candidate judged
+	// while the runtime's hold on it was not yet visible — must not shrink
+	// the bound back to absent: the hold can still appear, and capture owes
+	// the file the full settle window the undecided evidence already earned
+	// (#6938).
+	extended := false
 	for {
 		conv, retry, err := captureCodexConversationOnce(snap)
 		if conv.HasID() || !retry || timeout <= 0 {
@@ -224,8 +284,11 @@ func captureCodexConversation(snap ConversationCaptureSnapshot, timeout time.Dur
 		// absence (#3266): the file already appeared inside the base window, so
 		// the extended bound only waits for Codex to finish writing a header
 		// that classification — unchanged and fail-closed — will then rule on.
-		deadline := absentDeadline
 		if errors.Is(err, errCodexCaptureUndecided) {
+			extended = true
+		}
+		deadline := absentDeadline
+		if extended {
 			deadline = settleDeadline
 		}
 		if time.Now().After(deadline) {
@@ -239,10 +302,18 @@ func captureCodexConversation(snap ConversationCaptureSnapshot, timeout time.Dur
 // told to resume a carried rollout is on. Codex resumes in place — same id,
 // same file (measured for #4367) — so no new rollout for this working
 // directory means the carried id stands, and it returns immediately rather
-// than waiting out the absence timeout. If a future Codex forks on resume
-// instead, the fork is the one new rollout for this directory, and capture
-// follows it. It runs after the readiness wait, when a startup fork would
-// already exist.
+// than waiting out the absence timeout.
+//
+// A new rollout correlated to the working directory is NOT positive evidence
+// that the replacement forked: an unrelated sibling Codex sharing the
+// account-scoped store can mint the lone same-cwd rollout during the capture
+// window, and af cannot tell it from a real fork by appearance alone. The
+// carried rollout is in the before-set, so any new file is by definition a
+// different thread. Fail closed: keep the carried id unless positive evidence
+// (lineage in the rollout header, a recorded briefing match) proves the new
+// rollout is the replacement's own — mirroring codexPromptReceiptOnce, which
+// refuses to attribute identity by first-seen appearance. A store that cannot
+// be enumerated is a real error, not a guess.
 //
 // The returned record is freshly stamped even when the id is unchanged: the
 // caller commits it through SetAgentConversationForRuntime, which reports
@@ -250,264 +321,212 @@ func captureCodexConversation(snap ConversationCaptureSnapshot, timeout time.Dur
 func captureCarriedCodexConversation(snap ConversationCaptureSnapshot) (AgentConversationData, error) {
 	settleDeadline := time.Now().Add(codexSessionMetaSettleTimeout)
 	for {
-		conv, _, err := captureCodexConversationOnce(snap)
-		if conv.HasID() {
-			return conv, nil
+		_, retry, err := captureCodexConversationOnce(snap)
+		if errors.Is(err, errCodexCaptureUndecided) && time.Now().Before(settleDeadline) {
+			// A new rollout's session_meta is still mid-write: it could be
+			// the replacement's own fork, so keep waiting for it to settle
+			// rather than decide around a header Codex has not finished
+			// writing. Once it settles, the same fail-closed rule applies.
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
-		if err == nil {
-			carried := snap.carried
-			carried.CapturedAt = time.Now()
-			return carried, nil
-		}
-		if !errors.Is(err, errCodexCaptureUndecided) || time.Now().After(settleDeadline) {
+		if err != nil && retry && !errors.Is(err, errCodexCaptureUndecided) {
+			// A store that cannot be enumerated is a real error: the before-set
+			// can no longer distinguish "new" from "pre-existing", so
+			// returning the carried id would hide a broken store behind a
+			// false "conversation confirmed".
 			return AgentConversationData{}, err
 		}
-		time.Sleep(50 * time.Millisecond)
+		// No new rollout, ambiguity among new rollouts, an undecided rollout
+		// past the settle window, or a lone same-cwd sibling: all fail closed
+		// to the carried id. The carried id is the known-good thread; only
+		// positive evidence of a fork would justify following a different one.
+		carried := snap.carried
+		carried.CapturedAt = time.Now()
+		return carried, nil
 	}
 }
 
 func captureCodexConversationOnce(snap ConversationCaptureSnapshot) (AgentConversationData, bool, error) {
-	observed := newCodexRolloutFiles(snap)
-	candidates, uncorrelated := codexRolloutFilesForWorkingDir(observed, snap.workingDir)
+	snap = snap.rescoped()
+	observed, err := newCodexRolloutFiles(snap)
+	if err != nil {
+		// A store that cannot be enumerated is retried inside the caller's
+		// bound — the same grace mid-write headers get — then surfaces as the
+		// error it is rather than as absence.
+		return AgentConversationData{}, true, err
+	}
+	candidates, uncorrelated, _, unreadable := classifyCodexRolloutFiles(observed, snap.workingDir)
 	if uncorrelated > 0 {
 		// Codex can create each file before its first JSONL record is visible.
 		// Retry unknowns instead of treating an incomplete session_meta as either
 		// a match or proof that the rollout belongs to another process. The error
 		// is returned only if the caller's bounded retry window expires.
-		return AgentConversationData{}, true, fmt.Errorf(
-			"%w: %d new rollout files appeared and %d had uncorrelatable session metadata",
+		err := fmt.Errorf("%w: %d new rollout files appeared and %d had uncorrelatable session metadata",
 			errCodexCaptureUndecided, len(observed), uncorrelated)
+		if unreadable != nil {
+			// A header af could not open or read at all — permissions, an I/O
+			// error, a symlink it refuses to follow — is a channel it could not
+			// look through, not a header still being written: it says nothing
+			// about which thread the runtime is on (#7140). It keeps the
+			// undecided wrap, so the same settle gives it time to become
+			// readable.
+			err = captureChannelUnavailable(fmt.Errorf("%w; af could not read one: %w", err, unreadable))
+		}
+		return AgentConversationData{}, true, err
 	}
-	switch len(candidates) {
-	case 0:
+	if len(candidates) == 0 {
 		return AgentConversationData{}, true, nil
-	case 1:
+	}
+	// A same-directory match only says WHICH DIRECTORY a rollout names; it
+	// says nothing about WHICH PROCESS wrote it. A sibling Codex sharing the
+	// worktree and the account-scoped store mints exactly this evidence
+	// shape, and adopting it records a foreign thread as this session's
+	// conversation (#6847). Appearance alone never earned adoption: the
+	// rollout this session owns is the one its runtime holds open — Codex
+	// keeps the write descriptor on its thread file for the process's life.
+	attributed, inconclusive := snap.attributeCodexRollouts(candidates)
+	switch {
+	case inconclusive:
+		// Evidence exists but could not be read — a process table or
+		// descriptor set that failed mid-walk. Like a mid-write
+		// session_meta it is a not-yet-answer, so it gets the same
+		// bounded settle rather than a verdict.
+		return AgentConversationData{}, true, captureChannelUnavailable(fmt.Errorf(
+			"%w: could not enumerate the runtime's open files to attribute %d new rollout files",
+			errCodexCaptureUndecided, len(candidates)))
+	case len(attributed) == 1:
 		return AgentConversationData{
 			Agent:       tmux.ProgramCodex,
-			ID:          codexConversationIDFromPath(candidates[0]),
+			ID:          codexConversationIDFromPath(attributed[0]),
 			CapturedAt:  time.Now(),
 			CaptureKind: ConversationCaptureCodexRollout,
 		}, false, nil
-	default:
+	case len(attributed) > 1:
 		return AgentConversationData{}, false, fmt.Errorf(
-			"codex conversation capture ambiguous: %d new rollout files matched launch working directory",
-			len(candidates))
+			"codex conversation capture ambiguous: %d new rollout files are held open by the session's runtime",
+			len(attributed))
+	default:
+		// Every candidate is provably another process's thread — a same-cwd
+		// sibling, not this session's — or the runtime has no verified agent
+		// process to judge from, and the active pane is no substitute (#7123).
+		// Unknown stays unrecorded; the caller keeps waiting for the rollout
+		// the runtime itself mints.
+		return AgentConversationData{}, true, nil
 	}
 }
 
-func codexRolloutFilesForWorkingDir(paths []string, workingDir string) ([]string, int) {
-	if workingDir == "" {
-		return paths, 0
+func newCodexRolloutFiles(snap ConversationCaptureSnapshot) ([]string, error) {
+	if snap.scopeOnly {
+		return nil, nil
 	}
-	if !filepath.IsAbs(workingDir) {
-		return nil, len(paths)
+	if snap.scopeErr != nil {
+		return nil, captureChannelUnavailable(snap.scopeErr)
 	}
-	var matches []string
-	uncorrelated := 0
-	for _, path := range paths {
-		cwd, ok := codexRolloutWorkingDir(path)
-		if !ok {
-			uncorrelated++
-			continue
-		}
-		if pathutil.ResolveForCompare(cwd) == workingDir {
-			matches = append(matches, path)
-		}
+	if snap.codexBeforeErr != nil {
+		return nil, captureChannelUnavailable(fmt.Errorf("the snapshot's scan of the Codex rollout store failed: %w", snap.codexBeforeErr))
 	}
-	return matches, uncorrelated
-}
-
-func codexRolloutWorkingDir(path string) (string, bool) {
-	data, err := readCodexRollout(path)
+	// The diff scan descends only into day directories that could hold a
+	// rollout minted around or after the snapshot; the daemon re-asks this on
+	// every rearm for the life of an unrecorded session, so its cost must be
+	// bounded by what this session could have produced, not by the size of
+	// the user's whole Codex history (#6845).
+	after, err := codexRolloutFilesSince(snap.codexHome, codexRolloutScanFloor(snap.startedAt))
 	if err != nil {
-		return "", false
+		return nil, captureChannelUnavailable(fmt.Errorf("scan of the Codex rollout store failed: %w", err))
 	}
-	line, _, _ := bytes.Cut(data, []byte{'\n'})
-	var metadata struct {
-		Type    string `json:"type"`
-		Payload struct {
-			Cwd string `json:"cwd"`
-		} `json:"payload"`
-	}
-	if err := json.Unmarshal(line, &metadata); err != nil ||
-		metadata.Type != "session_meta" || !filepath.IsAbs(metadata.Payload.Cwd) {
-		return "", false
-	}
-	return metadata.Payload.Cwd, true
-}
-
-func newCodexRolloutFiles(snap ConversationCaptureSnapshot) []string {
-	after := codexRolloutFiles(snap.codexHome)
 	var candidates []string
 	for path := range after {
 		if _, existed := snap.codexBefore[path]; existed {
 			continue
 		}
-		info, err := os.Stat(path)
-		if err == nil && info.ModTime().Before(snap.startedAt.Add(-time.Second)) {
+		// The stat is bounded (fsprobe, #7378): the store may sit on a mount
+		// that stopped answering. One that did not answer, or failed, leaves
+		// the rollout's age unknown, so capture waits on it rather than adopt
+		// a rollout that may predate the snapshot. A rollout gone since the
+		// scan stays a candidate, as before: its header read reports it.
+		info, err := fsprobe.Stat(path)
+		switch {
+		case err == nil && info.ModTime().Before(snap.startedAt.Add(-time.Second)):
 			continue
+		case err != nil && !pathutil.IsAbsent(err):
+			return nil, captureChannelUnavailable(fmt.Errorf("%w: af could not read the age of new rollout %s: %w",
+				errCodexCaptureUndecided, path, err))
 		}
 		candidates = append(candidates, path)
 	}
-	return candidates
+	return candidates, nil
 }
 
-func codexPromptReceiptOnce(snap ConversationCaptureSnapshot, prompt string) (bool, error) {
-	candidates := newCodexRolloutFiles(snap)
-	if len(candidates) == 0 {
-		return false, nil
+// resolveCaptureWorkingDir resolves the working directory a capture binds
+// discovery to, bounded (fsprobe, #7292): it is the session's launch dir,
+// which may sit on a mount that no longer answers. scopeErr is the lookup
+// that did not answer or failed, with workingDir then only cleaned; "" stays
+// "", an unbound capture.
+func resolveCaptureWorkingDir(workingDir string) (resolved string, scopeErr error) {
+	if workingDir == "" {
+		return "", nil
 	}
-	if len(candidates) > 1 {
-		return false, fmt.Errorf("%w: %d new Codex rollout files appeared", ErrPromptReceiptAmbiguous, len(candidates))
-	}
-	matches := 0
-	for _, path := range candidates {
-		received, err := codexRolloutHasPrompt(path, prompt)
-		if err != nil {
-			return false, err
-		}
-		if received {
-			matches++
-		}
-	}
-	switch matches {
-	case 0:
-		// Another Codex process can create a rollout during this spawn. Do not
-		// fail merely because it exists: the exact briefing may appear in this
-		// config agent's rollout on the next poll.
-		return false, nil
-	case 1:
-		return true, nil
-	default:
-		// One candidate can contribute at most one match. Keep this defensive arm
-		// so future receipt formats cannot silently weaken that invariant.
-		return false, fmt.Errorf("%w: one rollout produced %d matches", ErrPromptReceiptAmbiguous, matches)
-	}
-}
-
-func codexRolloutHasPrompt(path, prompt string) (bool, error) {
-	data, err := readCodexRollout(path)
+	resolved, err := fsprobe.ResolveForCompare(workingDir)
 	if err != nil {
-		return false, err
+		return filepath.Clean(workingDir), fmt.Errorf("af could not resolve the launch directory %s to bind conversation capture to: %w", workingDir, err)
 	}
-	normalizedPrompt := normalizePromptReceiptText(prompt)
-	for _, line := range bytes.Split(data, []byte{'\n'}) {
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var event struct {
-			Type    string          `json:"type"`
-			Payload json.RawMessage `json:"payload"`
-		}
-		if err := json.Unmarshal(line, &event); err != nil {
-			// Codex appends JSONL while af polls it. A read can land between the
-			// write and newline of the newest event; an incomplete line is not a
-			// negative receipt and will be retried on the next poll.
-			continue
-		}
-		var payload struct {
-			Type string `json:"type"`
-			Role string `json:"role"`
-		}
-		if err := json.Unmarshal(event.Payload, &payload); err != nil {
-			continue
-		}
-		isUserTurn := event.Type == "event_msg" && payload.Type == "user_message"
-		isUserItem := event.Type == "response_item" && payload.Type == "message" && payload.Role == "user"
-		if !isUserTurn && !isUserItem {
-			continue
-		}
-		var value any
-		if err := json.Unmarshal(event.Payload, &value); err != nil {
-			continue
-		}
-		if jsonValueContainsPrompt(value, normalizedPrompt) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return resolved, nil
 }
 
-func readCodexRollout(path string) ([]byte, error) {
-	file, err := os.OpenFile(
-		path,
-		os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW,
-		0,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("open Codex rollout %s: %w", path, err)
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("inspect opened Codex rollout %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("read Codex rollout %s: not a regular file (%s)", path, info.Mode().Type())
-	}
-
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return nil, fmt.Errorf("read Codex rollout %s: %w", path, err)
-	}
-	return data, nil
-}
-
-func jsonValueContainsPrompt(value any, prompt string) bool {
-	switch v := value.(type) {
-	case string:
-		return prompt != "" && strings.Contains(normalizePromptReceiptText(v), prompt)
-	case []any:
-		for _, item := range v {
-			if jsonValueContainsPrompt(item, prompt) {
-				return true
-			}
-		}
-	case map[string]any:
-		for _, item := range v {
-			if jsonValueContainsPrompt(item, prompt) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func normalizePromptReceiptText(text string) string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	return strings.ReplaceAll(text, "\r", "\n")
-}
-
-func codexRolloutFiles(codexHome string) map[string]struct{} {
-	out := make(map[string]struct{})
-	if codexHome == "" {
-		return out
-	}
-	root := filepath.Join(codexHome, "sessions")
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			if path == root {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d == nil || d.IsDir() {
-			return nil
-		}
-		if codexConversationIDFromPath(path) == "" {
-			return nil
-		}
-		out[path] = struct{}{}
-		return nil
-	})
-	return out
-}
-
-func codexConversationIDFromPath(path string) string {
-	matches := codexRolloutFileRE.FindStringSubmatch(filepath.Base(path))
-	if len(matches) != 2 {
+// scopeDirFor is the launch dir a snapshot keeps to retry its resolution: the
+// cleaned dir while scopeErr stands, else "".
+func scopeDirFor(workingDir string, scopeErr error) string {
+	if scopeErr == nil {
 		return ""
 	}
-	return strings.ToLower(matches[1])
+	return workingDir
+}
+
+// rescoped is s with its working directory resolved again when the last
+// resolution did not answer or failed (#7298 review): the daemon keeps one
+// snapshot for a runtime's life, and a recorded row's follow never retakes
+// it, so a transient non-answer must not decide nothing forever. A retry
+// while the stuck lookup is still blocked is refused at once by its latch;
+// one that answers clears the error.
+func (s ConversationCaptureSnapshot) rescoped() ConversationCaptureSnapshot {
+	if s.scopeErr == nil {
+		return s
+	}
+	resolved, err := resolveCaptureWorkingDir(s.scopeDir)
+	if err != nil {
+		s.scopeErr = err
+		return s
+	}
+	s.workingDir, s.scopeErr, s.scopeDir = resolved, nil, ""
+	if s.poolScopePending {
+		// Judge the pool against the scope that now stands, as a pool
+		// tracked under it would have been (#7299). A new slice: the
+		// caller's copy shares the old one's backing array.
+		kept := make([]trackedReceiptPath, 0, len(s.receiptPaths))
+		for _, tracked := range s.receiptPaths {
+			if !tracked.unpinned || resolved == "" {
+				kept = append(kept, tracked)
+				continue
+			}
+			membership, why, _ := classifyReceiptPoolMember(tracked.path, resolved)
+			if membership == poolMemberForeign {
+				continue
+			}
+			tracked.membership, tracked.memberWhy, tracked.memberChecked = membership, why, time.Now()
+			kept = append(kept, tracked)
+		}
+		s.receiptPaths, s.poolScopePending = kept, false
+	}
+	return s
+}
+
+// ScopeErr is why the working directory this snapshot binds discovery to did
+// not resolve, or nil (#7292). While it stands the snapshot decides nothing;
+// a swap that armed it refuses before anything is torn down.
+func (s *ConversationCaptureSnapshot) ScopeErr() error {
+	if s == nil {
+		return nil
+	}
+	return s.scopeErr
 }

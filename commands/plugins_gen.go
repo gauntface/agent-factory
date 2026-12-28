@@ -59,8 +59,7 @@ const (
 
 // pluginReleaseDigests is an append-only release ledger. Its length is the
 // monotonic SemVer minor: a seeded payload/path/mode change must append the new
-// digest, which advances ordering automatically. A revert appends the older
-// digest again. pluginContentVersion refuses
+// digest, which advances ordering automatically. pluginContentVersion refuses
 // to generate when the final entry does not match, so the ordinary fix for a
 // changed payload cannot update its identity without also moving forward.
 var pluginReleaseDigests = []string{
@@ -82,9 +81,37 @@ var pluginReleaseDigests = []string{
 	"ae2b7057ea8fc398586676ae3dc4e34240e9a24c9e4f4ab8569c62a7bb41a768", // 3.16 — root-agent config forms and adopted-session remediation (#4087)
 	"3a9901060da8792f1540a636f7bc853acda06dcd0f54fa60abf03fbf1b9515ec", // 3.17 — retry-limit --delivered: the mark-delivered exit for ambiguous handoff delivery (#4429)
 	"77fa36ac207b2370db0c505c9503930610bed63e52af1d4601b7ac1d6405418f", // 3.18 — task verbs accept <id-or-name>; name resolution and ambiguity rules (#4676)
-	"44e424184f3f0af13ad42a0b9c5665f691440f16cb3d71cabd7a74e9e655bd3f", // 3.19 — sessions attention --self: ask the user for attention
-	"7a8e5ff024037dd9c03efb683ae0d385ddc9624a943f367b28548f125715bc75", // 3.20 — af backlog: list/show/add for every agent
-	"44e424184f3f0af13ad42a0b9c5665f691440f16cb3d71cabd7a74e9e655bd3f", // 3.21 — remove af backlog
+	"afd97508371edfb2165341fd2d902be3dd24a948c579baae10c9a3c6732286ba", // 3.19 — document af sessions prune for old archived sessions (#5136)
+	"514bf82ab28f806a7b0756dbc915cedc8a994291ad0cb958e97df93b53b3f54b", // 3.20 — prune reclaims only af-owned worktrees; provider transcripts are never touched (#5136)
+	"acae86681aa0448958ad9e9cd4a6c7ffe06e59c5e6331aad52d6606e125daa3a", // 3.21 — prune ships its strictly read-only dry run first; no --apply yet (#5136)
+	"8d6e2863cbfc360a858b43c07376b0c7fa82dd6ecb9dc917dec21c39d505ff96", // 3.22 — prune's dry-run claim narrows to "af writes nothing" (#5136)
+	"787978c996f9632b42e5bfd4dfc78a2adabcbd0b81c77f122e83154ec38edea1", // 3.23 — shared scope rule names both cross-project opt-ins (#5136)
+	"c0820d9b3cef409f0807375d581bac487a74ca66f96be761d307c9598215dba6", // 3.24 — Codex SessionStart preflight reports a present-but-unexecutable af instead of aborting silently (no stdout/stderr) before any echo
+	"338d85ab38d72bffdb161020f6110f118965535f33266c90564cbd5273bbee0e", // 3.25 — Codex preflight capture: run af version to completion and take the first line via parameter expansion, so a real (non-zero) af version failure is reported as broken instead of masked by || true
+	"9f9af14485acb7d9f3c385d2bce7d4d56fb4fd190ddc9b8dcd297c8ae65b89b4", // 3.26 — Codex preflight: bound the af version capture with a 10s timeout so a hanging/flooding wrapper cannot stall SessionStart, and exit 0 on the broken-CLI branch so Codex surfaces the reinstall report instead of discarding it on a non-zero exit
+	"e8e2c27752e1ef7b6bd6580f31de8a9a91a417ed61a7ee3b8e00af10e9c94a70", // 3.27 — Codex SessionStart af probe: child bash for exported-function wrappers, timeout --kill-after (#5648)
+	"5f477942a9e0dea27318416fa1a3ea33f29a9b7d23eac3ba5f2ec24b45eb6c12", // 3.28 — web tabs on remote sessions: loopback targets are served from the workspace through the agent-server port relay (W5.3)
+	"93d42e1fcb58d3da90594df0c172da0e175a822309db0d730612ef038ec45916", // 3.29 — VS Code tabs on remote sessions open the editor on the session host (W5.4)
+	"38f6a650cdda3eea952c88c4552daa11466b963310f6970fbecdfe2766876654", // 3.30 — sessions attention --self: ask the user for attention
+	"40515e6a69fc6a11fdd64459be3050f56568e09264b89f2ef94f7c684bcc150a", // 3.31 — af backlog: list, show and add for every agent (#6284)
+	"38f6a650cdda3eea952c88c4552daa11466b963310f6970fbecdfe2766876654", // 3.32 — remove the Backlog feature's agent guidance (#6662); the seeded payload reverts byte-for-byte to the 3.30 tree, so this digest repeats 3.30 by design — a non-adjacent repeat is a revert, not a no-op bump
+	"4da67dedc71dc3737ada87d5d720c90b7d2f9306e63c4572e3282e6731da124c", // 3.33 — af sessions prune --apply in the agent usage reference (#6727)
+	"41dc5104bd1db20dac0d12c41586969ccee1931118d1c4c0ea5c2a1ea3b1e63d", // 3.34 — shell/process tabs work on remote sessions when the agent-server advertises tab-api; fix the stale local-session claim in the plugin skills (#6760)
+	"64076051f2a30463f44496225385672ab56b47aa24f86c1963d37266dccd4bc3", // 3.35 — af reset warning names the real scope: every worktree and branch af created for its sessions, not all linked ones (#7758)
+	"c0028a4cd17b2e9360f0bb996a3a784e0d18474505c065b86d03be112f08f5e9", // 3.36 — remove the root agent; "root" is an ordinary session title (#8247)
+	"b42953200d4e6c9825bede926496fea2cc63042cfb3f068b5051efb91ffb2837", // 3.37 — af ask: carry the questions sessions asked to the user, never answer for them (#8448)
+	"36c8f9e2c9dc7bd34c293a767421690960089a0d9ae0cb0bc553becbeef43131", // 3.38 — af tasks --deliver mail: a task's prompt arrives as af mail (#8235)
+	"6d7d9330310c95f6bd41ab29fd12995bc6318e2f19f7efae1be2fd46a34c0578", // 3.39 — watch commands re-run on every daemon start; print only new events (#8274)
+	"ff017d12b3a288d433e1b880e9066c5a3ecbcab68c9e87a8031ed46c0085f0a9", // 3.40 — af sessions handoff --backend hook: move a local session to a sandbox (#8656)
+	"95fa36b5477db11aa3bfd82345507b2814b7f8607983d62013b7a78bf80a3bd2", // 3.41 — handoff --backend hook carries a claude or codex conversation (#8656)
+	"1e33a6e9f3118269cbeb0aa31a1c77012cddda49dd818c239f78573094c4178a", // 3.42 — af sessions watch never reports idle when no daemon is running (#6976)
+	"f2b359b2e61e1dd514263f1cb082bc18a375f8377ae09e0c4db4ef29c81d3fbd", // 3.43 — handoff --backend local (#8656)
+	"2a3b51726952c5011b00b54135ab4997c8fed5a8fa1a3a58352aa7c415cfe66c", // 3.44 — targeted tasks default to af mail for claude and codex targets that can call back; --deliver prompt is the way back (#8235)
+	"4714a5945b01a058ea216ba76c8e72d1d1df6575e9a7628c859728f5645f710e", // 3.45 — the mail default reaches only existing targets; a missing target is created with the prompt (#8685 review)
+	"b0da4d3548b5dadb8246b573ac6011ee3542a3efcc1326857f4a414da1f5d42b", // 3.46 — the mail default is for existing claude sessions on this machine; codex and off-box targets stay typed (#8685 item 2)
+	"d418b331f1149c6f116107c46cf822f2542281f77467883a953af4774f764e61", // 3.47 — direct agent mail wakes an idle claude recipient; af mail send --no-wake opts out (#8235)
+	"15a9b514ceda914d9f184858960963b8e569dc10b0aea88a552da3e95c0d02ba", // 3.48 — the mail default and the wake reach claude sessions in sandboxes whose agent-server reports its input box (#8235)
+	"5a136615d6db7251a4ccaf9f2a88031b83deb3851a236e59d765130cba7b7a18", // 3.49 — af sessions reparent moves a session in the session tree (#8899)
 }
 
 // pluginGenBanner marks a generated Markdown/shell artifact. Like genBanner it
@@ -345,21 +372,80 @@ func codexHooks() map[string]any {
 // against corruption rather than a compromised publisher or channel.
 // Fetch-and-execute from inside an agent session remains the wrong shape at any
 // convenience — see #2172 and #2174. Detect and instruct.
+//
+// The hook has three branches, so it reports in every state: af missing → print
+// the install command; af healthy → print its version; af on PATH but failing
+// to exec (corrupt/wrong-architecture binary, missing shebang interpreter, or a
+// wrapper that emits a line then exits non-zero) → print the reinstall command.
+// All three branches exit 0: this is an informational SessionStart hook, and
+// Codex surfaces a hook's stdout to the session only on a zero exit — a non-zero
+// exit makes Codex record "hook exited with code N" and discard the stdout, so
+// the broken-CLI branch's reinstall guidance would never reach the session.
+// Reporting the broken state (the whole point of this hook) requires the zero
+// exit; the report text itself names the broken state, so the model still learns
+// af is unusable without a non-zero exit hiding it.
+//
+// set -e is intentionally absent: the version capture runs under pipefail, and
+// a present-but-unexecutable af makes it exit non-zero. With set -e the
+// assignment would abort the script before the report echo, and the 2>/dev/null
+// on the capture would also swallow bash's own exec-failure diagnostic —
+// leaving the hook with no stdout, no stderr, and only an opaque non-zero exit,
+// which is not a report. The capture sits inside an elif condition, so a failing
+// capture just falls through to the else branch instead.
+//
+// The whole `af version` output is captured into a variable first, then the
+// first line is selected with a parameter expansion rather than piping into
+// `head -n 1`: `af version` then runs to completion (no `head` to send it
+// SIGPIPE under pipefail), so its real exit status decides the branch, and a
+// wrapper that prints a version-looking line then exits non-zero is reported as
+// broken instead of masked as healthy by a `|| true`.
+//
+// The capture is wall-clock bounded so a wrapper that hangs or floods output
+// cannot stall session startup for the 600s Codex applies when a hook declares
+// no timeout: af_version_bounded wraps `af version` in `timeout -k 2s 10s`
+// (SIGKILL after a 2s grace, so a wrapper that traps TERM still dies) where
+// timeout(1) is available (Linux, macOS-with-coreutils), and falls back to the
+// unbounded capture where it is missing rather than misreport a healthy af as
+// broken. The probe runs through a child `bash -c` because timeout(1) can only
+// exec a file: a child bash inherits an exported `af` shell function (`export
+// -f`), so function wrappers and file commands take the same branch. A timeout (exit 124) or any non-zero exit is a failure that routes to
+// the broken branch.
 func afPreflightHook() string {
 	return "#!/usr/bin/env bash\n" +
 		"# " + pluginGenBanner + "\n" +
 		"#\n" +
 		"# Report whether the af CLI is on PATH. Read-only on purpose: this hook never\n" +
 		"# downloads or installs anything (see docs/agent-plugins.md).\n" +
-		"set -euo pipefail\n" +
+		"set -uo pipefail\n" +
 		"\n" +
-		"if command -v af >/dev/null 2>&1; then\n" +
-		"\t# `af version` can print a second \"an upgrade is available\" line; the\n" +
-		"\t# hook only wants the version itself.\n" +
-		"\tversion=$(af version 2>/dev/null | head -n 1)\n" +
-		"\techo \"${version:-af (version unknown)} is available.\"\n" +
-		"else\n" +
+		"# af_version_bounded runs `af version` with a short wall-clock bound so a\n" +
+		"# wrapper that hangs or floods output cannot stall SessionStart for the 600s\n" +
+		"# Codex applies when a hook declares no timeout. timeout(1) is on Linux and\n" +
+		"# macOS-with-coreutils; where it is missing the probe falls back to the\n" +
+		"# unbounded capture (the prior behavior) rather than misreport a healthy af\n" +
+		"# as broken. The whole `af version` output is captured into a variable first\n" +
+		"# (no head in the pipe), so af version runs to completion and its real exit\n" +
+		"# status — not a masked pipeline — decides the branch; a timeout (exit 124)\n" +
+		"# or a wrapper that prints a version-looking line then exits non-zero is\n" +
+		"# reported as broken, not masked as healthy by a || true.\n" +
+		"af_version_bounded() {\n" +
+		"\tif command -v timeout >/dev/null 2>&1; then\n" +
+		"\t\ttimeout -k 2s 10s bash -c 'af version' 2>/dev/null\n" +
+		"\telse\n" +
+		"\t\taf version 2>/dev/null\n" +
+		"\tfi\n" +
+		"}\n" +
+		"\n" +
+		"if ! command -v af >/dev/null 2>&1; then\n" +
 		"\techo \"af is not installed. Install it with:\"\n" +
+		"\techo \"  " + session.AfInstallCommand + "\"\n" +
+		"\telif af_out=$(af_version_bounded) && [ -n \"$af_out\" ]; then\n" +
+		"\t# `af version` can print a second \"an upgrade is available\" line; the\n" +
+		"\t# hook only wants the version itself, so keep only the first line.\n" +
+		"\tversion=${af_out%%$'\\n'*}\n" +
+		"\techo \"${version} is available.\"\n" +
+		"else\n" +
+		"\techo \"af is on PATH but failed to execute. Reinstall it with:\"\n" +
 		"\techo \"  " + session.AfInstallCommand + "\"\n" +
 		"fi\n"
 }

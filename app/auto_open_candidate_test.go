@@ -9,10 +9,9 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// TestFirstAutoOpenCandidate covers the #1238 relaunch trap: the cold-start
-// auto-open must prefer a non-reserved instance so a relaunch (e.g. right after
-// an auto-update) doesn't greet the user with root front-and-center — root pins
-// first in the store order, so instances[0] is always root when present.
+// TestFirstAutoOpenCandidate pins the cold-start auto-open choice: the first
+// instance in store order, else nil. A session titled "root" is ordinary now
+// (#8247) — the picker does not prefer it.
 func TestFirstAutoOpenCandidate(t *testing.T) {
 	mk := func(title string) *session.Instance {
 		restore := session.SetBackendFactoryForTest(func(_ session.InstanceOptions, _ string) (session.Backend, error) {
@@ -29,24 +28,22 @@ func TestFirstAutoOpenCandidate(t *testing.T) {
 		assert.Nil(t, firstAutoOpenCandidate([]*session.Instance{}))
 	})
 
-	t.Run("root is the sole session falls back to root", func(t *testing.T) {
-		root := mk(session.RootSessionTitle)
-		assert.Same(t, root, firstAutoOpenCandidate([]*session.Instance{root}))
+	t.Run("sole session returns it", func(t *testing.T) {
+		solo := mk("feature-x")
+		assert.Same(t, solo, firstAutoOpenCandidate([]*session.Instance{solo}))
 	})
 
-	t.Run("prefers the first non-reserved instance over a top-pinned root", func(t *testing.T) {
-		// Store order pins root first (ui/store/order.go); the candidate must
-		// skip it for the first real session.
-		root := mk(session.RootSessionTitle)
-		work := mk("feature-x")
-		other := mk("feature-y")
-		got := firstAutoOpenCandidate([]*session.Instance{root, work, other})
-		assert.Same(t, work, got)
-	})
-
-	t.Run("no root present returns the first instance", func(t *testing.T) {
+	t.Run("first in store order wins", func(t *testing.T) {
 		a := mk("feature-x")
 		b := mk("feature-y")
 		assert.Same(t, a, firstAutoOpenCandidate([]*session.Instance{a, b}))
+	})
+
+	t.Run("a session titled root is not preferred", func(t *testing.T) {
+		work := mk("feature-x")
+		root := mk("root")
+		other := mk("feature-y")
+		assert.Same(t, work, firstAutoOpenCandidate([]*session.Instance{work, other, root}))
+		assert.Same(t, root, firstAutoOpenCandidate([]*session.Instance{root, work, other}))
 	})
 }

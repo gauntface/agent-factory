@@ -21,6 +21,13 @@ var beforeRestoreOperationLock = func() {}
 // uses it to land a poll observation at this exact boundary without timing.
 var afterRestoreLivenessSnapshot = func() {}
 
+// beforeStartupUnknownHealTransition fires in the startup-unknown restore arm
+// after it read from the resolved row whether a teardown holds it Lost, and
+// before the in-place heal's transition. No-op in production; the #8073 test
+// arms a teardown here to prove the heal gates on the transition's outcome
+// rather than on that read.
+var beforeStartupUnknownHealTransition = func() {}
+
 // claimRestoreOperation makes restore admission atomic with DeleteProject's
 // per-repo lifecycle fence. If restore wins, killsInFlight makes deletion see
 // the session even while an archived row has not yet entered OpRestoring. If
@@ -59,6 +66,9 @@ func (m *Manager) claimRestoreOperation(repoID, key, title string, waited time.D
 	}
 	if m.projectDeleteMovedLocked(repoID, sinceDeleteSeq) {
 		return fmt.Errorf("cannot restore session %q%s: project %s was deleted while this restore was waiting to start; nothing was restored — retry if the project still exists", title, afterOpLockWait(waited), repoID)
+	}
+	if err := m.archiveCleanupBusyLocked(key, title); err != nil {
+		return err
 	}
 	if _, busy := m.killsInFlight[key]; busy {
 		return fmt.Errorf("an operation is already in progress for session %q%s", title, afterOpLockWait(waited))
@@ -112,19 +122,142 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 		path, restoreErr := m.restoreArchivedInstance(instance, repoID, title)
 		return path, resolved, restoreErr
 	case session.LiveLost, session.LiveDead:
+		// A row recorded gone under a pending account swap does not take the
+		// ordinary restore: the durable transaction, not the liveness record,
+		// owns which account a recovery runs under (#8022).
+		if _, _, pending := instance.PendingAccountSwap(); pending {
+			path, restoreErr := m.restorePendingSwapLostSession(repoID, title, instance)
+			return path, resolved, restoreErr
+		}
 		path, restoreErr := m.restoreLostOrDeadSession(repoID, title, instance, req.ForceReap)
 		return path, resolved, restoreErr
 	default:
+		// A flagged live row is the case the plain refusal misdiagnoses: the
+		// session may be perfectly healthy and af simply cannot reach it, so
+		// restore is neither needed nor able to verify that. Name the outage and
+		// the remedy rather than implying a state problem (#5571 W1.3).
+		if u := instance.UnreachableSnapshot(); u != nil {
+			if instance.IsHookRemote() {
+				path, restoreErr := m.restoreUnreachableInPlace(repoID, title, instance, u)
+				return path, resolved, restoreErr
+			}
+			return "", session.InstanceData{}, fmt.Errorf(
+				"cannot restore session %q: its sandbox has been unreachable for %s (%s) — the session is still marked live, and af retries the connection automatically. "+
+					"Retry when the row recovers; if its work is expendable, kill and recreate it instead",
+				title, unreachableAge(u), u.Error)
+		}
 		return "", session.InstanceData{}, fmt.Errorf("session %q is not archived, lost, or dead", title)
 	}
 }
 
+// restorePendingSwapLostSession is the Lost/Dead arm of a pending account swap
+// (#8022): the runtime is recorded gone while the durable transaction still
+// owns the row, and the transaction — not the liveness record — decides which
+// account a recovery runs under.
+//
+// A COMMITTED swap has already moved the session's account to the incoming
+// one, so it converges through the committed transaction's own retry:
+// resumeFromLimitLockedOutcome re-proves the runtime and repairs or re-spawns
+// the replacement under the COMMITTED account — never the swapped-away one the
+// pending record's From names. That is also why this forks BEFORE
+// restoreLostOrDeadSession's recover fence and worktree admission: an ordinary
+// Lost restore would respawn under whatever account the row last had without
+// the transaction's panes, verdict, or durable obligation, and the committed
+// retry's own machinery already owns every lock the recovery needs.
+//
+// The fork is around the RECOVER fence, not the delete fence: like its sibling
+// arms this samples the delete generation before the op-lock wait and calls
+// claimRestoreOperation once it holds that lock, so a DeleteProject that
+// installs its fence while this restore is queued (the row sits at
+// {LiveLost, OpNone} with restoresInFlight empty, so the delete's fail-closed
+// gate cannot see it) refuses the restore before any state/worktree mutation,
+// and holds killsInFlight across the resume so a concurrent delete cannot
+// archive the row out from under the recovery (#3600).
+//
+// A record the committed-swap test does not recognize splits two ways. An
+// UNCOMMITTED one (its To never became the session's Account) cannot say
+// which side owns recovery — the identity checkpoint never landed — so the
+// refusal names only the exits THIS row admits: the --delivered attestation
+// when its verdict is still confirmable, and kill. A record whose To DID land
+// as the account is committed — the refusal says so — but the swap's own
+// recovery cannot drive it (an unsupported backend, or a record that no
+// longer matches the selection), so the same exits apply.
+func (m *Manager) restorePendingSwapLostSession(repoID, title string, instance *session.Instance) (string, error) {
+	key := daemonInstanceKey(repoID, title)
+	unlock := m.lockTarget(repoID, title)
+	defer unlock()
+	// Op-lock BEFORE the claim, the #3600 order shared with restoreLostOrDeadSession
+	// (see its decision comment): claiming first held killsInFlight across the
+	// wait while the row sat at {LiveLost, OpNone}, advertising a Kill the
+	// admission gate would only refuse with "an operation is already in
+	// progress". The delete generation is sampled here, in front of the wait,
+	// because the claim's projectDeletes read can only see a delete that is still
+	// running — see claimRestoreOperation for why the instance re-read below does
+	// not cover a delete that completed during the wait.
+	deleteSeq := m.projectDeleteSeqNow()
+	beforeRestoreOperationLock()
+	opLock, waited, err := m.lockSessionOperationWithin(key, "restore", title)
+	if err != nil {
+		return "", err
+	}
+	defer opLock.Unlock()
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	if current != instance {
+		return "", fmt.Errorf("session %q changed state before restore could start", title)
+	}
+	if err := m.claimRestoreOperation(repoID, key, title, waited, deleteSeq); err != nil {
+		return "", err
+	}
+	defer m.releaseRestoreOperation(key)
+	swap := committedAccountSwap(instance)
+	if swap == nil {
+		from, to, stillPending := instance.PendingAccountSwap()
+		if !stillPending {
+			return "", fmt.Errorf("session %q's pending account swap retired before restore could start; retry the restore", title)
+		}
+		return "", pendingSwapRestoreRefusal(title, instance, from, to)
+	}
+	outcome, _, err := m.resumeFromLimitLockedOutcome(repoID, key, instance, title, swap, true, true)
+	if outcome == resumePerformed {
+		// Performed is not landed: the restore answers for the row, not for
+		// the retry, and a row still recorded gone is a restore that did not
+		// land (#8073 R1). A teardown owed before the retry fails it earlier:
+		// the session layer refuses the notice while one is owed
+		// (refuseInputWhileRebuildTeardownPending). One armed after that
+		// fence lets the retry deliver and perform, then holds its own
+		// ObserveLiveness(LiveRunning) at LiveLost (#5371).
+		if lv := instance.GetLiveness(); lv == session.LiveLost || lv == session.LiveDead {
+			return "", swapRetryHeldLostFailure(title, instance, err)
+		}
+		if err != nil {
+			// The retry landed: its runtime is up, and what failed after it
+			// annotates a restore that happened.
+			return restoredArchiveResult(instance, instance.GetWorktreePath(), err)
+		}
+		return restoredArchiveResult(instance, instance.GetWorktreePath())
+	}
+	if err != nil {
+		if isMutationCommitted(err) {
+			// It did not land, though durable state changed on the way: a
+			// failure the commit annotates, never a committed success (#8073
+			// R1) — the same rule ResumeFromLimit's handler applies to resp.OK.
+			return "", unlandedRestoreFailure(fmt.Sprintf("restore of session %q did not complete, so it stays Lost", title), err)
+		}
+		return "", err
+	}
+	return "", fmt.Errorf("cannot restore session %q: its committed account swap declined the retry", title)
+}
+
 func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *session.Instance, force bool) (string, error) {
 	if err := instance.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		return "", fmt.Errorf("cannot restore: %w", err)
-	}
-	if session.IsReservedTitle(instance.Title) {
-		return "", fmt.Errorf("cannot manually restore reserved session %q", title)
+		// The startup-unknown refusal is not decided by this cheap pre-check:
+		// the locked validation below owns that row's probe-backed door
+		// (#8022) — the marker waits for an inspection only a probe supplies.
+		if view := instance.LifecycleView(); !startupUnknownRestoreCandidate(view) && !unboundSandboxRestoreCandidate(instance, view) {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
 	}
 	if !instance.Capabilities().Recover {
 		return "", fmt.Errorf("cannot restore remote session %q: reconnect is not supported", title)
@@ -215,9 +348,11 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	if err != nil {
 		return "", err
 	}
-	if worktreeAdmission != nil {
-		defer worktreeAdmission.Unlock()
-	}
+	// Held only through the respawn's rebuild choke point, then released (see
+	// releaseAdmission below): everything after it persists through the start lock,
+	// which sits to the LEFT of admission in the documented order (#6197).
+	releaseAdmission := admissionReleaser(worktreeAdmission)
+	defer releaseAdmission()
 
 	if err := m.claimRestoreOperation(repoID, key, title, waited, deleteSeq); err != nil {
 		return "", err
@@ -232,8 +367,124 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	}
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
+	if unboundSandboxRestoreCandidate(instance, view) {
+		// Admitted to the ordinary fenced Lost path below, which needs a started
+		// row: there a restore reattaches the recorded workspace first
+		// (reattachBeforeReplacing), and only --force-reap replaces it. A restore
+		// that leaves the row unbound un-admits it; this defer runs before the
+		// fence's release, so the released row is announced as it was.
+		if instance.AdmitUnboundForRestore() {
+			defer instance.RetractUnboundAdmission()
+		}
+		view = instance.LifecycleView()
+	}
+	// Set when the startup-unknown arm below routes a teardown-pending row into
+	// the ordinary recovery, so a failure there can say what happens next.
+	teardownRecovery := false
 	if err := view.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
-		return "", fmt.Errorf("cannot restore: %w", err)
+		if !startupUnknownRestoreCandidate(view) {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
+		// The startup-unknown refusal is the one this verb may still overrule.
+		// The marker suppresses AUTOMATIC recovery because a probe under the
+		// recorded spelling cannot prove the runtime absent (#2207) — and an
+		// explicit restore is the inspection the marker exists to wait for, so
+		// its operator-budget probe is the proof: a live answer re-establishes
+		// the binding — resolve the marker and heal the row in place. Any other
+		// answer leaves kill as the honest exit: silence under the recorded
+		// name does not prove the runtime is gone under its true one.
+		//
+		// This is also the door a Lost/Dead row keeps when --delivered retires
+		// its pending swap under this marker (#8022 review): the committed
+		// retry dies with the record, so this probe-backed heal is the
+		// recovery that remains — explicit, and never an automatic loop's.
+		if probe := probeLivenessForOperator(instance, instance.AgentServer()); probe != probeAlive {
+			// Refused before anything is written: the marker, the loss
+			// bookkeeping and any pending teardown all stand (#8073).
+			return "", startupUnknownSilentRefusal(title, view)
+		}
+		// Ask the admission tree whether the row the resolution would leave
+		// behind is one this restore can carry, BEFORE resolving: a refusal
+		// after the marker drops would erase startup history on a restore
+		// that did nothing (#8073 property 4).
+		resolved := view
+		resolved.StartupStateUnknown = false
+		resolved.Started = true
+		if err := resolved.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
+		m.info().Printf("restore of %q: its startup state was unproven, but the recorded binding answers as alive — resolving the marker", title)
+		instance.ResolveStartupState()
+		// The resolution is a no-op under an in-flight off-box swap record
+		// (#7793), so re-ask rather than assume it took: that row keeps its
+		// own fence and refusal, and nothing above it was cleared.
+		view = instance.LifecycleView()
+		if err := view.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead); err != nil {
+			return "", fmt.Errorf("cannot restore: %w", err)
+		}
+		// The live answer settles the marker's question, and only that one.
+		// The marker holds until a probe proves the recorded binding: a probe
+		// under the recorded spelling cannot prove the runtime absent (#2207),
+		// and the blind-teardown marker this row usually carries waits for
+		// "a recovery's own probe" to prove it (session/account_swap_confirm.go).
+		// This is that probe, and a live answer under the recorded name is
+		// that proof. RebuildTeardownPending asks something else: whether the
+		// pane that answered is the FRESH one or a survivor bound to the
+		// deleted inode a worktree rebuild replaced. The session layer lets
+		// no live answer settle that and holds the row Lost
+		// (session/transition.go, #5371). So the answer resolves the marker
+		// but cannot heal a teardown-pending row in place.
+		//
+		// Such a row goes to the fenced Recover below instead, which owns
+		// the teardown: LocalBackend.respawn closes every bound name and
+		// waits for its pane to exit, checks the worktree's occupancy after a
+		// blind close, checkpoints the discharge, and only then spawns. The
+		// respawn therefore lands on a name this probe confirmed and the
+		// teardown vacated. The occupancy check runs only after a blind
+		// close, so a detached writer outside tmux is not looked for when the
+		// answering pane closes observably — the same reach master's
+		// heal-then-automatic-recovery had. A failure leaves the row Lost
+		// with the marker resolved, in reach of the automatic loop and of a
+		// repeat restore (#8073 property 2).
+		heldLost := view.RebuildTeardownPending
+		beforeStartupUnknownHealTransition()
+		if !heldLost {
+			if err := instance.Transition(session.ObserveLiveness(session.LiveRunning)); err != nil {
+				return "", fmt.Errorf("cannot restore session %q: %w", title, err)
+			}
+			// Gate on the UNSAFE outcome, not on the flag read above: an
+			// obligation armed since then still coerces this observation to
+			// LiveLost, silently, with a nil error (#5371). Not on an exact
+			// LiveRunning either — a status poll admitted after the
+			// transition can legitimately advance the now-pollable row to
+			// LiveReady or LiveLimitReached first (#8087 review).
+			heldLost = instance.GetLiveness() == session.LiveLost
+		}
+		if !heldLost {
+			instance.ClearLostRestoreFailure()
+			instance.ClearLostRestoreWait()
+			// The probe answered: transport evidence, so the outage flag retires too.
+			instance.ClearUnreachable()
+			stateKey := stableSessionKey(repoID, instance)
+			m.clearRemoteLoss(stateKey)
+			m.clearLostRestoreEpisode(stateKey)
+			// The heal rebuilds no worktree, so admission's span ends here —
+			// persistSettlement takes the repo start lock, and holding admission
+			// across it inverts CreateSession's start->admission order (#6197).
+			releaseAdmission()
+			if settleErr := m.persistSettlement(repoID, key, instance); settleErr != nil {
+				failure := fmt.Errorf(
+					"session %q was confirmed alive, but its healed state could not be written to disk: %w",
+					title, settleErr)
+				return restoredArchiveResult(instance, instance.GetWorktreePath(), failure)
+			}
+			return restoredArchiveResult(instance, instance.GetWorktreePath())
+		}
+		m.info().Printf("restore of %q: a pending worktree-rebuild teardown holds it Lost despite the live answer — recovering it, which discharges the teardown before re-spawning", title)
+		// Nothing about the loss is cleared on this route: the recovery below
+		// settles its own bookkeeping on success and records its failure.
+		view = instance.LifecycleView()
+		teardownRecovery = true
 	}
 	switch view.Liveness {
 	case session.LiveLost:
@@ -312,19 +563,46 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// really lost and healing the row delivers exactly what was asked for, without
 	// the destruction. A user who genuinely wants a new sandbox kills and
 	// recreates (#1794).
-	switch m.remoteSandboxLiveness(instance) {
+	if err := m.reattachBeforeReplacing(repoID, key, instance, force); err != nil {
+		return "", err
+	}
+	liveness, err := m.manualRestoreLiveness(repoID, key, instance, force)
+	if err != nil {
+		return "", err
+	}
+	// A hook row whose probe went unanswered gets the in-place recovery first
+	// (#8672): the host must prove its agent-server gone before it is restarted
+	// in the existing workspace. --force-reap keeps the indeterminate arm.
+	if liveness == probeUnknown && !force && instance.IsHookRemote() {
+		if liveness, err = m.restoreLostHookInPlace(repoID, key, instance); err != nil {
+			return "", err
+		}
+	}
+	switch liveness {
 	case probeAlive:
 		m.info().Printf("not re-provisioning session %q: its sandbox answers as alive, so it was never lost — clearing the Lost mark instead (re-provisioning would orphan it and discard unpushed work)", title)
-		_ = instance.Transition(session.ObserveLiveness(session.LiveRunning))
+		// The same outcome gate as the startup-unknown heal above (#8073): a
+		// heal the session layer refused, or held Lost, is not a restore, and
+		// nothing about the loss is cleared for it.
+		if err := sandboxAliveHealOutcome(title, instance, instance.Transition(session.ObserveLiveness(session.LiveRunning))); err != nil {
+			return "", err
+		}
 		instance.ClearLostRestoreFailure()
 		instance.ClearLostRestoreWait()
+		// The probe answered: transport evidence, so the outage flag retires too.
+		instance.ClearUnreachable()
 		// Both of these are per-runtime state and both are filed under the session's
 		// stable identity, never under the repo/title `key` above (#2868).
 		stateKey := stableSessionKey(repoID, instance)
 		m.clearRemoteLoss(stateKey)
-		m.mu.Lock()
-		delete(m.lostRestoreStates, stateKey)
-		m.mu.Unlock()
+		// The manual off-ramp clears the whole in-memory episode on EVERY
+		// successful manual path: this probe-alive heal returns before the
+		// armRestoreConfirmation call that would reset it for the spawn path,
+		// so a stale window cannot outlive the operator's intervention and trip
+		// the bound on the next automatic cycle (#5238 review), and a pending
+		// automatic arm cannot charge the healed runtime's answers to the old
+		// episode (#5436).
+		m.clearLostRestoreEpisode(stateKey)
 		if settleErr := m.persistSettlement(repoID, key, instance); settleErr != nil {
 			failure := fmt.Errorf(
 				"session %q was confirmed alive, but its healed state could not be written to disk: %w",
@@ -375,16 +653,24 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	case probeAbsent:
 		// af's own not-provisioned sentinel: nothing to preserve, so replacement is
 		// unconditional. The only arm that licenses that.
+		// It is also an ANSWER — definitive, not silence — so any outage flag a
+		// prior transport failure left behind retires here.
+		instance.ClearUnreachable()
 	case probeAnsweredDead:
+		// The probe answered: the transport works, so the outage flag retires
+		// regardless of what the answer says about the agent (#5571 W1.3).
+		instance.ClearUnreachable()
 		// It ANSWERED: the agent is gone, the sandbox is not. Push its work to origin
 		// before anything replaces it, and refuse outright if that push does not
 		// land — the same order and the same refusal ArchiveSandbox uses.
 		//
-		// --force-reap still ATTEMPTS the push. The flag means "a failed push must
-		// not stop you", not "do not try": the push is also the only thing that
-		// learns this session's branch from the sandbox, and skipping it would make
-		// the replacement clone the default branch and strand work the operator had
-		// already pushed — which the flag never offered to discard.
+		// --force-reap skips that push entirely: it asks for the sandbox replaced
+		// WITHOUT publishing what it holds, and the push would upload exactly the
+		// unpushed material being discarded. The push is also the only thing that
+		// learns this session's branch from the sandbox, so the arm below requires
+		// the branch be durable already — a guess would clone the default branch
+		// and strand work the operator had already pushed, which the flag never
+		// offered to discard.
 		if force {
 			// Do NOT push. The flag's promise is that the sandbox is replaced without
 			// publishing what it holds, and archive does not merely push commits — it
@@ -418,7 +704,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		}
 		// The shared selector keeps the refusal's off-ramp executable even when
 		// this session's branch is not durable and --force-reap cannot proceed (#4195).
-		if err := m.preserveSandboxBeforeReap(repoID, key, instance, reapRefusalSuggestionFor(repoID, instance)); err != nil {
+		if err := m.preserveUnlessRelaunchable(repoID, key, instance); err != nil {
 			// The failure is the session's newest evidence even though it is an
 			// operator's, not the episode's. A structural one — rejected auth, an
 			// empty branch — means the row must stop claiming the environment,
@@ -456,14 +742,35 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// settles a relocation record persists the cleared state before the spawn
 	// proceeds, so a daemon exit cannot strand the recovery on a stale
 	// record (#5295 review).
+	// Runs inside Recover, under worktree admission: no start lock (#6197).
 	instance.SetRelocationSettleNotify(func(i *session.Instance) error {
-		return m.persistInstanceErr(repoID, i)
+		return m.persistUnderAdmission(repoID, i)
 	})
-	if err := instance.RecoverHeldFencedWithLiveBoundary(func() {
+	// A rebuild teardown obligation must be durable when it is set and again
+	// when it is discharged — before any replacement launches (#5371 review).
+	instance.SetRebuildTeardownNotify(m.rebuildTeardownNotify(repoID))
+	// A fresh rebuild arms branch ownership durably before its unbounded
+	// `worktree add` — the same whole-row persist the teardown arming uses — so
+	// a SIGKILL/OOM in that window cannot strand an af-created branch beside a
+	// persisted `false` (#8066 crash window).
+	instance.SetBranchOwnershipNotify(m.rebuildTeardownNotify(repoID))
+	instance.SetRebuildTeardownRuntimesStop(func(i *session.Instance) error {
+		return m.stopVSCodeForInstance(key, i.ID)
+	})
+	// --force-reap asks for the sandbox to be REPLACED; the in-place relaunch
+	// would keep the work it asked to discard (W7.1).
+	instance.SetForceSandboxReplacement(force)
+	defer instance.SetForceSandboxReplacement(false)
+	recoverErr := instance.RecoverHeldFencedWithLiveBoundary(func() {
 		if perr := m.prepareRuntimeReplacement(repoID, key, instance); perr != nil {
 			m.warn().Printf("restore of %q reached its live boundary before predecessor evidence was durable: %v", title, perr)
 		}
-	}); err != nil {
+	})
+	// Recover is LocalBackend's only missing-worktree rebuild choke point, so
+	// admission has done its job; the bookkeeping below persists through the start
+	// lock and must not do so from under admission (#6197).
+	releaseAdmission()
+	if err := recoverErr; err != nil {
 		// The fence stays up through the bookkeeping below and comes down in the
 		// deferred release, which is what announces it. Nothing here is distorted by
 		// that ordering — persistInstanceData scrubs the in-flight op before it
@@ -477,7 +784,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		// fire, or that reprovisionRemote's defer already cleared, reads nil here
 		// — so clearing unconditionally costs nothing.
 		instance.SetOnSandboxRetired(nil)
-		// Error-returning, not the logging wrapper: the committed arm below must
+		// Error-returning, not the logging wrapper: the rebuilt arm below must
 		// not claim "recorded" for a write that failed (#3353 review), so the
 		// outcome of this persist is part of the message. The plain arm keeps the
 		// prior best-effort behavior, logged with persistInstance's own wording.
@@ -486,23 +793,28 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 			m.warn().Printf("failed to persist instance %q: %v", instance.Title, persistErr)
 		}
 		m.recordLostRestoreFailure(key, repoID, instance, err, lostRestoreManual)
-		// Recovery that rebuilt the missing worktree (and possibly recreated its
-		// branch) before failing has already mutated durable workspace state — the
-		// git side lives on disk regardless of the record write. The session is
-		// NOT restored — the message says retry — but a raw error with an empty
-		// worktree_path would read as failed-nothing-committed about a mutation
-		// that landed (#3236). A pre-mutation failure stays the plain error below.
+		// A recovery that changed durable workspace state before failing — a
+		// rebuilt worktree (and possibly a recreated branch), or a teardown an
+		// earlier rebuild left owed — must say so: a bare error would read as
+		// failed-nothing-committed about a change that landed (#3236). It is
+		// still a FAILURE: the session is Lost, so the change annotates the
+		// error and never becomes a committed success, which both transports
+		// report as ok:true and the CLI as exit 0 (#8073 R1). No marker is
+		// built here, and Recover's error carries none. A pre-mutation failure
+		// stays the plain error below.
 		var rebuilt *session.RecoverRebuiltWorkspaceError
 		if errors.As(err, &rebuilt) {
-			failure := fmt.Errorf(
-				"restore of session %q failed after recovery rebuilt its worktree at %s; the rebuilt state is recorded — retry the restore: %w",
-				title, instance.GetWorktreePath(), err)
-			if persistErr != nil {
-				failure = fmt.Errorf(
-					"restore of session %q failed after recovery rebuilt its worktree at %s, and the rebuilt state could not be written to disk (%v) — retry the restore once the cause clears: %w",
-					title, instance.GetWorktreePath(), persistErr, err)
+			detail := recoveryCommitDetail(instance, persistErr)
+			if teardownRecovery {
+				// A teardown that a prior attempt armed fails as a committed
+				// mutation, so the routed recovery usually lands here.
+				return "", teardownRecoveryFailure(title, instance, fmt.Errorf("%s: %w", detail, err))
 			}
-			return instance.GetWorktreePath(), &mutationCommittedError{err: failure}
+			return "", fmt.Errorf("restore of session %q did not complete, so it stays Lost: %s — retry the restore: %w",
+				title, detail, err)
+		}
+		if teardownRecovery {
+			return "", teardownRecoveryFailure(title, instance, err)
 		}
 		return "", err
 	}
@@ -537,7 +849,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// auto path now prevents (#1976). consecutiveFailures is CARRIED; RestoreLostSessions
 	// clears the state once a poll observes the runtime alive, and the auto loop charges
 	// an immediate re-loss against the same episode.
-	m.armRestoreConfirmation(repoID, instance)
+	m.armRestoreConfirmation(repoID, instance, lostRestoreManual)
 	if settleErr != nil {
 		failure := fmt.Errorf(
 			"session %q was restored and its agent is running, but its recovered state could not be written to disk: %w",
@@ -545,4 +857,51 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		return restoredArchiveResult(instance, instance.GetWorktreePath(), failure)
 	}
 	return restoredArchiveResult(instance, instance.GetWorktreePath())
+}
+
+// unboundSandboxRestoreCandidate is the one exception restore makes to its
+// started rule besides startup-unknown: an ssh/sandbox row whose host did not
+// answer the startup reattach (#5571 W1.6). The loader leaves it unstarted, so
+// without this its only exits were a daemon restart or a kill. It must pass every
+// other check a started row would (Lost or Dead, no op in flight, no pending
+// swap). Killed, archived, paused, startup-unknown and cleanup-unknown rows are
+// not unbound, and the automatic Lost loop still never sees an unstarted row.
+func unboundSandboxRestoreCandidate(inst *session.Instance, v session.LifecycleView) bool {
+	if v.Started || !inst.SandboxRuntimeUnbound() {
+		return false
+	}
+	v.Started = true
+	return v.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead) == nil
+}
+
+// reattachBeforeReplacing is the restore's first step for an unbound ssh/sandbox
+// row (unboundSandboxRestoreCandidate), under the operation lock and the recover
+// fence. Nothing proves that row's workspace gone, so it reconnects first: a host
+// that answers is bound again, and an agent-server it proves dead is restarted in
+// place (W1.4). The probe that follows then decides: alive heals the row, and a
+// dead agent behind a live agent-server takes the ordinary recovery.
+// Nothing is reaped, cloned or re-provisioned. A failed reattach refuses and the
+// row stays recoverable. Only --force-reap skips this.
+func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Instance, force bool) error {
+	if force || !inst.SandboxRuntimeUnbound() {
+		return nil
+	}
+	m.installReattachPersists(repoID, key, inst)
+	err := inst.ReattachSandbox()
+	if err == nil {
+		// A reattach proves the agent-server answers, not that the agent lives,
+		// yet it marks the row Running. Hold it Lost under this fence, so the probe
+		// below chooses between the heal and the recovery (a relaunch in place, or
+		// the preserve-first path) that a dead agent needs.
+		_ = inst.Transition(session.ObserveLiveness(session.LiveLost))
+	}
+	inst.SettleAttentionAfterReattach()
+	m.settleInterruptedRun(repoID, inst)
+	if err == nil || errors.Is(err, session.ErrReattachIneligible) {
+		return nil
+	}
+	return fmt.Errorf(
+		"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
+			"and replacing it would discard anything it has not pushed. It stays recoverable: af keeps retrying in the background, and reconnects it once the host accepts the connection. Recovery guidance: %s",
+		inst.Title, err, reapRefusalSuggestionFor(repoID, inst))
 }

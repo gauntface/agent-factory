@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -510,6 +512,183 @@ func TestHookReapAnsweredErrorIsKnownStateAndLatches(t *testing.T) {
 		"an answered-error reap latches — delete_cmd is not re-run")
 }
 
+// TestHookReapNeverSpawnedIsUnknownState is the exec-start-failure regression the
+// hook runtime's two-state classifier missed (the sibling of docker's d3db6370,
+// PR #7938): a delete_cmd that FAILS TO START — the script path was deleted,
+// renamed, or made non-executable between provisioning and teardown; a bare
+// PATH name re-looked-up at reap time is gone after a daemon restart; or the
+// output-file temp dir is unwritable so createHookOutputFiles fails — returns an
+// error with no tripped deadline and no proof the process executed. The buggy
+// latch classified every non-timeout error as "delete_cmd ANSWERED", latched
+// known-state, and let deleteSessionRecord delete the row while the sandbox was
+// never contacted — orphaning a live, billing sandbox with no record pointing at
+// it.
+//
+// Every such shape must wrap ErrWorkspaceStateUnknown so TeardownStateUnknown
+// keeps the row, and must NOT latch so the daemon's kill-retry can re-run
+// delete_cmd once the local condition clears. Mirrors the docker equivalent
+// (TestDockerReapExecStartFailureIsWorkspaceStateUnknown) and the
+// sandbox runtime's pre-execution-failure routing (#3449).
+func TestHookReapNeverSpawnedIsUnknownState(t *testing.T) {
+	cases := []struct {
+		name      string
+		deleteCmd func(h hookState) string
+		setup     func(t *testing.T)
+	}{
+		{
+			name: "delete_cmd path does not exist",
+			deleteCmd: func(h hookState) string {
+				return filepath.Join(h.dir, "no-such-delete.sh")
+			},
+		},
+		{
+			name: "delete_cmd exists but is not executable",
+			deleteCmd: func(h hookState) string {
+				p := filepath.Join(h.dir, "not-executable.sh")
+				require.NoError(t, os.WriteFile(p, []byte("#!/usr/bin/env bash\ntrue\n"), 0o644))
+				return p
+			},
+		},
+		{
+			name: "delete_cmd bare name not on PATH",
+			deleteCmd: func(h hookState) string {
+				return "af-no-such-delete-binary-xyz"
+			},
+		},
+		{
+			// TMPDIR set to a nonexistent path makes createHookOutputFiles fail
+			// before delete_cmd is ever built — a nil-cmd never-spawned path the
+			// buggy code could not distinguish from a genuine provider answer.
+			// t.TempDir() is called first (under the real TMPDIR) so the state
+			// tree and scripts are already on disk before the override.
+			name:      "TMPDIR unwritable so output files cannot be created",
+			deleteCmd: func(h hookState) string { return h.delete },
+			setup: func(t *testing.T) {
+				t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "nonexistent-dir-xyz"))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+			h := newHookState(t, "exit 0\n", "")
+			if tc.setup != nil {
+				tc.setup(t)
+			}
+			p := newHookProvisioner(h, "start-failed reap")
+			p.hooks.DeleteCmd = tc.deleteCmd(h)
+			p.launchStarted = true
+
+			err := p.reap()
+			require.Error(t, err, "a delete_cmd that failed to start is a failed reap")
+			assert.True(t, errors.Is(err, ErrWorkspaceStateUnknown),
+				"a never-spawned delete_cmd must wrap ErrWorkspaceStateUnknown so the record is retained, not deleted")
+			assert.True(t, TeardownStateUnknown(err),
+				"a never-spawned delete_cmd must be unknown-state so KillSession/deleteSessionRecord RETAIN the row")
+			assert.False(t, p.reaped,
+				"a never-spawned delete_cmd must NOT latch so the daemon's kill-retry can re-run it once the local condition clears")
+			assert.Equal(t, 0, h.deleteRunCount(t),
+				"a never-spawned delete_cmd never wrote its invocation log — the script never ran")
+		})
+	}
+}
+
+// TestHookReapNeverSpawnedIsReRunnable is the no-latch contract for a
+// never-spawned delete_cmd, mirroring TestHookReapTimeoutIsReRunnable and
+// TestDockerReapExecStartFailureIsReRunnable: the daemon's finishUserKill
+// re-invokes reap() on every poll for a retained (unknown-state) record, so a
+// start failure that latched would make the second call return the cached error
+// and never re-run delete_cmd — the row gets deleted and the sandbox is
+// orphaned. A second reap while delete_cmd is still unstartable must (i) not
+// return nil and (ii) keep returning the unknown sentinel, proving it re-entered
+// the full reap body rather than serving a latched answer.
+func TestHookReapNeverSpawnedIsReRunnable(t *testing.T) {
+	shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+	h := newHookState(t, "exit 0\n", "")
+	p := newHookProvisioner(h, "re-runnable start failure")
+	p.hooks.DeleteCmd = filepath.Join(h.dir, "no-such-delete.sh")
+	p.launchStarted = true
+
+	first := p.reap()
+	require.Error(t, first, "a never-spawned delete_cmd is a failed reap")
+	require.True(t, errors.Is(first, ErrWorkspaceStateUnknown),
+		"first never-spawned delete_cmd reap must be unknown-state")
+	require.False(t, p.reaped,
+		"a never-spawned delete_cmd must not memoize — reaped is what the next poll consults, and a latch here would skip delete_cmd forever")
+
+	second := p.reap()
+	require.Error(t, second,
+		"a second reap while delete_cmd is still unstartable must not return nil — a nil would let deleteSessionRecord delete the record and orphan the workspace")
+	require.True(t, errors.Is(second, ErrWorkspaceStateUnknown),
+		"a re-run never-spawned reap must keep returning ErrWorkspaceStateUnknown")
+	require.True(t, TeardownStateUnknown(second),
+		"the retained row depends on TeardownStateUnknown staying true across retries")
+	require.False(t, p.reaped,
+		"a re-run never-spawned reap must still not memoize, or the poll after this one gets a cached error and no delete_cmd at all")
+	assert.Equal(t, 0, h.deleteRunCount(t),
+		"delete_cmd never spawned in either reap — the script was never reached")
+}
+
+// TestHookReapNeverSpawnedThenSuccessClears mirrors
+// TestDockerReapExecStartFailureThenSuccessClears: once the local condition
+// clears (delete_cmd path restored, file made executable, TMPDIR fixed), a reap
+// after a prior start failure actually reaps the sandbox and returns nil so the
+// row is finally deleted rather than retained forever — and a further reap stays
+// latched at nil. The delete-ran log count is the proof that the retry genuinely
+// re-ran delete_cmd rather than returning a stale latched result.
+func TestHookReapNeverSpawnedThenSuccessClears(t *testing.T) {
+	shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+	h := newHookState(t, "exit 0\n", "")
+	p := newHookProvisioner(h, "recovers start failure")
+	// Initially point at a missing path — delete_cmd never spawns.
+	p.hooks.DeleteCmd = filepath.Join(h.dir, "no-such-delete.sh")
+	p.launchStarted = true
+
+	err := p.reap()
+	require.Error(t, err, "first reap with a missing delete_cmd must fail")
+	require.True(t, errors.Is(err, ErrWorkspaceStateUnknown),
+		"first (start-failed) reap must be unknown-state")
+	require.False(t, p.reaped,
+		"first (start-failed) reap must NOT latch so recovery can retry")
+	require.Equal(t, 0, h.deleteRunCount(t), "delete_cmd never ran — the script was missing")
+
+	// Restore: point DeleteCmd at the working script.
+	p.hooks.DeleteCmd = h.delete
+
+	require.NoError(t, p.reap(),
+		"after delete_cmd is restored, the retry must reap and return nil so the row is deleted")
+	assert.True(t, p.reaped, "a successful reap after recovery must latch")
+	assert.Equal(t, 1, h.deleteRunCount(t),
+		"the post-recovery reap must actually re-run delete_cmd, not return a stale latched result")
+
+	// A completed reap latches: no further delete_cmd, still nil.
+	require.NoError(t, p.reap(), "a completed reap must latch nil")
+	assert.Equal(t, 1, h.deleteRunCount(t),
+		"a completed reap must not re-run delete_cmd (the Kill-retry collapse the latch exists for)")
+}
+
+// TestHookReapUnlatchReRunsDeleteAfterResume is the kill-mid-resume guarantee
+// (#5571 W11): a latch from the FIRST teardown is stale the moment resume_cmd
+// revives the host, so the compensation teardown must reach delete_cmd again —
+// a replayed "already deleted" answer would leave the revived sandbox running
+// unowned.
+func TestHookReapUnlatchReRunsDeleteAfterResume(t *testing.T) {
+	shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+	h := newHookState(t, "exit 0\n", "exit 0\n")
+	p := newHookProvisioner(h, "resume revive unlatch")
+	p.launchStarted = true
+
+	require.NoError(t, p.reap())
+	assert.Equal(t, 1, h.deleteRunCount(t), "the kill's delete_cmd ran")
+	require.NoError(t, p.reap())
+	assert.Equal(t, 1, h.deleteRunCount(t), "the latch replays the first answer")
+
+	p.unlatchReap()
+	require.NoError(t, p.reap())
+	assert.Equal(t, 2, h.deleteRunCount(t),
+		"a teardown after a proven resume reaches the provider again")
+}
+
 // TestHookProvisionFailureWithReapTimeoutPreservesUnknownSentinel locks #2529
 // review P3-a: when provisioning fails AND the reap then times out, the provision
 // error must keep reapErr's ErrWorkspaceStateUnknown sentinel classifiable
@@ -596,6 +775,201 @@ echo "a VM that bills by the hour" > '%s'/sandboxes/"$name"/resource.txt
 	}
 }
 
+// TestHookProvisionCmdQuiescesOrphanedChildOnParseFailure pins the #2440/#1955
+// quiesce on the provision_cmd exit-0 + stdout-contract-violation path — the
+// branch the premature p.launchPgid = 0 in runProvisionCmd silently disarmed.
+//
+// runProvisionCmd spends the script's process-group id so a later, minutes-stale
+// failure during the transport phase can never SIGKILL a group the kernel has
+// reissued to an unrelated process. The bug spent it BEFORE the stdout parse, so
+// every stdout-contract-violation branch returned with the id already gone and
+// the quiesceLaunchGroup() call in provisionHostOrReap was a no-op — a
+// backgrounded child the script left mid-provision survived the whole reap path
+// (including delete_cmd), the exact silent-orphan harm quiesceLaunchGroup's own
+// comment says it exists to prevent. The launch path keeps the id set through
+// its own stdout parse for the same reason (TestHookReapKillsAnOrphanedLaunchChildBeforeDeleting
+// is its regression); this is the parity test for provision_cmd.
+//
+// Each subtest is one parse-failure branch, plus a control (non-zero exit) that
+// already quiesced before the fix and must keep quiescing after it — isolating
+// the fix to the exit-0 parse branches rather than a uniform policy change. The
+// child outlives the script by sleeping, so it is alive at the parse boundary
+// iff the bug is present; the assertion proves provisionHostOrReap leaves it
+// dead by outcome — the orphan's side effect (the marker) never appears, and a
+// child that was merely reaped to a zombie still never runs the sleep that
+// writes it, so the outcome is a non-signaling proof that does not probe a PID
+// the kernel may have recycled.
+func TestHookProvisionCmdQuiescesOrphanedChildOnParseFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		// provisionBody runs after the script has backgrounded the orphan child
+		// and recorded its pid. It is what provision_cmd prints on stdout and
+		// how it exits — the determinant of which branch of runProvisionCmd's
+		// parse discipline fails (or, for the control, the early-exit branch).
+		provisionBody string
+	}{
+		{
+			// The violation branch: stdout carries content that is not the
+			// record. parseHookProvisionRecord returns (nil, false, violation).
+			name:          "garbage on stdout",
+			provisionBody: "echo 'not a host record'\nexit 0\n",
+		},
+		{
+			// The no-JSON branch: stdout is empty. parseHookProvisionRecord
+			// returns (nil, false, nil) — the "printed no host record" error.
+			name:          "empty stdout",
+			provisionBody: "exit 0\n",
+		},
+		{
+			// The wrong-shape branch: stdout is JSON but not a usable record
+			// (no host_key). parseHookProvisionRecord returns (nil, true, nil)
+			// — the "is not a host record" error.
+			name:          "json without host_key",
+			provisionBody: "echo '{\"host\":\"10.0.0.7\"}'\nexit 0\n",
+		},
+		{
+			// Control A: the non-zero-exit branch in runProvisionCmd returns
+			// before the spend (the early `if err != nil` is above it), so it
+			// quiesced before the fix and must keep quiescing after it. This is
+			// the asymmetry the bug was — the function's own non-zero-exit
+			// branch was never subject to it.
+			name:          "non-zero exit control",
+			provisionBody: "echo 'provisioned, then died' >&2\nexit 7\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shrinkHookTimeouts(t, completingLaunchBound, 5*time.Second)
+			requireProvisionCmdQuiescesChild(t, tc.provisionBody)
+		})
+	}
+}
+
+// requireProvisionCmdQuiescesChild wires provision_cmd to a script that
+// backgrounds a long-running child (in the script's own process group, so the
+// quiesce can reach it), prints the given body on stdout, and exits. It then
+// drives provisionHostOrReap and asserts the child is dead by the time it
+// returns — by the child's side effect never appearing (the outcome). The
+// assertion is non-signaling: it never sends a signal to the child's numeric
+// PID, which on a reaping host may have been recycled to an unrelated process
+// after the quiesce, so a probe that signaled it could terminate that process.
+func requireProvisionCmdQuiescesChild(t *testing.T, provisionBody string) {
+	t.Helper()
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	markerFile := filepath.Join(dir, "orphan-finished-here")
+	deleteRanLog := filepath.Join(dir, "delete-ran.log")
+
+	// The orphan child: sleeps long enough to outlive the failing provision,
+	// then writes a marker — the stand-in for "the orphan finished provisioning
+	// a VM after delete_cmd reported success". The marker is the only thing the
+	// test watches for: a child the quiesce killed never writes it, and a child
+	// the quiesce missed does, so its absence is a non-signaling proof of death
+	// that never touches the (possibly recycled) numeric PID.
+	child := writeHookScript(t, filepath.Join(dir, "provision-child.sh"), fmt.Sprintf(`
+sleep 0.25
+echo "a VM that bills by the hour" > %s
+`, shellsuggest.Arg(markerFile)))
+
+	// provision_cmd: backgrounds the orphan child, records its pid for the
+	// assertion, then runs the body under test (print-and-exit) on stdout.
+	provisionCmd := writeHookScript(t, filepath.Join(dir, "provision.sh"), fmt.Sprintf(`
+%s &
+echo $! > %s
+%s
+`, shellsuggest.Arg(child), shellsuggest.Arg(pidFile), provisionBody))
+
+	// delete_cmd: logs that it ran (so the test can confirm the reap path was
+	// taken) and tolerates a slug it cannot find — the contract the bug
+	// exploits, since a successful reap latches nil while the orphan is still
+	// alive and no orphanWarning ever fires.
+	deleteCmd := writeHookScript(t, filepath.Join(dir, "delete.sh"), fmt.Sprintf(`
+echo "$name" >> %s
+true
+`, shellsuggest.Arg(deleteRanLog)))
+
+	p := &hookProvisioner{
+		hooks: config.RemoteHooks{ProvisionCmd: provisionCmd, DeleteCmd: deleteCmd},
+		spec:  ProvisionSpec{Title: "orphaned provision child", CloneURL: "https://example.invalid/repo.git"},
+		slug:  Slugify("orphaned provision child"),
+	}
+
+	_, err := p.provisionHostOrReap()
+	require.Error(t, err, "provision_cmd must fail so the reap path runs")
+
+	// The reap path ran: delete_cmd was invoked, so the quiesce-then-reap gate
+	// in provisionHostOrReap was reached — the branch the bug disarmed.
+	_, logErr := os.Stat(deleteRanLog)
+	require.NoError(t, logErr, "delete_cmd must run: provision_cmd started, so it may have provisioned")
+
+	// The child's PID was recorded before the script exited.
+	pidData, readErr := os.ReadFile(pidFile)
+	require.NoError(t, readErr, "provision_cmd must record the background child's pid")
+	var childPID int
+	_, scanErr := fmt.Sscan(strings.TrimSpace(string(pidData)), &childPID)
+	require.NoError(t, scanErr, "provision_cmd wrote an invalid child pid %q", pidData)
+	require.Positive(t, childPID, "the recorded child pid must be a live process id")
+
+	// Capture the child's process group NOW, at the earliest point after
+	// provisionHostOrReap returns, while the child is freshly dead (the fix
+	// path) or still alive (the bug path). Re-deriving it at cleanup time — after
+	// the 1.2s of assertion window below — would hand cleanup a numeric PID the
+	// kernel may have recycled. The individual PID is never signalled in cleanup
+	// or in the assertion: a bare kill(childPID) on a recycled PID hits an
+	// unrelated single process, and the group kill subsumes it anyway (the child
+	// is in the script's process group, the same group quiesceLaunchGroup
+	// targets in production). This matches the established cleanup pattern in
+	// TestHookLaunchDoesNotKillBackgroundedChildren, which signals the captured
+	// group only.
+	childPgid, childPgidErr := syscall.Getpgid(childPID)
+	// childConfirmedDead is set after the assertion below proves the child is
+	// dead. On the fix path the child is dead, so cleanup has nothing to signal;
+	// on the bug path t.Fatalf fires before it is set, so cleanup still runs
+	// and tears the (still-live) group down. This avoids signalling a PID whose
+	// group the kernel has already recycled — the fix-path child is gone, and
+	// the bug-path child is alive so its group is still ours.
+	childConfirmedDead := false
+	t.Cleanup(func() {
+		if childConfirmedDead {
+			return
+		}
+		if childPgidErr == nil {
+			_ = syscall.Kill(-childPgid, syscall.SIGKILL)
+		}
+	})
+
+	// THE OUTCOME CLAIM: the child is dead by the time provisionHostOrReap
+	// returns. The marker is what the orphan would write if it finished
+	// provisioning after the reap reported success — a resource that bills
+	// forever with nothing pointing at it. Watch across the whole window in
+	// which it would land: the child sleeps 0.25s before writing it, so a child
+	// the quiesce killed never writes it and a child the quiesce missed does
+	// within that 0.25s — well inside the 1.2s window. A resource that appears
+	// at ANY point after the reap is the leak, because delete_cmd already
+	// reported success and will never run again. This is a non-signaling proof:
+	// it never sends a signal to the numeric PID, so a host that has already
+	// reaped the child and recycled its PID to an unrelated process is not
+	// disturbed by the assertion.
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(markerFile); statErr == nil {
+			t.Fatalf("a provision_cmd child outlived provisionHostOrReap and created %s: "+
+				"delete_cmd reported success, so this sandbox now bills with nothing pointing at it",
+				markerFile)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The outcome claim passed: the child never wrote the marker across the full
+	// 1.2s window, so it was killed before it could — quiesce did its work. A
+	// zombie (a reaping init leaves one briefly) does not run the sleep or write
+	// the file either, so the absence of the marker is enough and no probe signal
+	// is needed. Cleanup has nothing to signal — skip it rather than risk
+	// kill(-childPgid, SIGKILL) on a PID the kernel may have recycled by now.
+	childConfirmedDead = true
+}
+
 // TestHookQuiesceNeverSignalsAStalePgid pins the other half of the process-group
 // kill: it may only ever target a group THIS attempt established.
 //
@@ -615,13 +989,10 @@ func TestHookQuiesceNeverSignalsAStalePgid(t *testing.T) {
 	shrinkHookTimeouts(t, 50*time.Millisecond, 5*time.Second)
 
 	// Stands in for whatever now owns a recycled pgid.
-	sentinel := exec.Command("sleep", "30")
-	sentinel.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	require.NoError(t, sentinel.Start())
+	sentinel := testguard.StartGroupProcess(t, exec.Command("sleep", "30"))
 	stalePgid := sentinel.Process.Pid
 	exited := make(chan error, 1)
 	go func() { exited <- sentinel.Wait() }()
-	t.Cleanup(func() { _ = sentinel.Process.Kill() })
 
 	h := newHookState(t, "", "")
 	p := newHookProvisioner(h, "stale pgid")
@@ -723,7 +1094,7 @@ func TestHookOutputSuffixPreservesNumbersWhileRedactingTokens(t *testing.T) {
 	const resourceID = "9223372036854775807"
 	const secret = "diagnostic-token-must-not-leak"
 
-	suffix := hookOutputSuffix([]byte(`{"resource_id":9223372036854775807,"token":"diagnostic-token-must-not-leak"}`))
+	suffix := hookOutputSuffix([]byte(`{"resource_id":9223372036854775807,"token":"diagnostic-token-must-not-leak"}`), nil)
 	assert.Contains(t, suffix, resourceID, "redaction must preserve the exact remote resource identifier")
 	assert.NotContains(t, suffix, secret, "redaction must remove the bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
@@ -736,7 +1107,7 @@ func TestHookOutputSuffixRedactsJSONEscapedToken(t *testing.T) {
 	const secret = "json-escaped-token-must-not-leak"
 	output := `{"endpoint":"{\"url\":\"\",\"token\":\"json-escaped-token-must-not-leak\"}"}`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a serialized endpoint object must not expose its bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -748,7 +1119,7 @@ func TestHookOutputSuffixRedactsTruncatedJSONEscapedToken(t *testing.T) {
 	const secret = "truncated-json-escaped-token-must-not-leak"
 	output := `{"endpoint":"{\"url\":\"\",\"token\":\"truncated-json-escaped-token-must-not-leak\""}`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a truncated serialized endpoint must not expose its bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -760,7 +1131,7 @@ func TestHookOutputSuffixRedactsTopLevelSerializedEndpoint(t *testing.T) {
 	const secret = "top-level-json-string-token-must-not-leak"
 	output := `"{\"url\":\"\",\"token\":\"top-level-json-string-token-must-not-leak\"}"`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a serialized top-level endpoint must not expose its bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -788,7 +1159,7 @@ func TestHookOutputSuffixRedactsSerializedEndpointVariants(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			suffix := hookOutputSuffix([]byte(test.output))
+			suffix := hookOutputSuffix([]byte(test.output), nil)
 			assert.NotContains(t, suffix, test.secret, "a JSON-equivalent serialized endpoint must redact its token")
 			assert.Contains(t, suffix, "[REDACTED]")
 		})
@@ -946,14 +1317,17 @@ func TestHookLaunchDoesNotKillBackgroundedChildren(t *testing.T) {
 (
   trap 'echo alive > %s' USR1
   : > %s
-  while true; do echo "still here" >&2; sleep 0.05; done
+  %s
 ) &
 child_pid=$!
 echo "$child_pid" > %s
-while [[ ! -e %s ]]; do sleep 0.01; done
+%s
 echo '{"url":"http://10.0.0.7:8080","token":"secret"}'
 exit 0
-`, shellsuggest.Arg(ackFile), shellsuggest.Arg(readyFile), shellsuggest.Arg(pidFile), shellsuggest.Arg(readyFile)))
+`, shellsuggest.Arg(ackFile), shellsuggest.Arg(readyFile),
+		testguard.BoundedLoop(50*time.Millisecond, 5*time.Minute, `echo "still here" >&2; sleep 0.05`),
+		shellsuggest.Arg(pidFile),
+		testguard.BoundedGateWait(readyFile, 10*time.Millisecond, 5*time.Minute)))
 	writeHookScript(t, h.delete, "true")
 
 	p := newHookProvisioner(h, "background child")
@@ -1025,4 +1399,33 @@ func TestHookLaunchIsBounded(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("launch hung past its timeout: the launch bound does not fire")
 	}
+}
+
+// A file-sourced remote_env value must reach delete_cmd exactly as it reaches
+// launch_cmd: the provider credentials a launch authenticates with are the
+// ones its delete authenticates with. With nil injected the launch could
+// create the sandbox and the reap could never authenticate to delete it —
+// billable infrastructure left behind (Codex round-7 #8236).
+func TestHookDeleteReceivesInjectedEnv(t *testing.T) {
+	h := newHookState(t, "", "")
+	envDump := filepath.Join(h.dir, "delete-env.log")
+	// delete.sh additionally records whether the injected token arrived.
+	writeHookScript(t, h.delete, fmt.Sprintf(`
+echo "$name" >> '%s'/delete-ran.log
+printf '%%s' "${PROVIDER_TOKEN-NOTSET}" > '%s'
+rm -rf '%s'/sandboxes/"$name" 2>/dev/null || true
+`, h.dir, envDump, h.dir))
+
+	p := newHookProvisioner(h, "injected-delete")
+	p.spec.InjectedEnv = []remoteenv.Var{{
+		Entry: remoteenv.Entry{Name: "PROVIDER_TOKEN", Source: remoteenv.SourceFile},
+		Value: "file-sourced-token",
+	}}
+	p.launchStarted = true
+
+	require.NoError(t, p.reap())
+	content, err := os.ReadFile(envDump)
+	require.NoError(t, err)
+	assert.Equal(t, "file-sourced-token", string(content),
+		"delete_cmd must see the same resolved remote_env values launch_cmd does")
 }

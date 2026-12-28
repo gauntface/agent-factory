@@ -53,16 +53,24 @@ converted to config.toml on the way in, exactly as any af start would convert it
 
 Running it twice is safe: the second run finds nothing to migrate.
 
-Two things it will not do:
+It also deletes the config keys of REMOVED features. Today that is the root
+agent's root_agents and [root_agent] tables (#8247): nothing reads them any
+more, so the migration excises the whole table in whatever spelling it was
+written and reports the removal alongside the moves. The same removal runs
+across every reachable personal per-project config — a [root_agent] table
+there is stripped too, and a personal file left holding nothing else is
+deleted (its backup kept beside it), since the personal loader's own rule is
+that an emptied file does not stay behind. A personal file that is a symlink
+is never followed for deletion: the link itself is removed and the file it
+pointed at is left byte-identical — af stops reading it, so any keys it still
+holds are inert — with the backup kept beside the link inside the project
+registry.
+
+One thing it will not do:
 
   A key written in BOTH spellings with different values is refused, naming the
   key. af has a documented winner at load time — the grouped value — but no
   migration should make that tie-break permanent on your behalf.
-
-  root_agents is reported and left exactly where it is. Its successor is a
-  registered project's personal [root_agent], so migrating it would mean
-  registering projects for you: durable state outside this file. The keys that
-  can move still move.
 
 Local-only: it rewrites the file on the machine it runs on, so
 --daemon-url/AF_DAEMON_URL is refused rather than ignored. Run it on the daemon
@@ -79,12 +87,56 @@ host to migrate that host.`,
 		if err != nil {
 			return jsonWrapError(cmd, configJSONFlag, err)
 		}
+		personal, err := config.MigrateProjectPersonalConfigs()
+		if err != nil {
+			return jsonWrapError(cmd, configJSONFlag, err)
+		}
+		result.Personal = personal
 		if configJSONFlag {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(result))
 		}
 		writeMigrationReport(cmd.OutOrStdout(), result)
+		writePersonalMigrationReport(cmd.OutOrStdout(), personal)
 		return nil
 	},
+}
+
+// writePersonalMigrationReport renders the personal per-project half of the
+// run: only files the migration touched (or could not) are named — a clean
+// file says nothing, since a project list can be long and the reader asked
+// about warnings, not a census.
+func writePersonalMigrationReport(w io.Writer, results []config.PersonalConfigMigration) {
+	if len(results) == 0 {
+		return
+	}
+	changed, failed, clean := 0, 0, 0
+	for _, pm := range results {
+		switch {
+		case pm.Err != "":
+			failed++
+			fmt.Fprintf(w, "\n%s — could not migrate (its warning stays; repair the cause and run it again): %s\n", prettyPath(pm.Result.Path), pm.Err)
+		case pm.Result.DeletedFile:
+			changed++
+			if pm.Result.RemovedLinkTarget != "" {
+				fmt.Fprintf(w, "\n%s — held only removed keys; removed the link · %s was left untouched · backup %s\n",
+					prettyPath(pm.Result.Path), prettyPath(pm.Result.RemovedLinkTarget), prettyPath(pm.Result.Backup))
+			} else {
+				fmt.Fprintf(w, "\n%s — held only removed keys; deleted · backup %s\n", prettyPath(pm.Result.Path), prettyPath(pm.Result.Backup))
+			}
+		case pm.Result.Changed():
+			changed++
+			fmt.Fprintf(w, "\n%s — migrated %s", prettyPath(pm.Result.Path), pluralKeys(len(pm.Result.Migrated)))
+			if len(pm.Result.Removed) > 0 {
+				fmt.Fprintf(w, " and removed %s", pluralKeys(len(pm.Result.Removed)))
+			}
+			fmt.Fprintf(w, " · backup %s\n", prettyPath(pm.Result.Backup))
+		default:
+			clean++
+		}
+	}
+	if changed == 0 && failed == 0 {
+		fmt.Fprintf(w, "\nnothing to migrate in %d personal project config(s)\n", clean)
+	}
 }
 
 // writeMigrationReport renders a finished migration for a human: what moved,
@@ -99,14 +151,20 @@ func writeMigrationReport(w io.Writer, result *config.MigrationResult) {
 	if !result.Changed() {
 		fmt.Fprintf(w, "nothing to migrate in %s\n", path)
 	} else {
-		fmt.Fprintf(w, "migrated %s in %s · backup %s\n\n",
-			pluralKeys(len(result.Migrated)), path, prettyPath(result.Backup))
+		moved := "migrated " + pluralKeys(len(result.Migrated))
+		if len(result.Removed) > 0 {
+			moved += " and removed " + pluralKeys(len(result.Removed))
+		}
+		fmt.Fprintf(w, "%s in %s · backup %s\n\n", moved, path, prettyPath(result.Backup))
 		for _, migrated := range result.Migrated {
 			if migrated.Redundant {
 				fmt.Fprintf(w, "  %s → dropped · %s already carried the same value\n", migrated.From, migrated.To)
 				continue
 			}
 			fmt.Fprintf(w, "  %s → %s\n", migrated.From, migrated.To)
+		}
+		for _, removed := range result.Removed {
+			fmt.Fprintf(w, "  %s → removed · the feature is gone (#8247); the key was inert\n", removed)
 		}
 		// The summary goes ABOVE the diff, not below it. A moved key renders as a
 		// removed line and an added one, and the surrounding lines can shift with
@@ -124,7 +182,11 @@ func writeMigrationReport(w io.Writer, result *config.MigrationResult) {
 		fmt.Fprintf(w, "\ncaution — %s\n", caution)
 	}
 	for _, left := range result.Left {
-		fmt.Fprintf(w, "\nleft in place — %s has no in-file migration · %s\n", left.Key, left.Step)
+		why := left.Why
+		if why == "" {
+			why = left.Key + " has no in-file migration"
+		}
+		fmt.Fprintf(w, "\nleft in place — %s · %s\n", why, left.Step)
 		for _, detail := range left.Detail {
 			fmt.Fprintf(w, "  %s\n", detail)
 		}

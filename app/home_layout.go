@@ -72,7 +72,7 @@ func (m *home) relayout() {
 
 	nextVisible := m.store.VisibleOpenPanes(lay.PaneCount())
 	if hidden := newlyAutoHiddenPane(previousVisible, nextVisible, m.store.OpenPanes()); hidden != nil {
-		m.setPaneAutoHideStatus(hidden, m.store.NumOpenPanes())
+		m.setPaneAutoHideStatus(hidden, m.store.NumOpenPanes(), "too narrow; resize"+paneRecoveryStatusHint())
 	}
 	m.visiblePanes = nextVisible
 	m.clearStaleAutoHideStatus()
@@ -90,8 +90,15 @@ func (m *home) relayout() {
 	// → projects → (wrap) tree (#1588 follow-up).
 	ids = append(ids, layout.RegionAutomations, layout.RegionProjects)
 	m.ring.SetIDs(ids...)
-	m.ring.SetHidden(layout.RegionAutomations, !lay.AutomationsVisible)
-	m.ring.SetHidden(layout.RegionProjects, !lay.ProjectsVisible)
+	// A rail region joins the ring only while it can draw an item row (#6317):
+	// the visible-but-compact automations or projects section renders just its
+	// 1-line summary — no row for a cursor to mark — so Enter there would act
+	// on an item the user cannot see. The compact band used to keep the region
+	// focusable on visibility alone; the test is now the pane's own "at least
+	// one item row" rule, the same outcome minimal mode gets by dropping the
+	// section outright.
+	m.ring.SetHidden(layout.RegionAutomations, !lay.AutomationsCanDrawRows())
+	m.ring.SetHidden(layout.RegionProjects, !lay.ProjectsCanDrawRows())
 	m.applyPendingTUIViewFocus()
 	m.syncFocus()
 
@@ -108,6 +115,10 @@ func (m *home) relayout() {
 	// rests on one, else the on-screen ▾-marked resting row its section
 	// header adopts — the value selectionChanged writes in both branches.
 	m.menu.SetInstance(m.sidebar.RowVerbTarget())
+	// Keep the pane-focus `s` hint's store-selection target current before the
+	// relayout's SetInstance-triggered rebuild reads it: the relayout does not
+	// change the selection, so the value selectionChanged last wrote still holds.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
 	visible := make(map[int]bool, len(m.visiblePanes))
 	for i, p := range m.visiblePanes {
 		visible[p.ID()] = true
@@ -179,7 +190,11 @@ func newlyAutoHiddenPane(previousVisible, nextVisible, openPanes []*store.OpenPa
 // Long titles still overflow — nothing fits an unbounded title — but the
 // fragments stay ordered worst-first, so what survives is which pane went away,
 // and since #2618 the clipped tail is readable in full with `E details`.
-func (m *home) setPaneAutoHideStatus(p *store.OpenPane, paneCount int) {
+//
+// reason is the clause after the dash: why the pane is out of view and how to
+// get it back. A preview that borrows a committed pane names it the same way
+// (#8595), with its own reason.
+func (m *home) setPaneAutoHideStatus(p *store.OpenPane, paneCount int, reason string) {
 	// Suppress the auto-hide notice during a config-agent spawn (handleConfigAgent).
 	if p == nil || paneCount <= 1 || m.configAgentSpawning {
 		return
@@ -188,20 +203,30 @@ func (m *home) setPaneAutoHideStatus(p *store.OpenPane, paneCount int) {
 	if label, ok := paneStatusLabel(p); ok {
 		subject = label + " hidden"
 	}
-	msg := fmt.Sprintf("%s — too narrow; resize%s", subject, paneRecoveryStatusHint())
+	msg := fmt.Sprintf("%s — %s", subject, reason)
 	m.pendingPaneAutoHideStatus = msg
 	m.paneAutoHideNoticeID = m.setTransientNotice(errors.New(msg))
+	m.paneAutoHidePane = p
 }
 
-// clearStaleAutoHideStatus drops the "N hidden: terminal too narrow" guidance
-// the moment a relayout fits every open pane again — otherwise a resize wide
-// enough to reveal the auto-hidden panes still leaves the narrow-width status
-// on the bar, contradicting the now-visible panes (#1557). Keyed on the notice
-// id so a newer, unrelated status that superseded ours is never wiped; the
-// guidance's own transient timer still handles the case where it is the current
-// notice but the panes never came back.
+// clearStaleAutoHideStatus drops the "X hidden — too narrow" guidance the
+// moment the pane it names is no longer hidden. relayout calls it right after
+// it settles the visible set, so the notice is judged against the same panes
+// the frame paints, in the same update.
+//
+// Fitting every open pane again (a resize, #1557) is one way the named pane
+// comes back. It is not the only one: closing the visible pane promotes a
+// hidden one in its place. Archiving a session closes its panes, so after an
+// archive the workspace showed `alpha · › Terminal` while the bar still said
+// "alpha · › Terminal hidden", because another of alpha's panes was still
+// hidden and the old rule waited for every pane to fit (#7229). The notice
+// names one pane, so that pane is what it is checked against.
+//
+// Keyed on the notice id so a newer, unrelated status that superseded ours is
+// never wiped; the guidance's own transient timer still handles the case where
+// it is the current notice but the pane never came back.
 func (m *home) clearStaleAutoHideStatus() {
-	if m.paneAutoHideNoticeID == 0 || m.store.NumOpenPanes() > len(m.visiblePanes) {
+	if m.paneAutoHideNoticeID == 0 || m.paneStillAutoHidden(m.paneAutoHidePane) {
 		return
 	}
 	if m.transientNoticeID == m.paneAutoHideNoticeID {
@@ -209,6 +234,28 @@ func (m *home) clearStaleAutoHideStatus() {
 	}
 	m.paneAutoHideNoticeID = 0
 	m.pendingPaneAutoHideStatus = ""
+	m.paneAutoHidePane = nil
+}
+
+// paneStillAutoHidden reports whether p is open but not among the visible
+// panes, which is the one state the auto-hide notice may describe. A notice
+// with no recorded pane falls back to "some open pane is not shown".
+func (m *home) paneStillAutoHidden(p *store.OpenPane) bool {
+	if p == nil {
+		return m.store.NumOpenPanes() > len(m.visiblePanes)
+	}
+	for _, v := range m.visiblePanes {
+		if v == p {
+			// On screen, unless a preview has borrowed its window (#8595).
+			return m.paneIsPreviewing(p)
+		}
+	}
+	for _, o := range m.store.OpenPanes() {
+		if o == p {
+			return true
+		}
+	}
+	return false
 }
 
 // paneStatusLabel names a pane for a user-facing message the way the pane's own
@@ -240,10 +287,22 @@ func paneRecoveryStatusHint() string {
 	if key := bindingKeyWithDesc("pane list"); key != "" {
 		return fmt.Sprintf(" or `%s` pane list", key)
 	}
+	if hint := openPaneBindingHint(); hint != "" {
+		return " or " + hint
+	}
+	return ""
+}
+
+// openPaneBindingHint renders the key the user's [keys] config binds for
+// opening a pane, in the `key` desc fragment form TUI hints print ("`s` open
+// pane"). Resolved from the effective binding table like every other key
+// glyph, so a rebound action names the rebound key — never a hard-coded
+// letter. Empty when the action has no usable binding to name.
+func openPaneBindingHint() string {
 	if binding, ok := keys.GlobalKeyBindings[keys.KeyOpenPane]; ok {
 		help := binding.Help()
 		if help.Key != "" && help.Desc != "" {
-			return fmt.Sprintf(" or `%s` %s", help.Key, help.Desc)
+			return fmt.Sprintf("`%s` %s", help.Key, help.Desc)
 		}
 	}
 	return ""

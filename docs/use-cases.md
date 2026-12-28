@@ -145,9 +145,10 @@ af tasks add \
 
 ## Remote machines
 
-Remote hooks let a repo define scripts for provisioning and deleting sessions
-on another backend. Remote sessions appear in the same TUI, with the same Agent
-tab and attach flow.
+The off-box backends (`docker`, `ssh`, `sandbox`, and remote hooks) run a
+session on another machine or container; with remote hooks a repo defines the
+scripts that provision and delete it. See [backends](backends.md). Remote
+sessions appear in the same TUI, with the same Agent tab.
 
 This is useful when agents need a beefier machine, a specific network, or a
 remote development environment while you still want one local control surface.
@@ -162,14 +163,12 @@ one, or a fixed retry interval where it does not.
 This is especially useful for unattended task runs: a limit wall becomes a
 pause, not a false failure.
 
-## Always-on root agent
+## Persistent in-place agent
 
-For repositories where you want a persistent in-place agent, configure a root
-agent. The daemon ensures the reserved `root` session is running at the repo
-root and can recreate it after process loss.
-
-Use this only for repositories where an autonomous repo-root agent is
-intentional and trusted.
+For repositories where you want a persistent agent in the checkout itself,
+create an in-place session: `af sessions create --here` attaches the agent to
+the repo root without a worktree or branch, and the daemon restores it like any
+other session if it is lost.
 
 ## When to reach for something else
 

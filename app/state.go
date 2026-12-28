@@ -76,4 +76,30 @@ const (
 	// semantics — a tab name is one line, so Enter submits and Esc cancels,
 	// neither of which is the composer's meaning for them.
 	stateRenameTab
+	// stateFilterRail is the rail status filter (#8449 TP-2, `f`): the
+	// selection overlay in its multi-select mode, one checkbox per rail state.
+	// It returns to stateDefault; only enter applies the boxes.
+	stateFilterRail
+	// stateAnswerQuestion is the answer form for an `af ask` question to the
+	// human (#8448 PR 3): it returns to stateDefault, and only its enter sends
+	// an answer.
+	stateAnswerQuestion
+	// stateSelectProposal is the proposal picker (#8449 TP-8, `p`): the
+	// selection overlay over the project's proposals. It returns to
+	// stateDefault, or to stateNameProposal for "New proposal…".
+	stateSelectProposal
+	// stateNameProposal is the new proposal's name field: the shared
+	// promptOverlay, one line, Enter starts and Esc abandons.
+	stateNameProposal
+	// stateDocsView is the read-only Docs tab view (#8449 TP-9): a proposal's
+	// docs rendered over the workspace. It returns to stateDefault.
+	stateDocsView
+	// stateAnsweredQuestions is the read-only list of the selected session's
+	// answered `af ask` questions (#8448 follow-up, `I`). It returns to
+	// stateDefault and changes nothing.
+	stateAnsweredQuestions
+	// stateMoveUnder is "Move under…" (#8899, `M`): the selection overlay
+	// over "Top layer" and the project's sessions a move may go under. It
+	// returns to stateDefault; only enter moves.
+	stateMoveUnder
 )

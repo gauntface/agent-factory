@@ -1,6 +1,10 @@
 import { formatTime } from "./time.js";
 import { actionsDisclosure } from "./components.js";
 import { recoveryScreen } from "./recovery.js";
+import { capUnavailableReason, pad2 } from "./task_rules.js";
+// Shared with the task form, which is a lazy chunk: a leaf module keeps the
+// list's imports out of it.
+export { budgetGateUnavailableReason, capUnavailableReason, deliverHint, deliverRefusal, onCompleteUnavailableReason, pad2, parseCapInput } from "./task_rules.js";
 // The TASKS view of the web client (#1592 Phase 5 PR8): the browser analogue of the
 // TUI's automations / task pane (ui/task_pane.go, ui/automations.go). It lists the
 // scheduled tasks the daemon owns — name, cron/watch trigger, enabled, target
@@ -17,32 +21,49 @@ import { recoveryScreen } from "./recovery.js";
 // It is patched in place like the rest of the shell and CSP-safe (createElement +
 // addEventListener via the shared h() helper, no innerHTML with markup).
 //
-// The task form's cron field is the friendly schedule PICKER (#2057 phase 2, the
-// browser twin of ui/schedule_picker.go): a schedule type plus its contextual
-// inputs, generating the cron underneath. Cron is still the stored/wire format —
-// only the input UX changed — and the raw expression stays reachable as the
-// picker's Custom type.
+// The task form and its schedule picker live in task_form.ts, a lazy chunk
+// loaded the first time a form opens (task_form_slot.ts); the rules both share
+// are in task_rules.ts.
 
 import { h } from "./dom.js";
-import { asForm, field, modalChrome, type ModalHandle, projectLabel } from "./modals.js";
+import { field } from "./modals.js";
 import { icon, type IconName } from "./icon.js";
-import { PROGRAM_REPO_DEFAULT, type ProgramCatalog, type ProgramChoice, programChoices } from "./programs.js";
-import { SCHEDULE_TYPE_OPTIONS, type Schedule, type ScheduleType, cron as scheduleCron, describe as scheduleDescribe, parseCron, previewIsRedundant } from "./schedule.js";
-import type { OnCompleteOption, TaskData } from "./types.js";
+import { type Schedule, cronEquivalent, parseCron } from "./schedule.js";
+import type { TaskData } from "./types.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 
 /** The add-task form's inputs (a subset of task.Task the browser fills; the daemon
- *  re-validates). Exactly one of cron / watchCmd is meaningful, per `trigger`. */
+ *  re-validates). Exactly one of cron / watchCmd is meaningful, per `trigger`;
+ *  "none" — offered only by the edit form — submits both empty so a triggerless
+ *  task stays triggerless instead of gaining the picker's default cron (#8128). */
 export interface AddTaskInput {
   name: string;
   projectPath: string;
-  trigger: "cron" | "watch";
+  trigger: "cron" | "watch" | "none";
   cron: string;
   watchCmd: string;
   prompt: string;
   targetSession: string;
+  /** The target-session field's RAW (untrimmed) value as it stood in the form at
+   *  submit. Only the edit form reads this: `patchedTargetSession` compares it
+   *  against the stored bytes to tell an untouched verbatim-seeded save from an
+   *  explicit whitespace retarget (the field is seeded VERBATIM but submit trims,
+   *  so a trimmed-only comparison would also collapse " mysession " → "mysession"
+   *  onto a no-op — CanonicalTargetSession preserves non-blank values
+   *  byte-for-byte, so those are DISTINCT targets). Absent on hand-built inputs
+   *  (tests) and unused by the add flow, which writes the trimmed `targetSession`
+   *  directly via buildTask. */
+  targetSessionRaw?: string;
   onComplete?: string;
   budgetGated?: boolean;
+  /** "" (the default, resolved per run), "mail" or "prompt" — how a run
+   *  reaches the target. */
+  deliver?: string;
+  /** The watch-task concurrency cap, already parsed to the stored int: 0 for
+   *  unlimited, and 0 when the submitted shape cannot carry one (#4180). */
+  maxConcurrentRuns?: number;
+  /** A listed host name, or "" for the repo's backend (#5571 W6.3). */
+  host?: string;
   program: string;
 }
 
@@ -77,7 +98,10 @@ function genTaskId(): string {
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-/** Builds a task.Task from the add-form input: a fresh id + created_at, exactly one
+/** (An unpicked host is "" — Go's omitempty zero — which the daemon stores as no
+ *  host at all.)
+ *
+ *  Builds a task.Task from the add-form input: a fresh id + created_at, exactly one
  *  trigger set per `trigger`, and enabled=true (a new task is armed). The daemon
  *  re-validates the trigger/prompt/program contract (task.AddTask). */
 export function buildTask(input: AddTaskInput): TaskData {
@@ -90,6 +114,12 @@ export function buildTask(input: AddTaskInput): TaskData {
     target_session: input.targetSession,
     on_complete: input.targetSession.trim() ? "" : input.onComplete ?? "",
     budget_gated: input.trigger === "cron" && !!input.budgetGated,
+    deliver: input.deliver ?? "",
+    max_concurrent_runs:
+      // Same shape gate as on_complete above: a cap the task cannot carry is
+      // stored as 0 (unlimited), never a value ValidateTrigger refuses (#4180).
+      capUnavailableReason(input.trigger, input.targetSession) === null ? input.maxConcurrentRuns ?? 0 : 0,
+    host: (input.host ?? "").trim(),
     project_path: input.projectPath,
     program: input.program,
     enabled: true,
@@ -97,14 +127,105 @@ export function buildTask(input: AddTaskInput): TaskData {
   };
 }
 
-/** Targeted tasks reuse a session, so a spawned-session policy cannot apply. */
-export function onCompleteUnavailableReason(targetSession: string): string | null {
-  return targetSession.trim() ? "Target session will be reused." : null;
+/** The cron_expr value to send in an edit's UpdateTask patch, or `undefined` to
+ *  leave the stored cron unchanged. Mirrors the TUI's trigger-preservation rule
+ *  (#8242, the property commit 69db1703 states): an untouched re-save must not
+ *  rewrite a non-canonical-but-equivalent stored spelling (leading zeros, dow 7,
+ *  unsorted day list) — the picker canonicalizes while parseCron is lenient, so
+ *  the stored bytes would otherwise be rewritten and a spurious cron_expr patch
+ *  emitted. `generated` is the picker's canonical cron() (or "" when the trigger
+ *  is not cron); `stored` is the task's loaded cron_expr.
+ *
+ *  - trigger !== "cron": the cron trigger is being shed (switched to watch/none).
+ *    Clear it only when it was actually set; otherwise leave it (undefined).
+ *  - trigger === "cron", stored empty: a brand-new cron; send the generated value.
+ *  - trigger === "cron", stored equivalent to generated: leave the stored bytes.
+ *  - trigger === "cron", genuinely changed: send the canonical regeneration. */
+export function patchedCronExpr(
+  trigger: "cron" | "watch" | "none",
+  generated: string,
+  stored: string,
+): string | undefined {
+  if (trigger !== "cron") {
+    return stored.trim() === "" ? undefined : "";
+  }
+  if (stored.trim() === "") {
+    return generated;
+  }
+  if (cronEquivalent(stored, generated)) {
+    return undefined;
+  }
+  return generated;
 }
 
-/** Watch tasks fire on events, so the budget gate on scheduled fires cannot apply. */
-export function budgetGateUnavailableReason(trigger: string): string | null {
-  return trigger === "watch" ? "Applies to scheduled tasks only." : null;
+/** The watch_cmd value to send in an edit's UpdateTask patch, or `undefined` to
+ *  leave the stored command unchanged. The TUI twin of the same rule as
+ *  patchedCronExpr: the form seeds the watch input verbatim but submit trims
+ *  surrounding whitespace, so a stored WatchCmd with leading/trailing whitespace
+ *  (legacy data, a hand-edited tasks.json) would otherwise be rewritten as a
+ *  watch_cmd patch on an untouched save. `generated` is the submit-trimmed
+ *  command (or "" when the trigger is not watch); `stored` is the task's loaded
+ *  watch_cmd. */
+export function patchedWatchCmd(
+  trigger: "cron" | "watch" | "none",
+  generated: string,
+  stored: string,
+): string | undefined {
+  if (trigger !== "watch") {
+    return stored.trim() === "" ? undefined : "";
+  }
+  // trigger === "watch": leave the stored command unchanged when the trimmed
+  // value is the same, so a stored WatchCmd with surrounding whitespace
+  // round-trips intact. undefined drops out of the JSON patch, the same
+  // no-op the `host` field uses.
+  if (stored.trim() === generated.trim()) {
+    return undefined;
+  }
+  return generated;
+}
+
+/** The target_session value to send in an edit's UpdateTask patch, or `undefined`
+ *  to leave the stored target unchanged. The TUI twin of the same rule as
+ *  patchedWatchCmd, but with a RAW byte comparison instead of a trimmed one: the
+ *  form seeds the target input VERBATIM from the stored value but submit trims
+ *  surrounding whitespace, so a stored TargetSession with leading/trailing
+ *  whitespace (a deliberately first-class state — CLI / TUI ship it verbatim,
+ *  and CanonicalTargetSession preserves non-blank values byte-identically) would
+ *  otherwise be rewritten as a target_session patch on an untouched save. That
+ *  patch is byte-different from the stored value, which the daemon stores RAW
+ *  and its retarget heuristic compares byte-wise against the stored bytes
+ *  (CanonicalTargetSession is identity for non-blank values), so a trimmed
+ *  re-save rewrites the stored bytes — silently redirecting the task to the
+ *  trimmed title at the next fire (delivery looks the session up by EXACT title)
+ *  AND resetting the daemon-owned TargetLostRefusals backoff counter (#8150).
+ *
+ *  `generated` is the field's RAW (untrimmed) value as it stood in the form at
+ *  submit — NOT the submit-trimmed value. A TRIMMED comparison would also
+ *  collapse an explicit whitespace-only retarget (stripping the padding off
+ *  " mysession " → "mysession") onto an untouched no-op, discarding the change:
+ *  CanonicalTargetSession preserves non-blank values byte-for-byte, so
+ *  " mysession " and "mysession" are DISTINCT targets. The raw byte comparison
+ *  sees the difference. A byte-EQUAL form value (an untouched save, or a touch
+ *  that landed back on the stored value) is a true no-op: omit the key so the
+ *  daemon leaves both the stored bytes AND TargetLostRefusals alone. Any
+ *  byte-difference rides the patch with the submit-trimmed value, matching what
+ *  the add flow stores — and the daemon resets the #8150 backoff only when the
+ *  CANONICAL target changed, so a retarget whose trimmed form lands on the same
+ *  canonical title is harmless to send. `stored` is the task's loaded
+ *  target_session. undefined drops out of the JSON patch, the same no-op the
+ *  `host` field uses. */
+export function patchedTargetSession(generated: string, stored: string): string | undefined {
+  // Compare the RAW form value to the stored bytes: the field is seeded
+  // verbatim, so a byte-equal form value means the field was not changed (a true
+  // no-op that must not rewrite the stored bytes or reset TargetLostRefusals,
+  // #8150) — including a touch that landed back on the stored value. Any
+  // byte-difference — including an explicit whitespace-only retarget a trimmed
+  // comparison would wrongly collapse to equal — rides the patch with the
+  // submit-trimmed value, matching what the add flow stores.
+  if (generated === stored) {
+    return undefined;
+  }
+  return generated.trim();
 }
 
 /** The task's trigger as a one-line summary, mirroring the TUI's row detail
@@ -126,13 +247,15 @@ function canTrigger(t: TaskData): boolean {
   return t.enabled && !!t.cron_expr && t.cron_expr.trim() !== "" && !(t.watch_cmd && t.watch_cmd.trim() !== "");
 }
 
-/** The last-run line, or a dim placeholder before the first run. */
-function lastRunSummary(t: TaskData): string {
+/** The last-run line, or a dim placeholder before the first run. The time reads
+ *  like the next-run line beside it ("5m ago", or a local date once a day old),
+ *  never the daemon's raw RFC 3339 string with its nanoseconds. */
+export function lastRunSummary(t: TaskData, now: Date = new Date()): string {
   if (!t.last_run_at) {
     return "never run";
   }
   const status = t.last_run_status ? ` (${t.last_run_status})` : "";
-  return `last run ${t.last_run_at}${status}`;
+  return `last run ${formatTime(t.last_run_at, now)}${status}`;
 }
 
 /**
@@ -270,9 +393,51 @@ export function taskArmingSummary(t: TaskData, now: Date = new Date()): string {
   return "";
 }
 
+type FocusLike = Pick<HTMLElement, "getAttribute" | "textContent"> & { parentElement: { className: string } | null };
+
+/** Identifies a row control across a rebuild. The desktop icons and the phone menu
+ *  repeat the same labels, so the surface (parent group) is part of the key. */
+export function controlKey(el: FocusLike): { name: string; surface: string } {
+  return { name: el.getAttribute("aria-label") || el.textContent || "", surface: el.parentElement?.className ?? "" };
+}
+
+export function sameControlKey(a: { name: string; surface: string }, b: { name: string; surface: string }): boolean {
+  return a.name === b.name && a.surface === b.surface;
+}
+
+export interface TaskVerb {
+  label: string;
+  glyph: IconName;
+  run: () => void;
+  /** Why the verb is unavailable; set means render it disabled. */
+  blocked?: string;
+}
+
+/** The row verbs both the desktop icons and the phone menu render, in order. */
+export function taskVerbs(t: TaskData, actions: Pick<TaskActions, "edit" | "trigger" | "remove">): TaskVerb[] {
+  const triggerBlocked = canTrigger(t)
+    ? undefined
+    : !t.enabled
+      ? "Enable the task to trigger it"
+      : "Only scheduled tasks can be triggered";
+  return [
+    { label: "Edit", glyph: "pencil", run: () => actions.edit(t) },
+    { label: "Trigger", glyph: "play", run: () => actions.trigger(t), blocked: triggerBlocked },
+    { label: "Remove", glyph: "trash", run: () => actions.remove(t) },
+  ];
+}
+
+/** The slice of a switch button the pending state paints, so the rule is testable without a DOM. */
+export interface SwitchEl {
+  title: string;
+  classList: { toggle(name: string, on: boolean): unknown };
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+}
+
 // aria-disabled, not disabled: a disabled button drops keyboard focus, and the
 // rebuild after the refetch restores focus only from the active element.
-function paintSwitch(el: HTMLButtonElement, on: boolean, busy: boolean): void {
+export function paintSwitch(el: SwitchEl, on: boolean, busy: boolean): void {
   el.classList.toggle("af-task-switch-on", on);
   el.setAttribute("aria-checked", on ? "true" : "false");
   el.title = on ? "Enabled · click to disable" : "Disabled · click to enable";
@@ -283,6 +448,91 @@ function paintSwitch(el: HTMLButtonElement, on: boolean, busy: boolean): void {
     el.removeAttribute("aria-busy");
     el.removeAttribute("aria-disabled");
   }
+}
+
+/** One in-flight (or applied-but-unreconciled) switch flip: the value it is moving to. */
+export interface PendingFlip { value: boolean; settled: boolean; timer: unknown }
+
+/** The timer seam of the backstop: window timers in the pane, a fake in tests. */
+export interface Backstop {
+  ms: number;
+  set(fn: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+  /** Called when no list reconciled the flip in time; the flip is already released. */
+  expire(id: string): void;
+}
+
+/**
+ * Runs one switch flip: shows the requested value and busy at once and ignores a
+ * second click while it is in flight. A failed or refused request puts back the LATEST
+ * known value (`latest`: a list may have changed the task while the request was in
+ * flight, and the rebuilt click handler toggles from that one). An applied one stays busy, showing the new value, until the list refetch has
+ * reconciled it (releaseSettled): the click handler toggles from the task it was
+ * rendered with, so the switch accepts a click only when what it displays and what
+ * the handler will toggle from are the same reconciled value.
+ */
+export function flipSwitch(
+  pending: Map<string, PendingFlip>,
+  t: Pick<TaskData, "id" | "enabled">,
+  toggle: () => Promise<boolean>,
+  paint: (on: boolean, busy: boolean) => void,
+  latest: () => boolean,
+  backstop?: Backstop,
+): void {
+  if (pending.has(t.id)) return;
+  const next = !t.enabled;
+  const flip: PendingFlip = { value: next, settled: false, timer: null };
+  pending.set(t.id, flip);
+  paint(next, true);
+  void toggle().then((applied) => applied, () => false).then((applied) => {
+    if (applied) {
+      flip.settled = true;
+      // The backstop belongs to THIS flip: it fires only while this exact flip is
+      // still the pending one, and releaseSettled cancels it on reconcile.
+      if (backstop) {
+        flip.timer = backstop.set(() => {
+          flip.timer = null;
+          if (pending.get(t.id) !== flip) return;
+          pending.delete(t.id);
+          backstop.expire(t.id);
+        }, backstop.ms);
+      }
+      return;
+    }
+    pending.delete(t.id);
+    paint(latest(), false);
+  });
+}
+
+/** Drops the applied flips a newly arrived task list reflects: the list carries the
+ *  value the next render and the next click handler are both built from. A flip whose
+ *  task still shows the old value (a list fetched before the update landed) stays
+ *  pending; the backstop is its way out. A task the list no longer holds has nothing
+ *  left to reconcile. */
+export function releaseSettled(
+  pending: Map<string, PendingFlip>,
+  tasks: readonly Pick<TaskData, "id" | "enabled">[],
+  backstop?: Pick<Backstop, "clear">,
+): void {
+  const enabled = new Map(tasks.map((t) => [t.id, t.enabled]));
+  for (const [id, flip] of pending) {
+    if (!flip.settled) continue;
+    if (enabled.has(id) && enabled.get(id) !== flip.value) continue;
+    if (flip.timer !== null) backstop?.clear(flip.timer);
+    flip.timer = null;
+    pending.delete(id);
+  }
+}
+
+/** Only a NEW list reconciles a flip: a project switch re-renders the same array, which
+ *  carries no news about an update still being refetched. */
+export function reconcileOnUpdate(
+  pending: Map<string, PendingFlip>,
+  previous: readonly Pick<TaskData, "id" | "enabled">[] | null,
+  tasks: readonly Pick<TaskData, "id" | "enabled">[],
+  backstop?: Pick<Backstop, "clear">,
+): void {
+  if (previous !== tasks) releaseSettled(pending, tasks, backstop);
 }
 
 /**
@@ -301,7 +551,7 @@ export class TasksPane {
   private lastToken: string | null = null;
   // Task id -> the value an in-flight toggle is moving to. Rebuilds re-apply it so
   // a refetch mid-request cannot hand back an enabled switch for the same task.
-  private readonly pending = new Map<string, boolean>();
+  private readonly pending = new Map<string, PendingFlip>();
 
   constructor(private readonly actions: TaskActions) {
     this.el = h("section", { class: "af-tasks" });
@@ -316,6 +566,7 @@ export class TasksPane {
       return;
     }
     this.lastError = error;
+    reconcileOnUpdate(this.pending, this.lastTasks, tasks, { clear: (h) => window.clearTimeout(h as number) });
     const token = listToken([selectedProject]);
     const previous = this.lastToken;
     this.lastToken = token;
@@ -325,7 +576,7 @@ export class TasksPane {
       .map((menu) => menu.el.closest<HTMLElement>("[data-task-id]")?.dataset.taskId));
     const active = document.activeElement as HTMLElement | null;
     const focusedId = active?.closest<HTMLElement>("[data-task-id]")?.dataset.taskId;
-    const focusedName = active?.getAttribute("aria-label") || active?.textContent;
+    const focused = active ? controlKey(active) : null;
     for (const menu of this.menus) menu.dispose();
     this.menus = [];
     const scoped = selectedProject ? tasks.filter((t) => t.project_path === selectedProject) : [];
@@ -333,31 +584,34 @@ export class TasksPane {
     for (const menu of this.menus) {
       if (openIds.has(menu.el.closest<HTMLElement>("[data-task-id]")?.dataset.taskId)) menu.open();
     }
-    if (focusedId && focusedName) {
+    if (focusedId && focused?.name) {
       const row = this.el.querySelector(`[data-task-id="${CSS.escape(focusedId)}"]`);
       const control = [...(row?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
-        .find((button) => (button.getAttribute("aria-label") || button.textContent) === focusedName);
+        .find((button) => sameControlKey(controlKey(button), focused));
       control?.focus({ preventScroll: true });
     }
   }
 
-  private flip(t: TaskData): void {
-    if (this.pending.has(t.id)) return;
-    const next = !t.enabled;
-    this.pending.set(t.id, next);
-    this.paintRowSwitch(t.id, next, true);
-    void this.actions.toggle(t).then(
-      (applied) => (applied ? next : t.enabled),
-      () => t.enabled,
-    ).then((on) => {
-      this.pending.delete(t.id);
-      this.paintRowSwitch(t.id, on, false);
-    });
+  /** If no list ever arrives to reconcile an applied flip, fall back to the last one. */
+  private backstop(paint: (id: string, on: boolean, busy: boolean) => void): Backstop {
+    return {
+      ms: 5000,
+      set: (fn, ms) => window.setTimeout(fn, ms),
+      clear: (handle) => window.clearTimeout(handle as number),
+      expire: (id) => {
+        const known = this.lastTasks?.find((x) => x.id === id);
+        if (known) paint(id, known.enabled, false);
+      },
+    };
   }
 
-  private paintRowSwitch(id: string, on: boolean, busy: boolean): void {
-    const el = this.el.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
-    if (el) paintSwitch(el, on, busy);
+  private flip(t: TaskData): void {
+    const paint = (id: string, on: boolean, busy: boolean): void => {
+      const el = this.el.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
+      if (el) paintSwitch(el, on, busy);
+    };
+    flipSwitch(this.pending, t, () => this.actions.toggle(t), (on, busy) => paint(t.id, on, busy),
+      () => this.lastTasks?.find((x) => x.id === t.id)?.enabled ?? t.enabled, this.backstop(paint));
   }
 
   private render(tasks: TaskData[]): void {
@@ -435,6 +689,9 @@ export class TasksPane {
         h("span", { class: "af-task-target" }, icon("arrow-right"), t.target_session),
         " · ",
       );
+      if (t.deliver === "mail") {
+        metaParts.push(h("span", { class: "af-task-deliver" }, "by mail"), " · ");
+      }
     }
     metaParts.push(lastRunSummary(t));
     const meta = h("div", { class: "af-task-meta" }, ...metaParts);
@@ -453,41 +710,36 @@ export class TasksPane {
     toggle.setAttribute("aria-checked", t.enabled ? "true" : "false");
     toggle.setAttribute("aria-label", `Enabled: ${t.name}`);
     toggle.title = t.enabled ? "Enabled · click to disable" : "Disabled · click to enable";
-    const pending = this.pending.get(t.id);
-    if (pending !== undefined) {
-      paintSwitch(toggle, pending, true);
+    const inFlight = this.pending.get(t.id);
+    if (inFlight !== undefined) {
+      paintSwitch(toggle, inFlight.value, true);
     }
     toggle.addEventListener("click", () => this.flip(t));
 
-    const verbs: { label: string; glyph: IconName; run: () => void }[] = [
-      { label: "Edit", glyph: "pencil", run: () => this.actions.edit(t) },
-    ];
-    if (canTrigger(t)) {
-      verbs.push({ label: "Trigger", glyph: "play", run: () => this.actions.trigger(t) });
-    }
-    verbs.push({ label: "Remove", glyph: "trash", run: () => this.actions.remove(t) });
+    const verbs = taskVerbs(t, this.actions);
 
-    const iconBtns = verbs.map(({ label, glyph, run }) => {
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: label }, icon(glyph));
+    const iconBtns = verbs.map(({ label, glyph, run, blocked }) => {
+      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: blocked ?? label }, icon(glyph));
       btn.setAttribute("aria-label", label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     });
-    if (!canTrigger(t)) {
-      // Kept as a disabled slot so the icon columns line up across rows.
-      const why = !t.enabled ? "Enable the task to trigger it" : "Only scheduled tasks can be triggered";
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: why }, icon("play"));
-      btn.setAttribute("aria-label", "Trigger");
-      btn.disabled = true;
-      iconBtns.splice(1, 0, btn);
-    }
 
     // Phones show the same verbs as a menu; CSS picks one of the two sets.
     const menu = actionsDisclosure(`Actions for ${t.name}`);
     this.menus.push(menu);
-    menu.panel.append(...verbs.map(({ label, glyph, run }) => {
+    menu.panel.append(...verbs.map(({ label, glyph, run, blocked }) => {
       const btn = h("button", { type: "button", class: "af-ghost af-task-action" }, icon(glyph), label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+        btn.title = blocked;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     }));
     menu.panel.addEventListener("click", () => menu.close(true), { capture: true });
@@ -505,704 +757,3 @@ export class TasksPane {
   }
 }
 
-/** Weekday toggles render Monday-first ("M T W T F S S", #2057) but map onto the
- *  Sunday-first weekday numbering the schedule model normalizes on — the same
- *  display order as the TUI picker's weekdayDisplayOrder. */
-const WEEKDAY_DISPLAY: ReadonlyArray<{ weekday: number; letter: string; name: string }> = [
-  { weekday: 1, letter: "M", name: "Monday" },
-  { weekday: 2, letter: "T", name: "Tuesday" },
-  { weekday: 3, letter: "W", name: "Wednesday" },
-  { weekday: 4, letter: "T", name: "Thursday" },
-  { weekday: 5, letter: "F", name: "Friday" },
-  { weekday: 6, letter: "S", name: "Saturday" },
-  { weekday: 0, letter: "S", name: "Sunday" },
-];
-
-/** A form row that is NOT a <label>: the picker's multi-control rows (a time, a
- *  weekday toggle group) hold several controls, and a <label> wrapping them forwards
- *  a click on its own text to the first control inside — which would silently toggle
- *  Monday when the user clicks the word "Days". Same class + look as modals' field(),
- *  which stays the right helper for a single-control row. */
-function fieldGroup(label: string, control: HTMLElement): HTMLElement {
-  return h("div", { class: "af-modal-field" }, h("span", { class: "af-modal-label" }, label), control);
-}
-
-/** Parses a numeric cell, clamping into [min,max] and falling back to `def` for
- *  anything unparseable — the browser twin of the TUI picker's atoiClamp. Clamping
- *  happens when the schedule is MATERIALIZED, not on every keystroke, so a mid-edit
- *  "7" on the way to "17" is never fought. */
-function clampField(raw: string, min: number, max: number, def: number): number {
-  const n = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(n)) {
-    return def;
-  }
-  return Math.min(Math.max(n, min), max);
-}
-
-/**
- * The friendly schedule picker (#2057 phase 2): the browser twin of the TUI's
- * ui/schedule_picker.go, and the cron field's replacement in the task form. A
- * schedule-type selector plus ONLY the inputs that type needs, a live plain-English
- * preview, and the generated cron shown read-only so users can see exactly what
- * gets saved.
- *
- * All model logic — cron generation, the preview text, and seeding an existing task
- * back into its matching preset — lives in the shared schedule module, which mirrors
- * the canonical Go package under a vectors-driven parity test. This class is only
- * the DOM surface over it, so the two pickers cannot drift apart in what a state
- * means, only in how it is drawn.
- *
- * Cron remains the stored/wire format: cron() is what the form submits, and Custom
- * hands back a raw expression verbatim (today's behavior, kept as the escape hatch).
- */
-class SchedulePicker {
-  /** The rows to append into the modal body, in visual order. */
-  readonly rows: HTMLElement[];
-
-  private readonly typeSelect: HTMLSelectElement;
-  private readonly intervalInput: HTMLInputElement;
-  private readonly intervalUnit: HTMLElement;
-  private readonly hourInput: HTMLInputElement;
-  private readonly minuteInput: HTMLInputElement;
-  private readonly meridiemSelect: HTMLSelectElement;
-  private readonly domInput: HTMLInputElement;
-  private readonly rawInput: HTMLInputElement;
-  private readonly humanLine: HTMLElement;
-  private readonly cronOut: HTMLInputElement;
-
-  private readonly intervalRow: HTMLElement;
-  private readonly timeRow: HTMLElement;
-  private readonly timeLabel: HTMLElement;
-  private readonly hourGroup: HTMLElement;
-  private readonly weekdayRow: HTMLElement;
-  private readonly domRow: HTMLElement;
-  private readonly rawRow: HTMLElement;
-  private readonly previewRow: HTMLElement;
-
-  private readonly weekdayButtons: HTMLButtonElement[] = [];
-  private readonly weekdaysOn = new Set<number>();
-
-  constructor() {
-    this.typeSelect = h("select", { class: "af-input" });
-    this.typeSelect.setAttribute("aria-label", "Schedule type");
-    for (const opt of SCHEDULE_TYPE_OPTIONS) {
-      this.typeSelect.append(h("option", { value: opt.type }, opt.label));
-    }
-    this.typeSelect.addEventListener("change", () => this.onTypeChange());
-
-    this.intervalInput = this.numberInput("Interval", "1", "59");
-    this.intervalUnit = h("span", { class: "af-schedule-unit" }, "minutes");
-    this.intervalRow = fieldGroup(
-      "Run every",
-      h("div", { class: "af-schedule-row" }, this.intervalInput, this.intervalUnit),
-    );
-
-    this.hourInput = this.numberInput("Hour", "1", "12");
-    this.minuteInput = this.numberInput("Minute", "0", "59");
-    this.meridiemSelect = h("select", { class: "af-input af-schedule-meridiem" });
-    this.meridiemSelect.setAttribute("aria-label", "AM/PM");
-    this.meridiemSelect.append(h("option", { value: "AM" }, "AM"), h("option", { value: "PM" }, "PM"));
-    this.meridiemSelect.addEventListener("change", () => this.sync());
-    // Hour and AM/PM travel together: an hourly schedule keeps only the minute, so
-    // the whole group hides and the row's label switches to name what is left.
-    this.hourGroup = h(
-      "span",
-      { class: "af-schedule-clock" },
-      this.hourInput,
-      h("span", { class: "af-schedule-sep" }, ":"),
-    );
-    this.timeRow = fieldGroup("Time", h("div", { class: "af-schedule-row" }, this.hourGroup, this.minuteInput, this.meridiemSelect));
-    this.timeLabel = this.timeRow.firstElementChild as HTMLElement;
-
-    const weekdayGroup = h("div", { class: "af-weekdays" });
-    weekdayGroup.setAttribute("role", "group");
-    weekdayGroup.setAttribute("aria-label", "Days of the week");
-    for (const day of WEEKDAY_DISPLAY) {
-      // The letters repeat (T/T, S/S), so the accessible name is the full day name
-      // and aria-pressed carries the state — never the glyph alone.
-      const btn = h("button", { type: "button", class: "af-weekday" }, day.letter);
-      btn.setAttribute("aria-label", day.name);
-      btn.setAttribute("aria-pressed", "false");
-      btn.addEventListener("click", () => this.toggleWeekday(day.weekday));
-      this.weekdayButtons.push(btn);
-      weekdayGroup.append(btn);
-    }
-    this.weekdayRow = fieldGroup("Days", weekdayGroup);
-
-    this.domInput = this.numberInput("Day of month", "1", "31");
-    this.domRow = field("Day of month", this.domInput);
-
-    this.rawInput = h("input", { type: "text", class: "af-input", placeholder: "0 9 * * 1-5", autocomplete: "off" });
-    this.rawInput.setAttribute("aria-label", "Cron expression");
-    this.rawInput.addEventListener("input", () => this.sync());
-    this.rawRow = field("Cron expression", this.rawInput);
-
-    this.humanLine = h("p", { class: "af-schedule-human" });
-    this.humanLine.setAttribute("aria-live", "polite");
-    this.cronOut = h("input", { type: "text", class: "af-input af-schedule-cron", readOnly: true, tabIndex: -1 });
-    this.cronOut.setAttribute("aria-label", "Generated cron");
-    this.previewRow = h("div", { class: "af-schedule-preview" }, this.humanLine, this.cronOut);
-
-    this.rows = [
-      field("Schedule", this.typeSelect),
-      this.intervalRow,
-      this.timeRow,
-      this.weekdayRow,
-      this.domRow,
-      this.rawRow,
-      this.previewRow,
-    ];
-
-    this.reset();
-  }
-
-  private numberInput(label: string, min: string, max: string): HTMLInputElement {
-    const el = h("input", { type: "number", class: "af-input af-schedule-num", min, max, autocomplete: "off" });
-    el.setAttribute("aria-label", label);
-    el.addEventListener("input", () => this.sync());
-    return el;
-  }
-
-  /** Seeds a brand-new task: daily at 9:00 AM, with every other type's fields
-   *  carrying valid defaults so switching type never lands on an empty input. The
-   *  same defaults the TUI picker resets to. */
-  private reset(): void {
-    this.typeSelect.value = "daily";
-    this.intervalInput.value = "15";
-    this.hourInput.value = "9";
-    this.minuteInput.value = "00";
-    this.meridiemSelect.value = "AM";
-    this.domInput.value = "1";
-    this.rawInput.value = "";
-    this.weekdaysOn.clear();
-    this.weekdaysOn.add(1); // Monday
-    this.sync();
-  }
-
-  /**
-   * Seeds the picker from an existing task's cron: the matching preset if the
-   * expression is one of the shapes the model emits, otherwise Custom holding the
-   * original text verbatim. An empty expression (e.g. a watch task being switched to
-   * a cron trigger) keeps the new-task defaults rather than dropping into an empty
-   * Custom field.
-   */
-  seed(cronExpr: string): void {
-    this.reset();
-    if (cronExpr.trim() === "") {
-      return;
-    }
-    const { schedule: s } = parseCron(cronExpr);
-    this.typeSelect.value = s.type;
-    switch (s.type) {
-      case "everyNMinutes":
-      case "everyNHours":
-        if (s.interval !== undefined && s.interval > 0) {
-          this.intervalInput.value = String(s.interval);
-        }
-        break;
-      case "hourly":
-        this.minuteInput.value = pad2(s.minute ?? 0);
-        break;
-      case "daily":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        break;
-      case "weekly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        this.weekdaysOn.clear();
-        for (const d of s.weekdays ?? []) {
-          this.weekdaysOn.add(d);
-        }
-        break;
-      case "monthly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        if (s.dayOfMonth !== undefined && s.dayOfMonth > 0) {
-          this.domInput.value = String(s.dayOfMonth);
-        }
-        break;
-      default: // custom — the raw expression, unchanged
-        this.rawInput.value = s.raw ?? cronExpr;
-        break;
-    }
-    this.sync();
-  }
-
-  /** Splits a 24-hour time into the 12-hour hour + AM/PM cells (to12Hour). */
-  private setClock(hour24: number, minute: number): void {
-    let h12 = hour24;
-    let pm = false;
-    if (hour24 === 0) {
-      h12 = 12;
-    } else if (hour24 === 12) {
-      pm = true;
-    } else if (hour24 > 12) {
-      h12 = hour24 - 12;
-      pm = true;
-    }
-    this.hourInput.value = String(h12);
-    this.minuteInput.value = pad2(minute);
-    this.meridiemSelect.value = pm ? "PM" : "AM";
-  }
-
-  private toggleWeekday(weekday: number): void {
-    if (this.weekdaysOn.has(weekday)) {
-      this.weekdaysOn.delete(weekday);
-    } else {
-      this.weekdaysOn.add(weekday);
-    }
-    this.sync();
-  }
-
-  private get type(): ScheduleType {
-    return this.typeSelect.value as ScheduleType;
-  }
-
-  /** Switching INTO Custom prefills the raw field with the cron the previous preset
-   *  generated (when it is empty), so the escape hatch starts from a working
-   *  expression rather than blank — the TUI does the same. */
-  private onTypeChange(): void {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      this.rawInput.value = this.cronOut.value;
-    }
-    this.sync();
-  }
-
-  /** Materializes the current cell state into a canonical Schedule, clamping the
-   *  numeric cells so the generated cron is always well-formed (Custom's raw text
-   *  excepted — the daemon validates that). */
-  schedule(): Schedule {
-    switch (this.type) {
-      case "everyNMinutes":
-        return { type: "everyNMinutes", interval: clampField(this.intervalInput.value, 1, 59, 15) };
-      case "everyNHours":
-        return { type: "everyNHours", interval: clampField(this.intervalInput.value, 1, 23, 1) };
-      case "hourly":
-        return { type: "hourly", minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "daily":
-        return { type: "daily", hour: this.hour24(), minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "weekly":
-        return {
-          type: "weekly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          weekdays: [...this.weekdaysOn],
-        };
-      case "monthly":
-        return {
-          type: "monthly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          dayOfMonth: clampField(this.domInput.value, 1, 31, 1),
-        };
-      default: // custom
-        return { type: "custom", raw: this.rawInput.value.trim() };
-    }
-  }
-
-  private hour24(): number {
-    const h = clampField(this.hourInput.value, 1, 12, 12);
-    const pm = this.meridiemSelect.value === "PM";
-    if (pm) {
-      return h === 12 ? 12 : h + 12;
-    }
-    return h === 12 ? 0 : h; // 12 AM = midnight
-  }
-
-  /** The cron expression the form submits — always live off the current state. */
-  cron(): string {
-    return scheduleCron(this.schedule());
-  }
-
-  /** Re-applies the per-type row visibility and preview. The task form calls this
-   *  after showing the picker again (switching the trigger back to cron), which
-   *  unhides every row wholesale. */
-  refresh(): void {
-    this.sync();
-  }
-
-  /** A user-facing message for an unsavable schedule, or null when it is good to
-   *  save. The daemon re-validates the expression itself (it always has); these are
-   *  the picker-level constraints that would otherwise generate a nonsense cron. */
-  validate(): string | null {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      return "Enter a cron expression.";
-    }
-    if (this.type === "weekly" && this.weekdaysOn.size === 0) {
-      return "Select at least one day.";
-    }
-    return null;
-  }
-
-  /** Shows only the cells the selected type needs, and refreshes the preview + the
-   *  read-only generated cron. Runs on every edit, so what the user reads is always
-   *  what a submit would store. */
-  private sync(): void {
-    const type = this.type;
-    const isClock = type === "daily" || type === "weekly" || type === "monthly";
-    this.intervalRow.hidden = type !== "everyNMinutes" && type !== "everyNHours";
-    this.intervalUnit.textContent = type === "everyNHours" ? "hours" : "minutes";
-    this.intervalInput.max = type === "everyNHours" ? "23" : "59";
-    this.timeRow.hidden = !isClock && type !== "hourly";
-    this.hourGroup.hidden = !isClock;
-    this.meridiemSelect.hidden = !isClock;
-    this.timeLabel.textContent = isClock ? "Time" : "Minute past the hour";
-    this.weekdayRow.hidden = type !== "weekly";
-    this.domRow.hidden = type !== "monthly";
-    this.rawRow.hidden = type !== "custom";
-
-    for (let i = 0; i < this.weekdayButtons.length; i++) {
-      const on = this.weekdaysOn.has(WEEKDAY_DISPLAY[i].weekday);
-      this.weekdayButtons[i].setAttribute("aria-pressed", on ? "true" : "false");
-      this.weekdayButtons[i].classList.toggle("af-weekday-on", on);
-    }
-
-    const s = this.schedule();
-    // Keep the values current even while hidden, so unhiding never flashes a
-    // stale preview from the previously selected type.
-    this.humanLine.textContent = scheduleDescribe(s);
-    this.cronOut.value = scheduleCron(s);
-    // Custom echoes the field the user is typing into, three times over (#2812).
-    this.previewRow.hidden = previewIsRedundant(s);
-  }
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
-}
-
-/**
- * The task form modal (mirrors the TUI's task editor + `af tasks add`/`update`):
- * name, project, a cron/watch trigger toggle with its value — the schedule PICKER
- * for cron (#2057), a command for watch — a prompt, an optional target session, and
- * the agent program. Shared by the ADD and EDIT flows — the only
- * difference is the chrome (title/confirm label) and, in edit mode, that every field
- * is SEEDED from the existing task (#1935). onSubmit fires with the collected input;
- * the caller turns it into an AddTask (buildTask) or a field-level UpdateTask patch.
- * A cron task requires a prompt (the daemon rejects an empty one — there is no event
- * line to fall back to); a watch task requires its command and may omit the prompt.
- */
-function taskFormModal(opts: {
-  title: string;
-  confirmLabel: string;
-  projects: string[];
-  /** The project the picker defaults to (add) or is seeded to (edit). */
-  defaultProject: string | null;
-  /** Present only in edit mode: the task whose current values seed the form. */
-  seed?: TaskData;
-  /** Fetches the agent catalog for a project (#1970). Passed in rather than
-   *  imported so this module stays free of the API/token layer, and re-run on every
-   *  project change: the program a repo defaults to is a per-repo fact. */
-  loadPrograms: (repoPath: string) => Promise<ProgramCatalog>;
-  loadOnComplete: () => Promise<OnCompleteOption[]>;
-  onSubmit: (input: AddTaskInput) => void;
-  onCancel: () => void;
-}): ModalHandle {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: opts.title,
-    confirmLabel: opts.confirmLabel,
-    confirmClass: "af-primary",
-    onCancel: opts.onCancel,
-  });
-
-  const nameInput = h("input", { type: "text", class: "af-input", placeholder: "Task name", autocomplete: "off" });
-  nameInput.setAttribute("aria-label", "Task name");
-
-  const projectSelect = h("select", { class: "af-input" });
-  projectSelect.setAttribute("aria-label", "Project");
-  if (opts.projects.length === 0) {
-    // Post-#2456 a registered repo is a valid task target (opts.projects ∪ the
-    // registry), so the coherent action is the switcher's "+ Add project", not a
-    // session — matching the New session modal's empty state.
-    const opt = h("option", { value: "" }, "Add a project first.");
-    opt.disabled = true;
-    opt.selected = true;
-    projectSelect.append(opt);
-    confirmBtn.disabled = true;
-  } else {
-    for (const p of opts.projects) {
-      projectSelect.append(h("option", { value: p }, projectLabel(p)));
-    }
-    // Default the picker to the currently-scoped project (redesign PR2), so adding a
-    // task from within a project lands it in that project without extra clicks. In
-    // edit mode this is the task's own project (its seed), so it starts on it.
-    if (opts.defaultProject && opts.projects.includes(opts.defaultProject)) {
-      projectSelect.value = opts.defaultProject;
-    }
-  }
-
-  const triggerSelect = h("select", { class: "af-input" });
-  triggerSelect.setAttribute("aria-label", "Trigger type");
-  triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
-  triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
-
-  // The friendly schedule picker replaces the raw-cron text field (#2057). It still
-  // yields a cron expression — the stored/wire format is unchanged — and keeps the
-  // raw field available under its Custom type.
-  const picker = new SchedulePicker();
-
-  const watchInput = h("input", { type: "text", class: "af-input", placeholder: "tail -F events.log", autocomplete: "off" });
-  watchInput.setAttribute("aria-label", "Watch command");
-  const watchField = field("Watch command", watchInput);
-  watchField.hidden = true;
-
-  // Show only the field(s) for the selected trigger; the other is hidden (its value
-  // is ignored on submit, and the daemon rejects a task with both set).
-  const syncTriggerFields = (): void => {
-    const isWatch = triggerSelect.value === "watch";
-    for (const row of picker.rows) {
-      row.hidden = isWatch;
-    }
-    watchField.hidden = !isWatch;
-    if (!isWatch) {
-      // Re-assert the picker's own per-type row visibility, which the blanket
-      // unhide above just cleared.
-      picker.refresh();
-    }
-  };
-  triggerSelect.addEventListener("change", syncTriggerFields);
-
-  const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Prompt to deliver ({{line}} for the watch line)", rows: 3 });
-  promptArea.setAttribute("aria-label", "Prompt");
-
-  const targetInput = h("input", { type: "text", class: "af-input", placeholder: "Target session (optional)", autocomplete: "off" });
-  targetInput.setAttribute("aria-label", "Target session");
-
-  const onCompleteSelect = h("select", { class: "af-input", disabled: true });
-  onCompleteSelect.setAttribute("aria-label", "On done");
-  // Preserve the seed while loading or if the catalog is unavailable. Do not
-  // invent selectable choices from a local enum copy.
-  const seedOnComplete = opts.seed?.on_complete ?? "";
-  onCompleteSelect.append(h("option", { value: seedOnComplete }, seedOnComplete ? seedOnComplete[0].toUpperCase() + seedOnComplete.slice(1) : "Default"));
-  const onCompleteHint = h("span", { class: "af-modal-hint af-on-complete-hint", id: "af-task-on-complete-hint" });
-  onCompleteSelect.setAttribute("aria-describedby", onCompleteHint.id);
-  const onCompleteField = field("On done", onCompleteSelect);
-  onCompleteField.append(onCompleteHint);
-  const onCompleteReason = h("p", { class: "af-muted" });
-  const onCompleteReasonField = fieldGroup("On done", onCompleteReason);
-  const syncOnComplete = (): void => {
-    const reason = onCompleteUnavailableReason(targetInput.value);
-    onCompleteField.hidden = reason !== null;
-    onCompleteReasonField.hidden = reason === null;
-    onCompleteReason.textContent = reason ?? "";
-  };
-  targetInput.addEventListener("input", syncOnComplete);
-  let onCompleteOptions: OnCompleteOption[] = [];
-  const renderOnCompleteHint = (): void => {
-    onCompleteHint.textContent = onCompleteOptions.find(option => option.value === onCompleteSelect.value)?.hint ?? "";
-  };
-  onCompleteSelect.addEventListener("change", renderOnCompleteHint);
-  void opts.loadOnComplete().then((options) => {
-    onCompleteOptions = options;
-    const choices = [...options];
-    if (seedOnComplete && !choices.some(option => option.value === seedOnComplete)) {
-      choices.push({ value: seedOnComplete, hint: "" });
-    }
-    onCompleteSelect.replaceChildren();
-    for (const { value } of choices) {
-      onCompleteSelect.append(h("option", { value }, value[0].toUpperCase() + value.slice(1)));
-    }
-    // The daemon serves the default first, in least-destructive-first order.
-    onCompleteSelect.value = seedOnComplete || choices[0]?.value || "";
-    onCompleteSelect.disabled = false;
-    renderOnCompleteHint();
-  }).catch(() => {
-    onCompleteHint.textContent = "Choices unavailable · current value kept.";
-  });
-
-  const budgetSwitch = h("input", { type: "checkbox", checked: opts.seed?.budget_gated === true });
-  budgetSwitch.setAttribute("role", "switch");
-  const budgetHint = h("span", { class: "af-modal-hint af-budget-hint", id: "af-task-budget-hint" },
-    "Skips a scheduled run while Claude plan use is at or over budget_limit · other agents skip every run.");
-  budgetSwitch.setAttribute("aria-describedby", budgetHint.id);
-  const budgetField = fieldGroup("Budget", h("label", { class: "af-check-row" }, budgetSwitch, "Run only within the budget"));
-  budgetField.append(budgetHint);
-  const budgetReason = h("p", { class: "af-muted" });
-  const budgetReasonField = fieldGroup("Budget", budgetReason);
-  const syncBudget = (): void => {
-    const reason = budgetGateUnavailableReason(triggerSelect.value);
-    budgetField.hidden = reason !== null;
-    budgetReasonField.hidden = reason === null;
-    budgetReason.textContent = reason ?? "";
-  };
-  triggerSelect.addEventListener("change", syncBudget);
-
-  // The program field (#1970). Its options come from the daemon, never from a list
-  // here, so an agent added server-side shows up with no change to the web.
-  const programSelect = h("select", { class: "af-input" });
-  programSelect.setAttribute("aria-label", "Program");
-
-  // A program the catalog doesn't list (e.g. one set via the CLI, or one retired
-  // since the task was written) is carried through as a choice so an unrelated edit
-  // never silently resets it to the repo default — programChoices appends it last.
-  const keepProgram = opts.seed?.program ?? "";
-  let programs: ProgramChoice[] = programChoices(null, keepProgram);
-
-  const renderPrograms = (): void => {
-    const previous = programSelect.value;
-    programSelect.replaceChildren();
-    for (const choice of programs) {
-      programSelect.append(h("option", { value: choice.value }, choice.label));
-    }
-    programSelect.value = programs.some((c) => c.value === previous) ? previous : PROGRAM_REPO_DEFAULT;
-  };
-  renderPrograms();
-
-  // A per-load token: a slow catalog for the project the user just left must not
-  // overwrite the choices for the one they just picked.
-  let programSeq = 0;
-  const loadProgramsFor = (repoPath: string): void => {
-    const seq = ++programSeq;
-    void opts
-      .loadPrograms(repoPath)
-      .then((catalog) => {
-        if (seq !== programSeq) {
-          return;
-        }
-        programs = programChoices(catalog, keepProgram);
-        renderPrograms();
-      })
-      .catch(() => {
-        if (seq !== programSeq) {
-          return;
-        }
-        // Degrade to "repo default" (plus any seeded program) — an unreachable
-        // catalog costs the user the choice, never the task.
-        programs = programChoices(null, keepProgram);
-        renderPrograms();
-      });
-  };
-  projectSelect.addEventListener("change", () => loadProgramsFor(projectSelect.value));
-
-  // Seed every field from the existing task (edit mode). The trigger picker follows
-  // whichever of watch_cmd / cron_expr the task carries, and its field visibility is
-  // synced to match.
-  if (opts.seed) {
-    const s = opts.seed;
-    nameInput.value = s.name ?? "";
-    const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : "cron";
-    // The picker re-opens as the preset the stored cron maps to, or as Custom
-    // holding the original expression verbatim (#2057).
-    picker.seed(s.cron_expr ?? "");
-    watchInput.value = s.watch_cmd ?? "";
-    syncTriggerFields();
-    promptArea.value = s.prompt ?? "";
-    targetInput.value = s.target_session ?? "";
-    programSelect.value = s.program ?? "";
-  }
-
-  // Kicked off after the seed so the catalog's re-render preserves the seeded
-  // program as the current selection rather than clobbering it with the default.
-  loadProgramsFor(projectSelect.value);
-  syncOnComplete();
-  syncBudget();
-
-  body.append(
-    field("Name", nameInput),
-    field("Project", projectSelect),
-    field("Trigger", triggerSelect),
-    ...picker.rows,
-    watchField,
-    field("Prompt", promptArea),
-    field("Target session", targetInput),
-    onCompleteField,
-    onCompleteReasonField,
-    field("Program", programSelect),
-    budgetField,
-    budgetReasonField,
-  );
-
-  const card = handle.el.firstElementChild as HTMLElement;
-  asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : "cron";
-    const name = nameInput.value.trim();
-    const watchCmd = watchInput.value.trim();
-    const prompt = promptArea.value.trim();
-    if (name === "" || projectSelect.value === "") {
-      handle.setError("Enter a name and choose a project.");
-      return;
-    }
-    // The picker always yields a well-formed expression for a preset; validate()
-    // only catches the states that cannot generate one (an empty Custom cron, a
-    // weekly with no days). The daemon re-validates whatever we send, as before.
-    const scheduleErr = trigger === "cron" ? picker.validate() : null;
-    if (scheduleErr !== null) {
-      handle.setError(scheduleErr);
-      return;
-    }
-    const cron = trigger === "cron" ? picker.cron() : "";
-    if (trigger === "cron" && prompt === "") {
-      handle.setError("Enter a prompt.");
-      return;
-    }
-    if (trigger === "watch" && watchCmd === "") {
-      handle.setError("Enter a watch command.");
-      return;
-    }
-    handle.setError(null);
-    opts.onSubmit({
-      name,
-      projectPath: projectSelect.value,
-      trigger,
-      cron,
-      watchCmd,
-      prompt: promptArea.value,
-      targetSession: targetInput.value.trim(),
-      onComplete: onCompleteSelect.value,
-      budgetGated: budgetSwitch.checked,
-      program: programSelect.value,
-    });
-  });
-
-  queueMicrotask(() => nameInput.focus());
-  return handle;
-}
-
-/** The add-task modal: the shared task form with add chrome. The caller builds the
- *  task (buildTask) and POSTs AddTask. */
-export function addTaskModal(
-  projects: string[],
-  defaultProject: string | null,
-  callbacks: {
-    onSubmit: (input: AddTaskInput) => void;
-    onCancel: () => void;
-    loadPrograms: (repoPath: string) => Promise<ProgramCatalog>;
-    loadOnComplete: () => Promise<OnCompleteOption[]>;
-  },
-): ModalHandle {
-  return taskFormModal({
-    title: "Add task",
-    confirmLabel: "Add",
-    projects,
-    defaultProject,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel,
-  });
-}
-
-/** The edit-task modal (#1935): the same form seeded from `task`'s current values.
- *  The caller submits the collected fields as a field-level UpdateTask patch. The
- *  project picker starts on the task's own project and can move it to another. */
-export function editTaskModal(
-  projects: string[],
-  task: TaskData,
-  callbacks: {
-    onSubmit: (input: AddTaskInput) => void;
-    onCancel: () => void;
-    loadPrograms: (repoPath: string) => Promise<ProgramCatalog>;
-    loadOnComplete: () => Promise<OnCompleteOption[]>;
-  },
-): ModalHandle {
-  return taskFormModal({
-    title: "Edit task",
-    confirmLabel: "Save",
-    projects,
-    defaultProject: task.project_path,
-    seed: task,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel,
-  });
-}

@@ -10,6 +10,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/store"
 )
@@ -19,6 +20,15 @@ const tuiFocusRegionPane = "pane"
 // restoreTUIViewStateOnLaunch restores client-side pane/selection/focus state
 // after the daemon snapshot has populated the projection. It never fails the
 // launch; unreadable state files fall back to the ordinary cold-start path.
+//
+// When the cold-start snapshot fetch hard-failed (snapshotUnavailable is set by
+// coldStartFromSnapshot), the store is empty: applying the saved panes now would
+// resolve zero of them, seed lastTUIViewState from that degraded empty capture,
+// leave the auto-open latch open, and let the first successful snapshot poll
+// overwrite the saved multi-pane layout. So the saved state is stashed on
+// pendingTUIRestoreState and re-applied by applyPendingTUIRestore once the
+// snapshot recovers — see the field's comment. The persist/flush gates key off
+// pendingTUIRestoreState so no capture is written to disk while it is set.
 func (m *home) restoreTUIViewStateOnLaunch() int {
 	// Registry mode has no active repository and therefore no repo-scoped view
 	// state. An empty repo ID is the mode's sentinel, not a malformed persisted
@@ -31,6 +41,16 @@ func (m *home) restoreTUIViewStateOnLaunch() int {
 	state, ok := config.LoadTUIRepoViewState(m.repoID)
 	restored := 0
 	if ok {
+		if m.snapshotUnavailable {
+			// The cold-start snapshot failed, so the store is empty and the
+			// saved panes cannot resolve yet. Defer the restore (and the
+			// persistence baseline seeding) until the first successful
+			// snapshot reconcile populates instances. Seeding the baseline
+			// from the empty-store capture now would make the very next
+			// non-skipped message overwrite the saved layout.
+			m.pendingTUIRestoreState = &state
+			return 0
+		}
 		restored = m.applyTUIViewState(state)
 		if restored > 0 {
 			m.initialPaneOpened = true
@@ -38,6 +58,28 @@ func (m *home) restoreTUIViewStateOnLaunch() int {
 	}
 	m.rememberTUIViewState()
 	return restored
+}
+
+// applyPendingTUIRestore re-applies the persisted TUI view state stashed at
+// launch when the cold-start snapshot failed, once a successful snapshot
+// reconcile has populated the store with the instances the saved panes
+// reference. It clears pendingTUIRestoreState (re-arming the persist/flush
+// gates), sets the launch auto-open latch when panes actually resolved, and
+// seeds the persistence baseline from the now-populated capture so the first
+// post-recovery persist compares against the restored layout rather than a
+// degraded one. Returns whether it applied a non-empty restore.
+func (m *home) applyPendingTUIRestore() bool {
+	if m.pendingTUIRestoreState == nil {
+		return false
+	}
+	state := *m.pendingTUIRestoreState
+	m.pendingTUIRestoreState = nil
+	restored := m.applyTUIViewState(state)
+	if restored > 0 {
+		m.initialPaneOpened = true
+	}
+	m.rememberTUIViewState()
+	return restored > 0
 }
 
 func (m *home) applyTUIViewState(state config.TUIRepoViewState) int {
@@ -54,6 +96,10 @@ func (m *home) applyTUIViewState(state config.TUIRepoViewState) int {
 	// keyboard nav stuck (#1559). Reconcile now, before the relayout, so launch
 	// selects the live session whose pane is actually shown.
 	m.reconcileRestoredSelectionWithWorkspace()
+	// Then the other direction: the workspace must show the session under the
+	// restored cursor (#7293). This runs before the relayout below, which is
+	// where a project switch applies the restored focus.
+	m.showRestoredCursorInWorkspace()
 	// The relayout below runs at term (0,0) → fallback → visiblePanes=nil, so
 	// capture the restored panes as the baseline the first real relayout uses to
 	// surface an auto-hide status for a pane the terminal can't fit (#1535).
@@ -95,6 +141,12 @@ func (m *home) restoreTUIViewPanes(saved []config.TUIStateOpenPane) int {
 		pane := m.store.FindOpenPane(inst, tab)
 		if pane == nil {
 			pane = m.openPaneWindow(inst, tab)
+			// A new window is blank until its first capture lands, which takes
+			// seconds for a long scrollback (#8596). Say so instead. A pane
+			// that was already open keeps the content it has in memory.
+			if pane != nil && m.paneWindows[pane.ID()] != nil {
+				m.paneWindows[pane.ID()].InvalidateContent(inst, tab, "Reconnecting…")
+			}
 		}
 		if pane == nil {
 			continue
@@ -135,6 +187,10 @@ func (m *home) restoreTUISelection(state config.TUIRepoViewState) {
 	m.sidebar.SelectInstance(inst)
 	m.store.SetActiveTab(tab)
 	m.menu.SetInstance(inst)
+	// The pane-focus `s` hint follows the store's selection (what handleOpenPane
+	// resolves), not the row-target the restore just set; after SelectInstance's
+	// pushSelection the store holds inst, so feed it here too.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
 	m.sidebar.SelectTabRow(inst.Title, tab)
 }
 
@@ -168,7 +224,67 @@ func (m *home) reconcileRestoredSelectionWithWorkspace() {
 	m.sidebar.SelectInstance(inst)
 	m.store.SetActiveTab(tab)
 	m.menu.SetInstance(inst)
+	// See restoreTUISelection: feed the store's selected instance so the
+	// pane-focus `s` hint matches what handleOpenPane resolves post-restore.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
 	m.sidebar.SelectTabRow(inst.Title, tab)
+}
+
+// showRestoredCursorInWorkspace makes the restored workspace show the session
+// under the restored tree cursor (#7293). The cursor is what the user chose
+// last, so the display follows it, never the other way round.
+//
+// Live navigation keeps the two together. The cursor's tab either has a pane of
+// its own, which landing on it brings forward, or the last-focused pane
+// previews it. A restore brings back the panes, the cursor and the focus as
+// separate records, and two of their combinations come back split:
+//
+//   - The cursor's tab has its own pane, but the fitting kept the panes focused
+//     more recently and hid it. A background tick never brings a hidden pane
+//     forward, so nothing showed the cursor's session until a keypress.
+//   - The cursor's tab has no pane, and the saved focus is a pane bound
+//     elsewhere. Esc or Tab over a preview leaves exactly that. The preview
+//     tick then painted the cursor's session over the FOCUSED pane, and the
+//     first Tab to reach the tree dismissed it as the user's own choice and
+//     suppressed it. The pane was left on its own binding beside `— cursor:`.
+//
+// The first is fixed by bringing the cursor's pane forward. The second restores
+// focus to the tree, where the cursor is, and keeps the saved pane as the one
+// the preview paints over. The cursor itself is never moved here. Its fallbacks
+// (archived or vanished selection, #1559) ran in restoreTUISelection and
+// reconcileRestoredSelectionWithWorkspace, which leave a coherent pair.
+func (m *home) showRestoredCursorInWorkspace() {
+	sel := m.sidebar.GetSelection()
+	if sel.Kind != ui.SectionInstances || sel.IsHeader {
+		return
+	}
+	inst := m.sidebar.GetSelectedInstance()
+	if inst == nil || inst.ShownArchived() {
+		return
+	}
+	tab, tabSpecific := m.selectionPaneTab(sel)
+	if own := m.store.FindOpenPane(inst, tab); own != nil {
+		// The restored focus pane needs no stamp: the quit saved it as the most
+		// recently focused, and focusing it stamps it again.
+		if own != m.restoredFocusPane() {
+			m.store.TouchOpenPane(own)
+		}
+		return
+	}
+	focus := m.pendingTUIViewFocus
+	if focus == nil || focus.Region != tuiFocusRegionPane {
+		return
+	}
+	pane := m.openPaneByKey(focus.PaneKey)
+	if pane == nil {
+		return // applyPendingTUIViewFocus already falls back to the tree
+	}
+	if bindingShowsTarget(paneBinding{instance: pane.Instance(), tab: pane.Tab()},
+		paneBinding{instance: inst, tab: tab}, tabSpecific) {
+		return
+	}
+	m.pendingTUIViewFocus = &config.TUIStateFocus{Region: layout.RegionTree}
+	m.lastFocusedPaneID = pane.ID()
 }
 
 // restoredFocusPane resolves the open pane the persisted focus (loaded into
@@ -252,7 +368,10 @@ func (m *home) captureTUIViewState() config.TUIRepoViewState {
 
 func (m *home) captureTUISelectedTarget() *config.TUIStateTarget {
 	inst := m.store.GetSelectedInstance()
-	if inst == nil || !m.store.ContainsInstance(inst) {
+	// The row being named is not a session yet, and its title is a draft: saved,
+	// it would restore after a relaunch onto whichever session owns that title
+	// (#7060). There is nothing to restore it to.
+	if inst == nil || !m.store.ContainsInstance(inst) || inst == m.store.Naming() {
 		return nil
 	}
 	tabID, tabName, _ := tabIdentityAt(inst, m.store.ActiveTab())
@@ -282,6 +401,16 @@ func (m *home) captureTUIFocus() *config.TUIStateFocus {
 }
 
 func (m *home) persistTUIViewStateIfChanged() {
+	// While a launch-time restore is deferred past a failed cold start, the
+	// store may be empty or only partially populated, so the captured state is
+	// a degraded view that must not overwrite the saved layout on disk. The
+	// gate is "cold start failed with saved state on disk" (pendingTUIRestoreState
+	// is set only when a saved state was loaded), not the capture's shape: a
+	// populate-with-tabs path can capture a single auto-opened pane that a
+	// shape-only gate would happily persist over a multi-pane saved layout.
+	if m.pendingTUIRestoreState != nil {
+		return
+	}
 	next := normalizeTUIViewState(m.captureTUIViewState())
 	if m.hasLastTUIViewState && reflect.DeepEqual(m.lastTUIViewState, next) {
 		return
@@ -317,6 +446,14 @@ func shouldPersistTUIViewStateAfter(msg tea.Msg) bool {
 }
 
 func (m *home) flushTUIViewStateBestEffort() {
+	// Refuse to overwrite the saved layout with a degraded capture while a
+	// launch-time restore is deferred past a failed cold start: quitting during
+	// the outage would otherwise wipe the saved multi-pane layout to an empty
+	// capture. The saved file on disk is the authority until the snapshot
+	// recovers and applyPendingTUIRestore re-applied it.
+	if m.pendingTUIRestoreState != nil {
+		return
+	}
 	next := normalizeTUIViewState(m.captureTUIViewState())
 	if err := m.writeTUIViewState(next); err != nil {
 		log.WarningLog.Printf("failed to flush TUI state on quit: %v", err)

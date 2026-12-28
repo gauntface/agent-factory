@@ -55,14 +55,14 @@ func handoffAgentChoices(current, recorded string, resolvedAgents map[string]str
 // goes first and the reassurance goes last.
 //
 // When the outgoing agent is unknown it drops the "from" clause entirely rather
-// than interpolating an empty string. "Hand 'alpha' from  to codex?" renders a
+// than interpolating an empty string. "Hand "alpha" from  to codex?" renders a
 // double space and reads as a rendering bug — on the one dialog that has to be
 // trusted before a running agent is replaced.
 func handoffConfirmMessage(title, from, target string) string {
 	if from == "" {
-		return fmt.Sprintf("Hand '%s' to %s?", title, target)
+		return fmt.Sprintf("Hand %q to %s?", title, target)
 	}
-	return fmt.Sprintf("Hand '%s' from %s to %s?", title, from, target)
+	return fmt.Sprintf("Hand %q from %s to %s?", title, from, target)
 }
 
 // handoffFreshStartDetail is the consent elaboration for every handoff the
@@ -122,26 +122,53 @@ func handoffConfirmDetail(account, target, current, recorded string, resolvedAge
 // interaction and reads as a bug.
 func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 	selected := m.sidebar.GetSelectedInstance()
-	if selected == nil || selected.IsCreating() {
-		return m, nil
+	if selected == nil {
+		return m, m.noRowTargetNotice()
+	}
+	if selected.IsCreating() {
+		return m, m.handleNotice(inFlightOpNotice(selected))
+	}
+	// IsTearingDown BEFORE ValidateRuntimeAction: a teardown-in-progress row
+	// (OpKilling/OpArchiving, possibly pre-reconcile with userKilled=false) would
+	// otherwise fall through to the generic busy-error path in
+	// ValidateRuntimeAction and render a misleading "busy (3); try again in a
+	// moment" instead of the stable "is being deleted" message every sibling
+	// verb returns. The gate hides the keybind; this still answers a key
+	// pressed anyway.
+	if selected.IsTearingDown() {
+		return m, m.handleNotice(fmt.Errorf("session '%s' is being deleted", selected.Title))
 	}
 	if err := selected.ValidateRuntimeAction(session.RuntimeActionHandoff); err != nil {
 		return m, m.handleNotice(err)
 	}
-	if !selected.Capabilities().Handoff {
-		return m, m.handleNotice(fmt.Errorf("session '%s' cannot be handed off: only local-worktree sessions can swap their agent", selected.Title))
-	}
-
-	current := selected.CurrentAgentName()
 	m.handoffChoices = nil
 	m.handoffAccounts = nil
 	m.handoffWarnings = nil
 	m.handoffResolvedAgents = nil
+	m.handoffMove = ""
+	if !selected.Capabilities().Handoff {
+		moveTo := selected.MoveTo()
+		if moveTo == "" {
+			return m, m.handleNotice(fmt.Errorf("session '%s' cannot be handed off: only local-worktree sessions can swap their agent", selected.Title))
+		}
+		// A hook row cannot swap its agent, but it can move back (#8656).
+		m.handoffChoices = []string{}
+		m.handoffTarget = captureSessionActionTarget(selected, m.repoID)
+		m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", nil)
+		m.state = stateSelectHandoffAgent
+		m.offerHandoffMove(moveTo)
+		m.handoffOpenedAt = m.selectionOverlay.GetSelectedIndex()
+		return m, nil
+	}
+
+	current := selected.CurrentAgentName()
 	var choices []string
 	if account, _ := selected.AccountSelection(); account != "" {
 		// A scoped session's rows are rebuilt wholesale from the daemon's
 		// account answer — a synchronous repo-config read here would block
 		// Update only to be discarded (#4430 review).
+		// handoffChoices stays empty: the placeholder is not a row enter can
+		// submit, and the move row waits for the rebuild.
 		choices = []string{"Loading accounts…"}
 	} else {
 		// Unscoped sessions get an optimistic first frame from the local
@@ -160,8 +187,10 @@ func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 	}
 	m.handoffTarget = captureSessionActionTarget(selected, m.repoID)
 	m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", choices)
+	m.handoffOpenedAt = m.selectionOverlay.GetSelectedIndex()
 	m.state = stateSelectHandoffAgent
-	return m, m.loadHandoffAccounts(current, selected.GetRepoPath())
+	// A local row may move to a hook sandbox: the backend catalog says (#8656).
+	return m, m.loadHandoffAccounts(current, selected.GetRepoPath(), !selected.StreamsViaAgentServer())
 }
 
 // handleStateSelectHandoffAgent handles key events while the handoff agent
@@ -188,6 +217,8 @@ func (m *home) handleStateSelectHandoffAgent(msg tea.KeyMsg) (tea.Model, tea.Cmd
 	warnings := m.handoffWarnings
 	resolvedAgents := m.handoffResolvedAgents
 	pickerTarget := m.handoffTarget
+	move := m.handoffMove
+	m.handoffMove = ""
 
 	m.selectionOverlay = nil
 	m.handoffChoices = nil
@@ -202,6 +233,9 @@ func (m *home) handleStateSelectHandoffAgent(msg tea.KeyMsg) (tea.Model, tea.Cmd
 		return m, nil
 	}
 	target := choices[idx]
+	if target == handoffMoveChoice {
+		return m, m.openMoveConfirm(pickerTarget, move)
+	}
 	account := ""
 	if idx < len(accounts) {
 		account = accounts[idx]

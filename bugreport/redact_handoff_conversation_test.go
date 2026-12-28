@@ -3,6 +3,7 @@ package bugreport
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -55,6 +56,50 @@ func TestRedactInstanceDataRedactsHandoffConversationIDs(t *testing.T) {
 	// and in what order. Only the id goes, exactly as for Tabs[].Conversation.
 	if d.Tabs[0].Handoffs[0].From.Agent != "codex" || d.Tabs[0].Handoffs[0].To != "claude" {
 		t.Fatalf("handoff triage fields were destroyed rather than redacted: %+v", d.Tabs[0].Handoffs[0])
+	}
+}
+
+// The ledger's Conversation.CarryFailure (#6768) inherits the pending record's
+// CarryFallback prose, which can name a private account label — for example
+// "the previous account \"acme-legacy\" is no longer registered for claude".
+// The label lives inside af-authored text, and once that account is gone from
+// the registry the account scrub cannot find it, so the field must take the
+// same trade the pending record already does: presence survives, text does
+// not (#6785 review).
+func TestRedactInstanceDataRedactsHandoffConversationCarryFailure(t *testing.T) {
+	d := session.InstanceData{
+		Tabs: []session.TabData{{
+			ID: "tab-1",
+			Handoffs: []session.AgentHandoff{
+				{To: "claude", ToAccount: "acme-legacy",
+					Conversation: session.HandoffConversation{Carried: false,
+						CarryFailure: `the previous account "acme-legacy" is no longer registered for claude`}},
+				{To: "claude", Conversation: session.HandoffConversation{Carried: true}},
+			},
+		}},
+		PendingTabs: []session.TabData{{
+			ID: "pending-1",
+			Handoffs: []session.AgentHandoff{
+				{To: "codex", Conversation: session.HandoffConversation{Carried: false,
+					CarryFailure: "the carried conversation could not be copied"}},
+			},
+		}},
+	}
+
+	redactOneInstanceData(&d)
+
+	for i, h := range d.Tabs[0].Handoffs {
+		if h.Conversation.CarryFailure != redactedMarker && h.Conversation.CarryFailure != "" {
+			t.Fatalf("tabs[0].handoffs[%d].conversation.carry_failure leaked: %q", i, h.Conversation.CarryFailure)
+		}
+	}
+	if got := d.PendingTabs[0].Handoffs[0].Conversation.CarryFailure; got != redactedMarker {
+		t.Fatalf("pending_tabs[0].handoffs[0].conversation.carry_failure was not redacted: %q", got)
+	}
+	// The carried verdict survives — that is the triage fact the field exists
+	// to keep.
+	if !d.Tabs[0].Handoffs[1].Conversation.Carried {
+		t.Fatalf("the carried verdict was destroyed rather than kept: %+v", d.Tabs[0].Handoffs[1].Conversation)
 	}
 }
 
@@ -197,6 +242,7 @@ func TestRedactInstanceDataClearsEveryNestedConversationID(t *testing.T) {
 		id := "resume-" + strings.ReplaceAll(strings.ReplaceAll(path, ".", "-"), "InstanceData-", "")
 		v.FieldByName("Agent").SetString("codex")
 		v.FieldByName("ID").SetString(id)
+		v.FieldByName("RepairHeldID").SetString(id + "-held")
 		seeded[path] = id
 	})
 
@@ -210,7 +256,7 @@ func TestRedactInstanceDataClearsEveryNestedConversationID(t *testing.T) {
 		"InstanceData.PendingTabs[0].Handoffs[0].From",
 	} {
 		if _, ok := seeded[required]; !ok {
-			t.Fatalf("the walk did not reach %s; it found %v", required, sortedKeys(seeded))
+			t.Fatalf("the walk did not reach %s; it found %v", required, slices.Sorted(maps.Keys(seeded)))
 		}
 	}
 
@@ -219,20 +265,13 @@ func TestRedactInstanceDataClearsEveryNestedConversationID(t *testing.T) {
 	visited := 0
 	walkConversations(t, reflect.ValueOf(&d).Elem(), "InstanceData", false, func(v reflect.Value, path string) {
 		visited++
-		if got := v.FieldByName("ID").String(); got != "" {
-			t.Errorf("%s.ID survived redaction as %q — a conversation id resumes a provider session and must not ship in a shared bundle", path, got)
+		for _, field := range []string{"ID", "RepairHeldID"} {
+			if got := v.FieldByName(field).String(); got != "" {
+				t.Errorf("%s.%s survived redaction as %q — a conversation id resumes a provider session and must not ship in a shared bundle", path, field, got)
+			}
 		}
 	})
 	if visited == 0 {
 		t.Fatal("no conversation survived the redaction pass to be checked; the assertions above proved nothing")
 	}
-}
-
-func sortedKeys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }

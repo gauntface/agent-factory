@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,16 @@ func IsAccountCommandValidationError(err error) bool {
 // workdir, so their arguments can be declared but their identity cannot. Any
 // other base arguments stay undeclared.
 //
+// When the positional extension (GeneratedArgsBetween) cannot describe the
+// rewrite — an insertion that lands words mid-command, the shape a codex resume
+// splice produces when the base already carries af's own flag (#5433) — and
+// trustedBaseArgs records the base's af-authored declaration, the proof merges
+// that recorded declaration through GeneratedArgsByInsertion the same way the
+// tmux-level rewrite path (rewriteProgramCmdByAf) keeps its pane declaration
+// across the same splice. Without it the swap would treat af's own words
+// (af's resume splice operands and the injected flag) as undeclared user
+// arguments and the account boundary would refuse the swap.
+//
 // A base whose exec builtin carries the `--` separator declares nothing, for the
 // same reason ValidateAccountCommand refuses it: dash runs no such command, so a
 // proof about it would describe a pane that exits 127 (#3557). Producer and
@@ -54,39 +65,111 @@ func IsAccountCommandValidationError(err error) bool {
 func GenerateAccountLaunchProof(base, final string, trustedBaseArgs []string) (AccountLaunchProof, bool) {
 	added, ok := GeneratedArgsBetween(base, final)
 	if !ok {
-		return AccountLaunchProof{}, false
+		// GeneratedArgsBetween fails when the rewrite is an insertion rather
+		// than a positional extension: a contiguous block of new words landed
+		// amid the base's words instead of after them (a codex resume splice
+		// ahead of af's own startup flag, #5433, or that startup flag ahead of
+		// the user's own, #8382). Re-derive the declaration as a splice the way
+		// rewriteProgramCmdByAf does at the tmux layer: GeneratedArgsByInsertion
+		// verifies the base's post-executable words are the declared ones plus
+		// arguments a user may give an account-scoped agent, and splices the
+		// inserted block into the declaration at the point it landed. A base
+		// holding any other undeclared word proves nothing, so the refusal stays:
+		// this never vouches for user-authored words, and the allowed ones are
+		// left out of the declaration for the boundary to judge itself.
+		merged, mergeOK := GeneratedArgsByInsertion(base, final, trustedBaseArgs)
+		if !mergeOK {
+			return AccountLaunchProof{}, false
+		}
+		// The insertion branch is reached with a pane-recorded declaration
+		// (trustedBaseArgs from the pane fallback) or with a user's own override,
+		// so the executable provenance is the caller's, not the base's first word:
+		// an untrusted absolute override records an empty TrustedExecutable
+		// deliberately, and inferring the path here would launder a
+		// repository-controlled executable into the account boundary's trust. The
+		// caller seeds the recorded provenance; this function does not infer it
+		// from the base string.
+		return AccountLaunchProof{GeneratedArgs: merged}, true
 	}
 	proof := AccountLaunchProof{GeneratedArgs: added}
 	if trustedBaseArgs == nil {
 		return proof, true
 	}
 
-	call, ok := singleSimpleCall(base)
-	if !ok || !callIsLiteral(call) || len(call.Assigns) > 0 {
-		return AccountLaunchProof{}, false
-	}
-	stripped, execSeparator := stripExecPrefix(call.Args)
-	if execSeparator {
-		return AccountLaunchProof{}, false
-	}
-	words, ok := literalCommandArgs(stripped)
-	if !ok || len(words) == 0 {
+	words, ok := accountBaseWords(base)
+	if !ok {
 		return AccountLaunchProof{}, false
 	}
 	if len(words) < len(trustedBaseArgs)+1 {
 		return AccountLaunchProof{}, false
 	}
-	baseSuffix := words[len(words)-len(trustedBaseArgs):]
-	for idx, want := range trustedBaseArgs {
-		if baseSuffix[idx] != want {
+	if !slices.Equal(words[len(words)-len(trustedBaseArgs):], trustedBaseArgs) {
+		// Not the base's tail. A codex pane launched with the user's own allowed
+		// flags records af's words AHEAD of them (#8382), so the declaration still
+		// describes the base when only such flags surround it. Words appended
+		// after those flags would split af's block in two, which no declaration
+		// can describe. The executable is not trusted here: only a pane reaches
+		// this, and its caller carries the pane's own recording.
+		if len(added) > 0 || !commandDeclares(base, trustedBaseArgs) {
 			return AccountLaunchProof{}, false
 		}
+		return AccountLaunchProof{GeneratedArgs: slices.Clone(trustedBaseArgs)}, true
 	}
 	proof.GeneratedArgs = append(append([]string(nil), trustedBaseArgs...), added...)
 	if filepath.IsAbs(words[0]) {
 		proof.TrustedExecutable = words[0]
 	}
 	return proof, true
+}
+
+// commandDeclares reports whether command is an agent invocation whose arguments
+// are the declared words in one block, with only allowed user arguments around
+// it: the argument half of the account boundary, asked of a base command.
+func commandDeclares(command string, declared []string) bool {
+	executable, args, ok := accountCommandArguments(command)
+	return ok && accountArgumentsProven(filepath.Base(executable), args, declared)
+}
+
+// accountCommandArguments splits a provable command into its agent executable
+// and the words after it, seeing through the `exec` and `env` wrappers the
+// account boundary models.
+func accountCommandArguments(command string) (executable string, args []string, ok bool) {
+	call, ok := singleSimpleCall(command)
+	if !ok || !callIsLiteral(call) || len(call.Assigns) > 0 {
+		return "", nil, false
+	}
+	idx, ok := commandExecutableIndex(call.Args)
+	if !ok {
+		return "", nil, false
+	}
+	words, ok := literalCommandArgs(call.Args)
+	if !ok {
+		return "", nil, false
+	}
+	return words[idx], words[idx+1:], true
+}
+
+// accountBaseWords parses base the way the account boundary proves a launch: a
+// single literal simple call whose `exec` builtin prefix (and its never-portable
+// `--` separator) is stripped, returning the resulting flat word list. Shared
+// by the positional-extension and insertion branches of GenerateAccountLaunchProof
+// so the executable-trust and trailing-arg decisions cannot drift apart. An
+// empty result or ok=false means the base is not a provable simple call and
+// nothing can be declared from it.
+func accountBaseWords(base string) ([]string, bool) {
+	call, ok := singleSimpleCall(base)
+	if !ok || !callIsLiteral(call) || len(call.Assigns) > 0 {
+		return nil, false
+	}
+	stripped, execSeparator := stripExecPrefix(call.Args)
+	if execSeparator {
+		return nil, false
+	}
+	words, ok := literalCommandArgs(stripped)
+	if !ok || len(words) == 0 {
+		return nil, false
+	}
+	return words, true
 }
 
 // ValidateAccountCommand applies the command-shape half of the account
@@ -116,14 +199,58 @@ func ValidateAccountCommand(command string, account Account) error {
 	}
 	if args, ok := undeclaredAccountArguments(command, proof); ok {
 		return accountCommandValidationErrorf(
-			"account %q cannot scope agent %q: its resolved program contains undeclared arguments %s; "+
-				"only arguments af authored for this launch can accompany an account-scoped agent, so this program could not be proven safe",
-			account.Name, account.Agent, quoteArguments(args))
+			"account %q cannot scope agent %q: its resolved program contains undeclared arguments %s; an argument can "+
+				"move a session to another identity, so this program could not be proven safe. An account-scoped %s accepts "+
+				"%s. Remove the rest from the agent's command (program_overrides) · %s",
+			account.Name, account.Agent, quoteArguments(args), account.Agent,
+			accountAllowedArgumentsClause(account.Agent), accountArgumentsDocsURL)
 	}
 	return accountCommandValidationErrorf(
 		"account %q cannot scope agent %q: its program could not be proven to be a direct %s invocation free of "+
-			"identity assignments, and an unverifiable program is not evidence that the account would be used",
-		account.Name, account.Agent, account.Agent)
+			"identity assignments, and an unverifiable program is not evidence that the account would be used%s",
+		account.Name, account.Agent, account.Agent, programPathHint(command, account))
+}
+
+// programPathHint names the fix when the program's executable is written with a
+// path. executableIsAgent accepts a bare name resolved through PATH — the
+// operator's configuration — and an absolute path only when it is af's own
+// detected executable, so `~/bin/claude` and `/home/me/bin/claude` are both
+// refused. The default message gives no hint for that, and "use an absolute
+// path" would be the wrong advice.
+func programPathHint(command string, account Account) string {
+	call, ok := singleSimpleCall(command)
+	if !ok {
+		return ""
+	}
+	args, _ := stripExecPrefix(call.Args)
+	if len(args) == 0 {
+		return ""
+	}
+	var executable strings.Builder
+	for _, part := range args[0].Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			executable.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			executable.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, nested := range p.Parts {
+				if lit, ok := nested.(*syntax.Lit); ok {
+					executable.WriteString(lit.Value)
+				}
+			}
+		}
+	}
+	text := executable.String()
+	if !strings.Contains(text, "/") && !strings.HasPrefix(text, "~") {
+		return ""
+	}
+	if account.TrustedExecutable != "" && text == account.TrustedExecutable {
+		return "" // the path is accepted; the refusal has another cause
+	}
+	return fmt.Sprintf("; the program is written with a path (%s), which an account-scoped agent does not accept — "+
+		"use the bare command name `%s` and put its directory on PATH (a leading ~ is not expanded, and an absolute path is refused too)",
+		text, account.Agent)
 }
 
 // ValidateAccountEnvironmentCommand protects a shell/process sibling's selected
@@ -138,12 +265,45 @@ func ValidateAccountEnvironmentCommand(command string, account Account) error {
 	if !supported {
 		return nil
 	}
+	// The gate protects every name whose value can select an identity —
+	// AccountIdentityNames covers the credential and config names plus the
+	// agent's late-environment pins (a repository `.env` or an inherited
+	// routing name could re-point the selected account through those, e.g.
+	// gemini's CODE_ASSIST_ENDPOINT / GOOGLE_*_BASE_URL).
 	overrideNames := accountScopedNames(account.Agent, configVar)
+	for _, name := range AccountIdentityNames(account.Agent) {
+		overrideNames[name] = struct{}{}
+	}
 	for _, selector := range AgentAuthSelectors(account.Agent) {
 		overrideNames[selector] = struct{}{}
 	}
 	for name := range accountShellStartupNames {
 		overrideNames[name] = struct{}{}
+	}
+	// The payload verdict runs before the mutation walk for the same
+	// reason it does inside the gate: it refuses `-c`-carried failures in
+	// linear time, before the walk can spend its shadowed-child budget on
+	// argv the payload check already judges.
+	switch decodedShellPayloadVerdict(command, overrideNames, accountEnvironmentMaxPayloadDepth) {
+	case shellPayloadMutates:
+		return accountCommandValidationErrorf(
+			"account %q cannot scope sibling environment for agent %q: its command decodes a `-c` command "+
+				"string that sets an identity or shell-startup variable itself, which can override the "+
+				"account directory",
+			account.Name, account.Agent)
+	case shellPayloadFeeds:
+		return accountCommandValidationErrorf(
+			"account %q cannot scope sibling environment for agent %q: its command decodes a `-c` command "+
+				"string that gives an interactive shell input other than the terminal (a pipe, input "+
+				"redirection, here-document, or coprocess), and that shell would run the supplied text "+
+				"as commands, which can override the account directory",
+			account.Name, account.Agent)
+	case shellPayloadUnproven:
+		return accountCommandValidationErrorf(
+			"account %q cannot scope sibling environment for agent %q: its command carries a `-c` command "+
+				"string af cannot prove — nested past the decode bound, or one the gate cannot read; run "+
+				"the payload's contents directly or without the option that hides them",
+			account.Name, account.Agent)
 	}
 	if commandMutatesAccountEnvironment(command, overrideNames) {
 		if option, ok := accountEnvironmentInvalidSetOptionName(command); ok {
@@ -167,7 +327,7 @@ func ValidateAccountEnvironmentCommand(command string, account Account) error {
 			"account %q cannot scope sibling environment for agent %q: its command sets an identity or shell-startup variable itself, which can override the account directory",
 			account.Name, account.Agent)
 	}
-	if commandFeedsProvenShell(command) {
+	if commandFeedsProvenShell(command, accountEnvironmentMaxPayloadDepth) {
 		return accountCommandValidationErrorf(
 			"account %q cannot scope sibling environment for agent %q: its command gives an interactive shell input "+
 				"other than the terminal (a pipe, input redirection, here-document, or coprocess), and that shell would "+
@@ -178,44 +338,51 @@ func ValidateAccountEnvironmentCommand(command string, account Account) error {
 	return nil
 }
 
+// undeclaredAccountArguments names the words a refusal should blame: those that
+// are neither af's nor allowed for this agent. It runs only after
+// commandOverridesName has refused the command through accountArgumentsProven,
+// so it decides wording and never admission. It reports false when no argument
+// is to blame (the executable is), leaving the caller its general refusal.
 func undeclaredAccountArguments(command string, proof commandProof) ([]string, bool) {
-	call, ok := singleSimpleCall(command)
-	if !ok || len(call.Assigns) > 0 || !callIsLiteral(call) {
-		return nil, false
-	}
-	words, execSeparator := stripExecPrefix(call.Args)
-	if execSeparator {
+	if CommandUsesExecSeparator(command) {
 		// The refusal is about the separator, not about the arguments behind it.
 		return nil, false
 	}
-	stripped, ok := stripDeclaredSuffixForDiagnostics(words, proof.generated)
-	if !ok || len(stripped) < 2 {
+	_, args, ok := accountCommandArguments(command)
+	if !ok {
 		return nil, false
 	}
-	args, ok := literalCommandArgs(stripped[1:])
-	return args, ok
-}
-
-// stripDeclaredSuffixForDiagnostics is deliberately weaker than
-// stripGeneratedArgs: it may leave user arguments in front of af's exact
-// declared suffix so the refusal can name them. It is never an admission check;
-// commandOverridesName has already refused the command through the strict
-// executable-plus-exactly-generated rule before this runs.
-func stripDeclaredSuffixForDiagnostics(words []*syntax.Word, generated []string) ([]*syntax.Word, bool) {
-	if len(generated) == 0 {
-		return words, true
-	}
-	if len(words) < len(generated)+1 {
+	// Deliberately weaker than the admission rule: af's declared block is removed
+	// wherever it stands, so the user's words around it can be named.
+	if args, ok = cutWords(args, proof.generated); !ok {
 		return nil, false
 	}
-	start := len(words) - len(generated)
-	for idx, want := range generated {
-		got, ok := literalShellWord(words[start+idx])
-		if !ok || got != want {
-			return nil, false
+	refused := refusedAccountArguments(proof.agent, args)
+	// A user argument af cannot account for also leaves af's own codex startup
+	// flag undeclared, because the launch cannot be described around it. Blaming
+	// that flag would send the reader looking for a word they never wrote. Alone,
+	// it is the user's.
+	if proof.agent == "codex" {
+		if rest, found := cutWords(refused, codexStartupArguments); found && len(rest) > 0 {
+			refused = rest
 		}
 	}
-	return words[:start], true
+	return refused, len(refused) > 0
+}
+
+// codexStartupArguments are the words tmux.EnsureCodexUpdateCheckDisabled puts
+// on every codex launch. Wording only: they are never accepted on sight.
+var codexStartupArguments = []string{"-c", "check_for_update_on_startup=false"}
+
+// cutWords returns words without the first contiguous run of cut, and whether it
+// was there. An empty cut removes nothing and is always there.
+func cutWords(words, cut []string) ([]string, bool) {
+	for start := 0; start+len(cut) <= len(words); start++ {
+		if end := start + len(cut); slices.Equal(words[start:end], cut) {
+			return slices.Concat(words[:start], words[end:]), true
+		}
+	}
+	return nil, false
 }
 
 func quoteArguments(args []string) string {

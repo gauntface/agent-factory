@@ -27,6 +27,15 @@ type panePreviewTxn struct {
 type panePreviewSuppression struct {
 	original paneBindingIdentity
 	target   paneBindingIdentity
+	// tickOnly marks a suppression recorded by a focus move (Tab / Shift-Tab /
+	// LEFT / RIGHT) that dismisses a live preview and lands focus on a
+	// DIFFERENT pane. The idle preview tick (inPreviewTick) respects it on any
+	// owner pane, so the dismissed preview is not re-created wherever the focus
+	// goes next (there and back included); a user-driven selectionChanged ignores it so re-selecting the
+	// same target still creates a fresh preview (the browsing behavior).
+	// hidePane and the Esc / split-commit paths leave this false: their
+	// suppressions must hold across user-driven selectionChanged too.
+	tickOnly bool
 }
 
 // paneBindingIdentity is the durable comparison key for a dismissed preview.
@@ -56,6 +65,16 @@ type panePreviewStaleExpiredMsg struct {
 
 func samePaneBinding(a, b paneBinding) bool {
 	return a.instance == b.instance && a.tab == b.tab
+}
+
+// bindingShowsTarget reports whether a pane bound to binding already shows the
+// cursor's target, so no preview is needed: the exact tab when the target is
+// tab-specific, otherwise any tab of the same instance (selectionPaneTab).
+func bindingShowsTarget(binding, target paneBinding, tabSpecific bool) bool {
+	if tabSpecific {
+		return samePaneBinding(binding, target)
+	}
+	return binding.instance == target.instance
 }
 
 func paneBindingIdentityOf(binding paneBinding) paneBindingIdentity {
@@ -127,8 +146,7 @@ func (m *home) updatePanePreview(selected *session.Instance, targetTab int, tabS
 	// The preview target must match the selected/action tab. An instance row
 	// whose active tab is Terminal still names the full (instance, tab)
 	// target, so preview and commit cannot diverge (#1415, #1289 class).
-	if (!tabSpecific && original.instance == target.instance) ||
-		(tabSpecific && samePaneBinding(original, target)) {
+	if bindingShowsTarget(original, target, tabSpecific) {
 		m.cancelPanePreview(false)
 		return nil
 	}
@@ -173,6 +191,7 @@ func (m *home) updatePanePreview(selected *session.Instance, targetTab int, tabS
 		m.enforceInteractiveInvariant()
 	}
 
+	borrowed := m.panePreviewTxn == nil
 	previousSeq := w.ContentSeq()
 	seq := w.SetPreview(target.instance, target.tab, paneBindingLabel(original))
 	m.panePreviewTxn = &panePreviewTxn{
@@ -190,18 +209,27 @@ func (m *home) updatePanePreview(selected *session.Instance, targetTab int, tabS
 	// newer selection. If no completed state lands within the grace window, the
 	// timer replaces this stale frame with an honest loading state. Repeated
 	// refresh ticks for the same target do not restart the timer.
+	//
+	// A preview that newly borrows one of several committed panes names the
+	// pane it covers, as the auto-hide notice does for a pane the layout drops
+	// (#8595). A lone pane is the ordinary browsing case and says nothing.
+	var notice tea.Cmd
+	if borrowed {
+		m.setPaneAutoHideStatus(owner, m.store.NumOpenPanes(), "behind a preview; esc returns it")
+		notice = m.consumePaneAutoHideStatus()
+	}
 	if seq == previousSeq {
-		return nil
+		return notice
 	}
 	renderRevision := w.RenderRevision()
-	return tea.Tick(panePreviewStaleGrace, func(time.Time) tea.Msg {
+	return tea.Batch(notice, tea.Tick(panePreviewStaleGrace, func(time.Time) tea.Msg {
 		return panePreviewStaleExpiredMsg{
 			ownerPaneID:    owner.ID(),
 			target:         target,
 			seq:            seq,
 			renderRevision: renderRevision,
 		}
-	})
+	}))
 }
 
 func (m *home) expireStalePanePreview(msg panePreviewStaleExpiredMsg) {
@@ -262,6 +290,7 @@ func (m *home) cancelPanePreview(focusOwner bool) {
 		w.InvalidateContent(txn.original.instance, txn.original.tab, "Loading pane…")
 		m.lastPaneCapture[txn.ownerPaneID] = time.Time{}
 	}
+	m.clearStaleAutoHideStatus()
 	if focusOwner {
 		if p := m.openPaneByID(txn.ownerPaneID); p != nil {
 			m.focusRegion(layout.PaneRegion(p.ID()))
@@ -271,11 +300,11 @@ func (m *home) cancelPanePreview(focusOwner bool) {
 
 func (m *home) suppressActivePanePreview() {
 	if txn := m.panePreviewTxn; txn != nil {
-		m.suppressPanePreview(txn.original, txn.target)
+		m.suppressPanePreview(txn.original, txn.target, false)
 	}
 }
 
-func (m *home) suppressPanePreviewForSelection(owner *store.OpenPane) {
+func (m *home) suppressPanePreviewForSelection(owner *store.OpenPane, tickOnly bool) {
 	if owner == nil {
 		return
 	}
@@ -286,16 +315,18 @@ func (m *home) suppressPanePreviewForSelection(owner *store.OpenPane) {
 	m.suppressPanePreview(
 		paneBinding{instance: owner.Instance(), tab: owner.Tab()},
 		paneBinding{instance: selected, tab: m.store.ActiveTab()},
+		tickOnly,
 	)
 }
 
-func (m *home) suppressPanePreview(original, target paneBinding) {
+func (m *home) suppressPanePreview(original, target paneBinding, tickOnly bool) {
 	if original.instance == nil || target.instance == nil || samePaneBinding(original, target) {
 		return
 	}
 	m.panePreviewSuppression = &panePreviewSuppression{
 		original: paneBindingIdentityOf(original),
 		target:   paneBindingIdentityOf(target),
+		tickOnly: tickOnly,
 	}
 }
 
@@ -363,6 +394,14 @@ func (m *home) isPanePreviewSuppressed(original, target paneBinding) bool {
 		m.panePreviewSuppression = nil
 		return false
 	}
+	if suppressed.tickOnly {
+		// A focus-move dismissal holds the target off on every pane the focus
+		// reaches, not only the one it landed on: Tab A→B then Shift-Tab B→A
+		// would otherwise repaint it on A (one slot, re-keyed to B). It gates only
+		// the background tick, so a user-driven re-selection of the same target
+		// still creates a fresh preview.
+		return m.inPreviewTick
+	}
 	return suppressionIdentityMatches(suppressed.original, paneBindingIdentityOf(original))
 }
 
@@ -384,8 +423,9 @@ func (m *home) commitPanePreviewReplace() (*store.OpenPane, tea.Cmd) {
 		m.store.TouchOpenPane(existing)
 		m.relayout()
 		m.focusRegion(layout.PaneRegion(existing.ID()))
+		refresh, _ := m.panesRefresh(m.attached.Load())
 		return existing, tea.Batch(
-			m.panesRefresh(m.attached.Load()),
+			refresh,
 			m.consumePaneAutoHideStatus(),
 		)
 	}
@@ -405,10 +445,28 @@ func (m *home) commitPanePreviewReplace() (*store.OpenPane, tea.Cmd) {
 	// Both successful commit branches relayout directly rather than through
 	// focusOpenPane/openOrFocusPane. Drain any auto-hide status here so neither
 	// branch can leave a notice without its clear timer (#2639).
+	refresh, _ := m.panesRefresh(m.attached.Load())
 	return owner, tea.Batch(
-		m.panesRefresh(m.attached.Load()),
+		refresh,
 		m.consumePaneAutoHideStatus(),
 	)
+}
+
+// rearmAutoHideNoticeClear drops commitPanePreviewReplace's panesRefresh
+// capture (it was computed against attached=false and would contend with the
+// full-screen attach) and re-arms the auto-hide notice's 3-second clear timer
+// when the commit installed one (#2639). Without this, attaching a preview
+// whose target is already open in another pane at a width that auto-hides the
+// owner leaves the "X hidden" notice on screen indefinitely — the notice is
+// installed synchronously inside the commit, but its clear timer lives in the
+// dropped cmd, and the post-detach repaint does not recreate it. prevNotice is
+// the paneAutoHideNoticeID captured before the commit; an unchanged id means
+// the commit installed no notice, so attachCmd is returned alone.
+func (m *home) rearmAutoHideNoticeClear(prevNotice uint64, attachCmd tea.Cmd) tea.Cmd {
+	if m.paneAutoHideNoticeID != prevNotice && m.paneAutoHideNoticeID != 0 {
+		return tea.Batch(attachCmd, m.clearTransientMessageAfterDelay(m.paneAutoHideNoticeID))
+	}
+	return attachCmd
 }
 
 func (m *home) commitPanePreviewAlongside() tea.Cmd {
@@ -524,7 +582,7 @@ func paneBindingLabel(binding paneBinding) string {
 		}
 	}
 	if label == "" {
-		return binding.instance.Title
+		return tree.DisplayTitle(binding.instance)
 	}
-	return fmt.Sprintf("%s · %s", binding.instance.Title, label)
+	return fmt.Sprintf("%s · %s", tree.DisplayTitle(binding.instance), label)
 }

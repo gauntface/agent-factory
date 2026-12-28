@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // newlineHoldRepo builds a repo with two linked worktrees whose paths contain a
@@ -101,7 +103,7 @@ func TestBranchesHeldByWorktrees_ReportsHoldsAtNewlineBearingPaths(t *testing.T)
 // spelling t.TempDir() hands out. On macOS those differ — TMPDIR lives under
 // /var, which is a symlink to /private/var — so an exact string compare fails
 // on the prefix while saying nothing about the property under test. That is
-// what normalizeWorktreePath exists for, and worktreeListed already reads every
+// what path canonicalization is for, and worktreeListed already reads every
 // listing through it for exactly this reason.
 //
 // Canonicalizing does not weaken the claim. A TRUNCATED holder (the #3524 bug:
@@ -110,7 +112,7 @@ func TestBranchesHeldByWorktrees_ReportsHoldsAtNewlineBearingPaths(t *testing.T)
 // makes that intent unmissable rather than implied.
 func assertHolds(t *testing.T, want, got, msg string) {
 	t.Helper()
-	assert.Equal(t, normalizeWorktreePath(want), normalizeWorktreePath(got), msg)
+	assert.Equal(t, pathutil.ResolveForCompare(want), pathutil.ResolveForCompare(got), msg)
 	assert.Contains(t, got, "\n",
 		"the recorded holder must still carry the path's newline — losing it is the truncation this guards")
 }
@@ -161,7 +163,7 @@ func TestParseWorktreeBranchHolds_UnreadableListingIsAnErrorNotAnEmptyMap(t *tes
 	}
 	for _, tc := range unreadable {
 		t.Run(tc.name, func(t *testing.T) {
-			holds, err := parseWorktreeBranchHolds(tc.porcelain)
+			holds, err := holdsFromPorcelain(tc.porcelain)
 			require.Error(t, err,
 				"an unreadable listing must be reported, not returned as a map: a partial map is "+
 					"indistinguishable from a complete one and silently answers \"not held\" (#3524)")
@@ -172,7 +174,7 @@ func TestParseWorktreeBranchHolds_UnreadableListingIsAnErrorNotAnEmptyMap(t *tes
 	// The readable cases must still answer, or every create would lose the #2091
 	// skip and fall back to failing at `worktree add`.
 	t.Run("well-formed", func(t *testing.T) {
-		holds, err := parseWorktreeBranchHolds(
+		holds, err := holdsFromPorcelain(
 			"worktree /repo/main\x00HEAD abc\x00branch refs/heads/master\x00\x00" +
 				"worktree /repo/wt\nbroken\x00HEAD abc\x00branch refs/heads/held\x00\x00")
 		require.NoError(t, err)
@@ -182,7 +184,7 @@ func TestParseWorktreeBranchHolds_UnreadableListingIsAnErrorNotAnEmptyMap(t *tes
 		}, holds, "-z carries a newline-bearing path through intact")
 	})
 	t.Run("well-formed: detached and bare worktrees hold nothing", func(t *testing.T) {
-		holds, err := parseWorktreeBranchHolds(
+		holds, err := holdsFromPorcelain(
 			"worktree /repo/b.git\x00bare\x00\x00worktree /repo/d\x00HEAD abc\x00detached\x00\x00")
 		require.NoError(t, err)
 		assert.Empty(t, holds, "a complete listing with no branch holds is a real answer")

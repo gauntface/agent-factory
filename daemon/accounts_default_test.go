@@ -175,20 +175,6 @@ func TestNoDefaultIsAppliedForAnUnrecognizedProgram(t *testing.T) {
 	assert.Empty(t, req.Account)
 }
 
-// The daemon's always-ensured root agent is deliberately out of scope: its
-// command comes from `[root_agent]` config rather than an agent enum, and the
-// account boundary fails closed on a launch shape nobody has proven. A key set
-// about ordinary creates must not be able to stop a project's guaranteed session
-// from coming up.
-func TestTheReservedRootAgentCreateTakesNoProjectDefault(t *testing.T) {
-	_, repoPath, project := defaultAccountFixture(t, "codex", "work")
-	writeProjectAccounts(t, project, "[default_accounts]\ncodex = \"work\"\n")
-
-	req := CreateSessionRequest{Title: "root", RepoPath: repoPath, Program: "codex", allowReserved: true}
-	require.NoError(t, applyDefaultAccount(&config.Config{}, &req))
-	assert.Empty(t, req.Account, "the root agent keeps the identity it has always had")
-}
-
 // TestListAccountsReportsTheProjectDefaults is the catalog half: the pickers
 // preselect what the create will apply, from the same resolver, so the two cannot
 // disagree about which identity a create is about to use.
@@ -229,4 +215,29 @@ func TestListAccountsReportsResolvedAgents(t *testing.T) {
 		require.Equal(t, agent, resp.ResolvedAgents[agent],
 			"a target with no override resolves to its own enum")
 	}
+}
+
+// #5571 W7.4: the default account resolves by ONE precedence whatever the target,
+// so an off-box create reads exactly what a local one does. applyDefaultAccount
+// takes no backend or host and runs before either is decided; whether the chosen
+// target can carry the account is session.NewInstance's call (it drops a default
+// that an unlisted target cannot carry, and never blocks the create).
+func TestDefaultAccountPrecedenceIsTheSameForAnOffBoxCreate(t *testing.T) {
+	_, repoPath, project := defaultAccountFixture(t, "claude", "work")
+	writeProjectAccounts(t, project, "[default_accounts]\nclaude = \"work\"\n")
+
+	local := CreateSessionRequest{Title: "local", RepoPath: repoPath, Program: "claude"}
+	require.NoError(t, applyDefaultAccount(&config.Config{}, &local))
+
+	offBox := CreateSessionRequest{Title: "offbox", RepoPath: repoPath, Program: "claude", Host: "box1"}
+	require.NoError(t, applyDefaultAccount(&config.Config{}, &offBox))
+
+	assert.Equal(t, local.Account, offBox.Account, "same project default, whatever the target")
+	assert.Equal(t, local.AccountSource, offBox.AccountSource)
+
+	// An explicit account still beats the default on an off-box create.
+	explicit := CreateSessionRequest{Title: "e", RepoPath: repoPath, Program: "claude", Host: "box1", Account: "other"}
+	require.NoError(t, applyDefaultAccount(&config.Config{}, &explicit))
+	assert.Equal(t, "other", explicit.Account)
+	assert.Empty(t, explicit.AccountSource)
 }

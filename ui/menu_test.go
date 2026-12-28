@@ -731,13 +731,13 @@ func TestMenuNormalWidthSurfacesTabAndPaneManagement(t *testing.T) {
 			t.Fatalf("normal-width footer missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "S split pane") {
-		t.Fatalf("normal-width footer must not advertise split without a preview:\n%s", out)
+	if strings.Contains(out, "S keep preview") {
+		t.Fatalf("normal-width footer must not advertise keep preview without a preview:\n%s", out)
 	}
 
 	m.SetSplitPaneAvailable(true)
-	if out = m.String(); !strings.Contains(out, "S split pane") {
-		t.Fatalf("normal-width footer missing split hint while preview is active:\n%s", out)
+	if out = m.String(); !strings.Contains(out, "S keep preview") {
+		t.Fatalf("normal-width footer missing keep-preview hint while preview is active:\n%s", out)
 	}
 }
 
@@ -776,6 +776,10 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	local := readyUIInstance()
 	m := NewMenu()
 	m.SetInstance(local)
+	// The pane-focus `s` gate follows the STORE's selected instance
+	// (SetOpenPaneTarget), not the row-target above; in the coherent case this
+	// test models they are the same instance.
+	m.SetOpenPaneTarget(local)
 
 	has := func(want keys.KeyName) bool {
 		for _, k := range m.options {
@@ -795,7 +799,7 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	}
 	m.SetSplitPaneAvailable(true)
 	if !has(keys.KeySplitPane) {
-		t.Errorf("tree focus must advertise split pane while a preview can be committed; options=%v", m.options)
+		t.Errorf("tree focus must advertise keep preview while a preview can be committed; options=%v", m.options)
 	}
 	m.SetSplitPaneAvailable(false)
 
@@ -812,7 +816,84 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	}
 	m.SetSplitPaneAvailable(true)
 	if !has(keys.KeySplitPane) {
-		t.Errorf("a focused pane must advertise split pane while a preview can be committed; options=%v", m.options)
+		t.Errorf("a focused pane must advertise keep preview while a preview can be committed; options=%v", m.options)
+	}
+}
+
+// TestMenuPaneFocusOpenPaneGatesOnSelection pins the footer-honesty fix for
+// the pane-focus context. `s` (open pane) resolves the store's selected
+// instance regardless of which region holds focus (handleOpenPane in
+// app/handle_panes.go), so a focused pane alone does NOT make it live: on cold
+// start the auto-opened pane never selects a sidebar row (#1099), leaving the
+// selection nil and `s` to refuse "No session under the cursor". Per the #2935
+// doctrine the bar must not advertise a key that cannot fire from the state it
+// is shown in. The pane-focus footer therefore gates `s` on the STORE's
+// selection (fed via SetOpenPaneTarget — what handleOpenPane resolves — NOT the
+// tree's row-scoped m.instance) so live and lost/dead selections offer `s`; a
+// nil selection and an archived selection (whose pane surface is gone) do not.
+// Enter/o/x act on the focused pane's OWN binding and stay advertised
+// unconditionally — they degrade honestly even with no selection.
+func TestMenuPaneFocusOpenPaneGatesOnSelection(t *testing.T) {
+	has := func(m *Menu, want keys.KeyName) bool {
+		for _, k := range m.options {
+			if k == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Cold-start shape: pane focused, no selection at all (the cursor rests on
+	// the Instances header by design — launch never auto-selects a row).
+	m := NewMenu()
+	m.SetFocusRegion(layout.PaneRegion(7))
+	if has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus with no selection must NOT advertise `s` — handleOpenPane refuses with no instance; options=%v", m.options)
+	}
+	if !has(m, keys.KeyEnter) || !has(m, keys.KeyAttach) || !has(m, keys.KeyHidePane) {
+		t.Errorf("pane focus with no selection must keep Enter/o/x — they act on the focused pane, not the selection; options=%v", m.options)
+	}
+
+	// A live selection resolves `s` → advertise it, even when the tree's
+	// row-scoped target (m.instance) is nil. That is the header case the review
+	// on this PR caught: cursor moves onto a section header, RowVerbTarget
+	// returns nil for a live binding, but the store keeps the selection and `s`
+	// still opens it. The gate must follow the store selection — not the row
+	// target — or ordinary navigation hides a working affordance.
+	m.SetInstance(nil)
+	m.SetOpenPaneTarget(readyUIInstance())
+	if !has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus with a live selection but a nil row target must still advertise `s`; options=%v", m.options)
+	}
+
+	// An archived selection cannot hold a pane (pruneDeadPanes reaps it) and
+	// handleOpenPane refuses it — must NOT advertise `s`, mirroring the
+	// instance-row resting menu.
+	archived := &session.Instance{ID: "archived-id"}
+	archived.SetStatusForTest(session.Archived)
+	m.SetOpenPaneTarget(archived)
+	if has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus with an archived selection must NOT advertise `s` — its pane surface is gone; options=%v", m.options)
+	}
+	if !has(m, keys.KeyEnter) || !has(m, keys.KeyAttach) || !has(m, keys.KeyHidePane) {
+		t.Errorf("pane focus with an archived selection must still keep Enter/o/x; options=%v", m.options)
+	}
+
+	// A lost/dead resting selection keeps its fallback pane surface, so `s`
+	// works there and the footer must say so (#5260) — for both focus contexts.
+	for _, status := range []session.Status{session.Lost, session.Dead} {
+		resting := &session.Instance{ID: "resting-id"}
+		resting.SetStatusForTest(status)
+		m.SetOpenPaneTarget(resting)
+		if !has(m, keys.KeyOpenPane) {
+			t.Errorf("pane focus with a %v selection must advertise `s` — its fallback pane still renders; options=%v", status, m.options)
+		}
+	}
+
+	// Clearing the selection again drops `s` — the gate is live, not latched.
+	m.SetOpenPaneTarget(nil)
+	if has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus must drop `s` again once the selection clears; options=%v", m.options)
 	}
 }
 
@@ -865,6 +946,9 @@ func TestMenuProjectsFocusFooterIsHonest(t *testing.T) {
 func TestMenuNarrowPaneFocusDoesNotShowHideWithoutOpen(t *testing.T) {
 	m := NewMenu()
 	m.SetInstance(readyUIInstance())
+	// A live selection is in scope (the pane-focus `s` gate reads it), so the
+	// recovery/open action stays advertised alongside `x hide pane`.
+	m.SetOpenPaneTarget(readyUIInstance())
 	m.SetFocusRegion(layout.PaneRegion(7))
 	m.SetSize(80, 1)
 
@@ -875,8 +959,8 @@ func TestMenuNarrowPaneFocusDoesNotShowHideWithoutOpen(t *testing.T) {
 }
 
 // TestMenuCollapsesTheScrollPairIntoOneHint is #2580 item 1. Both scroll
-// bindings carry the identical desc "preview scroll", so the row spent 44 cells
-// saying one thing twice — `ctrl+u preview scroll · ctrl+d preview scroll` — in
+// bindings carry the identical desc "scroll pane", so the row spent 44 cells
+// saying one thing twice — `ctrl+u scroll pane · ctrl+d scroll pane` — in
 // a row that sheds hints by width. The pair renders as one chip, the form the
 // help overlay already uses for it.
 func TestMenuCollapsesTheScrollPairIntoOneHint(t *testing.T) {
@@ -886,10 +970,10 @@ func TestMenuCollapsesTheScrollPairIntoOneHint(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if got := strings.Count(out, "preview scroll"); got != 1 {
+	if got := strings.Count(out, "scroll pane"); got != 1 {
 		t.Fatalf("the scroll description renders %d times, want 1:\n%s", got, out)
 	}
-	if !strings.Contains(out, "ctrl+u/ctrl+d preview scroll") {
+	if !strings.Contains(out, "ctrl+u/ctrl+d scroll pane") {
 		t.Fatalf("the pair must render as one chip:\n%s", out)
 	}
 }
@@ -916,7 +1000,7 @@ func TestMenuScrollChipFollowsRebinds(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if !strings.Contains(out, "ctrl+b/ctrl+f preview scroll") {
+	if !strings.Contains(out, "ctrl+b/ctrl+f scroll pane") {
 		t.Fatalf("the chip must name the effective bindings:\n%s", out)
 	}
 }
@@ -1086,7 +1170,7 @@ func TestMoveTabChipAbsentsWhenBothHalvesSuppress(t *testing.T) {
 
 // TestScrollChipNoDanglingSlashOnPartnerSuppress: archive = "ctrl+d" takes
 // scroll_down's only default, suppressing the partner. The chip must degrade to
-// "ctrl+u preview scroll", not "ctrl+u/ preview scroll".
+// "ctrl+u scroll pane", not "ctrl+u/ scroll pane".
 func TestScrollChipNoDanglingSlashOnPartnerSuppress(t *testing.T) {
 	t.Cleanup(func() {
 		if err := keys.ApplyOverrides(nil); err != nil {
@@ -1102,20 +1186,20 @@ func TestScrollChipNoDanglingSlashOnPartnerSuppress(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if strings.Contains(out, "/ preview scroll") {
+	if strings.Contains(out, "/ scroll pane") {
 		t.Fatalf("scroll chip malforms with a dangling slash over the empty partner:\n%s", out)
 	}
-	if !strings.Contains(out, "ctrl+u preview scroll") {
+	if !strings.Contains(out, "ctrl+u scroll pane") {
 		t.Fatalf("the surviving direction must render as a single-key chip:\n%s", out)
 	}
-	if got := strings.Count(out, "preview scroll"); got != 1 {
+	if got := strings.Count(out, "scroll pane"); got != 1 {
 		t.Fatalf("the scroll chip must render once, got %d:\n%s", got, out)
 	}
 }
 
 // TestScrollChipNoDanglingSlashOnLeadingSuppress: up = "ctrl+u" takes
 // scroll_up's only default, suppressing the leading half. The chip must degrade
-// to "ctrl+d preview scroll", not "/ctrl+d preview scroll".
+// to "ctrl+d scroll pane", not "/ctrl+d scroll pane".
 func TestScrollChipNoDanglingSlashOnLeadingSuppress(t *testing.T) {
 	t.Cleanup(func() {
 		if err := keys.ApplyOverrides(nil); err != nil {
@@ -1131,19 +1215,19 @@ func TestScrollChipNoDanglingSlashOnLeadingSuppress(t *testing.T) {
 	m.SetSize(200, 1)
 
 	out := xansi.Strip(m.String())
-	if strings.Contains(out, "/ctrl+d preview scroll") {
+	if strings.Contains(out, "/ctrl+d scroll pane") {
 		t.Fatalf("scroll chip malforms with a dangling slash over the empty leading half:\n%s", out)
 	}
-	if !strings.Contains(out, "ctrl+d preview scroll") {
+	if !strings.Contains(out, "ctrl+d scroll pane") {
 		t.Fatalf("the surviving direction must render as a single-key chip:\n%s", out)
 	}
-	if got := strings.Count(out, "preview scroll"); got != 1 {
+	if got := strings.Count(out, "scroll pane"); got != 1 {
 		t.Fatalf("the scroll chip must render once, got %d:\n%s", got, out)
 	}
 }
 
 // The footer must not offer a key that cannot fire from the state it is shown
-// in. menu.go already gates several — `S split pane` on a live preview (#1419),
+// in. menu.go already gates several — `S keep preview` on a live preview (#1419),
 // the scroll pair on a truthful history owner, tab verbs on TabManagement,
 // retry/handoff on a limit wall — and the whole tree row on StateEmpty. These
 // two were the ungated ones, and each is a documented no-op in the state it was

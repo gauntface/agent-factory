@@ -1,7 +1,12 @@
 package daemon
 
 import (
+	"strings"
+
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/preflight"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -21,15 +26,14 @@ import (
 // this RPC is therefore a property, not a value — a seventh agent must reach the
 // web with NO edit under web/src.
 //
-// What this RPC deliberately does NOT do is claim availability, which is where it
-// diverges from ListBackends. A backend's preconditions are properties of the
-// repo's config, which the daemon can read and check. Whether `aider` is
-// installed is a property of the machine the AGENT will run on — and for a docker
-// or ssh backend that is not the daemon's machine at all. Probing the daemon's
-// own PATH would answer a question nobody asked and, worse, answer it with a
-// NEGATIVE: an agent present in the container would be reported missing, hiding a
-// working choice behind a confident lie. A probe that cannot know must not answer
-// (#1933), so this one reports the enum and stops.
+// Availability is reported narrowly (#6427). Whether `aider` is installed is a
+// property of the machine the AGENT will run on — and for a docker or ssh backend
+// that is not the daemon's machine at all, so probing the daemon's PATH there
+// would hide a working choice behind a confident lie (#1933). The catalog
+// therefore marks a program NotFound only when the repo's sessions run on the
+// daemon's own host and the same check a create runs proves the executable
+// absent. It is a mark, never a block: clients still offer the program, and an
+// explicit backend pick or a PATH the check cannot see still gets its create.
 
 // ListProgramsRequest asks which agent programs a create may select, and which
 // one an unspecified create resolves to.
@@ -53,6 +57,11 @@ type ProgramOption struct {
 	// Name is the wire value: what a client sends back as CreateSessionRequest.Program,
 	// and — absent a label to render — what it shows the user verbatim.
 	Name string `json:"name"`
+	// NotFound marks a program whose executable is absent on the daemon's host
+	// — on the daemon's PATH and its login shell's, as a create checks — for a
+	// repo whose sessions run there (see the note above). False means found, or
+	// not checked.
+	NotFound bool `json:"not_found,omitempty"`
 }
 
 // ListProgramsResponse is the agent catalog.
@@ -74,8 +83,9 @@ type ListProgramsResponse struct {
 }
 
 // ListPrograms reports the selectable agent programs, and which one an
-// unspecified create resolves to. It is read-only: it starts nothing, dials
-// nothing, and touches no session state.
+// unspecified create resolves to. It is read-only: it touches no session state
+// and dials nothing. Its not-found marks run the create's install check, which
+// may start one login shell to confirm a miss.
 func (s *controlServer) ListPrograms(req ListProgramsRequest, resp *ListProgramsResponse) error {
 	resp.Programs = programCatalog(tmux.SupportedPrograms)
 
@@ -90,9 +100,48 @@ func (s *controlServer) ListPrograms(req ListProgramsRequest, resp *ListPrograms
 			global = c.DefaultProgram
 		}
 	}
-	resp.Default = defaultProgramFor(global, req.RepoPath)
+	// A picker asks once and read-only. When the project config cannot be read
+	// it reports NO default — the documented "nothing to report" answer — rather
+	// than label the global default as this repo's: the create re-reads it and
+	// refuses an unknown instead of using it (#7077 review).
+	resolved, rerr := inspectRepoConfigForDefault(req.RepoPath)
+	def, derr := defaultProgramFromResolution(global, resolved, rerr)
+	if derr != nil {
+		log.WarningLog.Printf("programs: no default reported for %q: %v", req.RepoPath, derr)
+		return nil
+	}
+	resp.Default = def
+	if resolved != nil {
+		markProgramsNotFound(resp.Programs, &resolved.Config, req.RepoPath)
+	}
 	return nil
 }
+
+// markProgramsNotFound sets NotFound on each program a local create in repoPath
+// would refuse as not installed. A repo whose default backend runs the agent
+// elsewhere, or whose backend cannot be resolved, is not checked.
+func markProgramsNotFound(programs []ProgramOption, cfg *config.Config, repoPath string) {
+	repo, err := config.RepoFromPath(repoPath)
+	if err != nil {
+		return
+	}
+	workspace := repo.WorkspacePath()
+	local, err := createNeedsDaemonHostPrereqs(CreateSessionRequest{RepoPath: repoPath}, workspace)
+	if err != nil || !local {
+		return
+	}
+	// One confirmation for the whole catalog: however many agents miss the
+	// daemon's PATH, opening the dialog waits for one shell start at most.
+	confirm := confirmOnLoginShell()
+	for i := range programs {
+		programs[i].NotFound = programNotFound(cfg, programs[i].Name, workspace, confirm)
+	}
+}
+
+// programNotFound is the install check the marks use: the one a create runs,
+// with the same login-shell confirmation (#6404). A package var so tests answer
+// it without the test machine's PATH.
+var programNotFound = preflight.ProgramNotFound
 
 // programCatalog turns a list of agent names into the options a client renders,
 // preserving order and adding, removing and rewriting nothing.
@@ -125,21 +174,47 @@ func programCatalog(programs []string) []ProgramOption {
 // describes, which is the same class of bug as the hardcoded enum this RPC
 // exists to delete, one layer down again.
 //
-// The global default is the fallback at every step where the repo cannot be
-// resolved, matching what a real create does: an unreadable in-repo config does
-// not fail the create, it falls back (reserveCreate surfaces the path problem
-// right after, with more context).
-func defaultProgramFor(globalDefault, repoPath string) string {
-	if repoPath == "" {
-		return globalDefault
+// The global default is the answer for a repo with no project config to read —
+// no path, a path Git does not recognize — and, as before, for a config the repo
+// answered as invalid (reserveCreate surfaces that problem right after, with
+// more context). It is NEVER the answer for a project config that could not be
+// read: that is unknown, not absent, and a create started on the global default
+// in its place runs the wrong agent with nothing to show for it (#7077 review).
+// The create resolves with a launch's retry budget and refuses the unknown.
+func defaultProgramFor(globalDefault, repoPath string) (string, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		return globalDefault, nil
 	}
-	repo, err := config.RepoFromPath(repoPath)
-	if err != nil {
-		return globalDefault
+	resolved, err := resolveProjectConfigForLaunch(repoPath)
+	return defaultProgramFromResolution(globalDefault, resolved, err)
+}
+
+// The project-config reads a create's defaults make, as seams so tests can
+// stand in an unreadable config without a slow filesystem.
+var (
+	resolveProjectConfigForLaunch = session.ResolveProjectConfigForLaunch
+	checkProjectConfigForLaunch   = session.CheckProjectConfigForLaunch
+)
+
+// defaultProgramFromResolution is the precedence itself, shared by the create
+// and every reader of its pick: the repo's resolved default, the global one for
+// a repo with no readable project config, and an error for an unknown.
+func defaultProgramFromResolution(globalDefault string, resolved *config.ResolvedConfig, err error) (string, error) {
+	if session.IsProjectConfigUnknown(err) {
+		return "", err
 	}
-	resolved, rerr := config.ResolveConfigForRepo(repo)
-	if rerr != nil {
-		return globalDefault
+	if resolved == nil {
+		return globalDefault, nil
 	}
-	return resolved.DefaultProgram
+	return resolved.DefaultProgram, nil
+}
+
+// inspectRepoConfigForDefault is the read-only, one-attempt resolve a picker or
+// an inert record label uses: no durable load observation (#4430), and an
+// unknown answered as unknown.
+func inspectRepoConfigForDefault(repoPath string) (*config.ResolvedConfig, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		return nil, nil
+	}
+	return session.InspectProjectConfig(repoPath)
 }

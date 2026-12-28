@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/key"
 )
@@ -213,6 +212,100 @@ const (
 	// (`af projects rebind`, made reachable without leaving the TUI). Fixed:
 	// it is a picker-internal verb like D, not a global binding.
 	KeyRebindProject
+
+	// KeyDismissAttention clears the selected row's attention request — the
+	// TUI's answer to the × on the web's session-header Attention chip and to
+	// `af sessions attention --clear` (#8449 TP-1).
+	//
+	// "!" because it IS the mark: the row's status slot draws AttentionIcon
+	// ("! ") while the request stands, so pressing the glyph clears the glyph
+	// — the dismiss affordance sits on the thing it dismisses, the way the
+	// web's × rides the chip itself. No letter could teach that mapping, and
+	// punctuation defaults are established (?, /, ,, [, ], <, >). It is a
+	// shifted key like ? and the mutating capitals (D/E/F/R/S/C), so an
+	// incidental bump cannot retire an agent's request. It collides with no
+	// default, and it is NOT in reservedKeys: a [keys] table may still bind
+	// the bang elsewhere or move dismiss_attention off it.
+	//
+	// Appended at the end of this iota block for the same reason
+	// KeyConfigAgent was — inserting mid-block renumbers every KeyName after
+	// it.
+	KeyDismissAttention
+
+	// KeyFilterRail opens the rail status filter (#8449 TP-2): a checkbox list
+	// of the rail's states, each with its count, that narrows which rows the
+	// Sessions rail shows — the TUI's answer to the web's rail filter menu.
+	//
+	// "f" for filter. Lower-case because it changes only the view, never a
+	// session — nothing to guard against an incidental bump, unlike F (hand
+	// off), which it deliberately is not. Free in the default map. Appended
+	// last for the same renumbering reason as KeyDismissAttention.
+	KeyFilterRail
+
+	// KeyAnswerQuestion opens the answer overlay for the selected session's
+	// open `af ask` question to the human (#8448 PR 3): the question, its
+	// options and descriptions, and a free-text "Other" line when the asker
+	// allowed one — the TUI's answer to the web's question card and to
+	// `af ask answer`.
+	//
+	// "i" for input: the agent asked for yours. Lower-case because opening
+	// the overlay changes nothing — only its enter sends the answer, and esc
+	// leaves the question open. Not "Q": `quit = "Q"` is the rebind
+	// docs/configuration.md shows, and a user binding beats a default, so a
+	// user who copied it would lose the answer key. "a" (archive) and "r"
+	// (restore) are taken, and "A" is a retired default that must stay
+	// unbound. Appended last for the same renumbering reason as
+	// KeyDismissAttention.
+	KeyAnswerQuestion
+
+	// KeyProposal opens the proposal picker for the selected session (#8449
+	// TP-8): start a proposal, attach the session to one of the project's
+	// proposals, or detach it — the TUI's answer to the web's Proposal modal
+	// and to `af proposal start|attach|detach`. The TUI does not edit docs;
+	// agents and the web do.
+	//
+	// "p" for proposal. Lower-case because opening the picker changes nothing —
+	// only a submitted row acts. It is free in the default map, and it is not
+	// "P": the capitals are left free so a user can pin the old ergonomic
+	// bindings to them (see KeySwitchProject). Appended last for the same
+	// renumbering reason as KeyDismissAttention.
+	KeyProposal
+
+	// KeySetInPlace/KeyEditInPlace: the naming form's checkout toggle (#8449),
+	// the TUI half of `af sessions create --here` — same display-only swap as
+	// KeySetBackend. ctrl+t: ctrl+r/o/e/u are the form's own, ctrl+b/a are tmux
+	// prefixes, and ctrl+t is unbound in af and tmux's root table. A fixed key of
+	// the modal form like ctrl+r, so NOT in reservedKeys. Appended last.
+	KeySetInPlace
+	KeyEditInPlace
+
+	// KeyAnsweredQuestions lists the selected session's answered `af ask`
+	// questions (#8448 follow-up): newest first, each collapsed to one line
+	// until enter expands it — the TUI's answer to the web's "Answered
+	// questions (N)" list and to `af ask list --state answered --from`.
+	//
+	// "I", the capital of the answer key "i": the questions i answers are the
+	// ones I lists. Read-only, but capital because the lower-case letters near
+	// it are spoken for and the rest of the free lower-case set has no
+	// mnemonic. Not "H" for history: H is a retired default kept unbound
+	// (TestOldErgonomicReplacementsAreNotBoundByDefault). Free in the default
+	// map. Appended last for the same renumbering reason as
+	// KeyDismissAttention.
+	KeyAnsweredQuestions
+
+	// KeyFold folds or unfolds the selected session's row in the session tree
+	// (#8899): the sessions an agent created sit under it, folded by default.
+	// The web folds with →/←, but here those are the tab subtree's
+	// expand/collapse, so the tree takes "z", vim's fold key, free in the
+	// default map. Lower-case: it changes only the view. Appended last for
+	// the same renumbering reason as KeyDismissAttention.
+	KeyFold
+
+	// KeyMoveUnder opens "Move under…" for the selected live session (#8899):
+	// the TUI's answer to the web's move control and to `af sessions
+	// reparent`. "M" for move, capital like the other verbs that change a
+	// session (D/F/R/S/C). Free in the default map. Appended last.
+	KeyMoveUnder
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -248,8 +341,8 @@ type spec struct {
 var specs = []spec{
 	{name: KeyUp, configKey: "up", keys: []string{"up", "k"}, desc: "up", dispatch: true},
 	{name: KeyDown, configKey: "down", keys: []string{"down", "j"}, desc: "down", dispatch: true},
-	{name: KeyShiftUp, configKey: "scroll_up", keys: []string{"ctrl+u"}, desc: "preview scroll", dispatch: true},
-	{name: KeyShiftDown, configKey: "scroll_down", keys: []string{"ctrl+d"}, desc: "preview scroll", dispatch: true},
+	{name: KeyShiftUp, configKey: "scroll_up", keys: []string{"ctrl+u"}, desc: "scroll pane", dispatch: true},
+	{name: KeyShiftDown, configKey: "scroll_down", keys: []string{"ctrl+d"}, desc: "scroll pane", dispatch: true},
 	{name: KeyEnter, keys: []string{"enter"}, desc: "interact", dispatch: true},
 	// "o" was an Enter alias until #1089 PR 2 split the verbs: Enter enters
 	// the pane (interactive), o keeps the old full-screen attach.
@@ -272,6 +365,14 @@ var specs = []spec{
 	// retired key a NEW meaning is worse than leaving it dead — it silently
 	// converts stale muscle memory into an unintended agent swap.
 	{name: KeyHandoff, configKey: "handoff", keys: []string{"F"}, desc: "hand off", dispatch: true},
+	// "!" for the mark the row already shows — see the KeyName comment for why
+	// the glyph itself is the dismiss key.
+	{name: KeyDismissAttention, configKey: "dismiss_attention", keys: []string{"!"}, desc: "dismiss attention", dispatch: true},
+	{name: KeyFold, configKey: "fold", keys: []string{"z"}, desc: "fold", dispatch: true},
+	{name: KeyMoveUnder, configKey: "move_under", keys: []string{"M"}, desc: "move under", dispatch: true},
+	{name: KeyAnswerQuestion, configKey: "answer_question", keys: []string{"i"}, desc: "answer", dispatch: true},
+	{name: KeyAnsweredQuestions, configKey: "answered_questions", keys: []string{"I"}, desc: "answered", dispatch: true},
+	{name: KeyProposal, configKey: "proposal", keys: []string{"p"}, desc: "proposal", dispatch: true},
 	{name: KeyHelp, configKey: "help", keys: []string{"?"}, desc: "help", dispatch: true},
 	{name: KeyQuit, configKey: "quit", keys: []string{"q"}, desc: "quit", dispatch: true},
 	{name: KeyErrorDetails, configKey: "error_details", keys: []string{"E"}, desc: "details", dispatch: true},
@@ -305,11 +406,17 @@ var specs = []spec{
 	{name: KeyDeleteProject, keys: []string{"D"}, desc: "delete project"},
 	{name: KeyRebindProject, keys: []string{"b"}, desc: "rebind project"},
 	{name: KeyOpenPane, configKey: "open_pane", keys: []string{"s"}, desc: "open pane", dispatch: true},
-	{name: KeySplitPane, configKey: "split_pane", keys: []string{"S"}, desc: "split pane", dispatch: true},
+	// "keep preview", not "split pane": `s` above is the split — it opens the
+	// selected tab as a new vertical-split pane — while `S` commits the live
+	// preview as a pane beside its owner (handle_panes.go). The help overlay
+	// names the same verb ("Keep the preview as a pane"); two names for one
+	// key reads as two features (#7812).
+	{name: KeySplitPane, configKey: "split_pane", keys: []string{"S"}, desc: "keep preview", dispatch: true},
 	{name: KeyHidePane, configKey: "hide_pane", keys: []string{"x"}, desc: "hide pane", dispatch: true},
 	{name: KeyPanePrev, configKey: "pane_prev", keys: []string{"left"}, desc: "prev pane", contextual: true},
 	{name: KeyPaneNext, configKey: "pane_next", keys: []string{"right"}, desc: "next pane", contextual: true},
 	{name: KeySearch, configKey: "search", keys: []string{"/"}, desc: "search", dispatch: true},
+	{name: KeyFilterRail, configKey: "filter", keys: []string{"f"}, desc: "filter", dispatch: true},
 	{name: KeyHooks, configKey: "hooks", keys: []string{"e"}, desc: "worktree hooks", dispatch: true},
 	// "C" for configure. Capital because lower-case c is taken (limit_retry) and
 	// because this is a deliberate, infrequent action rather than a navigation
@@ -333,6 +440,8 @@ var specs = []spec{
 	{name: KeyEditBackend, keys: []string{"ctrl+r"}, desc: "backend ✓"},
 	{name: KeySetAccount, keys: []string{"ctrl+o"}, desc: "account"},
 	{name: KeyEditAccount, keys: []string{"ctrl+o"}, desc: "account ✓"},
+	{name: KeySetInPlace, keys: []string{"ctrl+t"}, desc: "project checkout"},
+	{name: KeyEditInPlace, keys: []string{"ctrl+t"}, desc: "project checkout ✓"},
 	{name: KeyCancelName, keys: []string{"esc"}, desc: "cancel"},
 }
 
@@ -493,6 +602,31 @@ func RebindableActions() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// IsRebindableAction reports whether name is one of the [keys] table's
+// rebindable action names (the same set RebindableActions returns), as a
+// membership check for the config loader. discardDeadShiftRuneOverrides must
+// tell a real action from a typo before dropping the action's dead bindings:
+// an unknown action whose every binding is a dead shift+<rune> spec has to
+// stay visible so keys.ValidateOverrides can still reject it, instead of being
+// silently hidden behind the dead-key warning.
+func IsRebindableAction(name string) bool {
+	// The legal empty quoted action name ("" = "shift+a" under [keys]) is not a
+	// rebindable action — fixed specs carry configKey == "" — so without this
+	// guard the empty name would match the first fixed binding and read as
+	// "known", letting discardDeadShiftRuneOverrides delete its only binding and
+	// hide the malformed entry from keys.ValidateOverrides. RebindableActions
+	// skips empty configKeys for the same reason; mirror that filter here.
+	if name == "" {
+		return false
+	}
+	for _, sp := range specs {
+		if sp.configKey == name {
+			return true
+		}
+	}
+	return false
 }
 
 // keyClaim is one action's claim on a key string while buildMaps resolves the
@@ -706,9 +840,14 @@ func normalizeOverrides(overrides map[string][]string, byConfigKey map[string]sp
 		if _, ok := byConfigKey[action]; !ok {
 			return nil, fmt.Errorf("keys: unknown action %q (rebindable actions: %s)", action, strings.Join(RebindableActions(), ", "))
 		}
-		if len(keyList) == 0 {
-			return nil, fmt.Errorf("keys: action %q has no keys; give it a key string or a list of key strings", action)
-		}
+		// An empty key list for a KNOWN action is the explicit "disable this
+		// action" state: buildMaps treats it as overridden with no keys, so the
+		// action's defaults are suppressed and it dispatches on nothing. The
+		// loader's dead-shift-rune warn-and-skip uses it to preserve the
+		// disabled state of an action whose every binding was a dead
+		// shift+<rune> spec, instead of silently restoring its defaults on
+		// upgrade. An empty list for an UNKNOWN action never reaches this
+		// point — the byConfigKey check above rejects it first.
 		normalizedList := make([]string, 0, len(keyList))
 		for _, k := range keyList {
 			normalizedKey, ok := normalizeKeySpec(k)
@@ -723,109 +862,4 @@ func normalizeOverrides(overrides map[string][]string, byConfigKey map[string]sp
 		normalized[action] = normalizedList
 	}
 	return normalized, nil
-}
-
-// displayKeys renders runtime keys as config spellings, or compact help labels.
-// It always allocates a new list so introspection cannot mutate dispatch keys.
-func displayKeys(keyList []string, compact bool) []string {
-	parts := make([]string, len(keyList))
-	for i, k := range keyList {
-		parts[i] = k
-		if display, ok := keyDisplayNames[k]; ok {
-			parts[i] = display.config
-			if compact {
-				parts[i] = display.compact
-			}
-		}
-	}
-	return parts
-}
-
-// helpLabelFor supplies both the help overlay and menu hints.
-func helpLabelFor(keyList []string) string {
-	return strings.Join(displayKeys(keyList, true), "/")
-}
-
-// HelpLabel is the help and menu label for keyList, for a caller that narrows a
-// binding's keys and must relabel what is left.
-func HelpLabel(keyList []string) string { return helpLabelFor(keyList) }
-
-func normalizeKeySpec(s string) (string, bool) {
-	if s == "" || strings.ContainsAny(s, " \t\n") {
-		return "", false
-	}
-	rest := s
-	var ctrl, alt, shift bool
-	for {
-		switch {
-		case strings.HasPrefix(rest, "ctrl+"):
-			if ctrl {
-				return "", false
-			}
-			ctrl = true
-			rest = rest[len("ctrl+"):]
-		case strings.HasPrefix(rest, "alt+"):
-			if alt {
-				return "", false
-			}
-			alt = true
-			rest = rest[len("alt+"):]
-		case strings.HasPrefix(rest, "shift+"):
-			if shift {
-				return "", false
-			}
-			shift = true
-			rest = rest[len("shift+"):]
-		default:
-			// Bubble Tea represents Ctrl/Shift on named keys as distinct
-			// KeyTypes, not arbitrary modifier flags. Reject combinations it
-			// cannot emit; Alt can prefix every supported KeyType.
-			if namedKeys[rest] && !namedKeyModifiersSupported(rest, ctrl, shift) {
-				return "", false
-			}
-			if rest == "space" {
-				if ctrl {
-					rest = "@"
-				} else {
-					rest = " "
-				}
-			}
-			if !namedKeys[rest] && utf8.RuneCountInString(rest) != 1 {
-				return "", false
-			}
-			var b strings.Builder
-			if alt {
-				b.WriteString("alt+")
-			}
-			if ctrl {
-				b.WriteString("ctrl+")
-			}
-			if shift {
-				b.WriteString("shift+")
-			}
-			b.WriteString(rest)
-			return b.String(), true
-		}
-		if rest == "" {
-			return "", false
-		}
-	}
-}
-
-// Mirrors the modified KeyTypes in Bubble Tea v1's key.go. The table test
-// checks every namedKeys entry and modifier combination against Key.String.
-func namedKeyModifiersSupported(name string, ctrl, shift bool) bool {
-	if !ctrl && !shift {
-		return true
-	}
-	switch name {
-	case "up", "down", "left", "right", "home", "end":
-		return true
-	case "pgup", "pgdown", "space":
-		return !shift
-	case "tab":
-		return !ctrl
-	default:
-		return false
-	}
 }

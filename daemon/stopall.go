@@ -84,6 +84,28 @@ func StopOrphanDaemons(configDir string) (stopped []int, unverified []int, err e
 
 	var errs []error
 	for _, pid := range ours {
+		// Capture the daemon's process-instance identity BEFORE the
+		// verification decision so the snapshot is bound to the instance
+		// verifyScopedDaemon is about to prove ours, closing the window
+		// between verifyScopedDaemon returning and the snapshot landing: if
+		// the capture happened after verification, a PID the kernel recycled
+		// onto an unrelated process in that window would be snapshotted as the
+		// replacement, and signalClassifiedDaemon would validate and signal
+		// the replacement — exactly the recycled-PID kill the home binding is
+		// there to prevent (#4793). Capturing first binds the snapshot to the
+		// pre-verification instance; proctree.Signal then revalidates the
+		// StartID immediately before SIGTERM and SIGKILL and refuses
+		// (ErrIdentityChanged) when the PID no longer names the snapshot, so a
+		// recycled PID is not terminated. signalClassifiedDaemon returns only
+		// once the captured instance is GONE, which is the property the reset
+		// depends on: a daemon still running its shutdown flush would write
+		// instances.json back out after the wipe deleted it (#571). A zero
+		// snapshot (the classified daemon exited before the capture, or the
+		// backend could not read its identity) fails closed:
+		// signalClassifiedDaemon never falls back to a PID-only signal that
+		// could hit the recycled PID — the captured identity is the whole of
+		// the signal's safety.
+		proc := captureDaemonIdentity(pid)
 		// Re-verify at signal time. A PID is a reusable kernel handle, so a
 		// candidate can exit and its number be recycled between the scan and
 		// this line; re-reading argv is the same TOCTOU narrowing StopDaemon
@@ -91,13 +113,7 @@ func StopOrphanDaemons(configDir string) (stopped []int, unverified []int, err e
 		if verifyScopedDaemon(pid, uid, wantHome) != daemonOurs {
 			continue
 		}
-		// signalAndWait is SIGTERM, poll, then SIGKILL only if the grace expires
-		// — the same escalation StopDaemon uses, so a daemon stopped here still
-		// gets to run its SaveInstances() handler (#571). It returns only once
-		// the process is GONE, which is the property the reset depends on: a
-		// daemon still running its shutdown flush would write instances.json
-		// back out after the wipe deleted it.
-		if err := signalAndWait(pid); err != nil {
+		if err := signalClassifiedDaemon(pid, proc); err != nil {
 			errs = append(errs, fmt.Errorf("stop daemon pid %d: %w", pid, err))
 			continue
 		}
@@ -185,7 +201,7 @@ func AssertNoLiveDaemon(configDir string) error {
 	return nil
 }
 
-// pidArgs renders PIDs as command arguments. Separate from formatPIDList, which
+// pidArgs renders PIDs as command arguments. Separate from FormatPIDList, which
 // renders them as prose ("41234, 41255") — a comma is fine in a sentence and
 // wrong in an argv.
 func pidArgs(pids []int) []string {
@@ -207,7 +223,7 @@ func pidArgs(pids []int) []string {
 // (#1978).
 func ownDaemonRefusal(pids []int) error {
 	return fmt.Errorf("af daemon(s) still running for this AF home: %s; stop them and re-run — %s",
-		formatPIDList(pids), shellsuggest.Command("kill", pidArgs(pids)...))
+		FormatPIDList(pids), shellsuggest.Command("kill", pidArgs(pids)...))
 }
 
 // unverifiedDaemonRefusal is the refusal for daemons whose AF home could NOT be
@@ -231,7 +247,7 @@ func unverifiedDaemonRefusal(pids []int) error {
 	return fmt.Errorf("af daemon process(es) whose AF home could not be verified are still running: %s; "+
 		"af did not stop them because it could not prove which home they serve, and stopping the wrong "+
 		"one takes down another home's daemon — %s, then stop whichever serves this AF home and re-run",
-		formatPIDList(pids), inspectDaemonHomeAdvice(pids))
+		FormatPIDList(pids), inspectDaemonHomeAdvice(pids))
 }
 
 // inspectDaemonHomeAdvice names a way to see which AF home each daemon serves.

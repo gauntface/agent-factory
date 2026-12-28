@@ -15,6 +15,12 @@ on:
   # that suppression. No `paths:` filter applies to a dispatch, so it always runs.
   workflow_dispatch:
 
+concurrency:
+  # A newer master push supersedes a stale run: the tip is the question. Keyed on
+  # workflow + ref, so PRs, merge_group entries and master never share a group.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # Read-only: workflow only checks out source, runs tests, and uploads artifacts (artifact upload uses the Actions API, not repo contents).
 permissions:
   contents: read
@@ -22,7 +28,8 @@ permissions:
 jobs:
   build:
     name: Build Binary and Test
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 until #6281 (26.04 compatibility) lands.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         goos: [linux, darwin]
@@ -45,6 +52,7 @@ jobs:
     # Routed through scripts/ci-apt-install.sh so a third-party source in the
     # runner image cannot fail this step by failing the update (#3774).
     - name: Install zsh
+      timeout-minutes: 25
       run: scripts/ci-apt-install.sh zsh
 
     # Every matrix cell runs this step on the amd64 ubuntu runner — GOOS/GOARCH are

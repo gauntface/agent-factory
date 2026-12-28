@@ -24,6 +24,21 @@ func remoteTarget(t *testing.T) {
 	t.Cleanup(func() { apiclient.FlagDaemonURL = prev })
 }
 
+// localTarget pins every remote-target input empty for the duration of a test:
+// the flag and both AF_DAEMON_* spellings. A test that assumes the local unix
+// socket must not silently become a remote dial when the environment exports
+// AF_DAEMON_URL/AF_DAEMON_TOKEN — a live callback env does exactly that (#8298).
+// The saved target is left alone: it lives under AGENT_FACTORY_HOME, which the
+// calling fixtures already redirect to a temp dir.
+func localTarget(t *testing.T) {
+	t.Helper()
+	prevURL, prevToken := apiclient.FlagDaemonURL, apiclient.FlagDaemonToken
+	apiclient.FlagDaemonURL, apiclient.FlagDaemonToken = "", ""
+	t.Cleanup(func() { apiclient.FlagDaemonURL, apiclient.FlagDaemonToken = prevURL, prevToken })
+	t.Setenv("AF_DAEMON_URL", "")
+	t.Setenv("AF_DAEMON_TOKEN", "")
+}
+
 // stubSnapshot swaps snapshotViaDaemon for the duration of a test so the
 // list/get/whoami read paths can be exercised against a canned daemon snapshot
 // (or a forced ErrDaemonUnavailable) without a live daemon (#1029 PR 2). The
@@ -65,7 +80,7 @@ func titlesOf(data []session.InstanceData) []string {
 // live snapshot verbatim (scoping the request by repoID) and never consults
 // disk when a daemon is reachable.
 func TestListSessions_DaemonUp(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 
 	// Disk holds DIFFERENT data so a result matching the snapshot proves the
 	// live path won and disk was not read.
@@ -98,7 +113,7 @@ func TestListSessions_DaemonUp(t *testing.T) {
 // the list path falls back to disk, aggregates across repos, and sorts the
 // result by the daemon's (repoID, title) key so both sources agree.
 func TestListSessions_DiskFallbackNoDaemon(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	// Two repos, titles deliberately out of order within and across repos.
@@ -131,7 +146,7 @@ func TestListSessions_DiskFallbackNoDaemon(t *testing.T) {
 // TestListSessions_DiskFallbackRepoScoped verifies the repo-scoped disk fallback
 // reads only the requested repo and sorts by title.
 func TestListSessions_DiskFallbackRepoScoped(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	aJSON, err := json.Marshal([]session.InstanceData{{Title: "z"}, {Title: "m"}, {Title: "a"}})
@@ -155,7 +170,7 @@ func TestListSessions_DiskFallbackRepoScoped(t *testing.T) {
 }
 
 func TestListSessions_DiskFallbackSanitizesArchiveStorageMetadata(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 	branchCreatedByUs := true
 	stored := session.InstanceData{
@@ -206,8 +221,116 @@ func TestListSessions_DiskFallbackSanitizesArchiveStorageMetadata(t *testing.T) 
 	}
 }
 
+// TestListSessions_DiskFallbackRestoresRelocationRecoveryOriginals verifies the
+// disk-fallback read path reverses the rollback-safe ownership projection that
+// ForStorage writes for a row carrying an UNRESOLVED worktree relocation
+// recovery, in both recovery shapes the persistence layer can emit:
+//
+//   - the plain shape (State = relocation_stalled), whose originals live in
+//     OriginalExternalWorktree / OriginalBranchCreatedByUs /
+//     OriginalStartupStateUnknown.
+//   - the cleanup-lifecycle shape (CleanupReady), which ForStorage projects to
+//     claim_stale + CleanupLifecycle and whose originals move into the
+//     CleanupOriginal* fields.
+//
+// For either shape a non-archived LiveLost row whose true ownership is known
+// (af-created worktree, StartupStateUnknown=false) must read back through the
+// disk fallback with its real ownership, and the fleet watch verdict must be
+// `lost` (recover with `af sessions restore`) — not `unknown` ("inspect it and
+// remove it explicitly"), which the ForStorage projection would force without
+// the restore.
+func TestListSessions_DiskFallbackRestoresRelocationRecoveryOriginals(t *testing.T) {
+	falseVal := false
+	trueVal := true
+	shapes := []struct {
+		name     string
+		recovery *session.GitWorktreeRelocationRecoveryData
+	}{
+		{
+			name: "plain",
+			recovery: &session.GitWorktreeRelocationRecoveryData{
+				State:                       sessiongit.RelocationRecoveryStalled,
+				OriginalExternalWorktree:    &falseVal,
+				OriginalBranchCreatedByUs:   &trueVal,
+				OriginalStartupStateUnknown: &falseVal,
+			},
+		},
+		{
+			name: "cleanup_lifecycle",
+			recovery: &session.GitWorktreeRelocationRecoveryData{
+				State:                       sessiongit.RelocationRecoveryCleanupReady,
+				OriginalExternalWorktree:    &falseVal,
+				OriginalBranchCreatedByUs:   &trueVal,
+				OriginalStartupStateUnknown: &falseVal,
+			},
+		},
+	}
+
+	for _, tc := range shapes {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempConfig(t)
+			stubSnapshot(t, daemonUnavailable)
+
+			stored := session.InstanceData{
+				Title: "recover-me", Status: session.Lost, Liveness: session.LiveLost,
+				Worktree: session.GitWorktreeData{
+					RepoPath: "/repos/project", WorktreePath: "/wt/recover-me",
+					BranchName: "af/recover-me", ExternalWorktree: false,
+					BranchCreatedByUs:  &trueVal,
+					RelocationRecovery: tc.recovery,
+				},
+			}.ForStorage()
+			if stored.ArchiveReport != nil {
+				t.Fatal("precondition: fixture projected an archive report; this regression is for the standalone relocation fence")
+			}
+			if !stored.StartupStateUnknown || !stored.Worktree.ExternalWorktree {
+				t.Fatalf("precondition: fixture is not a relocation-recovery fenced storage projection: startup_unknown=%v external=%v",
+					stored.StartupStateUnknown, stored.Worktree.ExternalWorktree)
+			}
+			if stored.Worktree.BranchCreatedByUs == nil || *stored.Worktree.BranchCreatedByUs {
+				t.Fatal("precondition: fixture did not project branch ownership to user-owned")
+			}
+
+			raw, err := json.Marshal([]session.InstanceData{stored})
+			if err != nil {
+				t.Fatalf("marshal storage fixture: %v", err)
+			}
+			if err := config.SaveRepoInstances("repo-a", raw); err != nil {
+				t.Fatalf("save storage fixture: %v", err)
+			}
+
+			got, err := listSessions("repo-a")
+			if err != nil {
+				t.Fatalf("listSessions disk fallback: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("got %d sessions, want 1", len(got))
+			}
+			view := got[0]
+			if view.StartupStateUnknown {
+				t.Fatalf("disk fallback leaked the compatibility-only startup_state_unknown flag for a %s recovery row", tc.name)
+			}
+			if view.Worktree.ExternalWorktree {
+				t.Fatalf("disk fallback leaked the compatibility-only external_worktree flag for a %s recovery row", tc.name)
+			}
+			if view.Worktree.BranchCreatedByUs == nil || !*view.Worktree.BranchCreatedByUs {
+				t.Fatalf("disk fallback did not restore af-created branch ownership for a %s recovery row", tc.name)
+			}
+
+			reason, detail := classifyWatchStop(view)
+			if reason != watchStopLost {
+				t.Fatalf("fleet watch verdict = %q, want %q; the disk fallback must report the row's real liveness, not the projected unknown verdict. detail=%q",
+					reason, watchStopLost, detail)
+			}
+			if !strings.Contains(detail, "af sessions restore") {
+				t.Fatalf("fleet watch lost detail = %q, want the restore instruction", detail)
+			}
+		})
+	}
+}
+
 func TestListSessions_DiskFallbackProjectsIdleReason(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	stored := session.InstanceData{
@@ -235,7 +358,7 @@ func TestListSessions_DiskFallbackProjectsIdleReason(t *testing.T) {
 }
 
 func TestDirectDiskFallbacksProjectIdleReason(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	attemptedAt := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 	stored := session.InstanceData{
 		Title:                    "worker",
@@ -270,7 +393,7 @@ func TestDirectDiskFallbacksProjectIdleReason(t *testing.T) {
 // TestListSessions_DiskFallbackCorruptLoud verifies the loud corrupt-file
 // behavior (#730) is preserved on the disk fallback path.
 func TestListSessions_DiskFallbackCorruptLoud(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	stubSnapshot(t, daemonUnavailable)
 
@@ -288,11 +411,15 @@ func TestListSessions_DiskFallbackCorruptLoud(t *testing.T) {
 }
 
 // TestGetSessionByTitle_DaemonUp verifies get resolves from the live snapshot,
-// and that a miss against a reachable daemon returns not-found without reading
-// disk (the daemon is authoritative).
+// that a snapshot miss widens to the disk scan — a persisted row can be absent
+// from the snapshot while refresh or materialization is still catching up, so
+// it resolves rather than claiming no project holds it (#6882), mirroring the
+// daemon's own in-memory-miss-then-disk resolver — and that a title held by
+// neither reports the not-found sentinel.
 func TestGetSessionByTitle_DaemonUp(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	// Disk holds the title so a "not found" proves disk was not consulted.
+	useTempConfig(t)
+	// Disk holds a title the snapshot does not: the snapshot-miss disk union
+	// must resolve it.
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "ghost"}})
 	if err != nil {
 		t.Fatalf("marshal disk: %v", err)
@@ -312,9 +439,17 @@ func TestGetSessionByTitle_DaemonUp(t *testing.T) {
 		t.Fatalf("got %q, want two", got.Title)
 	}
 
-	_, _, err = getSessionByTitle("ghost")
+	got, _, err = getSessionByTitle("ghost")
+	if err != nil {
+		t.Fatalf("getSessionByTitle(ghost) disk-union: %v", err)
+	}
+	if got.Title != "ghost" {
+		t.Fatalf("got %q, want ghost", got.Title)
+	}
+
+	_, _, err = getSessionByTitle("absent")
 	if err == nil {
-		t.Fatalf("expected not-found for a title absent from the live snapshot")
+		t.Fatalf("expected not-found for a title held by neither snapshot nor disk")
 	}
 	if !errors.Is(err, errTitleNotFound) {
 		t.Fatalf("expected errTitleNotFound sentinel, got: %v", err)
@@ -324,7 +459,7 @@ func TestGetSessionByTitle_DaemonUp(t *testing.T) {
 // TestGetSessionByTitle_DiskFallback verifies get falls back to the disk scan
 // when no daemon is reachable.
 func TestGetSessionByTitle_DiskFallback(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "findme"}})
@@ -347,7 +482,7 @@ func TestGetSessionByTitle_DiskFallback(t *testing.T) {
 // TestWhoamiSession_DaemonUp verifies whoami matches TmuxName against the live
 // snapshot.
 func TestWhoamiSession_DaemonUp(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// Disk holds a different TmuxName so a match must have come from the snapshot.
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "d", TmuxName: "af_disk"}})
 	if err != nil {
@@ -376,7 +511,7 @@ func TestWhoamiSession_DaemonUp(t *testing.T) {
 // TestWhoamiSession_DiskFallback verifies whoami falls back to the disk scan
 // when no daemon is reachable.
 func TestWhoamiSession_DiskFallback(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	stubSnapshot(t, daemonUnavailable)
 
 	diskJSON, err := json.Marshal([]session.InstanceData{{Title: "mine", TmuxName: "af_mine_agent"}})
@@ -428,6 +563,7 @@ func TestSnapshotRead_RemoteVsLocalBranch(t *testing.T) {
 	})
 
 	t.Run("local permits disk fallback", func(t *testing.T) {
+		localTarget(t)
 		stubSnapshot(t, func(daemon.SnapshotRequest) ([]session.InstanceData, error) { return nil, snapErr })
 		_, _, fallBack, err := snapshotRead(daemon.SnapshotRequest{})
 		if !errors.Is(err, snapErr) {
@@ -460,7 +596,7 @@ func TestSnapshotRead_RemoteVsLocalBranch(t *testing.T) {
 // TestGetSessionByTitleInScope_RemoteTargetSurfacesError verifies a remote 401
 // surfaces even though a matching session sits on local disk (#1679, #1681).
 func TestGetSessionByTitleInScope_RemoteTargetSurfacesError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	authErr := errors.New("unauthorized: invalid bearer token")
@@ -486,7 +622,7 @@ func TestGetSessionByTitleInScope_RemoteTargetSurfacesError(t *testing.T) {
 // TestGetSessionByTitleInScope_RemoteTargetSurfacesNetworkError verifies an
 // unreachable remote daemon surfaces its network error, not "instance not found".
 func TestGetSessionByTitleInScope_RemoteTargetSurfacesNetworkError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	netErr := errors.New("dial tcp 10.0.0.1:443: connect: connection refused")
@@ -510,7 +646,7 @@ func TestGetSessionByTitleInScope_RemoteTargetSurfacesNetworkError(t *testing.T)
 // (unix-socket) target still falls back to disk on snapshot error exactly as
 // before — the fix must not disturb local behavior.
 func TestGetSessionByTitleInScope_LocalDiskFallbackUnchanged(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// FlagDaemonURL empty => local target.
 	stubSnapshot(t, daemonUnavailable)
 
@@ -531,7 +667,7 @@ func TestGetSessionByTitleInScope_LocalDiskFallbackUnchanged(t *testing.T) {
 // TestWhoamiSession_RemoteTargetSurfacesError verifies whoami surfaces a remote
 // 401 even though a matching TmuxName sits on local disk (#1681).
 func TestWhoamiSession_RemoteTargetSurfacesError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	authErr := errors.New("unauthorized: invalid bearer token")
@@ -554,7 +690,7 @@ func TestWhoamiSession_RemoteTargetSurfacesError(t *testing.T) {
 // TestWhoamiSession_RemoteTargetSurfacesNetworkError verifies an unreachable
 // remote daemon surfaces its network error from whoami, not "no session found".
 func TestWhoamiSession_RemoteTargetSurfacesNetworkError(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	remoteTarget(t)
 
 	netErr := errors.New("dial tcp 10.0.0.1:443: connect: connection refused")
@@ -578,7 +714,7 @@ func TestWhoamiSession_RemoteTargetSurfacesNetworkError(t *testing.T) {
 // resolves whoami from disk on snapshot error (mirrors TestWhoamiSession_DiskFallback,
 // paired here with the remote cases to document the intended contrast).
 func TestWhoamiSession_LocalDiskFallbackUnchanged(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	// FlagDaemonURL empty => local target.
 	stubSnapshot(t, daemonUnavailable)
 

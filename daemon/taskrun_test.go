@@ -103,9 +103,22 @@ func TestRunTask_RefusesDisabledTask(t *testing.T) {
 
 // setupTaskRepo creates a throwaway git repo so config.RepoFromPath inside
 // the delivery path succeeds. Returns the repo path.
+// resolvedTempDir is t.TempDir() with symlinks resolved AT CREATION. macOS hands
+// out /var/folders/…, and /var is a symlink to /private/var; production records
+// the physical path, so a test that asserts on a path derived from an unresolved
+// root compares /var/… against /private/var/… (#6279).
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
+}
+
 func setupTaskRepo(t *testing.T) string {
 	t.Helper()
-	repo := filepath.Join(t.TempDir(), "repo")
+	repo := filepath.Join(resolvedTempDir(t), "repo")
 	cloneRepoTemplate(t, repo)
 	return repo
 }
@@ -141,7 +154,7 @@ func stubTaskDelivery(t *testing.T) (*[]CreateSessionRequest, *[]DeliverPromptRe
 			return taskPromptDeliveryResult{}, err
 		}
 		if exists {
-			return taskPromptDeliveryResult{status: "sent"}, nil
+			return taskPromptDeliveryResult{status: "sent", deliveryStatus: session.PromptDelivered}, nil
 		}
 		return taskPromptDeliveryResult{status: "started"}, nil
 	}
@@ -162,7 +175,7 @@ func TestDeliverTaskPromptCarriesRetainedRepoBinding(t *testing.T) {
 		TargetSession: "worker", Program: "claude",
 	}
 
-	_, err := deliverTaskPrompt(&tk, "run it", false)
+	_, _, err := deliverTaskPromptRun(&tk, "run it", false, new(task.RunKey))
 	if err != nil {
 		t.Fatalf("deliverTaskPrompt: %v", err)
 	}
@@ -182,7 +195,7 @@ func TestDeliverTaskPromptCarriesOriginForLegacyTarget(t *testing.T) {
 		ID: "legacy03", ProjectPath: repoPath, TargetSession: "worker", Program: "claude",
 	}
 
-	_, err := deliverTaskPrompt(&tk, "run it", false)
+	_, _, err := deliverTaskPromptRun(&tk, "run it", false, new(task.RunKey))
 	if err != nil {
 		t.Fatalf("deliverTaskPrompt: %v", err)
 	}
@@ -203,7 +216,7 @@ func TestCreateTaskSessionCarriesRetainedRepoBinding(t *testing.T) {
 		ID: "bound002", ProjectPath: repoPath, RepoID: boundRepoID, Program: "claude",
 	}
 
-	_, err := deliverTaskPrompt(&tk, "run it", false)
+	_, _, err := deliverTaskPromptRun(&tk, "run it", false, new(task.RunKey))
 	if err != nil {
 		t.Fatalf("deliverTaskPrompt: %v", err)
 	}
@@ -224,7 +237,7 @@ func TestCreateTaskBindingRefusalIsNotAttempted(t *testing.T) {
 	t.Cleanup(func() { createSessionForTask = origCreate })
 	tk := task.Task{ID: "bound003", ProjectPath: setupTaskRepo(t), RepoID: "repo-a"}
 
-	_, err := deliverTaskPrompt(&tk, "run it", false)
+	_, _, err := deliverTaskPromptRun(&tk, "run it", false, new(task.RunKey))
 	if !errors.Is(err, errNotAttempted) {
 		t.Fatalf("binding refusal = %v, want not-attempted classification", err)
 	}
@@ -278,7 +291,7 @@ func TestDeliverTaskPrompt_CreatesSessionWithoutTarget(t *testing.T) {
 	creates, delivers := stubTaskDelivery(t)
 
 	tsk := &task.Task{ID: "ffff0002", Name: "nightly", Prompt: "do it", CronExpr: "0 3 * * *", ProjectPath: repo, Enabled: true}
-	status, err := deliverTaskPrompt(tsk, tsk.Prompt, true)
+	status, _, err := deliverTaskPromptRun(tsk, tsk.Prompt, true, new(task.RunKey))
 	if err != nil {
 		t.Fatalf("deliverTaskPrompt: %v", err)
 	}
@@ -310,7 +323,7 @@ func TestDeliverTaskPrompt_SendsIntoExistingTargetSession(t *testing.T) {
 	seedTargetSession(t, repo, "captain")
 
 	tsk := &task.Task{ID: "ffff0003", Name: "gh-issues", Prompt: "Triage: {{line}}", WatchCmd: "watch.sh", TargetSession: "captain", ProjectPath: repo, Enabled: true}
-	status, err := deliverTaskPrompt(tsk, "Triage: new issue", true)
+	status, _, err := deliverTaskPromptRun(tsk, "Triage: new issue", true, new(task.RunKey))
 	if err != nil {
 		t.Fatalf("deliverTaskPrompt: %v", err)
 	}
@@ -340,7 +353,7 @@ func TestDeliverTaskPrompt_AutoCreatesMissingTargetSession(t *testing.T) {
 	creates, delivers := stubTaskDelivery(t)
 
 	tsk := &task.Task{ID: "ffff0004", Name: "gh-issues", WatchCmd: "watch.sh", TargetSession: "captain", ProjectPath: repo, Program: "claude", Enabled: true}
-	status, err := deliverTaskPrompt(tsk, "new issue #9", true)
+	status, _, err := deliverTaskPromptRun(tsk, "new issue #9", true, new(task.RunKey))
 	if err != nil {
 		t.Fatalf("deliverTaskPrompt: %v", err)
 	}

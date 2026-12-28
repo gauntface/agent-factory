@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -137,6 +139,57 @@ func TestKillSession_UnrecordableKill_AbortsBeforeTeardown(t *testing.T) {
 	if _, err := manager.KillSession(KillSessionRequest{Title: "unrecordable", RepoID: repoID}); err != nil {
 		t.Fatalf("retry after the write recovered must succeed, got: %v", err)
 	}
+}
+
+// TestKillSession_TombstoneFailureRestoresDischargedRecovery: the destruction
+// admission's DISCHARGE is an in-memory mutation that lands BEFORE the commit
+// point — a cleanup_ready record whose only authorized directory is
+// conclusively absent leaves the live worktree at admission, while the durable
+// row still carries it until the tombstone persists the discharge. When the
+// tombstone write fails the kill aborts — and the instance must reinstate the
+// discharged record, or this process's instance sits record-free against a row
+// that still guards the path by identity: a directory appearing there later
+// would be adopted without the identity check the row would have imposed
+// (Codex on #6333).
+func TestKillSession_TombstoneFailureRestoresDischargedRecovery(t *testing.T) {
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "discharge-abort")
+
+	// A cleanup_ready record over an archived directory that is then deleted
+	// outside af: the admission proves it conclusively absent and discharges it
+	// from the live worktree before the tombstone.
+	repoPath := inst.GetRepoPath()
+	if repoPath == "" {
+		repoPath = inst.Path
+	}
+	require.NotEmpty(t, repoPath)
+	archive := filepath.Join(t.TempDir(), "archive")
+	require.NoError(t, os.Mkdir(archive, 0o755))
+	recovery := preparedCleanupRecovery(t, repoPath, archive, "discharge-abort")
+	require.NoError(t, os.RemoveAll(archive))
+	gw, err := git.NewGitWorktreeFromStorage(repoPath, archive, "discharge-abort", "af/discharge-abort", "", false, true)
+	require.NoError(t, err)
+	require.NoError(t, gw.RestoreRelocationRecovery(recovery))
+	inst.SetGitWorktreeForTest(gw)
+
+	prev := killTombstonePersist
+	killTombstonePersist = func(string, session.InstanceData) error {
+		return fmt.Errorf("instances lock is held by another process")
+	}
+	t.Cleanup(func() { killTombstonePersist = prev })
+
+	_, err = manager.KillSession(KillSessionRequest{Title: "discharge-abort", RepoID: repoID})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "retry")
+
+	// The aborted kill reinstates the discharged record: the durable row still
+	// holds it, so the in-memory instance must too.
+	got, held := inst.WorktreeRelocationRecovery()
+	require.True(t, held, "an aborted kill must reinstate the recovery record its admission discharged")
+	require.Equal(t, git.RelocationRecoveryCleanupReady, got.State)
+	require.Equal(t, recovery.Device, got.Device)
+	require.Equal(t, recovery.Inode, got.Inode)
+	require.Equal(t, recovery.CleanupGeneration, got.CleanupGeneration,
+		"the reinstated record must keep the identity fence the durable row still carries")
 }
 
 // TestFinishUserKill_UnsafeTeardown_KeepsTheRecordForRetry: the tombstone finisher
@@ -326,6 +379,47 @@ func TestPersistKillTombstone_ConcurrentPollWrite_TombstoneSurvives(t *testing.T
 	}
 }
 
+// TestPersistKillTombstone_SerializesWithTheRowWriteLock is the #5571 W11
+// finding on the tombstone side: the pause/resume checkpoints snapshot and
+// persist under the repo ROW-WRITE lock WITHOUT the start lock, so a
+// tombstone written only under the start lock could be overtaken by a pause
+// callback that snapshotted userKilled=false — erasing the commit on disk
+// and leaving a paused, resumable row where a kill was committed.
+//
+// The fix must serialize the tombstone writer on that same row lock. The
+// deterministic check is the blocking itself: hold the row lock and the
+// tombstone write cannot complete until it is released.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: persistKillTombstone takes only the
+// start lock, so it completes while the row lock is held.
+func TestPersistKillTombstone_SerializesWithTheRowWriteLock(t *testing.T) {
+	backend := &raceBackend{}
+	manager, repoID, inst := installRaceBackend(t, backend, "rowlock")
+
+	rowLock := manager.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+
+	done := make(chan error, 1)
+	go func() { done <- manager.persistKillTombstone(repoID, inst, nil) }()
+
+	select {
+	case err := <-done:
+		rowLock.Unlock()
+		t.Fatalf("the tombstone write completed while a pause checkpoint held the row lock (err=%v): "+
+			"its snapshot+write is not serialized against pause/resume persists, so a stale "+
+			"userKilled=false row can land after the commit", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	rowLock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("persistKillTombstone: %v", err)
+	}
+	if rec := recordFor(t, repoID, "rowlock"); rec == nil || !rec.UserKilled {
+		t.Fatal("the tombstone never committed")
+	}
+}
+
 // TestKillSession_GhostWorktreeTimeout_RetainsTheRecord is round-3 finding (2):
 // the third instance of the orphaning class.
 //
@@ -398,10 +492,11 @@ func TestKillSession_GhostDeletionRetainsLegacyAccountLimitEvidence(t *testing.T
 	if _, err := manager.KillSession(KillSessionRequest{Title: "legacy-limit", RepoID: repoID}); err != nil {
 		t.Fatalf("KillSession: %v", err)
 	}
-	observations, err := loadAccountLimitLedger()
+	evidence, err := loadAccountLimitLedger()
 	if err != nil {
 		t.Fatalf("load retained account-limit evidence: %v", err)
 	}
+	observations := evidence.Observations
 	if len(observations) != 1 || observations[0].Agent != tmux.ProgramClaude ||
 		observations[0].Account != "work" || !observations[0].ResetAt.Equal(resetAt) {
 		t.Fatalf("retained observations = %+v, want legacy claude/work limit through %v", observations, resetAt)
@@ -581,7 +676,7 @@ func TestFailedCreateCleanupRetryPublishesRemoval(t *testing.T) {
 // PRE-FIX BEHAVIOR THIS REPRODUCES: deleteSessionRecord refuses and the record
 // survives forever.
 func TestDeleteSessionRecord_EndpointDeadButWorkspaceGone_ClearsTheTombstone(t *testing.T) {
-	manager, repoID, _ := installRaceBackend(t, &raceBackend{}, "remote-ish")
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "remote-ish")
 
 	// The record must EXIST first, or "it is gone" below passes vacuously and this
 	// test would keep reporting success against a fixture that stopped writing one.
@@ -590,7 +685,7 @@ func TestDeleteSessionRecord_EndpointDeadButWorkspaceGone_ClearsTheTombstone(t *
 	}
 
 	endpointDead := fmt.Errorf("kill agent: dial tcp: connection refused")
-	deleted, err := manager.deleteSessionRecord(repoID, "remote-ish", "", endpointDead, session.InstanceData{})
+	deleted, err := manager.deleteSessionRecord(repoID, "remote-ish", inst.ID, endpointDead, session.InstanceData{})
 
 	if err != nil {
 		t.Fatalf("a teardown error that is NOT about workspace state must not block the delete: the "+
@@ -619,10 +714,10 @@ func TestDeleteSessionRecord_EndpointDeadButWorkspaceGone_ClearsTheTombstone(t *
 // direction: narrowing the taxonomy must not let a genuinely-unknown teardown
 // through. This is the case where the workspace may still be on disk.
 func TestDeleteSessionRecord_UnknownState_StillBlocks(t *testing.T) {
-	manager, repoID, _ := installRaceBackend(t, &raceBackend{}, "unknown-state")
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "unknown-state")
 
 	unknown := fmt.Errorf("kill %q: tab %q: %w", "unknown-state", "agent", session.ErrPaneMayBeLive)
-	deleted, err := manager.deleteSessionRecord(repoID, "unknown-state", "", unknown, session.InstanceData{})
+	deleted, err := manager.deleteSessionRecord(repoID, "unknown-state", inst.ID, unknown, session.InstanceData{})
 
 	if err == nil {
 		t.Fatal("an unknown-STATE teardown must still block the record delete: the workspace may " +
@@ -637,13 +732,13 @@ func TestDeleteSessionRecord_UnknownState_StillBlocks(t *testing.T) {
 }
 
 func TestDeleteSessionRecord_DiscardsUnkeyedLimitEvidence(t *testing.T) {
-	manager, repoID, _ := installRaceBackend(t, &raceBackend{}, "malformed-evidence")
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "malformed-evidence")
 	evidence := session.InstanceData{AccountLimitObservations: []session.AccountLimitObservationData{
 		{Agent: "", Account: "work", ResetAt: time.Now().Add(time.Hour)},
 		{Agent: "claude", Account: "", ResetAt: time.Now().Add(time.Hour)},
 	}}
 
-	deleted, err := manager.deleteSessionRecord(repoID, "malformed-evidence", "", nil, evidence)
+	deleted, err := manager.deleteSessionRecord(repoID, "malformed-evidence", inst.ID, nil, evidence)
 	require.NoError(t, err,
 		"evidence without a complete agent/account key cannot exclude an identity and must not retain a completed teardown forever")
 	require.True(t, deleted)

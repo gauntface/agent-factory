@@ -31,13 +31,21 @@ import (
 // PaneStateKnown alongside "error killing tmux session" is not a mixed signal
 // the caller can weigh — it is a licence to delete.
 
+// unmarkedShowEnvironmentCase is a fake tmux script's case arm answering
+// show-environment as tmux does for a session with no AF_HOME marker: the
+// targeted query names the variable unknown, the untargeted one succeeds. The
+// #8109 home check then keeps the session as this home's.
+const unmarkedShowEnvironmentCase = "show-environment) [ $# -ge 4 ] && { echo \"unknown variable: $4\" >&2; exit 1; }; exit 0 ;;\n"
+
 // scriptedTmuxOnPath installs a fake tmux whose behaviour per subcommand is
 // given by the caller, so a test can stage the exact combination of answers that
-// a real wedged/permission-refusing server would produce.
+// a real wedged/permission-refusing server would produce. Unless the body says
+// otherwise, show-environment answers as tmux does for an unmarked session, so
+// the #8109 home check keeps it as this home's.
 func scriptedTmuxOnPath(t *testing.T, body string) {
 	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\ncase \"$1\" in\n" + body + "\n*) exit 97 ;;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1\" in\n" + body + "\n" + unmarkedShowEnvironmentCase + "*) exit 97 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake tmux: %v", err)
 	}
@@ -354,7 +362,11 @@ func TestVanishedSessionIgnoresAnotherHomesProcess(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
 	const name = "af_vanished_foreign"
-	foreign := spawnMarkedProcess(t, name, filepath.Join(t.TempDir(), "some-other-home"))
+	// The foreign home must EXIST: a marker naming an unstat-able path is
+	// homeUnproven — which under #7435 refuses rather than skips — while a
+	// home that stats to a different directory is homeForeign and skipped
+	// silently. A foreign AF home in the real world is a real directory.
+	foreign := spawnMarkedProcess(t, name, t.TempDir())
 
 	scriptedTmuxOnPath(t, `
 display-message) exit 0 ;;
@@ -396,53 +408,86 @@ has-session)     exit 1 ;;`)
 	}
 }
 
-// spawnMarkedProcess starts a child carrying AF_SESSION=<name> and returns its
-// pid, cleaned up by the test.
+// spawnMarkedProcess starts an ORPHANED process carrying AF_SESSION=<name>
+// and returns its identity, cleaned up by the test.
+//
+// The orphan shape is load-bearing (#7435 R2): a marked process still
+// descending from the test reaper is positively placed in the reaper's own
+// subtree — protectReasonSelfSubtree — and excluded as proven-foreign
+// (named in the log, never blocking, #7484 item 1), exactly the way
+// signalling spares it. These tests exist to check the marker verdicts a
+// sweep reaches only for processes it cannot otherwise place, so the marked
+// process must outlive an intermediate sh and reparent above the reaper's
+// subtree: its ancestry then ends at init, unattributable — the survivor
+// shape the sweep must classify on markers alone.
 func spawnMarkedProcess(t *testing.T, sessionName, afHome string) proctree.Process {
 	t.Helper()
-	c := exec.Command("sleep", "300")
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "marked.pid")
 	// A CLEAN env, not os.Environ(). processEnvValue returns the FIRST match, and
 	// this test binary runs inside a real af session — so inheriting the ambient
 	// environment puts THAT session's AF_SESSION ahead of the one appended here,
 	// and the child reads as belonging to the developer's session instead of the
 	// fixture's. Measured: the sweep then reported live pids from the running
 	// session rather than the spawned child.
-	c.Env = []string{"PATH=" + os.Getenv("PATH"), EnvMarkerSession + "=" + sessionName}
-	if afHome != "" {
-		c.Env = append(c.Env, EnvMarkerHome+"="+afHome)
+	env := []string{"PATH=" + os.Getenv("PATH"),
+		EnvMarkerSession + "=" + sessionName,
+		EnvMarkerGeneration + "=" + sessionName + "-gen",
 	}
-	// Its OWN kernel session, because the sweep expands a matched process to its
-	// SID members — which is scoped in production precisely because tmux makes a
-	// pane root a session leader (see CaptureSessionProcessTrees). A child that
-	// merely inherits the test runner's SID is not that shape: measured, the
-	// expansion then pulled in the developer's live af session processes and the
-	// fixture indicted them instead of its own child.
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := c.Start(); err != nil {
+	if afHome != "" {
+		env = append(env, EnvMarkerHome+"="+afHome)
+	}
+	// The intermediate sh backgrounds the escapee and exits; c.Run returns once
+	// sh is dead, so the marked process is already reparented when this
+	// returns. The escapee setsid's into its OWN kernel session before
+	// publishing its pid, because the sweep expands a matched process to its
+	// SID members — which is scoped in production precisely because tmux makes
+	// a pane root a session leader (see CaptureSessionProcessTrees). A child
+	// that merely inherits the test runner's SID is not that shape: measured,
+	// the expansion then pulled in the developer's live af session processes
+	// and the fixture indicted them instead of its own child.
+	c := exec.Command("sh", "-c",
+		"'"+os.Args[0]+"' '"+markedEscapeeArg+"' '"+pidFile+"' </dev/null >/dev/null 2>&1 &")
+	c.Env = env
+	if err := c.Run(); err != nil {
 		t.Fatalf("spawn marked process: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = c.Process.Kill()
-		_, _ = c.Process.Wait()
-	})
-	// The scan reads /proc/<pid>/environ; wait until it is readable, then take the
-	// full process IDENTITY. A bare pid is not enough for later liveness checks:
-	// AliveSame compares (PID, StartID), so a fabricated Process{PID: n} reports
-	// "not alive" for a perfectly live process — which made an earlier version of
-	// these assertions pass vacuously.
+	// The escapee publishes its own pid only after setsid and SIGHUP protection
+	// — the same handshake spawnMarkedSessionWithEscapee relies on. Take the
+	// full process IDENTITY once it lands: a bare pid is not enough for later
+	// liveness checks, because AliveSame compares (PID, StartID) and a
+	// fabricated Process{PID: n} reports "not alive" for a perfectly live
+	// process — which made an earlier version of these assertions pass
+	// vacuously.
+	var marked proctree.Process
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if env, err := proctree.Environ(c.Process.Pid); err == nil {
-			if v, ok := processEnvValue(env, EnvMarkerSession); ok && v == sessionName {
-				p, lookupErr := proctree.Lookup(c.Process.Pid)
-				if lookupErr != nil {
-					t.Fatalf("look up spawned pid %d: %v", c.Process.Pid, lookupErr)
+		data, readErr := os.ReadFile(pidFile)
+		if readErr == nil {
+			if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil && pid > 1 {
+				if p, lookupErr := proctree.Lookup(pid); lookupErr == nil {
+					marked = p
+					break
 				}
-				return p
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Skipf("child %d environ never became readable; this fixture needs a marker-visible process", c.Process.Pid)
+	if marked.PID == 0 {
+		t.Skipf("marked escapee pid file %s never materialized; this fixture needs a marker-visible process", pidFile)
+	}
+	t.Cleanup(func() { _ = proctree.Signal(marked, syscall.SIGKILL) })
+
+	// The scan reads /proc/<pid>/environ; wait until the marker is visible.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if env, err := proctree.Environ(marked.PID); err == nil {
+			if v, ok := processEnvValue(env, EnvMarkerSession); ok && v == sessionName {
+				return marked
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Skipf("orphan %d environ never became readable; this fixture needs a marker-visible process", marked.PID)
 	return proctree.Process{}
 }

@@ -249,15 +249,18 @@ func (m *home) handleTabDragRelease(msg tea.MouseMsg) (bool, tea.Cmd) {
 		now := m.mouseClock()
 		double := drag.zone == m.lastClickZone && now.Sub(m.lastClickAt) <= doubleClickInterval
 		m.clearDragState()
-		if !double {
-			m.lastClickZone = drag.zone
-			m.lastClickAt = now
-		}
 		// A click is a short drag, so it carries the same staleness — the press
 		// captured the target and this release acts on it. Same identity rule.
 		idx, ok := dragTabIndex(m.store.GetInstanceByTitle(drag.title), drag)
 		if !ok {
+			// Swallowed click (the grabbed tab was concurrently closed) — do not
+			// seed the double-click tracker, or a later click on the same row
+			// could be misread as a double (#1731/#1774 class).
 			return true, nil
+		}
+		if !double {
+			m.lastClickZone = drag.zone
+			m.lastClickAt = now
 		}
 		return true, m.handleTreeTabClick(drag.title, idx, double)
 	}
@@ -359,6 +362,22 @@ func (m *home) forwardInteractiveMouse(msg tea.MouseMsg) bool {
 			return true
 		}
 		lt.SendMouse(msg, local.X, local.Y)
+		return true
+	}
+	// Scroll mode replaces the live terminal with the capture viewport, so
+	// registerZones drops the term zone and the same grid cells now resolve to
+	// the body. Hand a wheel over the body back to routePaneWheel — the same
+	// host/child ownership decision the term-zone path makes — so continued
+	// scrolling reaches host scrollback instead of dying on the second notch
+	// (#1748 regression). The pane's own IsInScrollMode gate keeps a
+	// non-scrolling pane's body wheel suppressed per §2.5; clicks over the
+	// body stay consumed too, since scroll mode renders the capture viewport
+	// rather than the live terminal (a click on scrollback text is no longer a
+	// grid-cell event for the child).
+	if isWheelButton(msg.Button) && kind == zones.PaneKindBody {
+		if w := m.paneWindows[p.ID()]; w != nil && w.IsInScrollMode() && m.routePaneWheel(p, w, msg, local, false) {
+			return false
+		}
 	}
 	return true
 }
@@ -452,7 +471,8 @@ func (m *home) handleWheel(msg tea.MouseMsg) tea.Cmd {
 		// off-loop refresh so the scrollback fill lands within a frame instead of
 		// waiting up to a preview tick. panesRefresh bypasses its throttle while
 		// the pane NeedsScrollFill.
-		return m.panesRefresh(m.attached.Load())
+		refresh, _ := m.panesRefresh(m.attached.Load())
+		return refresh
 	}
 	switch {
 	case strings.HasPrefix(id, "tree:"):
@@ -539,12 +559,22 @@ func (m *home) handleClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if title, idx, ok := zones.TreeTabParts(id); ok {
 		return m, m.handleTreeTabClick(title, idx, double)
 	}
-	if root, ok := zones.ProjectRoot(id); ok {
+	if repoID, root, ok := zones.ProjectRow(id); ok {
 		// Click a Projects-section row: focus the section and switch the rail to
-		// that project (the row's primary action, like Enter on it).
+		// that project (the row's primary action, like Enter on it). The zone
+		// names the row by repo id as well as root, because two rows can share a
+		// root (#7116 review); the switch carries exactly that row's recorded
+		// identity, so a stale row is refused as itself and a healthy one never
+		// borrows its sibling's.
 		m.focusRegionClick(layout.RegionProjects)
-		m.projects.SelectByRoot(root)
-		return m.switchToProjectRoot(root)
+		proj, found := m.projects.SelectProject(root, repoID)
+		if !found {
+			// The row left the list between the frame that drew it and this
+			// click. Switching on the bare root would re-derive the identity the
+			// row existed to carry; the next frame shows the current rows.
+			return m, nil
+		}
+		return m.switchToProjectRoot(proj.Root, proj.RepoID, proj.CheckoutID)
 	}
 	if region, kind, ok := zones.PaneZone(id); ok {
 		// Click a pane header (or an unfocused pane's body): focus that pane
@@ -561,7 +591,7 @@ func (m *home) handleClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		// A click on the already-focused pane's body enters THAT pane — the
 		// click named it, so enter it directly rather than the sidebar selection
 		// keyboard Enter resolves (#1233, §2.5). No replay key: a click is not a
-		// keystroke, so nothing is forwarded into the pane on entry (#1576).
+		// keystroke, so nothing is forwarded into the pane on entry (#1576/#4722).
 		return m.enterPane(p, nil)
 	}
 	if taskID, ok := zones.AutoTaskID(id); ok {
@@ -682,6 +712,58 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 	// so the same click routing. Its rows are the two answers to "delivery was
 	// not confirmed", and a list that answers the keyboard and ignores the mouse
 	// is the #1819 class.
+	// The rail filter (#8449 TP-2) is the same overlay as a checkbox list: a
+	// click toggles the row it lands on, and enter still applies — a click
+	// that applied the whole filter would leave no way to toggle two states.
+	// The answer form (#8448): a click moves to the row it lands on and
+	// toggles a checkbox, but never submits — the first answer stands, so
+	// only enter sends one.
+	case stateAnswerQuestion:
+		if m.answerOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.answerOverlay.Toggle(idx)
+			return m, nil
+		}
+	// The answered-questions list: a click highlights the entry it lands on
+	// and expands it, or collapses it when it already is — read-only, so a
+	// click can do no more than enter does.
+	case stateAnsweredQuestions:
+		if m.answeredOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.answeredOverlay.Toggle(idx)
+			return m, nil
+		}
+	// The proposal picker (#8449 TP-8) is the same overlay again: a click
+	// submits the row it lands on, as on the new-tab picker.
+	case stateSelectProposal:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.SetSelectedIndex(idx)
+			return m.handleStateSelectProposal(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+	// "Move under…" (#8899) submits the row a click lands on, as above.
+	case stateMoveUnder:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.SetSelectedIndex(idx)
+			return m.handleStateMoveUnder(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+	case stateFilterRail:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.Toggle(idx)
+			return m, nil
+		}
 	case stateSelectHandoffResolve:
 		if m.selectionOverlay == nil {
 			return m, nil
@@ -698,6 +780,29 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 			m.searchOverlay.SetSelectedIndex(idx)
 			return m.handleStateSearch(tea.KeyMsg{Type: tea.KeyEnter})
 		}
+	// The project picker (ctrl+p, #1461) is a list that answered the keyboard
+	// and silently swallowed the mouse — the #1819 class — because, unlike every
+	// sibling picker, it is its own widget and was wired for the keyboard only.
+	// A click on a project row now selects and submits it like j/k + enter,
+	// dropping into add mode when the add row is the target, exactly as
+	// handleListKey does for the same row.
+	case stateSwitchProject:
+		if m.projectPickerOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.projectPickerOverlay.SetSelectedIndex(idx)
+			return m.handleStateSwitchProject(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+	// The pane-hosted overlays (#7175): the task manager, hooks editor and
+	// config editor answered the keyboard and swallowed the mouse — the #1819
+	// class. A press selects a row; a press on the selected row is Enter.
+	case stateTasks:
+		return m.clickOverlayRow(id, m.automations.TaskPane(), m.handleStateTasks)
+	case stateHooks:
+		return m.clickOverlayRow(id, m.hooksPane, m.handleStateHooks)
+	case stateConfigEditor:
+		return m.clickOverlayRow(id, m.configPane, m.handleStateConfigEditor)
 	case stateNew:
 		// The naming form's status-bar hints (enter submit / tab change
 		// program) stay clickable; handleKeyPress routes them to the form.
@@ -792,7 +897,7 @@ func (m *home) paneByRegion(region string) (*store.OpenPane, *ui.TabbedWindow) {
 // GlobalKeyStringsMap the keyboard press would. The fallback switch still
 // covers the un-bound specials a hint can advertise WITHOUT being in
 // GlobalKeyStringsMap: ctrl+] the interactive-mode exit, the naming form's
-// ctrl+r/ctrl+o, and the diff-only shift+up/shift+down.
+// ctrl+r/ctrl+o/ctrl+t, and the diff-only shift+up/shift+down.
 func keyMsgFromString(s string) (tea.KeyMsg, bool) {
 	if _, ok := keys.GlobalKeyStringsMap[s]; ok {
 		if msg, ok := keys.KeyMsgForString(s); ok {
@@ -834,6 +939,10 @@ func keyMsgFromString(s string) (tea.KeyMsg, bool) {
 	// The account hint (#3844), for the same reason.
 	case "ctrl+o":
 		return tea.KeyMsg{Type: tea.KeyCtrlO}, true
+	// The checkout toggle (#8449), for the same reason: clicking its hint flips
+	// the toggle exactly as pressing ctrl+t does.
+	case "ctrl+t":
+		return tea.KeyMsg{Type: tea.KeyCtrlT}, true
 	case "ctrl+]":
 		return tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}, true
 	}

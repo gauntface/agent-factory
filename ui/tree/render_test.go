@@ -86,6 +86,97 @@ func TestInstanceRendererKeepsRetainedSourceAtNormalWidth(t *testing.T) {
 		"a normal-width rail must show where the complete source remains, not only the warning preamble")
 }
 
+// TestInstanceRendererShowsCallbackUnavailable is the TUI half of #5571 W3.1:
+// a sandbox whose callback credential could not be minted still runs, but its
+// row must carry the shared "af callback unavailable: …" phrase verbatim — the
+// picker's JSON, the web banner and this row all name it identically so a user
+// greps one string and finds every place af said it.
+func TestInstanceRendererShowsCallbackUnavailable(t *testing.T) {
+	const reason = "the listener moved while the sandbox was being provisioned"
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "callback-unavailable", Title: "feature", Branch: "af-feature",
+		Status: session.Running, Liveness: session.LiveRunning,
+		Program: "test", BackendType: "sandbox",
+		CallbackUnavailable: reason,
+	})
+	require.NoError(t, err)
+
+	r := NewInstanceRenderer()
+	r.SetWidth(220)
+	out := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
+	assert.Contains(t, out, session.CallbackUnavailablePrefix+reason,
+		"the callback notice must render under the cross-surface prefix")
+}
+
+// TestInstanceRendererShowsBothWarnings is the stacking case: a session can
+// carry an incomplete archive AND a missing callback, and neither notice may
+// eat the other.
+func TestInstanceRendererShowsBothWarnings(t *testing.T) {
+	const callbackReason = "the daemon attached no callback credential minter to this session"
+	const archiveWarning = "restore completed with an incomplete archive: complete original tree retained at /retained/source"
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "both-warnings", Title: "feature", Branch: "af-feature",
+		Status: session.Archived, Liveness: session.LiveArchived,
+		Program: "test", BackendType: "sandbox",
+		ArchiveWarning:      archiveWarning,
+		CallbackUnavailable: callbackReason,
+	})
+	require.NoError(t, err)
+
+	r := NewInstanceRenderer()
+	r.SetWidth(220)
+	out := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
+	assert.Contains(t, out, "/retained/source")
+	assert.Contains(t, out, session.CallbackUnavailablePrefix+callbackReason)
+}
+
+// TestInstanceRendererShowsAgentConfigSkipped is the TUI half of #6337: a
+// sandbox whose declared agent-config file could not be placed still runs, but
+// its row must carry the shared "af agent config skipped: …" phrase — the same
+// cross-surface contract the callback notice holds (#5571 W3.1).
+func TestInstanceRendererShowsAgentConfigSkipped(t *testing.T) {
+	skipped := []string{
+		"claude:CLAUDE.md: stat /home/op/.claude/CLAUDE.md: no such file or directory",
+		"claude:.claude.json: /home/op/.claude.json is 99999999 bytes, over the 67108864-byte bound",
+	}
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "agent-config-skipped", Title: "feature", Branch: "af-feature",
+		Status: session.Running, Liveness: session.LiveRunning,
+		Program: "test", BackendType: "sandbox",
+		AgentConfigSkipped: skipped,
+	})
+	require.NoError(t, err)
+
+	r := NewInstanceRenderer()
+	r.SetWidth(220)
+	out := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
+	assert.Contains(t, out, session.AgentConfigSkippedPrefix+skipped[0],
+		"the skip notice must render under the cross-surface prefix")
+	assert.Contains(t, out, skipped[1], "every skipped entry renders, not only the first")
+}
+
+// TestInstanceRendererKeepsDescriptionWithAgentConfigSkipped is the
+// description-clearing half of #6337: a collapsed row that carries ONLY the
+// skip warning must still keep its branch/location description beside it —
+// the same visibility rule archive and callback warnings already hold.
+func TestInstanceRendererKeepsDescriptionWithAgentConfigSkipped(t *testing.T) {
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "agent-config-skipped-desc", Title: "feature", Branch: "af-feature",
+		Status: session.Running, Liveness: session.LiveRunning,
+		Program: "test", BackendType: "sandbox",
+		AgentConfigSkipped: []string{"claude:CLAUDE.md: missing"},
+	})
+	require.NoError(t, err)
+
+	r := NewInstanceRenderer()
+	r.SetWidth(220)
+	out := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
+	assert.Contains(t, out, "af-feature",
+		"a collapsed row warning about skipped config must keep its branch line")
+	assert.Contains(t, out, session.AgentConfigSkippedPrefix,
+		"and still carries the warning itself")
+}
+
 // TestInstanceRendererNamePlaceholder pins the autocreate-name shadow text
 // (#2470): the row of the instance being named shows the suggested name while its
 // title is empty, and only that row, and only while empty.
@@ -130,6 +221,56 @@ func TestInstanceRendererNamePlaceholder(t *testing.T) {
 	require.NoError(t, naming.SetTitle(""))
 	r.SetNamePlaceholder(nil, "")
 	assert.NotContains(t, plain(naming), "brave-otter", "a cleared placeholder is not rendered")
+}
+
+// boldSeq matches an SGR sequence whose FIRST parameter is 1 — the bold
+// attribute lipgloss emits ahead of its color parameters.
+var boldSeq = regexp.MustCompile(`\x1b\[1;|\x1b\[1m`)
+
+// TestInstanceRendererNamingTitleRejected pins the create form's refused-name
+// mark (#8026): while the naming row's rejected title stays armed for
+// replace-on-type, its title line renders bold on top of the selected-row
+// treatment — "type to replace" rather than an ordinary selected title.
+func TestInstanceRendererNamingTitleRejected(t *testing.T) {
+	// Force a real color profile so lipgloss emits the SGR sequences the
+	// assertions match on; the Ascii profile used by default in non-TTY test
+	// runs strips all styling, bold included.
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prevProfile) })
+
+	mk := func(title string) *session.Instance {
+		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "test"})
+		require.NoError(t, err)
+		return inst
+	}
+	naming := mk("alpha")
+	other := mk("beta")
+
+	r := NewInstanceRenderer()
+	r.SetWidth(60)
+	r.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst == naming
+	})
+
+	render := func(inst *session.Instance) string {
+		return r.Render(inst, 1, true, false, false)
+	}
+
+	armed := render(naming)
+	assert.Regexp(t, boldSeq, armed,
+		"the armed naming row's title must carry the bold mark")
+	assert.NotRegexp(t, boldSeq, render(other),
+		"an instance the check does not arm renders as a plain selected row")
+
+	// Clearing the predicate renders the same row without the mark, so the
+	// mark — not the row or its title — is what changed the render.
+	r.SetNamingTitleRejectedCheck(nil)
+	unarmed := render(naming)
+	assert.NotRegexp(t, boldSeq, unarmed,
+		"an unarmed naming row renders as a plain selected row")
+	assert.NotEqual(t, armed, unarmed,
+		"the mark must change the armed row's own render, not just the check")
 }
 
 // effectiveWidth models a sidebar-style content buffer (narrower than the
@@ -621,8 +762,9 @@ func TestInstanceRendererDeletingRetainsSelectionRoles(t *testing.T) {
 	renderLines := func() []string {
 		out := r.Render(inst, 1, true, false, false)
 		lines := strings.Split(out, "\n")
-		// [0] title top padding, [1] title, [2] branch line, [3] branch
-		// bottom padding.
+		// [0] title top padding, [1] title, [2] branch line. A collapsed row
+		// renders no bottom padding — it exists to separate the branch from
+		// tab children, and there are none (#6612).
 		require.GreaterOrEqual(t, len(lines), 3, "expected title and branch rows")
 		return lines
 	}
@@ -636,6 +778,60 @@ func TestInstanceRendererDeletingRetainsSelectionRoles(t *testing.T) {
 	after := renderLines()
 	assert.NotContains(t, after[1], dimFG, "selected deleting title keeps ink")
 	assert.NotContains(t, after[2], dimFG, "selected deleting branch keeps ink")
+}
+
+// TestInstanceRendererCollapsedRowDropsChildSeparator is the #6612 regression:
+// the detail block's bottom padding exists to space the branch (or warning)
+// line off the tab children below it — a collapsed row renders no children, so
+// the pad dangled as an orphaned blank row. Collapsed blocks must end on their
+// last content line, while expanded blocks keep the separator.
+func TestInstanceRendererCollapsedRowDropsChildSeparator(t *testing.T) {
+	inst, err := session.NewInstance(session.InstanceOptions{
+		Title:   "folded",
+		Path:    t.TempDir(),
+		Program: "test",
+	})
+	require.NoError(t, err)
+	inst.Branch = "folded-branch"
+
+	r := NewInstanceRenderer()
+	r.SetWidth(60)
+
+	cleanLines := func(out string) []string {
+		var lines []string
+		for _, line := range strings.Split(out, "\n") {
+			lines = append(lines, ansiEscape.ReplaceAllString(line, ""))
+		}
+		return lines
+	}
+
+	// Selected + collapsed: pad, title, branch — and nothing else.
+	collapsed := cleanLines(r.Render(inst, 1, true, false, false))
+	require.Len(t, collapsed, 3,
+		"a collapsed row must not trail a child separator: %q", collapsed)
+	assert.Contains(t, collapsed[2], branchIcon,
+		"the collapsed block still ends on its branch line")
+	assert.NotEqual(t, "", strings.TrimSpace(collapsed[2]))
+
+	// Selected + expanded: the separator stays — it spaces the branch off the
+	// tab children rendered below by RenderTab.
+	expanded := cleanLines(r.Render(inst, 1, true, false, true))
+	require.Len(t, expanded, 4,
+		"an expanded row keeps its child separator: %q", expanded)
+	assert.Equal(t, "", strings.TrimSpace(expanded[3]))
+
+	// Unselected + collapsed + warning: the warning row is the last line, not
+	// another blank — the same orphan, on the warning path.
+	warned, err := session.FromInstanceData(session.InstanceData{
+		ID: "warned", Title: "warned", Branch: "warned-branch",
+		Status: session.Archived, Liveness: session.LiveArchived,
+		Program: "test", BackendType: "sandbox",
+		ArchiveWarning: "restore completed with an incomplete archive",
+	})
+	require.NoError(t, err)
+	warnedLines := cleanLines(r.Render(warned, 1, false, false, false))
+	assert.NotEqual(t, "", strings.TrimSpace(warnedLines[len(warnedLines)-1]),
+		"a collapsed warning row must not trail a blank separator either")
 }
 
 // TestInstanceRendererTreeArrow pins the tree affordance on instance rows
@@ -674,17 +870,17 @@ func TestRenderTabRows(t *testing.T) {
 	r := NewInstanceRenderer()
 	r.SetWidth(30)
 
-	mid := ansiEscape.ReplaceAllString(r.RenderTab("Agent", 1, false, false, true), "")
+	mid := ansiEscape.ReplaceAllString(r.RenderTab("Agent", 1, false, false, true, false), "")
 	assert.Contains(t, mid, "├ 1 Agent · open", "active non-last tab: ├ connector + slot number + · open marker")
 
-	last := ansiEscape.ReplaceAllString(r.RenderTab("Terminal", 2, true, false, false), "")
+	last := ansiEscape.ReplaceAllString(r.RenderTab("Terminal", 2, true, false, false, false), "")
 	assert.Contains(t, last, "└ 2 Terminal", "last tab uses the └ connector")
 	assert.NotContains(t, last, "open", "inactive tabs carry no active marker")
 
 	// Rows must not exceed the container: effective width + the 2-cell padding
 	// every sidebar row shares.
 	r.SetWidth(12)
-	narrow := r.RenderTab("a-very-long-process-tab-name", 3, true, true, true)
+	narrow := r.RenderTab("a-very-long-process-tab-name", 3, true, true, true, false)
 	assert.LessOrEqual(t, lipgloss.Width(narrow), 14, "tab rows must hard-truncate to the row width")
 }
 
@@ -695,11 +891,54 @@ func TestTabRowForegroundMatchesAgentTab(t *testing.T) {
 		"selected tab rows keep their highlight background")
 }
 
+// TestRenderTab_DeadMarker is the #7944 row marker: a tab whose exit is
+// recorded reads " · dead" instead of " · open" — the live-looking marker was
+// the bug report's own example. Dead wins over open when both hold, since the
+// open pane shows the dead screen and " · open" is the lie this removes.
+func TestRenderTab_DeadMarker(t *testing.T) {
+	r := NewInstanceRenderer()
+	r.SetWidth(30)
+
+	dead := ansiEscape.ReplaceAllString(r.RenderTab("Terminal", 2, true, false, false, true), "")
+	assert.Contains(t, dead, "└ 2 Terminal · dead", "a dead tab row carries the dead marker")
+	assert.NotContains(t, dead, "open", "a dead tab never reads open")
+
+	deadOpen := ansiEscape.ReplaceAllString(r.RenderTab("Terminal", 2, true, false, true, true), "")
+	assert.Contains(t, deadOpen, "· dead", "dead wins over open when the dead tab is also shown in a pane")
+	assert.NotContains(t, deadOpen, "· open", "a dead tab open in a pane still does not read live")
+
+	live := ansiEscape.ReplaceAllString(r.RenderTab("Terminal", 2, true, false, true, false), "")
+	assert.Contains(t, live, "· open", "a live shown tab keeps its marker")
+	assert.NotContains(t, live, "dead", "a live tab never reads dead")
+}
+
+// deadMarkerVisible is activeMarkerVisible's twin for the " · dead" marker,
+// or its short form once the label needs the room (#8117).
+func deadMarkerVisible(row string) bool {
+	clean := strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " ")
+	return strings.HasSuffix(clean, deadTabMarker) || strings.HasSuffix(clean, deadTabMarkerShort)
+}
+
+// TestRenderTab_DeadMarkerSurvivesTruncation reserves the dead marker the same
+// way the active one is reserved (#1983's rule applies unchanged): a truncated
+// tab name must lose characters, never the state cue.
+func TestRenderTab_DeadMarkerSurvivesTruncation(t *testing.T) {
+	r := NewInstanceRenderer()
+	label := "› a-very-long-shell-tab-name-that-overflows"
+	for _, width := range []int{20, 24, 30, 40} {
+		r.SetWidth(width)
+		assert.True(t, deadMarkerVisible(r.RenderTab(label, 2, false, false, false, true)),
+			"width %d: the dead marker survives truncation", width)
+	}
+}
+
 // activeMarkerVisible reports whether a rendered tab row still carries its " · open"
-// active marker. lipgloss.Place pads the row out to the full width, so the
-// marker is the last NON-SPACE cell rather than the last cell.
+// active marker, or its short form once the label needs the room (#8117). The
+// row is padded out to the full width, so the marker is the last NON-SPACE
+// cell rather than the last cell.
 func activeMarkerVisible(row string) bool {
-	return strings.HasSuffix(strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " "), "open")
+	clean := strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " ")
+	return strings.HasSuffix(clean, activeTabMarker) || strings.HasSuffix(clean, activeTabMarkerShort)
 }
 
 // TestRenderTab_ActiveMarkerSurvivesTruncation is the regression for #1983: a
@@ -722,7 +961,7 @@ func TestRenderTab_ActiveMarkerSurvivesTruncation(t *testing.T) {
 
 	for _, width := range []int{20, 24, 30, 40} {
 		r.SetWidth(width)
-		row := r.RenderTab(label, 2, false, false, true)
+		row := r.RenderTab(label, 2, false, false, true, false)
 		clean := ansiEscape.ReplaceAllString(row, "")
 
 		require.Greater(t, runewidth.StringWidth(label), width,
@@ -745,7 +984,7 @@ func TestRenderTab_ActiveMarkerSurvivesWideRuneTruncation(t *testing.T) {
 	r.SetWidth(20)
 
 	// Each CJK rune is 2 cells wide: 12 runes = 24 cells, past the 20-cell row.
-	row := r.RenderTab(WebTabGlyph+" 日本語日本語日本語日本語", 2, false, false, true)
+	row := r.RenderTab(WebTabGlyph+" 日本語日本語日本語日本語", 2, false, false, true, false)
 	assert.True(t, activeMarkerVisible(row),
 		"a wide-rune tab name ate the active marker (row: %q)", ansiEscape.ReplaceAllString(row, ""))
 	assert.LessOrEqual(t, lipgloss.Width(row), 22,
@@ -757,8 +996,8 @@ func TestRenderTab_ActiveMarkerSurvivesWideRuneTruncation(t *testing.T) {
 // active marker and the instance row's status glyph — right-anchored is what puts
 // an indicator in front of right-to-left truncation, so these are the two that
 // need an explicit width reservation. (Every other affordance — the ⎇ icon, the
-// [limit] badge, the ▲/▼ arrow, the kind glyph, the slot number — is
-// left-anchored and elides its content first by construction.)
+// ▲/▼ arrow, the kind glyph, the slot number — is left-anchored and elides its
+// content first by construction; the [limit] badge yields to the name, #6424.)
 //
 // Asserted on the RENDERED row: the model always knew which tab was active, and
 // the rendering is what lied.
@@ -780,7 +1019,7 @@ func TestIndicatorsSurviveTruncation(t *testing.T) {
 			"width %d: the instance row's status glyph must survive a truncated title (row: %q)", width, row)
 
 		// The tab row's active marker, reserved by RenderTab.
-		tab := r.RenderTab(WebTabGlyph+" "+longTitle, 2, false, false, true)
+		tab := r.RenderTab(WebTabGlyph+" "+longTitle, 2, false, false, true, false)
 		assert.True(t, activeMarkerVisible(tab),
 			"width %d: the tab row's active marker must survive a truncated label", width)
 	}
@@ -792,7 +1031,7 @@ func TestIndicatorsSurviveTruncation(t *testing.T) {
 // encodings rather than what the user sees.
 func nameShown(row string) string {
 	clean := strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " ")
-	clean = strings.TrimSuffix(clean, " · open")
+	clean = strings.TrimSuffix(strings.TrimSuffix(clean, activeTabMarker), activeTabMarkerShort)
 	_, name, _ := strings.Cut(clean, "2 ")
 	return name
 }
@@ -800,19 +1039,20 @@ func nameShown(row string) string {
 // TestRenderTab_InactiveRowsUnaffected: reserving the marker's width must be a
 // no-op for rows that have no marker, which are most of them. An inactive tab
 // gives its full width to the name, and the active row buys its marker with
-// exactly the marker's own 2 cells of name — no more.
+// exactly the marker's own cells of name — no more. At this width the label
+// keeps its share, so the marker is the short form (#8117).
 func TestRenderTab_InactiveRowsUnaffected(t *testing.T) {
 	r := NewInstanceRenderer()
 	r.SetWidth(24)
 	label := WebTabGlyph + " a-very-long-web-tab-name-that-overflows"
 
-	inactive := r.RenderTab(label, 2, false, false, false)
+	inactive := r.RenderTab(label, 2, false, false, false, false)
 	assert.NotContains(t, ansiEscape.ReplaceAllString(inactive, ""), "open",
 		"inactive tabs carry no active marker")
 
-	active := r.RenderTab(label, 2, false, false, true)
+	active := r.RenderTab(label, 2, false, false, true, false)
 	assert.Equal(t,
-		runewidth.StringWidth(nameShown(inactive))-runewidth.StringWidth(activeTabMarker),
+		runewidth.StringWidth(nameShown(inactive))-runewidth.StringWidth(activeTabMarkerShort),
 		runewidth.StringWidth(nameShown(active)),
 		"the active row must spend exactly the marker's width of name, and the inactive row none of it")
 }
@@ -862,4 +1102,26 @@ func TestTabLabelsMirrorRealTabs(t *testing.T) {
 	inst.AddTabForTest("btop", session.TabKindProcess)
 	assert.Equal(t, []string{"Agent", "› Terminal", "› btop"}, TabLabels(inst),
 		"process tabs extend the list under their own names")
+}
+
+// TestRenderTab_ActiveLabelKeepsItsShare is #8117: at the rail widths an 80
+// and 100 column terminal give (content 20 and 23 cells), " · open" cut the
+// active tab's label to "Ter…" and two tabs named npm-watch and npm-build read
+// "npm…" alike. The label keeps its share and the marker takes its short form;
+// with room to spare the full marker comes back.
+func TestRenderTab_ActiveLabelKeepsItsShare(t *testing.T) {
+	r := NewInstanceRenderer()
+	for _, width := range []int{20, 23} {
+		r.SetWidth(width)
+		row := func(label string) string {
+			return strings.TrimRight(ansiEscape.ReplaceAllString(r.RenderTab(label, 2, true, false, true, false), ""), " ")
+		}
+		assert.True(t, strings.HasSuffix(row(ShellTabGlyph+" Terminal"), "└ 2 › Terminal *"),
+			"width %d: the active tab's label stays whole: %q", width, row(ShellTabGlyph+" Terminal"))
+		assert.NotEqual(t, row(ProcessTabGlyph+" npm-watch"), row(ProcessTabGlyph+" npm-build"),
+			"width %d: two active-tab labels must stay tellable apart", width)
+	}
+	r.SetWidth(28)
+	assert.Contains(t, ansiEscape.ReplaceAllString(r.RenderTab(ShellTabGlyph+" Terminal", 2, true, false, true, false), ""),
+		"└ 2 › Terminal · open", "with room, the full marker is kept")
 }

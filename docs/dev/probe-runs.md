@@ -11,10 +11,9 @@ locally. A probe is for the part that may not.
 ## Why a probe and not a full run
 
 A full PR Validation run takes 50–60 minutes, and only a few run at once. It
-runs lint, both systemd lanes, the macOS suite, the web checks and the
-performance baselines. A fail-first answer comes from one job, the Linux
-`Test`, so a full run spends everything else in the queue on nothing, and the
-macOS runner is the scarcest of them. A probe skips all of it.
+runs lint, both systemd lanes, the web checks and the performance baselines.
+A fail-first answer comes from one job, the Linux `Test`, so a full run spends
+everything else in the queue on nothing. A probe skips all of it.
 
 ## The recipe
 
@@ -91,8 +90,11 @@ not one:
   matches nothing, which would look exactly like "the test did not catch the
   mutation".
 - **A skipped test raises a warning.** A skipped test cannot fail, so check the
-  log before reading green as "not caught". Tests gated on an environment
-  variable skip here the same way they do in the real run.
+  log before reading green as "not caught". The probe step sets no opt-in
+  variable, so every test gated on one skips here: the systemd lifecycle
+  tests (`AF_SYSTEMD_LIFECYCLE_TEST`), which skip in the real `Test` job too,
+  and the sudo EPERM test in `internal/execgroup` (`AF_EXECGROUP_SUDO_TEST`),
+  which the real `Test` job runs.
 
 ## Rules
 
@@ -129,17 +131,18 @@ branch once you have the result.
 ### Only what the Linux `Test` job covers
 
 A probe runs the Linux `Test` job's `go test` and nothing else. It cannot prove
-tests that only run in another lane: the systemd lifecycle tests
-(`AF_SYSTEMD_LIFECYCLE_TEST`), the macOS suite, the web checks, or the
-performance baselines. For those, dispatch without `-f probe=true` to get the
-full run.
+tests that only run in another lane or behind an opt-in the probe step does
+not set: the systemd lifecycle tests (`AF_SYSTEMD_LIFECYCLE_TEST`), the sudo
+EPERM test in `internal/execgroup` (`AF_EXECGROUP_SUDO_TEST`), the web
+checks, or the performance baselines. For those, dispatch
+without `-f probe=true` to get the full run.
 
 ## How a probe stays out of the gates
 
 A probe can run on any branch, including a PR's head, and every job in
 `pr.yml` reports a check run on that commit, skipped jobs included. The
-required checks are `Build` and `Lint`. Auto Gate reads them by exact name and
-takes the newest, and a repository ruleset counts a skipped check as passing.
+required checks are `Build` and `Lint`. A repository ruleset reads them by
+exact name and counts a skipped check as passing.
 A probe that reported a `Build` could therefore pass a PR whose real run failed,
 or block one whose real run passed. `pr.yml` prevents that three ways:
 
@@ -149,12 +152,13 @@ or block one whose real run passed. `pr.yml` prevents that three ways:
   evaluate a skipped job's name, so the row is named by the expression itself,
   which matches no check. `Test` runs in a probe and reads `Test (probe)`.
 - A probe has its own concurrency group, `probe-<ref>`. It cannot cancel a PR
-  run or Auto Gate's recovery dispatch on the same branch.
-- Auto Gate's recovery dispatch passes no inputs, so it still gets the full run.
+  run on the same branch.
+- A non-probe dispatch on the same branch gets the full run, since `probe`
+  defaults to `false`.
 
 `.github/scripts/pr-probe.test.js` pins all of this in the required `Lint` job.
 
 Probe on a throwaway branch anyway. A probe on a PR head cannot satisfy or block
 the required checks, but its skipped rows and its red `Test (probe)` stay on
-that commit. The [gate-pr skill](https://github.com/sachiniyer/agent-factory/blob/master/.claude/skills/gate-pr.md)
-reads every check on the head, so it will flag them until the next push moves the head.
+that commit. Anyone who reads every check on the head will see them until the
+next push moves the head.

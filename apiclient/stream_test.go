@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,7 +36,7 @@ func TestDialStreamErrorDoesNotExposeAccessToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemote: %v", err)
 	}
-	_, err = c.DialStream(context.Background(), "probe", "", "", 0, 0)
+	_, err = c.DialStream(context.Background(), StreamSession{Title: "probe"}, "", 0, 0)
 	if err == nil {
 		t.Fatal("dial against a closed port returned nil error")
 	}
@@ -162,7 +163,7 @@ func TestDialStream_HandshakeCarriesQueryAndStartSeq(t *testing.T) {
 	c := NewWithSocket(sockPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	sc, err := c.DialStream(ctx, "alpha", "repo-x", "", 3, 7)
+	sc, err := c.DialStream(ctx, StreamSession{Title: "alpha", RepoID: "repo-x"}, "", 3, 7)
 	if err != nil {
 		t.Fatalf("DialStream: %v", err)
 	}
@@ -183,5 +184,148 @@ func TestDialStream_HandshakeCarriesQueryAndStartSeq(t *testing.T) {
 	}
 	if !msg.Binary || string(msg.Frame.Data) != "hello" {
 		t.Fatalf("want PTY_OUT 'hello', got %+v", msg)
+	}
+}
+
+// TestDialStream_StableIDDialsIDOnly pins the #4760 review contract: a
+// StreamSession carrying a stable id dials that id with by=id and NO repo_id, so
+// the daemon resolves it in the id namespace only and refuses a miss instead of
+// falling back to a same-bytes title. The title and repo scope must not leak
+// onto the wire, since either would re-open the title namespace.
+func TestDialStream_StableIDDialsIDOnly(t *testing.T) {
+	sockPath := testguard.SocketPath(t, "daemon-http.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	var gotPath string
+	var gotQuery url.Values
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.PathValue("id")
+		gotQuery = r.URL.Query()
+		conn, aerr := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if aerr != nil {
+			return
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c := NewWithSocket(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sc, err := c.DialStream(ctx, StreamSession{ID: "sess-123", Title: "worker", RepoID: "repo-x"}, "tab-9", 0, 0)
+	if err != nil {
+		t.Fatalf("DialStream: %v", err)
+	}
+	_ = sc.Conn.Close(websocket.StatusNormalClosure, "")
+
+	if gotPath != "sess-123" {
+		t.Fatalf("stream path segment = %q, want the stable id %q", gotPath, "sess-123")
+	}
+	if got := gotQuery.Get(agentproto.StreamAddressQueryParam); got != agentproto.StreamAddressByID {
+		t.Fatalf("%s = %q, want %q", agentproto.StreamAddressQueryParam, got, agentproto.StreamAddressByID)
+	}
+	if gotQuery.Has("repo_id") {
+		t.Fatalf("an id-addressed dial must not send repo_id; query = %v", gotQuery)
+	}
+	if got := gotQuery.Get("tab_id"); got != "tab-9" {
+		t.Fatalf("tab_id = %q, want tab-9", got)
+	}
+}
+
+// TestDialStream_SurfacesDaemonErrorBodyOnNon101Handshake pins the bug fix for
+// "CLI: Attaching to archived sessions fails with opaque WebSocket 500 instead of
+// restore guidance". The daemon's /stream route refuses a non-live target BEFORE
+// websocket.Accept, answering the dial with a non-101 status whose body is the
+// failure envelope writeHTTPError wrote. coder/websocket's dial error carries
+// only the mismatched status ("expected 101 ... but got 404"), so DialStream must
+// read that body and append the daemon's message — otherwise the actionable
+// refusal (here the Archived restore off-ramp) is dropped and the user sees an
+// opaque transport fault. This stands up the daemon's exact refusal shape (a 404
+// carrying the apiproto failure envelope, no WS upgrade) and asserts the message
+// reaches the caller.
+func TestDialStream_SurfacesDaemonErrorBodyOnNon101Handshake(t *testing.T) {
+	const wantMessage = `target session "archived" is Archived; prompt not delivered; restore it first (af sessions restore -- archived)`
+	sockPath := testguard.SocketPath(t, "daemon-http.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions/{id}/stream", func(w http.ResponseWriter, _ *http.Request) {
+		// Mirror daemon.httpserver.writeHTTPEnvelope: marshal the envelope, set
+		// Content-Length, then WriteHeader + body, so the refusal shape matches
+		// what the daemon actually sends on the liveness gate.
+		body, mErr := apiproto.MarshalIndented(apiproto.Failure(wantMessage))
+		if mErr != nil {
+			t.Fatalf("marshal envelope: %v", mErr)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write(body)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c := NewWithSocket(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = c.DialStream(ctx, StreamSession{Title: "archived", RepoID: "repo-x"}, "", 0, 0)
+	if err == nil {
+		t.Fatal("DialStream against a non-101 refusal returned nil error; want the daemon's refusal")
+	}
+	if !strings.Contains(err.Error(), wantMessage) {
+		t.Fatalf("DialStream dropped the daemon's error body on the non-101 handshake; error must surface the actionable refusal\nerr: %v", err)
+	}
+	// The mismatched status is still present — the body augments it, it does not
+	// replace the transport context — so a failure that is NOT the daemon's
+	// refusal (e.g. a proxy 500) still names the status that broke the handshake.
+	if !strings.Contains(err.Error(), "404") {
+		t.Fatalf("DialStream error lost the handshake status; the daemon message must augment, not replace it\nerr: %v", err)
+	}
+	// The access-token redaction path still wraps the composed error: the dial
+	// is a TransportError so the existing classification (warm-up retry, etc.) is
+	// unchanged — only the message gained the daemon's body.
+	if !IsTransportError(err) {
+		t.Fatalf("a non-101 dial must stay a TransportError so callers' classification is unchanged; got %T: %v", err, err)
+	}
+}
+
+// TestDialStream_Non101WithEmptyBodyKeepsHandshakeStatus proves the body-surfacing
+// path does not add noise when there is nothing to surface: a non-101 with an empty
+// body (a transport fault, not the daemon's refusal) reports the handshake status
+// alone, unchanged from before the body-surfacing fix.
+func TestDialStream_Non101WithEmptyBodyKeepsHandshakeStatus(t *testing.T) {
+	sockPath := testguard.SocketPath(t, "daemon-http.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions/{id}/stream", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c := NewWithSocket(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = c.DialStream(ctx, StreamSession{Title: "warming"}, "", 0, 0)
+	if err == nil {
+		t.Fatal("DialStream against a non-101 empty-body refusal returned nil error")
+	}
+	if !strings.Contains(err.Error(), "503") {
+		t.Fatalf("DialStream error lost the handshake status for an empty body\nerr: %v", err)
+	}
+	if strings.Contains(err.Error(), "empty response body") {
+		t.Fatalf("DialStream appended body-snippet noise for an empty non-101 body; the status alone is the answer\nerr: %v", err)
 	}
 }

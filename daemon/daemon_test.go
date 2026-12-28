@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,14 +15,23 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
-	"github.com/sachiniyer/agent-factory/internal/testsleeper"
+	"github.com/sachiniyer/agent-factory/internal/watchlifeline"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiontmux "github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 func TestMain(m *testing.M) {
-	testsleeper.Handle()
+	// This test binary stands in for af as the watch lifeline (#5329): every
+	// watcherSupervisor resolves its own binary as the lifeline executable, so
+	// a test's watch command starts under `<daemon.test> __watch-lifeline …`
+	// exactly as production starts it under af. First, like main: the shell
+	// must inherit the environment the test set, untouched.
+	watchlifeline.HandleExec()
+	// #8109: mock executors script no session environment, so they model an
+	// unmarked tmux session (kept as ours); real executors keep the home check.
+	sessiontmux.SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 	sessionenv.HandleInternalExec()
 	sessiontmux.HandleDedicatedServerExec()
 	// A re-exec of this test binary standing in for code-server (see
@@ -44,6 +54,14 @@ func TestMain(m *testing.M) {
 		recoveryExit0ReexecMain()
 		return
 	}
+	// A re-exec of this test binary standing in for a lock-less af daemon
+	// holding a web port (listener_takeover_test.go's spawnHelperDaemon): its
+	// argv is a pure [af --daemon] claim, so role selection rides this env
+	// intercept, before flag parsing, exactly like the re-execs above.
+	if os.Getenv("AF_TAKEOVER_TEST_HELPER") == "1" {
+		takeoverHelperDaemonMain()
+		return
+	}
 	// #837: fail the package loudly if any test touches the real config.json.
 	verifyRealConfig := testguard.ConfigTripwire()
 	// #1056: fail loudly if a test leaks an af_ session onto the ambient tmux
@@ -63,6 +81,25 @@ func TestMain(m *testing.M) {
 	// cleanup — leaving later tests' os.Getwd() failing with "no such file or
 	// directory". The daemon_cwd_test.go tests exercise the real chdir directly.
 	chdirToNeutralHomeFn = func() {}
+	// #7439: a stop that abandoned something ends its process holding the home.
+	// In-process, that process is this test binary, so record the exit instead;
+	// the daemon then unwinds as it always has. Tests that assert on the exit
+	// install their own (captureExitHoldingHome).
+	exitHoldingHome = recordExitHoldingHome
+	// #7474: a returned daemon latches its process's delivery gates closed,
+	// since its process then exits. This binary runs daemon after daemon, so
+	// each return restores the inert defaults instead; the latch's own tests
+	// turn it back off (latchStoppedDaemonForTest).
+	daemonReturnRestoresProcessDefaults = true
+	// #8235: a task with no stored deliver choice is mailed to a claude or
+	// codex target. The package's delivery suites predate that default and
+	// pin the paste path into claude fixtures, so they keep typing; the
+	// default's own tests restore the real rule (useRealDeliveryDefault).
+	resolveDefaultDelivery = func(_, _, _ string, _ int) string { return task.DeliverPrompt }
+	// #8753: the limit resume's due-time screen read has no pane in a fixture;
+	// an unreadable screen resumes as before. Tests that drive the self-resume
+	// rule install a screen (withLimitResumeScreen).
+	limitResumeScreen = func(*session.Instance) (string, error) { return "", errNoLimitResumeScreen }
 	log.Initialize(false)
 	code := m.Run()
 	log.Close()
@@ -197,8 +234,11 @@ func TestArgsHaveDaemonFlag(t *testing.T) {
 	}{
 		{name: "empty", args: nil, want: false},
 		{name: "bare --daemon flag", args: []string{"/usr/local/bin/agent-factory", "--daemon"}, want: true},
-		{name: "--daemon with leading args", args: []string{"agent-factory", "--verbose", "--daemon"}, want: true},
-		{name: "--daemon= form", args: []string{"agent-factory", "--daemon=foo"}, want: true},
+		// #7494 item 3: the claim is af's own root-flag parse now, not a
+		// token scan — af exits on a flag it does not know and on a
+		// non-boolean --daemon= before RunE ever runs.
+		{name: "--daemon behind an unknown flag exits", args: []string{"agent-factory", "--verbose", "--daemon"}, want: false},
+		{name: "--daemon= with an unparseable value exits", args: []string{"agent-factory", "--daemon=foo"}, want: false},
 		{name: "--daemonize substring should not match", args: []string{"/usr/bin/some-tool", "--daemonize"}, want: false},
 		{name: "--daemon-mode substring should not match", args: []string{"agent-factory", "--daemon-mode"}, want: false},
 		{name: "no daemon flag at all", args: []string{"/usr/bin/sleep", "60"}, want: false},
@@ -285,19 +325,20 @@ func TestLooksLikeDaemonArgv(t *testing.T) {
 // scan path (pgrepDaemonCandidates). Hermetic: spawns long-lived sleeps and
 // reads /proc cmdline; never signals any real daemon.
 func TestIsAgentFactoryDaemon_RequiresBinaryName(t *testing.T) {
-	// spawn launches a process whose argv is [argv0, "--daemon", "af-test"]
+	// spawn launches a process whose argv is [argv0, "--daemon"]
 	// with REAL argv boundaries and waits until that argv is visible in /proc.
 	// argv0 may contain spaces (the #1214 spaced-install case).
 	spawn := func(argv0 string) int {
 		t.Helper()
-		cmd := spawnFakeDaemonProc(t, argv0, "sleep 60; :", "--daemon", "af-test")
+		cmd := spawnFakeDaemonProc(t, argv0, "sleep 60; :", "--daemon")
 		pid := cmd.Process.Pid
 		// Wait until the crafted argv is visible: the last element is the
-		// "af-test" marker. Reading argv (not a joined string) means a spaced
-		// argv0 stays intact, which is the whole point of the fix.
+		// --daemon flag itself — af's own parse accepts no positional after
+		// it (#7494 item 3). Reading argv (not a joined string) means a
+		// spaced argv0 stays intact, which is the whole point of the fix.
 		waitForReady(t, fmt.Sprintf("pid=%d post-exec argv visible", pid), func() bool {
 			args := daemonArgs(pid)
-			return len(args) > 0 && args[len(args)-1] == "af-test"
+			return len(args) > 0 && args[len(args)-1] == "--daemon"
 		})
 		return pid
 	}
@@ -366,7 +407,7 @@ func TestStopDaemon_SIGTERMFirst(t *testing.T) {
 	// argv[0] plus a discrete "--daemon" token as a real argv element, so it
 	// satisfies both checks isAgentFactoryDaemon requires (#1004, #1214). This
 	// is the same recipe used in TestSigtermFallback_KillsPIDFileDaemon.
-	cmd := spawnFakeDaemonProc(t, "af", "sleep 60; :", "--daemon", "af-test")
+	cmd := spawnFakeDaemonHomeProc(t, "af", "sleep 60; :", "--daemon")
 	pid := cmd.Process.Pid
 
 	// Wait for the post-exec cmdline to be readable. Event-driven with a
@@ -454,8 +495,11 @@ func TestStopDaemon_EscalatesToSIGKILL(t *testing.T) {
 	// closing a race where the cmdline becomes visible while bash is still
 	// parsing the script.
 	readyFile := filepath.Join(tmpHome, "trap-ready")
-	script := fmt.Sprintf(`trap "" TERM; : > %s; while :; do sleep 1; done`, readyFile)
-	cmd := spawnFakeDaemonProc(t, "af", script, "--daemon", "af-test")
+	// Bounded so an orphaned copy cannot spin forever (#4412); the SIGKILL
+	// escalation this test exercises still lands long before the ceiling.
+	script := fmt.Sprintf(`trap "" TERM; : > %s; %s`, readyFile,
+		testguard.BoundedSpin(time.Second, 5*time.Minute))
+	cmd := spawnFakeDaemonHomeProc(t, "af", script, "--daemon")
 	pid := cmd.Process.Pid
 
 	// Wait until the trap is installed (sentinel present) AND the rewritten
@@ -532,7 +576,7 @@ func TestRefreshDaemonInstances_SkipsCorruptedRepoAtStartup(t *testing.T) {
 
 	// Stub the session restore so we don't need a live tmux/PTY backend.
 	prevFromInstance := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		return &session.Instance{}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
@@ -552,7 +596,7 @@ func TestRefreshDaemonInstances_SkipsCorruptedRepoAtStartup(t *testing.T) {
 		t.Fatalf("save corrupted repo: %v", err)
 	}
 
-	got, _, _, _, err := refreshDaemonInstances(nil)
+	got, _, _, _, _, err := refreshDaemonInstances(nil)
 	if err != nil {
 		t.Fatalf("refreshDaemonInstances(nil) returned error on corrupted-repo input — daemon startup would fail and orphan every live session: %v", err)
 	}
@@ -594,12 +638,12 @@ func TestRefreshDaemonInstances_BackfillsLegacyIDBeforeMaterialize(t *testing.T)
 	}
 
 	prevFromInstance := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
 
-	got, _, _, _, err := refreshDaemonInstances(nil)
+	got, _, _, _, _, err := refreshDaemonInstances(nil)
 	if err != nil {
 		t.Fatalf("refresh legacy row: %v", err)
 	}
@@ -651,13 +695,13 @@ func TestRefreshDaemonInstances_DoesNotMaterializeUnpersistedLegacyID(t *testing
 	t.Cleanup(func() { persistLegacyInstanceID = prevPersist })
 	materialized := false
 	prevFromInstance := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		materialized = true
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
 
-	got, _, _, _, err := refreshDaemonInstances(nil)
+	got, _, _, _, _, err := refreshDaemonInstances(nil)
 	if err != nil {
 		t.Fatalf("refresh should isolate one legacy backfill failure: %v", err)
 	}
@@ -678,7 +722,7 @@ func TestRefreshDaemonInstances_PreservesExistingForCorruptedRepoOnPoll(t *testi
 	silenceWarnings(t)
 
 	prevFromInstance := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		return &session.Instance{}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
@@ -692,7 +736,7 @@ func TestRefreshDaemonInstances_PreservesExistingForCorruptedRepoOnPoll(t *testi
 	prior := &session.Instance{}
 	existing := map[string]*session.Instance{priorKey: prior}
 
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	if err != nil {
 		t.Fatalf("refreshDaemonInstances on poll path errored on corrupted-repo input: %v", err)
 	}
@@ -713,7 +757,7 @@ func TestRefreshDaemonInstances_PreservesInstancesForMissingRepoDirectory(t *tes
 	warnBuf := teeWarnings(t)
 
 	prevFromInstance := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		return &session.Instance{}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
@@ -759,7 +803,7 @@ func TestRefreshDaemonInstances_PreservesInstancesForMissingRepoDirectory(t *tes
 		t.Fatalf("remove missing repo dir: %v", err)
 	}
 
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	if err != nil {
 		t.Fatalf("refreshDaemonInstances returned error: %v", err)
 	}
@@ -782,7 +826,7 @@ func TestRefreshDaemonInstances_StartupDoesNotInventMissingRepos(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	silenceWarnings(t)
 
-	got, _, _, _, err := refreshDaemonInstances(nil)
+	got, _, _, _, _, err := refreshDaemonInstances(nil)
 	if err != nil {
 		t.Fatalf("startup refresh errored: %v", err)
 	}

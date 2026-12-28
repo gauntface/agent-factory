@@ -62,10 +62,13 @@ func postSetConfigValue(t *testing.T, addr, key, value string) (int, setConfigVa
 func TestSetListenAddrRepliesOnTheListenerItMoves(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	_, _, oldAddr := boundWebListeners(t, cfg)
+	_, wl, oldAddr := boundWebListeners(t, cfg)
 	require.Equal(t, http.StatusOK, getStatus(t, oldAddr, "/v1/health"))
 
-	newAddr := grabFreeLoopbackAddr(t)
+	// The move target is held open until the handler's rebind takes it — the
+	// reply must name the address the daemon then serves, so it must be a port
+	// this test still owns at bind time, not one released after a grab (#7460).
+	newAddr := heldLoopbackAddr(t, wl)
 	status, env, raw := postSetConfigValue(t, oldAddr, "network.listen_addr", newAddr)
 
 	require.Equal(t, http.StatusOK, status, "body: %s", raw)
@@ -175,8 +178,8 @@ func hangingControlListener(t *testing.T) (m *Manager, wl *webListeners, addr st
 func rebindControl(t *testing.T, m *Manager, wl *webListeners) {
 	t.Helper()
 	next := *m.Config()
-	next.ListenAddr = grabFreeLoopbackAddr(t)
-	m.live.Store(&next)
+	next.ListenAddr = heldLoopbackAddr(t, wl)
+	m.storeLivePosture(&next)
 	failed, err := wl.reconcile(&next)
 	require.NoError(t, err)
 	require.Empty(t, failed)
@@ -273,11 +276,11 @@ func TestRebindRetiresTheOldListenerRatherThanClosingIt(t *testing.T) {
 
 			next := *m.Config()
 			if kind == "control" {
-				next.ListenAddr = grabFreeLoopbackAddr(t)
+				next.ListenAddr = heldLoopbackAddr(t, wl)
 			} else {
-				next.PreviewListenAddr = grabFreeLoopbackAddr(t)
+				next.PreviewListenAddr = heldLoopbackAddr(t, wl)
 			}
-			m.live.Store(&next)
+			m.storeLivePosture(&next)
 			failed, err = wl.reconcile(&next)
 			require.NoError(t, err)
 			require.Empty(t, failed)
@@ -315,7 +318,7 @@ func TestDisablingAListenerRetiresIt(t *testing.T) {
 
 	disabled := *m.Config()
 	disabled.ListenAddr = ""
-	m.live.Store(&disabled)
+	m.storeLivePosture(&disabled)
 	failed, err = wl.reconcile(&disabled)
 	require.NoError(t, err)
 	require.Empty(t, failed)
@@ -330,11 +333,10 @@ func TestDisablingAListenerRetiresIt(t *testing.T) {
 // closeControl returns. The fix adds a third wl.close() after closeControl so
 // the replacement listener does not outlive shutdown.
 //
-// This test directly exercises the fix: it calls wl.close() (simulating
-// closeHTTP's final close), then wl.reconcile() (simulating an in-flight
-// ApplyConfig that rebinds), asserts the new port is listening, then calls
-// wl.close() once more (the post-closeControl close added by this PR) and
-// asserts nothing is left accepting on either address.
+// This test calls wl.close() (simulating closeHTTP's final close), then
+// wl.reconcile() (simulating an in-flight ApplyConfig that rebinds), asserts
+// the closed latch refused the bind, then calls wl.close() once more (the
+// post-closeControl close) and asserts nothing is left accepting.
 func TestControlDrainWindowListenerIsClosedAfterControlReturns(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	cfg := config.DefaultConfig()
@@ -357,18 +359,23 @@ func TestControlDrainWindowListenerIsClosedAfterControlReturns(t *testing.T) {
 
 	// An ApplyConfig that was admitted before markQuiescing rebinds the listener
 	// during closeControl's handler drain. Move to a fresh address to ensure the
-	// new listener is distinct.
-	newAddr := grabFreeLoopbackAddr(t)
+	// new listener is distinct. The port is owned-but-dead for the whole test:
+	// the dial assertions below need nothing serving on it, and a released grab
+	// could have been re-taken by a third party before the dials (#7460).
+	newAddr := deadPortAddr(t, "127.0.0.1")
 	next := *m.Config()
 	next.ListenAddr = newAddr
-	m.live.Store(&next)
+	m.storeLivePosture(&next)
 	failed, err = wl.reconcile(&next)
 	require.NoError(t, err)
 	require.Empty(t, failed)
 
-	// The new listener must be accepting — this is the window the bug leaves open.
-	require.Equal(t, http.StatusOK, getStatus(t, newAddr, "/v1/health"),
-		"the rebound listener must be serving before the post-control close")
+	// Since W9.9 the latch set by close() makes that late reconcile bind nothing
+	// at all, so the replacement listener never exists to outlive shutdown. The
+	// third close below stays as the belt-and-braces for any path the latch does
+	// not cover.
+	_, dialErr := net.DialTimeout("tcp", newAddr, 200*time.Millisecond)
+	require.Error(t, dialErr, "a reconcile after close() must not bind a listener")
 
 	// Post-closeControl close: the third wl.close() added by this fix.
 	require.NoError(t, wl.close())
@@ -450,13 +457,26 @@ func TestTeardownFreesThePortBeforeServeStarts(t *testing.T) {
 			require.NoError(t, err)
 			addr := ln.Addr().String()
 
+			// Arm the deadline BEFORE the teardown under test — SetDeadline on
+			// an already-closed listener errors too, so it cannot be set after
+			// the close it exists to observe. "The port is freed" is then
+			// asserted on the socket itself: a closed listener's Accept errors
+			// on the spot while a live one would wait out the deadline. A
+			// rebound bind would carry a release→rebind window a third party
+			// could win (#7460).
+			tl, ok := ln.(*net.TCPListener)
+			require.True(t, ok)
+			require.NoError(t, tl.SetDeadline(time.Now().Add(2*time.Second)))
+
 			h := &tcpListenerHandle{srv: &http.Server{}, ln: ln, addr: addr}
 			require.NoError(t, teardown.stop(h))
 
-			rebound, err := net.Listen("tcp", addr)
-			require.NoError(t, err,
+			_, err = tl.Accept()
+			require.Error(t, err,
 				"a %s that lands before Serve ever ran must still free the port — http.Server only closes listeners Serve registered", teardown.name)
-			require.NoError(t, rebound.Close())
+			var netErr net.Error
+			require.False(t, errors.As(err, &netErr) && netErr.Timeout(),
+				"a live listener would have made Accept wait — the %s did not close it", teardown.name)
 		})
 	}
 }

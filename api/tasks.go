@@ -48,6 +48,22 @@ func warnCommittedTaskMutation(err error) {
 	fmt.Fprintf(os.Stderr, "warning: %v; the task change is saved and must not be retried\n", err)
 }
 
+// warnNoOccurrence prints one advisory line on stderr when a --cron expression
+// the user just saved parses but matches no date (#8874): "0 0 30 2 *" is
+// February 30th. The task is still saved and stdout still carries the same JSON
+// — rejecting it would break scripts that work today, and a leap-day expression
+// can legally fall outside the horizon. The verdict comes from the shared
+// classifier, judged as if enabled: the user has just typed a date that does not
+// exist, and that is worth saying even when the task is saved disabled.
+func warnNoOccurrence(id, expr string) {
+	probe := task.Task{Enabled: true, CronExpr: strings.TrimSpace(expr)}
+	if task.UnschedulableReason(probe, time.Now()) != task.ReasonNoOccurrence {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "warning: %s; check its day and month, and change it with `af tasks update %s --cron`\n",
+		noOccurrenceVerdict, id)
+}
+
 // strPtr / boolPtr build the pointer fields of a task.TaskUpdate patch. The CLI
 // sends a field-level patch (#1700): only the flags the user actually passed
 // become non-nil fields, so `af tasks update --enabled false` ships just Enabled
@@ -128,6 +144,8 @@ var (
 	taskAddMaxConcurrentRunsFlag int
 	taskAddOnCompleteFlag        string
 	taskAddBudgetGatedFlag       bool
+	taskAddHostFlag              string
+	taskAddDeliverFlag           string
 	taskAddProgramFlag           string
 )
 
@@ -140,6 +158,11 @@ var tasksAddCmd = &cobra.Command{
 		"current directory's git repository (a linked worktree resolves to its main " +
 		"repository). The resolved project is echoed back as `project_path` so the " +
 		"binding is visible at creation rather than inferred later.\n\n" +
+		"With --target-session and no --deliver, each run is " + task.DeliverDefaultSummary + ". " +
+		"Mail stores the prompt from task:<id>, and the session is told to run af mail " +
+		"check once it is idle. --deliver mail fixes mail; --deliver prompt fixes typing " +
+		"and is the way back to it. Tasks added before this default follow it too unless " +
+		"they chose a mode.\n\n" +
 		"Outside a git repository, --repo is required — the binding is never guessed. " +
 		"A current directory that resolves to a clone inside af's own home is refused " +
 		"as a stray checkout (#1891); pass --repo to name the intended project.\n\n" +
@@ -148,7 +171,12 @@ var tasksAddCmd = &cobra.Command{
 		"and resolved there, since a path on this machine says nothing about the " +
 		"daemon's filesystem. The success line names the daemon URL beside the path. " +
 		"An omitted --program is left to the daemon's own default_program rather " +
-		"than resolved from this machine's config.",
+		"than resolved from this machine's config.\n\n" +
+		"A --watch-cmd command is started again on every daemon start, including " +
+		"af upgrade and crash recovery, and af does not drop lines it has seen before. " +
+		"Print only new events, and keep a cursor in a file so a restart resumes " +
+		"where the last run stopped. The command does not run while the daemon is down. See " +
+		"docs/tasks.md, \"Restarts run the command again\", for an example.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()
@@ -219,6 +247,8 @@ var tasksAddCmd = &cobra.Command{
 			MaxConcurrentRuns: taskAddMaxConcurrentRunsFlag,
 			OnComplete:        taskAddOnCompleteFlag,
 			BudgetGated:       taskAddBudgetGatedFlag,
+			Deliver:           taskAddDeliverFlag,
+			Host:              strings.TrimSpace(taskAddHostFlag),
 			ProjectPath:       projectPath,
 			Program:           program,
 			Enabled:           true,
@@ -231,15 +261,46 @@ var tasksAddCmd = &cobra.Command{
 			return jsonError(err)
 		}
 
+		// A host pick must reach a daemon that stores it: one that predates the
+		// field would drop it and every run would silently use the repo's default
+		// backend. The daemon's store refuses a name outside the global host list.
+		if s.Host != "" {
+			if err := requireHostPickOn(hostPickOnTask, s.Host); err != nil {
+				return jsonError(err)
+			}
+		}
+		// Same rule for an explicit delivery mode: an older daemon would drop
+		// mail, or store prompt as no choice (daemon.RequireTaskDeliver).
+		if err := requireTaskDeliver(s.Deliver); err != nil {
+			return jsonError(err)
+		}
+
 		// Route the write through the daemon: it owns scheduling and reloads its
 		// own scheduler/watchers in-process, so no separate reload poke is needed
-		// (#1029 PR 3). The on-disk tasks.json format is unchanged.
-		if err := routedAddTask(s, task.ActorCLI); err != nil {
+		// (#1029 PR 3). The on-disk tasks.json format is unchanged. The claim is
+		// what makes a session-added task record its adder — the id a
+		// task-spawned session's parent hangs from (#8235 PR 3).
+		sessionID, err := taskSessionClaim()
+		if err != nil {
+			return jsonError(err)
+		}
+		storedID, err := routedAddTask(s, task.ActorCLI, sessionID)
+		if err != nil {
 			if !apiclient.IsMutationCommitted(err) {
 				return jsonError(fmt.Errorf("failed to add task: %w", err))
 			}
 			warnCommittedTaskMutation(err)
 		}
+		// The id the daemon STORED, not the one this command generated: a daemon
+		// that mints the id (a sandbox credential's add) discards the request's,
+		// and printing the unstored one leaves the caller unable to get or remove
+		// the task (#5890). A committed add whose reload failed names the stored
+		// id on the error itself; only a failure that stored nothing leaves the
+		// generated one, and then there is no task to address.
+		if storedID != "" {
+			id = storedID
+		}
+		warnNoOccurrence(id, taskAddCronFlag)
 
 		// Echo the resolved binding, not just the id (#1891). The id alone left
 		// the caller no way to tell which project the task attached to, so a
@@ -356,7 +417,7 @@ var tasksRunCmd = &cobra.Command{
 		// daemon.RunTask CLI call (#1029 PR 3 / #1169-class fix). The
 		// expectation is re-verified against the same load that produces the
 		// fired record.
-		if err := routedTriggerTask(resolved.ID, expect); err != nil {
+		if err := routedTriggerTask(resolved.ID, expect, task.ActorCLI); err != nil {
 			return jsonError(fmt.Errorf("failed to trigger task: %w", err))
 		}
 
@@ -403,6 +464,8 @@ var (
 	taskUpdateMaxConcurrentRunsFlag int
 	taskUpdateOnCompleteFlag        string
 	taskUpdateBudgetGatedFlag       bool
+	taskUpdateHostFlag              string
+	taskUpdateDeliverFlag           string
 	taskUpdateProjectPathFlag       string
 	taskUpdateEnabledFlag           string
 	taskUpdateProgramFlag           string
@@ -556,6 +619,23 @@ var tasksUpdateCmd = &cobra.Command{
 		if cmd.Flags().Changed("budget-gated") {
 			patch.BudgetGated = boolPtr(taskUpdateBudgetGatedFlag)
 		}
+		// --deliver "" is a meaningful value (back to the default), so this
+		// gates on the flag being passed, like --on-complete.
+		if cmd.Flags().Changed("deliver") {
+			patch.Deliver = strPtr(taskUpdateDeliverFlag)
+			if err := requireTaskDeliver(taskUpdateDeliverFlag); err != nil {
+				return jsonError(err)
+			}
+		}
+		// --host "" clears the pick, so this gates on the flag being passed too.
+		if cmd.Flags().Changed("host") {
+			patch.Host = strPtr(strings.TrimSpace(taskUpdateHostFlag))
+			if *patch.Host != "" {
+				if err := requireHostPickOn(hostPickOnTask, *patch.Host); err != nil {
+					return jsonError(err)
+				}
+			}
+		}
 		// --repo authorizes the task against its CURRENT project. Keep the new
 		// binding separate so a caller can say `--repo old --project-path new`
 		// without either path changing meaning. Resolve user shorthand at the CLI
@@ -618,10 +698,12 @@ var tasksUpdateCmd = &cobra.Command{
 		}
 
 		updated, err := routedUpdateTask(resolved.ID, patch, expect, task.ActorCLI)
+		if err != nil && !apiclient.IsMutationCommitted(err) {
+			return jsonError(fmt.Errorf("failed to update task: %w", err))
+		}
+		// Judges only the expression typed in this command, never the stored one.
+		warnNoOccurrence(resolved.ID, taskUpdateCronFlag)
 		if err != nil {
-			if !apiclient.IsMutationCommitted(err) {
-				return jsonError(fmt.Errorf("failed to update task: %w", err))
-			}
 			warnCommittedTaskMutation(err)
 			// net/rpc discards the response body whenever the server returns an
 			// error, even for this definite committed outcome. Read the durable

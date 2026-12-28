@@ -16,9 +16,9 @@ import (
 
 // watcherDeliveryAlarmThreshold is how long a watch task's event delivery must
 // have been failing before the daemon raises a TUI-visible alarm for it. It
-// sits just past the #1237 root self-heal window (rootKillHealDelay, 2m): a
-// normal root kill self-heals and delivery recovers — clearing deliverFailSince
-// — before the threshold, so the routine ~2m recovery never false-alarms. A
+// sits well past a routine automatic restore: a dead session's Lost-restore
+// pass respawns it on the next poll tick and delivery recovers — clearing
+// deliverFailSince — inside seconds, so normal self-heal never false-alarms. A
 // failure that persists materially past that window (target permanently gone,
 // tmux server dead, or a misconfigured target) crosses the threshold and
 // alarms. On the rare boundary where a heal lands late in the drain backoff
@@ -54,6 +54,12 @@ func (w *taskWatcher) recordDeliveryResult(now time.Time, err error) {
 		// at its own configured cap and the pipeline is working exactly as asked.
 		// Alarming on it would fire the delivery-failure alarm on every healthy
 		// task that ever saturates its cap.
+		//
+		// A lost-target backoff hold (#8150) deliberately does NOT clear the
+		// run: the typed refusal skips the network attempt, but the pipeline is
+		// still broken — every permitted attempt inside the window is refused —
+		// so the banner stays up as the operator-facing signal while the row's
+		// "target-lost" marker explains why the rate fell to a crawl.
 		w.deliverFailSince = time.Time{}
 		w.deliverFailCount = 0
 		w.deliverFailErr = ""

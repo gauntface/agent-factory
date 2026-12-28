@@ -5,6 +5,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -114,6 +115,30 @@ func TestFirstRunWorkspaceEmptyState(t *testing.T) {
 	assert.NotContains(t, view, "Press ? for all keys")
 	assert.NotContains(t, view, "af doctor --setup")
 	assert.NotContains(t, view, "s opens the selected tab")
+}
+
+// TestFirstRunWorkspaceWhileNamingFirstSession pins #8757: the row the create
+// form is naming is not a session yet, so the first-run state stays until
+// submit instead of advertising an `s` that has nothing to open.
+func TestFirstRunWorkspaceWhileNamingFirstSession(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = t.TempDir()
+	resizeHome(h, 120, 30)
+	draft := newLoadingInstance(t, "")
+	h.store.AddInstance(draft)
+	h.setNamingInstance(draft)
+	h.state = stateNew
+
+	view := ansi.Strip(h.View())
+	assert.Contains(t, view, "No sessions yet")
+	assert.NotContains(t, view, "No panes")
+
+	// Submitted: the row is a session, and the workspace offers to open it.
+	h.setNamingInstance(nil)
+	h.state = stateDefault
+	view = ansi.Strip(h.View())
+	assert.Contains(t, view, "No panes")
+	assert.NotContains(t, view, "No sessions yet")
 }
 
 // TestPane_OpenHideFlow walks the core verb set: s with tree focus opens the
@@ -326,7 +351,8 @@ func TestPanePreviewRetargetHonorsCaptureThrottle(t *testing.T) {
 	h.updatePanePreview(beta, 0, false, false)
 	assert.Equal(t, recent, h.lastPaneCapture[paneA.ID()],
 		"arrowing to a new preview must not bypass the per-pane capture cadence")
-	assert.Nil(t, h.panesRefresh(false),
+	cmd, _ := h.panesRefresh(false)
+	assert.Nil(t, cmd,
 		"a selection inside the 100ms window must reuse the next scheduled refresh")
 }
 
@@ -335,18 +361,18 @@ func TestPanePreviewSplitHintRequiresActivePreview(t *testing.T) {
 
 	pressKey(t, h, "s")
 	require.Nil(t, h.panePreviewTxn)
-	assert.NotContains(t, h.menu.String(), "split pane",
+	assert.NotContains(t, h.menu.String(), "keep preview",
 		"the footer must not advertise S when there is no preview to commit")
 
 	h.sidebar.SetSelectedInstance(1)
 	_ = h.selectionChanged()
 	require.NotNil(t, h.panePreviewTxn)
-	assert.Contains(t, h.menu.String(), "split pane",
+	assert.Contains(t, h.menu.String(), "keep preview",
 		"the footer should advertise S while a preview can be committed")
 
 	h.cancelPanePreview(false)
-	assert.NotContains(t, h.menu.String(), "split pane",
-		"canceling the preview must remove the split hint immediately")
+	assert.NotContains(t, h.menu.String(), "keep preview",
+		"canceling the preview must remove the keep-preview hint immediately")
 }
 
 func TestPanePreviewFastScrollLatestWins(t *testing.T) {
@@ -1265,8 +1291,10 @@ func TestPane_CaptureThrottled(t *testing.T) {
 	require.Equal(t, 1, h.lastLayout.PaneCount())
 
 	h.lastPaneCapture = make(map[int]time.Time)
-	require.NotNil(t, h.panesRefresh(false), "an aged throttle admits the capture")
-	assert.Nil(t, h.panesRefresh(false),
+	captureCmd, _ := h.panesRefresh(false)
+	require.NotNil(t, captureCmd, "an aged throttle admits the capture")
+	throttledCmd, _ := h.panesRefresh(false)
+	assert.Nil(t, throttledCmd,
 		"a second dispatch inside paneCaptureMinInterval must be swallowed")
 }
 

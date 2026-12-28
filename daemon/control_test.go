@@ -249,9 +249,9 @@ func TestManagerCreateSessionAtomicWithRefresh(t *testing.T) {
 
 	var fromInstanceDataCalls atomic.Int32
 	prev := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData) (*session.Instance, error) {
+	fromInstanceDataForRefresh = func(d session.InstanceData, rc *session.RestoreContext) (*session.Instance, error) {
 		fromInstanceDataCalls.Add(1)
-		return prev(d)
+		return prev(d, rc)
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
 
@@ -412,7 +412,7 @@ func TestValidateTitleAvailableLockedRejectsWhitespace(t *testing.T) {
 
 	for _, title := range []string{"", " ", "   ", "\t", "\n  \t"} {
 		manager.mu.Lock()
-		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, false, nil, false)
+		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, nil, false)
 		manager.mu.Unlock()
 		if err == nil {
 			t.Fatalf("expected whitespace-only title %q to be rejected", title)
@@ -436,7 +436,7 @@ func TestValidateTitleAvailableLockedRejectsControlCharacters(t *testing.T) {
 
 	for _, title := range []string{"alpha\nbeta", "alpha\rbeta", "alpha\tbeta", "alpha\x1bbeta"} {
 		manager.mu.Lock()
-		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, false, nil, false)
+		err := manager.validateTitleAvailableLocked("repo-id", "/tmp/repo", title, "claude", runtimeNamespaceLocalTmux, nil, false)
 		manager.mu.Unlock()
 		if err == nil {
 			t.Fatalf("expected title containing controls %q to be rejected", title)
@@ -866,7 +866,7 @@ func TestGhostCleanup_TmuxOrphan(t *testing.T) {
 		Program:  "claude",
 		TmuxName: "af_ghost",
 	}
-	_, _ = ghostCleanup(data, "ghost", nil)
+	_, _, _ = ghostCleanup(data, "ghost", nil, nil)
 
 	if len(*wtCalls) != 0 {
 		t.Fatalf("expected worktree cleanup skipped, got: %v", *wtCalls)
@@ -892,7 +892,7 @@ func TestGhostCleanup_BothPopulated(t *testing.T) {
 			BranchName:   "af/ghost",
 		},
 	}
-	_, _ = ghostCleanup(data, "ghost", nil)
+	_, _, _ = ghostCleanup(data, "ghost", nil, nil)
 
 	if len(*wtCalls) != 1 || (*wtCalls)[0] != "ghost" {
 		t.Fatalf("expected worktree cleanup, got: %v", *wtCalls)
@@ -911,7 +911,7 @@ func TestGhostCleanup_AllEmpty(t *testing.T) {
 		Title:   "ghost",
 		Program: "claude",
 	}
-	_, _ = ghostCleanup(data, "ghost", nil)
+	_, _, _ = ghostCleanup(data, "ghost", nil, nil)
 
 	if len(*wtCalls) != 0 {
 		t.Fatalf("expected no worktree cleanup, got: %v", *wtCalls)
@@ -953,7 +953,7 @@ func TestGhostCleanup_TmuxBeforeWorktree(t *testing.T) {
 			BranchName:   "af/ghost",
 		},
 	}
-	_, _ = ghostCleanup(data, "ghost", nil)
+	_, _, _ = ghostCleanup(data, "ghost", nil, nil)
 
 	if len(order) != 2 || order[0] != "tmux" || order[1] != "worktree" {
 		t.Fatalf("expected tmux teardown before worktree cleanup (#802), got: %v", order)

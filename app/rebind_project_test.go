@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -47,7 +48,7 @@ func submitPickerRebind(t *testing.T, h *home, path string) tea.Cmd {
 func stubRebind(t *testing.T, err error) {
 	t.Helper()
 	old := rebindProjectThroughDaemon
-	rebindProjectThroughDaemon = func(projectID, path string) (config.Project, error) {
+	rebindProjectThroughDaemon = func(projectID, _, _, path string) (config.Project, error) {
 		if err != nil {
 			return config.Project{}, err
 		}
@@ -112,6 +113,7 @@ func TestOwnedRebindReplyStillReachesItsPicker(t *testing.T) {
 		stubRebind(t, errors.New("path is already bound to another project"))
 		picker := openRebindPicker(h)
 		h.Update(submitPickerRebind(t, h, "/taken")())
+		settleProjectSwitch(t, h)
 
 		require.Same(t, picker, h.projectPickerOverlay)
 		assert.False(t, picker.RebindPending(), "an owned rejection re-arms the form")
@@ -123,6 +125,7 @@ func TestOwnedRebindReplyStillReachesItsPicker(t *testing.T) {
 		openRebindPicker(h)
 		noticeBefore := h.transientNoticeID
 		h.Update(submitPickerRebind(t, h, "/new/project")())
+		settleProjectSwitch(t, h)
 
 		assert.Nil(t, h.projectPickerOverlay, "an owned success closes the picker")
 		assert.Equal(t, stateDefault, h.state)
@@ -163,6 +166,7 @@ func TestUncertainRebindDoesNotReArmThePicker(t *testing.T) {
 	stubRebind(t, &apiclient.TransportError{Err: errors.New("read: connection reset by peer")})
 	picker := openRebindPicker(h)
 	h.Update(submitPickerRebind(t, h, "/new/project")())
+	settleProjectSwitch(t, h)
 
 	assert.True(t, picker.RebindPending(), "an uncertain outcome must not re-arm the rebind form")
 	assert.Nil(t, h.projectPickerOverlay, "the picker closes on an uncertain outcome")
@@ -179,15 +183,15 @@ func activeRebindHome(t *testing.T) (*home, string) {
 	t.Cleanup(SetInstanceBuilderForTest(func(d session.InstanceData) (*session.Instance, error) {
 		return newSnapshotTestInstance(t, d.Title), nil
 	}))
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	rec, err := config.RegisterProject(initTestGitRepo(t))
 	require.NoError(t, err)
 	// The row names the record's real root; it is the active project by its
-	// aggregation id, the way buildProjectList marks the scoped row.
+	// aggregation id, the way buildProjectListWithSnapshotStatus marks the scoped row.
 	h.projectPickerOverlay = overlay.NewProjectPickerOverlay([]overlay.Project{
-		{Name: "active", Root: rec.Root, RepoID: h.repoID, RegistryID: rec.ID, RegistryRoot: rec.Root, MissingPath: true},
+		{Name: "active", Root: rec.Root, RepoID: h.repoID, RegistryID: rec.ID, RegistryRoot: rec.Root, RegistryCheckoutID: rec.CheckoutID, MissingPath: true},
 	}, h.repoRoot)
 	h.projectPickerOverlay.SetMaxSize(80, 24)
 	h.state = stateSwitchProject
@@ -200,7 +204,7 @@ func activeRebindHome(t *testing.T) (*home, string) {
 func stubRebindThrough(t *testing.T, after func()) {
 	t.Helper()
 	old := rebindProjectThroughDaemon
-	rebindProjectThroughDaemon = func(projectID, path string) (config.Project, error) {
+	rebindProjectThroughDaemon = func(projectID, _, _, path string) (config.Project, error) {
 		project, err := config.RebindProject(projectID, path)
 		if err == nil && after != nil {
 			after()
@@ -220,6 +224,7 @@ func TestRebindOfActiveProjectSwitchesToNewCheckout(t *testing.T) {
 	newRoot := initTestGitRepo(t)
 
 	h.Update(submitPickerRebind(t, h, newRoot)())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, newRoot, h.repoRoot, "the TUI must follow its active project to the rebound checkout")
 	assert.Equal(t, config.RepoIDFromRoot(newRoot), h.repoID)
@@ -239,6 +244,7 @@ func TestRebindFollowsTheRegistryNotTheEcho(t *testing.T) {
 	echo := initTestGitRepo(t)
 
 	h.Update(submitPickerRebind(t, h, echo)())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, newer, h.repoRoot, "the scope must follow the registry's current binding, not the stale echo")
 }
@@ -256,6 +262,7 @@ func TestRebindOfAnUnregisteredRecordKeepsScope(t *testing.T) {
 	h.projectPickerOverlay.SetMaxSize(80, 24)
 
 	h.Update(submitPickerRebind(t, h, initTestGitRepo(t))())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, rootBefore, h.repoRoot, "a record the registry no longer has must not move the scope to the echo")
 }
@@ -268,6 +275,7 @@ func TestRebindOfOtherProjectKeepsScope(t *testing.T) {
 	rootBefore, idBefore := h.repoRoot, h.repoID
 	openRebindPicker(h) // rows name /old/project, not the active repo
 	h.Update(submitPickerRebind(t, h, "/new/project")())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, rootBefore, h.repoRoot)
 	assert.Equal(t, idBefore, h.repoID)
@@ -281,7 +289,7 @@ func TestUnknownRebindOutcomeNeverFollows(t *testing.T) {
 	h, _ := activeRebindHome(t)
 	rootBefore := h.repoRoot
 	old := rebindProjectThroughDaemon
-	rebindProjectThroughDaemon = func(projectID, path string) (config.Project, error) {
+	rebindProjectThroughDaemon = func(projectID, _, _, path string) (config.Project, error) {
 		if _, err := config.RebindProject(projectID, path); err != nil {
 			return config.Project{}, err
 		}
@@ -290,6 +298,7 @@ func TestUnknownRebindOutcomeNeverFollows(t *testing.T) {
 	t.Cleanup(func() { rebindProjectThroughDaemon = old })
 
 	h.Update(submitPickerRebind(t, h, initTestGitRepo(t))())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, rootBefore, h.repoRoot, "an unknown outcome must not move the scope, even if it landed")
 	assert.Equal(t, "Rebind of active · outcome unknown · check the project list", h.errBox.FullError())
@@ -301,7 +310,7 @@ func TestUnknownRebindOutcomeNeverFollows(t *testing.T) {
 func TestCommittedRebindFollowsAndReports(t *testing.T) {
 	h, _ := activeRebindHome(t)
 	old := rebindProjectThroughDaemon
-	rebindProjectThroughDaemon = func(projectID, path string) (config.Project, error) {
+	rebindProjectThroughDaemon = func(projectID, _, _, path string) (config.Project, error) {
 		if _, err := config.RebindProject(projectID, path); err != nil {
 			return config.Project{}, err
 		}
@@ -311,6 +320,7 @@ func TestCommittedRebindFollowsAndReports(t *testing.T) {
 	newRoot := initTestGitRepo(t)
 
 	h.Update(submitPickerRebind(t, h, newRoot)())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, newRoot, h.repoRoot, "a committed rebind is confirmed: the scope follows it")
 	assert.Contains(t, h.errBox.FullError(), "publishing projects.changed failed", "the follow-up failure is reported")
@@ -337,6 +347,7 @@ func TestRebindToastNamesTheRegistryRootNotTheEcho(t *testing.T) {
 	echo := initTestGitRepo(t)
 
 	h.Update(submitPickerRebind(t, h, echo)())
+	settleProjectSwitch(t, h)
 
 	toast := h.errBox.FullError()
 	assert.Contains(t, toast, newer, "the toast must name the registry's current root")
@@ -363,6 +374,35 @@ func TestNoOpRebindOfAnAggregatedRowKeepsScope(t *testing.T) {
 	stubRebind(t, nil) // confirmed success that writes nothing: the record is unmoved
 
 	h.Update(submitPickerRebind(t, h, initTestGitRepo(t))())
+	settleProjectSwitch(t, h)
 
 	assert.Equal(t, rootBefore, h.repoRoot, "an unmoved record must not look moved because the row displayed another root")
+}
+
+// TestRebindGuardedSendRefusalReArmsWithTheUpgradeMessage pins #4822's
+// mixed-version rule on the TUI: a daemon that does not advertise guarded
+// rebinds is refused BEFORE the send — the reply is a definitive refusal
+// (nothing could have been written), so the picker re-arms showing the
+// upgrade-or-rebind-from-the-daemon-host remedy, never "outcome unknown".
+func TestRebindGuardedSendRefusalReArmsWithTheUpgradeMessage(t *testing.T) {
+	h, _ := activeRebindHome(t)
+	displayed := h.projectPickerOverlay
+	old := rebindProjectThroughDaemon
+	rebindProjectThroughDaemon = func(projectID, _, _, path string) (config.Project, error) {
+		return config.Project{}, daemon.ErrGuardedRebindUnsupported
+	}
+	t.Cleanup(func() { rebindProjectThroughDaemon = old })
+
+	h.Update(submitPickerRebind(t, h, initTestGitRepo(t))())
+	settleProjectSwitch(t, h)
+
+	require.Same(t, displayed, h.projectPickerOverlay,
+		"a definitive refusal re-arms the picker, never closes it")
+	assert.False(t, displayed.RebindPending())
+	displayed.SetMaxSize(400, 60)
+	displayed.SetWidth(200)
+	assert.Contains(t, displayed.Render(), "daemon host",
+		"the refusal names the remedy — upgrade the daemon or rebind from its host")
+	assert.Empty(t, h.errBox.FullError(),
+		"a definitive refusal is not reported as an unknown outcome or a failure")
 }

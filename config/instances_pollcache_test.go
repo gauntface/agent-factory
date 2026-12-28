@@ -6,12 +6,35 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// nonRacyClock returns an observation clock reading an hour ahead of real
+// time: every signature recorded against it lands comfortably past the racy
+// margin, so tests using it assert the steady state the racy window converges
+// to — the signature alone attesting the bytes — rather than the
+// re-verification window itself (#8284).
+func nonRacyClock() func() time.Time {
+	return func() time.Time { return time.Now().Add(time.Hour) }
+}
+
+// pinnedTickStat returns a stat seam whose inode stamps are pinned inside one
+// tick, simulating a coarse kernel clock such as HZ=250's 4ms: every write
+// inside the tick reports identical mtime AND ctime, so a same-size rewrite
+// reproduces the cached signature byte-for-byte — the ambiguity the racy
+// window exists for (#8284). dev/ino/size/perm stay real.
+func pinnedTickStat(pinned int64) func(string) RepoFileSignature {
+	return func(path string) RepoFileSignature {
+		sig := statRepoFileSignature(path)
+		sig.mtimeNS, sig.ctimeNS = pinned, pinned
+		return sig
+	}
+}
 
 // writeRepoInstancesFileForCacheTest writes bytes directly to a repo's
 // instances.json, in place — the same path os.WriteFile would take if an
@@ -53,12 +76,15 @@ func pollCacheTitles(t testing.TB, result RepoInstancesPollResult, repoID string
 // TestRepoInstancesFileCache_UnchangedFileIsNotReread is the #5169 property at
 // the file layer: a second poll over an unchanged file performs no read, no
 // validation, no normalization, no migration — the cached extraction comes back
-// and the read counter stays where the first poll left it.
+// and the read counter stays where the first poll left it. The clock seam puts
+// the observations past the racy margin, the steady state this pins (#8284);
+// inside the margin a poll re-verifies content instead, which is a read.
 func TestRepoInstancesFileCache_UnchangedFileIsNotReread(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	pollCacheFixture(t, "repo-a", "alpha")
 
 	cache := NewRepoInstancesFileCache()
+	cache.now = nonRacyClock()
 	first, err := cache.LoadAll()
 	require.NoError(t, err)
 	_, reads := cache.Stats()
@@ -150,6 +176,109 @@ func TestRepoInstancesFileCache_BackDatedRewriteObserved(t *testing.T) {
 		"a same-size rewrite with a back-dated mtime must still be observed")
 }
 
+// TestRepoInstancesFileCache_SameTickSameSizeRewriteObserved simulates the
+// HZ=250 failure from #8284: the pinned 4ms tick gives two writes identical
+// mtime AND ctime, so the same-size rewrite reproduces the cached signature
+// exactly — the ambiguity the racy window exists to catch. The rewrite must
+// be observed through content verification, not the stamps. The second half
+// walks the lifecycle the rest of the way: while racy, every poll re-reads
+// and the signature is withheld from downstream caches; once an observation
+// lands a full margin past the stamps the tick that could hide a rewrite has
+// closed, the signature is attested again, and the cheap path resumes.
+func TestRepoInstancesFileCache_SameTickSameSizeRewriteObserved(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	pollCacheFixture(t, "repo-a", "alpha")
+
+	pinned := time.Now().UnixNano() / int64(4*time.Millisecond) * int64(4*time.Millisecond)
+	var fakeNow atomic.Int64
+	fakeNow.Store(pinned + int64(time.Millisecond)) // inside the racy margin
+	cache := NewRepoInstancesFileCache()
+	cache.now = func() time.Time { return time.Unix(0, fakeNow.Load()) }
+	cache.statSig = pinnedTickStat(pinned)
+
+	first, err := cache.LoadAll()
+	require.NoError(t, err)
+	require.Equal(t, []string{"alpha"}, pollCacheTitles(t, first, "repo-a"))
+	assert.NotContains(t, first.Signatures, "repo-a",
+		"a signature inside the racy margin must not be attested downstream")
+
+	path, err := RepoInstancesPath("repo-a")
+	require.NoError(t, err)
+	orig, err := os.ReadFile(path)
+	require.NoError(t, err)
+	rewritten := bytes_replaceTitle(t, orig, "alpha", "omega")
+	require.Len(t, rewritten, len(orig), "fixture must be a same-size rewrite")
+	require.NoError(t, os.WriteFile(path, rewritten, 0o644))
+
+	second, err := cache.LoadAll()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"omega"}, pollCacheTitles(t, second, "repo-a"),
+		"a same-size rewrite with identical mtime/ctime must still be observed — via the racy re-read, not the stamps")
+	assert.NotContains(t, second.Signatures, "repo-a")
+
+	// Still racy at this clock: the next poll re-verifies by content again —
+	// another read, another content match, recordedAt advances to the fake now.
+	fakeNow.Store(pinned + int64(5*time.Millisecond))
+	_, err = cache.LoadAll()
+	require.NoError(t, err)
+	hits, reads := cache.Stats()
+	assert.EqualValues(t, 1, hits)
+	assert.EqualValues(t, 3, reads, "each racy poll re-reads to verify content")
+
+	// An observation a full margin past the stamps closes the window: the
+	// verification there is the last read this file ever needs until it
+	// changes, and the signature becomes reportable again.
+	fakeNow.Store(pinned + int64(50*time.Millisecond))
+	verified, err := cache.LoadAll()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"omega"}, pollCacheTitles(t, verified, "repo-a"))
+	assert.Contains(t, verified.Signatures, "repo-a",
+		"a signature verified past the racy margin is attested downstream again")
+	_, reads = cache.Stats()
+	assert.EqualValues(t, 4, reads)
+
+	fifth, err := cache.LoadAll()
+	require.NoError(t, err)
+	hits, reads = cache.Stats()
+	assert.EqualValues(t, 3, hits)
+	assert.EqualValues(t, 4, reads, "a non-racy unchanged file is trusted on its signature — no re-read")
+	assert.Equal(t, []string{"omega"}, pollCacheTitles(t, fifth, "repo-a"))
+}
+
+// TestRepoInstancesFileCache_NonRacySignatureIsNotReread is the other half of
+// the racy contract: an unchanged file whose stamps are a full margin older
+// than the observation is served on the signature alone — no read, no compare —
+// so the steady-state tick stays O(repo directories).
+func TestRepoInstancesFileCache_NonRacySignatureIsNotReread(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	pollCacheFixture(t, "repo-a", "alpha")
+
+	pinned := time.Now().UnixNano() / int64(4*time.Millisecond) * int64(4*time.Millisecond)
+	var fakeNow atomic.Int64
+	fakeNow.Store(pinned + int64(50*time.Millisecond)) // a full margin past the stamps
+	cache := NewRepoInstancesFileCache()
+	cache.now = func() time.Time { return time.Unix(0, fakeNow.Load()) }
+	cache.statSig = pinnedTickStat(pinned)
+
+	first, err := cache.LoadAll()
+	require.NoError(t, err)
+	require.Equal(t, []string{"alpha"}, pollCacheTitles(t, first, "repo-a"))
+	require.Contains(t, first.Signatures, "repo-a",
+		"a signature recorded past the racy margin is reportable immediately")
+	_, reads := cache.Stats()
+	require.EqualValues(t, 1, reads)
+
+	for i := 0; i < 3; i++ {
+		result, err := cache.LoadAll()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha"}, pollCacheTitles(t, result, "repo-a"))
+	}
+	hits, reads := cache.Stats()
+	assert.EqualValues(t, 3, hits)
+	assert.EqualValues(t, 1, reads,
+		"non-racy unchanged polls must not re-read the file")
+}
+
 func bytes_replaceTitle(t testing.TB, raw []byte, old, new string) []byte {
 	t.Helper()
 	require.Len(t, new, len(old), "titles must be same length for a same-size rewrite")
@@ -171,6 +300,7 @@ func TestRepoInstancesFileCache_MissingAndEmptyFiles(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(mustRepoInstancesPath(t, "gone-r")), 0o755))
 
 	cache := NewRepoInstancesFileCache()
+	cache.now = nonRacyClock()
 	result, err := cache.LoadAll()
 	require.NoError(t, err)
 	assert.Equal(t, json.RawMessage("[]"), result.Instances["empty-r"])
@@ -200,6 +330,7 @@ func TestRepoInstancesFileCache_CorruptFileServesRawBytes(t *testing.T) {
 	writeRepoInstancesFileForCacheTest(t, "bad-r", corrupt)
 
 	cache := NewRepoInstancesFileCache()
+	cache.now = nonRacyClock()
 	first, err := cache.LoadAll()
 	require.NoError(t, err)
 	assert.Equal(t, json.RawMessage(corrupt), first.Instances["bad-r"],
@@ -266,6 +397,22 @@ func TestRepoInstancesFileCache_CaseVariantSchemaVersionRefuses(t *testing.T) {
 		"a document the full decode reads as schema_version=99 must be refused, not fast-pathed as current")
 	assert.Contains(t, err.Error(), "schema_version = 99")
 	assert.Contains(t, err.Error(), "failed to migrate instances for repo case-r")
+
+	// The same with a fold that is longer in bytes: U+017F folds onto 's' for
+	// encoding/json and bytes.EqualFold alike (#6976 review).
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	writeRepoInstancesFileForCacheTest(t, "case-long",
+		[]byte(`{"schema_version":1,"\u017fchema_version":99,"instances":[]}`))
+	_, err = NewRepoInstancesFileCache().LoadAll()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema_version = 99")
+	writeRepoInstancesFileForCacheTest(t, "case-long",
+		[]byte("{\"schema_version\":1,\"\u017fchema_version\":99,\"instances\":[]}"))
+	_, err = NewRepoInstancesFileCache().LoadAll()
+	require.Error(t, err, "the unescaped spelling must refuse the proof too")
+	assert.Contains(t, err.Error(), "schema_version = 99")
+	members, ok := lastTopLevelJSONMembers([]byte("{\"title\":\"a\",\"\u212aind\":1}"), "title", "kind")
+	assert.False(t, ok, "a multi-byte fold of a wanted name refuses: %q", members)
 }
 
 // TestRepoInstancesFileCache_CaseVariantLastFoldMatchLoads is the same
@@ -410,6 +557,52 @@ func BenchmarkRepoInstancesFileCacheLoadAllUnchanged(b *testing.B) {
 	if _, err := cache.LoadAll(); err != nil {
 		b.Fatal(err)
 	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := cache.LoadAll(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// pollBenchCache stores a 6,000-session instances.json (~8.6 MB, a large real
+// install) and returns a warmed cache plus the file's path.
+func pollBenchCache(b *testing.B) (*RepoInstancesFileCache, string) {
+	b.Setenv("AGENT_FACTORY_HOME", b.TempDir())
+	require.NoError(b, SaveRepoInstances("repo-alpha", pollBenchRows(b, 6000)))
+	cache := NewRepoInstancesFileCache()
+	_, err := cache.LoadAll()
+	require.NoError(b, err)
+	return cache, mustRepoInstancesPath(b, "repo-alpha")
+}
+
+// BenchmarkRepoInstancesFileCacheLoadAllMiss measures a tick after a write:
+// the signature moved, so the file is read, extracted, and re-cached.
+func BenchmarkRepoInstancesFileCacheLoadAllMiss(b *testing.B) {
+	cache, path := pollBenchCache(b)
+	base := time.Now().Add(-time.Hour)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		stamp := base.Add(time.Duration(i+1) * time.Second)
+		require.NoError(b, os.Chtimes(path, stamp, stamp))
+		b.StartTimer()
+		if _, err := cache.LoadAll(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkRepoInstancesFileCacheLoadAllRacyVerify measures the one tick per
+// write that lands while the signature is still racy (#8284): the file is
+// re-read and compared to the cached bytes instead of trusted on its stamps.
+func BenchmarkRepoInstancesFileCacheLoadAllRacyVerify(b *testing.B) {
+	cache, path := pollBenchCache(b)
+	info, err := os.Stat(path)
+	require.NoError(b, err)
+	cache.now = info.ModTime
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

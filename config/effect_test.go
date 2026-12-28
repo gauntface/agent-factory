@@ -59,31 +59,32 @@ func TestEffectNoticeDowngradesAppliedLiveWithoutADaemon(t *testing.T) {
 	}
 }
 
+// TestAccountHandoffIsAppliedLive pins #7044's classification. A global save of
+// any [account_handoff] key goes through SetConfigValue → Manager.ApplyConfig,
+// which swaps the live config and reruns the handoff discovery, and the engine
+// re-resolves each session's config on every pass — so the global save surfaces
+// must say the change is live, not that it waits for a daemon start.
+func TestAccountHandoffIsAppliedLive(t *testing.T) {
+	for _, key := range []string{"account_handoff", "account_handoff.mode", "account_handoff.wall_percent"} {
+		if got := KeyEffectClass(key); got != EffectAppliedLive {
+			t.Errorf("KeyEffectClass(%q) = %v, want EffectAppliedLive", key, got)
+		}
+		n := EffectNotice(key, ApplyOutcome{DaemonApply: DaemonApplyApplied})
+		if !strings.Contains(n, "using the new value now") {
+			t.Errorf("%s: a global save the daemon applied must say it is live now, got %q", key, n)
+		}
+		if strings.Contains(n, "next daemon start") {
+			t.Errorf("%s: a global save the daemon applied must not defer to the next daemon start, got %q", key, n)
+		}
+	}
+}
+
 // TestKeyEffectClassClassifiesDottedLeavesByBase: a dynamic family leaf
 // (program_overrides.claude) inherits its base key's class, since the daemon
 // applies the whole map.
 func TestKeyEffectClassClassifiesDottedLeavesByBase(t *testing.T) {
 	if KeyEffectClass("program_overrides.claude") != EffectAppliedLive {
 		t.Errorf("a dotted leaf should inherit its base key's class")
-	}
-}
-
-// TestRootAgentEffectNoticeNamesLiveSessionAdoption is issue #4087's missing
-// half: restarting applies the frozen profile, but it still adopts an existing
-// root unchanged, so the save notice must name both actions a program edit needs.
-func TestRootAgentEffectNoticeNamesLiveSessionAdoption(t *testing.T) {
-	for _, key := range []string{"root_agent", "root_agent.enabled", "root_agent.program", "root_agents"} {
-		notice := EffectNotice(key, ApplyOutcome{DaemonApply: DaemonApplyApplied})
-		if !strings.HasPrefix(notice, "Saved — this setting takes effect on the next daemon start.") {
-			t.Errorf("%s lost the existing next-start sentence: %q", key, notice)
-		}
-		if !strings.Contains(notice, " · ") ||
-			!strings.Contains(notice, "already-running root session is adopted as-is") ||
-			!strings.Contains(notice, "changing its program") ||
-			!strings.Contains(notice, "disabling it") ||
-			!strings.Contains(notice, "removing its enabling entry") {
-			t.Errorf("%s does not name the live-root adoption requirement: %q", key, notice)
-		}
 	}
 }
 
@@ -300,7 +301,7 @@ func TestApplyOutcomeStatusForKey(t *testing.T) {
 			// promised an effect the invalid file cannot deliver (#4247).
 			name:    "startup-only key reports the failed reload that will also break its next start",
 			outcome: ApplyOutcome{DaemonApply: DaemonApplyFailed},
-			key:     "root_agents",
+			key:     "watcher_events_per_minute",
 			want:    ApplyStatusFailed,
 		},
 		{
@@ -309,7 +310,7 @@ func TestApplyOutcomeStatusForKey(t *testing.T) {
 			// file, so the next start reads this save's value.
 			name:    "startup-only key stays deferred when the apply is merely unconfirmed",
 			outcome: ApplyOutcome{DaemonApply: DaemonApplyUnconfirmed},
-			key:     "root_agents",
+			key:     "watcher_events_per_minute",
 			want:    ApplyStatusDeferred,
 		},
 		{

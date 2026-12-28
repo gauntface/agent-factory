@@ -2,10 +2,14 @@ package preflight
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -274,4 +278,302 @@ func TestProgramErrorDisplaysOpencode(t *testing.T) {
 	if strings.Contains(err.Error(), `program "opencode" is not installed`) {
 		t.Errorf("ProgramError() = %q, took the unsupported-agent fallback — opencode must be in tmux.SupportedPrograms", err.Error())
 	}
+}
+
+// #6792 item 2: the check must expose the resolved shell-WRAPPER path beside
+// the detected agent's — a relative wrapper is what a worktree qualification
+// needs to qualify, not only the agent. `tools/ionice -c 3 codex` carries two
+// executable obligations, and ShellExecutable/ShellPath record the first.
+func TestCheckCommandAtRecordsShellWrapperPath(t *testing.T) {
+	workDir := t.TempDir()
+	tools := filepath.Join(workDir, "tools")
+	if err := os.MkdirAll(tools, 0o755); err != nil {
+		t.Fatalf("mkdir tools: %v", err)
+	}
+	wrapper := filepath.Join(tools, "ionice")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write codex: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+
+	check, err := CheckCommandAt("tools/ionice -c 3 codex", workDir)
+	if err != nil {
+		t.Fatalf("CheckCommandAt: %v", err)
+	}
+	if check.Executable != "codex" || check.Path != filepath.Join(binDir, "codex") {
+		t.Fatalf("agent fields = %q / %q, want codex / %q", check.Executable, check.Path, filepath.Join(binDir, "codex"))
+	}
+	if check.ShellExecutable != "tools/ionice" || check.ShellPath != wrapper {
+		t.Fatalf("wrapper fields = %q / %q, want tools/ionice / %q", check.ShellExecutable, check.ShellPath, wrapper)
+	}
+	if !check.ShellViaWorkingDir {
+		t.Fatal("a relative wrapper token resolves via the working directory — ShellViaWorkingDir must be true")
+	}
+	if check.PathViaWorkingDir {
+		t.Fatal("the agent resolved under an absolute PATH entry — PathViaWorkingDir must be false")
+	}
+}
+
+// PathViaWorkingDir marks exactly the resolutions that answer differently from
+// a different cwd: relative tokens joined to the launch dir, and bare names
+// found under relative PATH entries. Absolute tokens and absolute PATH entries
+// resolve the same file from anywhere. The shell fields stay empty when the
+// shell's executable IS the detected agent.
+func TestCheckCommandAtPathViaWorkingDir(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write codex: %v", err)
+	}
+
+	rel, err := CheckCommandAt("bin/codex", workDir)
+	if err != nil {
+		t.Fatalf("CheckCommandAt(bin/codex): %v", err)
+	}
+	if !rel.PathViaWorkingDir {
+		t.Fatal("a relative token resolves via the working directory")
+	}
+	if rel.ShellExecutable != "" || rel.ShellPath != "" {
+		t.Fatalf("shell fields = %q / %q, want empty when the shell's executable is the agent", rel.ShellExecutable, rel.ShellPath)
+	}
+
+	relViaPath, err := CheckCommandAt("env PATH=bin codex", workDir)
+	if err != nil {
+		t.Fatalf("CheckCommandAt(env PATH=bin codex): %v", err)
+	}
+	if !relViaPath.PathViaWorkingDir {
+		t.Fatal("a bare name found under a relative PATH entry resolves via the working directory")
+	}
+
+	abs, err := CheckCommandAt(filepath.Join(binDir, "codex"), workDir)
+	if err != nil {
+		t.Fatalf("CheckCommandAt(abs): %v", err)
+	}
+	if abs.PathViaWorkingDir {
+		t.Fatal("an absolute token resolves the same file from any directory")
+	}
+}
+
+// An ABSOLUTE env -C breaks the launch-dir dependence: `env -C <abs>
+// bin/claude` resolves the same file no matter which directory the session
+// starts in, so the resolved path is not worktree content. A RELATIVE -C
+// joins onto the launch dir and stays dependent. (PR #6923 review.)
+func TestCheckCommandAtEnvChdirAbsolute_NotViaWorkingDir(t *testing.T) {
+	workDir := t.TempDir()
+	sub := filepath.Join(workDir, "sub")
+	binDir := filepath.Join(sub, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	target := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	abs, err := CheckCommandAt("env -C "+sub+" bin/claude", workDir)
+	if err != nil {
+		t.Fatalf("CheckCommandAt(abs -C): %v", err)
+	}
+	if abs.Path != target || abs.PathViaWorkingDir {
+		t.Fatalf("abs -C: Path=%q via=%v, want %q via=false — a -C literal resolves the same file from any launch dir",
+			abs.Path, abs.PathViaWorkingDir, target)
+	}
+
+	rel, err := CheckCommandAt("env -C sub bin/claude", workDir)
+	if err != nil {
+		t.Fatalf("CheckCommandAt(rel -C): %v", err)
+	}
+	if rel.Path != target || !rel.PathViaWorkingDir {
+		t.Fatalf("rel -C: Path=%q via=%v, want %q via=true — a relative -C joins the launch dir",
+			rel.Path, rel.PathViaWorkingDir, target)
+	}
+}
+
+// PathCandidates records EVERY PATH location the search tried, in order —
+// including locations whose file is missing or non-executable in this
+// checkout — so a caller can judge each location's launch-time answer: a
+// clean worktree can still resolve a committed file this checkout deleted.
+// Path is the first currently-runnable match.
+func TestCheckCommandAtCollectsPathCandidates(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	first := filepath.Join(dir1, "codex")
+	second := filepath.Join(dir2, "codex")
+	for _, p := range []string{first, second} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	t.Setenv("PATH", dir1+string(os.PathListSeparator)+dir2)
+
+	check, err := CheckCommandAt("codex", t.TempDir())
+	if err != nil {
+		t.Fatalf("CheckCommandAt: %v", err)
+	}
+	if len(check.PathCandidates) != 2 ||
+		check.PathCandidates[0].Path != first || check.PathCandidates[1].Path != second {
+		t.Fatalf("PathCandidates = %+v, want [%s %s] in PATH order", check.PathCandidates, first, second)
+	}
+	if check.Path != first {
+		t.Fatalf("Path = %q, want the first match %q", check.Path, first)
+	}
+}
+
+// A PATH location whose file does not exist in this checkout is still a
+// candidate — a clean session worktree can resolve it from the committed
+// tree — and Path skips it to the first runnable match.
+func TestCheckCommandAt_PathCandidatesKeepMissingLocations(t *testing.T) {
+	dir1 := t.TempDir() // intentionally no codex in dir1
+	dir2 := t.TempDir()
+	second := filepath.Join(dir2, "codex")
+	if err := os.WriteFile(second, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write %s: %v", second, err)
+	}
+	t.Setenv("PATH", dir1+string(os.PathListSeparator)+dir2)
+
+	check, err := CheckCommandAt("codex", t.TempDir())
+	if err != nil {
+		t.Fatalf("CheckCommandAt: %v", err)
+	}
+	if len(check.PathCandidates) != 2 ||
+		check.PathCandidates[0].Path != filepath.Join(dir1, "codex") ||
+		check.PathCandidates[1].Path != second {
+		t.Fatalf("PathCandidates = %+v, want the missing location retained ahead of %s",
+			check.PathCandidates, second)
+	}
+	if check.Path != second {
+		t.Fatalf("Path = %q, want the first runnable match %q", check.Path, second)
+	}
+}
+
+// #5779: a relative program override resolves against the session's directory,
+// not the checking process's cwd.
+func TestLocalSessionPrereqsAtResolvesRelativeOverrideInWorkdir(t *testing.T) {
+	if _, err := CheckTmux(); err != nil {
+		t.Skip("tmux not available")
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bin", "claude"), []byte("#!/bin/sh\n"), 0o755))
+	cfg := &config.Config{ProgramOverrides: map[string]string{"claude": "bin/claude"}}
+
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, "claude", dir, nil))
+	require.Error(t, LocalSessionPrereqsConfirmed(cfg, "claude", t.TempDir(), nil), "a directory without bin/claude must be refused")
+}
+
+// TestMissingProgramErrorNamesInstalledAgents pins #6404/#6427: a create whose
+// agent is not installed says which supported agents are, and how to pick one,
+// without switching anything — and says so plainly when none is.
+func TestMissingProgramErrorNamesInstalledAgents(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	cfg := &config.Config{}
+
+	_, cause := CheckProgram(cfg, tmux.ProgramClaude)
+	require.Error(t, cause)
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", nil))
+	msg := MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error()
+	require.Contains(t, msg, "Claude Code is not installed or not on PATH")
+	require.Contains(t, msg, "no other supported agent ("+tmux.SupportedProgramsString()+") was found")
+
+	for _, name := range []string{"codex", "devin"} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755))
+	}
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramCodex, "", nil))
+	msg = MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error()
+	require.Contains(t, msg, "Installed: codex, devin.")
+	require.Contains(t, msg, "af config set default_program codex")
+	require.Less(t, strings.Index(msg, "Installed:"), strings.Index(msg, "Details:"),
+		"the alternatives must come before the details a banner truncates")
+
+	// An override counts by the same check a create runs: a wrapper that exists
+	// makes its agent installed, one that does not takes it away.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "my-gemini"), []byte("#!/bin/sh\n"), 0o755))
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramGemini: "my-gemini --yolo", tmux.ProgramDevin: "absent-devin"}
+	require.Contains(t, MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error(), "Installed: codex, gemini.")
+
+	// A failure that is not "absent" is not dressed up as a missing install.
+	notExec := filepath.Join(bin, "aider")
+	require.NoError(t, os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644))
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramAider, "", nil))
+}
+
+// TestLocalSessionPrereqsConfirmed pins the #6404 review fix: the daemon's PATH
+// can be older than the pane's shell, so a miss is confirmed by the shell before
+// it refuses, and only a miss starts one.
+func TestLocalSessionPrereqsConfirmed(t *testing.T) {
+	tmuxPath, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not available")
+	}
+	bin := t.TempDir()
+	require.NoError(t, os.Symlink(tmuxPath, filepath.Join(bin, "tmux")))
+	t.Setenv("PATH", bin)
+	cfg := &config.Config{}
+	dir := t.TempDir()
+
+	var asked []string
+	shell := func(found, answered bool) ShellFinds {
+		return func(name string) (bool, bool) {
+			asked = append(asked, name)
+			return found, answered
+		}
+	}
+
+	// Found only by the shell: the create goes ahead.
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(true, true)))
+	require.Equal(t, []string{"claude"}, asked)
+
+	// The shell cannot tell (hung, failed): the create goes ahead.
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(false, false)))
+
+	// Absent in both: refused, naming the daemon-install fix.
+	err = LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(false, true))
+	require.ErrorContains(t, err, "Claude Code is not installed or not on PATH")
+	require.ErrorContains(t, err, "af daemon install")
+
+	// A found agent never starts a shell.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755))
+	asked = nil
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(false, true)))
+	require.Empty(t, asked)
+
+	// A path-qualified command is not a PATH question: refused without a shell.
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: filepath.Join(dir, "absent-codex")}
+	require.Error(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramCodex, dir, shell(true, true)))
+	require.Empty(t, asked)
+}
+
+// TestProgramNotFoundConfirmed pins that the not-found mark asks the shell
+// exactly as a create does (#6404): the catalog must not call an agent missing
+// that a create would accept.
+func TestProgramNotFoundConfirmed(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	cfg := &config.Config{}
+	var asked []string
+	shell := func(found, answered bool) ShellFinds {
+		return func(name string) (bool, bool) {
+			asked = append(asked, name)
+			return found, answered
+		}
+	}
+
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", shell(true, true)), "found by the shell: a create accepts it")
+	require.Equal(t, []string{"claude"}, asked)
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", shell(false, false)), "the shell cannot tell: a create goes ahead")
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", shell(false, true)), "absent in both")
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", nil), "no confirmation: the checker's PATH alone")
+
+	// A path-qualified command is not a PATH question: no shell is asked.
+	asked = nil
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: filepath.Join(t.TempDir(), "absent-codex")}
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramCodex, "", shell(true, true)))
+	require.Empty(t, asked)
 }

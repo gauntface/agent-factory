@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -66,4 +67,71 @@ func TestSetProjectColorRejectsUnknownProjectAndBadColor(t *testing.T) {
 	require.ErrorContains(t, err, "not registered")
 	_, err = SetProjectColor(project.ID, "blue")
 	require.ErrorContains(t, err, "invalid project color")
+}
+
+func TestSetProjectColorRejectsSymlinkedRecordDirectory(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+	root := initProjectRegistryRepo(t, filepath.Join(base, "repo"))
+	project, err := RegisterProject(root)
+	require.NoError(t, err)
+
+	dir, err := ProjectRegistryDir()
+	require.NoError(t, err)
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.Rename(filepath.Join(dir, project.ID), outside))
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, project.ID)))
+
+	_, err = SetProjectColor(project.ID, "#16a34a")
+	require.ErrorContains(t, err, "is not a directory")
+	_, err = os.Stat(filepath.Join(outside, projectAppearanceFileName))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSetProjectColorRefusesSymlinkedAppearanceFile(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+	root := initProjectRegistryRepo(t, filepath.Join(base, "repo"))
+	project, err := RegisterProject(root)
+	require.NoError(t, err)
+
+	dir, err := ProjectRegistryDir()
+	require.NoError(t, err)
+	target := filepath.Join(base, "appearance-target.json")
+	require.NoError(t, os.WriteFile(target, []byte(`{"color":"#000000"}`), 0o644))
+	link := filepath.Join(dir, project.ID, projectAppearanceFileName)
+	require.NoError(t, os.Symlink(target, link))
+
+	for _, color := range []string{"#16a34a", ""} {
+		_, err = SetProjectColor(project.ID, color)
+		require.ErrorIs(t, err, ErrManagedFileSymlink, color)
+		info, err := os.Lstat(link)
+		require.NoError(t, err)
+		require.NotZero(t, info.Mode()&os.ModeSymlink, color)
+	}
+}
+
+func TestSetProjectColorIgnoresUnrelatedBrokenRecords(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", filepath.Join(base, "af-home"))
+	root := initProjectRegistryRepo(t, filepath.Join(base, "repo"))
+	project, err := RegisterProject(root)
+	require.NoError(t, err)
+
+	dir, err := ProjectRegistryDir()
+	require.NoError(t, err)
+	broken := filepath.Join(dir, "prj_11111111111111111111111111111111")
+	require.NoError(t, os.MkdirAll(broken, 0o755))
+	require.NoError(t, os.WriteFile(projectRecordPath(dir, "prj_11111111111111111111111111111111"), []byte("{"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "stray.txt"), []byte("x"), 0o644))
+	_, err = ListProjects()
+	require.Error(t, err, "the strict registry read still fails on the broken record")
+
+	updated, err := SetProjectColor(project.ID, "#16a34a")
+	require.NoError(t, err)
+	require.Equal(t, "#16a34a", updated.Color)
+
+	cleared, err := SetProjectColor(project.ID, "")
+	require.NoError(t, err)
+	require.Empty(t, cleared.Color)
 }

@@ -143,6 +143,40 @@ func TestCurrentValueCommaJoinsOnlyOptedInLists(t *testing.T) {
 	}
 }
 
+// TestIsCommaListKeyResolvesSubkeys pins the fix for the single-opt-in invariant:
+// isCommaListKey resolves a dotted leaf of a structured table (e.g.
+// account_handoff.exclude_sessions) through the parent's subkeys, so the get
+// path's FormatValueForKey renders the leaf in the comma-joined form the writer
+// accepts back — restoring the invariant isCommaListKey's own doc advertises.
+func TestIsCommaListKeyResolvesSubkeys(t *testing.T) {
+	cases := []struct {
+		key  string
+		want bool
+	}{
+		// Top-level comma-list keys.
+		{"network.cors_allowed_origins", true},
+		{"network.allowed_hosts", true},
+		{"limit_account_candidates", true},
+		// A dotted leaf of a structured table whose subkey kind is cfgStringList.
+		{"account_handoff.exclude_sessions", true},
+		// A dotted leaf whose subkey kind is NOT cfgStringList.
+		{"account_handoff.mode", false},
+		{"account_handoff.wall_percent", false},
+		{"web.terminal_font_size_phone", false},
+		// A dynamic family is never a comma list.
+		{"program_overrides.claude", false},
+		// A non-settable key.
+		{"session_env_passthrough", false},
+		{"no_such_key", false},
+		{"account_handoff.nonexistent", false},
+	}
+	for _, c := range cases {
+		if got := isCommaListKey(c.key); got != c.want {
+			t.Errorf("isCommaListKey(%q) = %v, want %v", c.key, got, c.want)
+		}
+	}
+}
+
 // TestEditorWriteKeepsConfigHandEditable is the external-user guard: config.toml
 // is a file the README tells people to hand-edit, and an edit made from a UI must
 // leave it exactly as hand-editable as it found it — every comment, blank line,
@@ -314,90 +348,25 @@ func TestEveryManifestRowIsSettableAndHasNoReadOnlyClass(t *testing.T) {
 	}
 }
 
-// TestCurrentValueRendersRootAgentByOnDiskPresence pins the consistency fix for
-// the singleton [root_agent] table. root_agent is the only STRUCTURED global
-// manifest key backed by a struct (not a map or slice), and RootAgent.Enabled
-// deliberately carries no omitempty so an explicit enabled = false survives a
-// full serialization. Without presence-aware rendering that design made an
-// ABSENT [root_agent] table render {"enabled":false} in the config panes — the
-// only structured key rendering non-empty when its on-disk table is absent,
-// while every sibling (keys, program_overrides, root_agents, limit_patterns,
-// default_accounts) honestly rendered {} and session_env_passthrough rendered
-// []. CurrentValue now renders root_agent field-wise from the on-disk shape —
-// the same form the writer's rootAgentConfigJSON uses — so an absent table
-// renders {} and only fields actually present on disk appear. The explicit
-// enabled = false case is preserved: it still renders {"enabled":false}
-// (TestRootAgentEnabledSerializesExplicitFalse pins the no-omitempty design).
-func TestCurrentValueRendersRootAgentByOnDiskPresence(t *testing.T) {
-	cases := []struct {
-		name string
-		toml string
-		want string
-	}{
-		{
-			name: "absent table renders empty aggregate, matching sibling structured keys",
-			toml: "default_program = 'claude'\n",
-			want: "{}",
-		},
-		{
-			name: "explicit enabled = false is preserved (no-omitempty design)",
-			toml: "default_program = 'claude'\n\n[root_agent]\nenabled = false\n",
-			want: `{"enabled":false}`,
-		},
-		{
-			name: "explicit enabled = true with program renders both fields",
-			toml: "default_program = 'claude'\n\n[root_agent]\nenabled = true\nprogram = 'codex'\n",
-			want: `{"enabled":true,"program":"codex"}`,
-		},
-		{
-			name: "program present without enabled renders only program",
-			toml: "default_program = 'claude'\n\n[root_agent]\nprogram = 'codex'\n",
-			want: `{"program":"codex"}`,
-		},
-		{
-			name: "enabled present without program renders only enabled",
-			toml: "default_program = 'claude'\n\n[root_agent]\nenabled = true\n",
-			want: `{"enabled":true}`,
-		},
-		{
-			name: "present but empty table renders empty aggregate",
-			toml: "default_program = 'claude'\n\n[root_agent]\n",
-			want: "{}",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			writeTempConfig(t, tc.toml)
-			cfg, err := LoadConfig()
-			if err != nil {
-				t.Fatalf("load: %v", err)
-			}
-			got, ok := CurrentValue(cfg, "root_agent")
-			if !ok {
-				t.Fatalf("CurrentValue(root_agent) returned !ok")
-			}
-			if got != tc.want {
-				t.Fatalf("CurrentValue(root_agent) = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 // TestCurrentValueStructuredKeysRenderEmptyAggregatesWhenAbsent is the cross-key
-// consistency lock behind the root_agent fix: on a fresh config with no
-// structured tables, EVERY structured global manifest key renders its empty
-// aggregate form — {} for the maps and [] for the lone slice. root_agent used
-// to be the sole exception (rendering {"enabled":false}); this pins that it no
-// longer diverges from its siblings, the property both config panes rely on to
+// consistency lock: on a fresh config with no structured tables, EVERY
+// structured global manifest key renders its empty aggregate form — {} for the
+// maps and [] for the lone slice — the property both config panes rely on to
 // show an unconfigured install honestly.
 func TestCurrentValueStructuredKeysRenderEmptyAggregatesWhenAbsent(t *testing.T) {
+	// program_overrides is the only key below that DefaultConfig fills in on its
+	// own — it seeds the machine's auto-detected claude command — so on a box with
+	// claude installed it renders non-empty even though no table is present
+	// (#5612). Pin the probe to "nothing found" so this asserts the absent-table
+	// render, not whatever happens to be installed where the test runs.
+	withoutClaude(t)
 	writeTempConfig(t, "default_program = 'claude'\n")
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	for _, key := range []string{
-		"root_agent", "keys", "program_overrides", "root_agents",
+		"keys", "program_overrides", "hosts",
 		"limit_patterns", "default_accounts",
 	} {
 		t.Run(key, func(t *testing.T) {
@@ -413,70 +382,4 @@ func TestCurrentValueStructuredKeysRenderEmptyAggregatesWhenAbsent(t *testing.T)
 	if got, ok := CurrentValue(cfg, "session_env_passthrough"); !ok || got != "[]" {
 		t.Errorf("absent session_env_passthrough rendered %q (ok=%v), want []", got, ok)
 	}
-}
-
-// TestCurrentValueRootAgentRoundTripsThroughConfigSet pins the write-echo half
-// of the fix for both the absent and the explicit-disabled cases. The echo path
-// (SetGlobalConfigValue renders the resulting config the same way CurrentValue
-// does to report what it set) must agree with what the editor shows, or
-// `af config set root_agent <value>` would print a different value than the pane
-// shows on refresh. Before the fix the echo path parsed the post-edit bytes
-// without provenance, so an absent root_agent echoed {"enabled":false} while the
-// editor showed {} — a self-inconsistent round-trip. The explicit-enabled=false
-// case additionally guards the no-omitempty design: re-rendering an explicit
-// disabling override must stay {"enabled":false}, not erode to {}.
-func TestCurrentValueRootAgentRoundTripsThroughConfigSet(t *testing.T) {
-	t.Run("absent table round-trips as {}", func(t *testing.T) {
-		writeTempConfig(t, "default_program = 'claude'\n")
-		cfg, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("load: %v", err)
-		}
-		shown, ok := CurrentValue(cfg, "root_agent")
-		if !ok || shown != "{}" {
-			t.Fatalf("absent root_agent renders %q (ok=%v), want {}", shown, ok)
-		}
-		res, err := SetGlobalConfigValue("root_agent", shown)
-		if err != nil {
-			t.Fatalf("writing back the rendered value failed: %v", err)
-		}
-		if res.Value != shown {
-			t.Fatalf("set echoed %q, want %q — the editor and the writer disagree on an absent root_agent", res.Value, shown)
-		}
-		reloaded, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("reload: %v", err)
-		}
-		again, ok := CurrentValue(reloaded, "root_agent")
-		if !ok || again != shown {
-			t.Fatalf("after writing %q the reloaded config renders %q (ok=%v), want %q", shown, again, ok, shown)
-		}
-	})
-
-	t.Run("explicit enabled=false round-trips as {\"enabled\":false}", func(t *testing.T) {
-		writeTempConfig(t, "default_program = 'claude'\n\n[root_agent]\nenabled = false\n")
-		cfg, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("load: %v", err)
-		}
-		shown, ok := CurrentValue(cfg, "root_agent")
-		if !ok || shown != `{"enabled":false}` {
-			t.Fatalf("explicit enabled=false renders %q (ok=%v), want {\"enabled\":false}", shown, ok)
-		}
-		res, err := SetGlobalConfigValue("root_agent", shown)
-		if err != nil {
-			t.Fatalf("writing back the explicit value failed: %v", err)
-		}
-		if res.Value != shown {
-			t.Fatalf("set echoed %q, want %q", res.Value, shown)
-		}
-		reloaded, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("reload: %v", err)
-		}
-		again, ok := CurrentValue(reloaded, "root_agent")
-		if !ok || again != shown {
-			t.Fatalf("after writing %q the reloaded config renders %q (ok=%v), want %q", shown, again, ok, shown)
-		}
-	})
 }

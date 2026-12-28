@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
@@ -65,6 +66,10 @@ const (
 	// Distinct from `killed`, which is a state the record still reports; this is the
 	// record itself disappearing.
 	watchStopGone watchStopReason = "gone"
+	// watchStopUnreachable: af confirmed an outage (#8672): the agent-server
+	// stopped answering past the daemon's retries, so its last-known liveness
+	// cannot be confirmed and it cannot report idle until it answers again.
+	watchStopUnreachable watchStopReason = "unreachable"
 	// watchStopUnknown: af cannot determine the state.
 	//
 	// Never silently mapped to idle, and that is the whole point of having it. An
@@ -107,6 +112,12 @@ func classifyWatchStop(d session.InstanceData) (watchStopReason, string) {
 	// is already happening.
 	if d.UserKilled {
 		return watchStopKilled, "killed; its teardown may still be running"
+	}
+	// A confirmed outage outranks every other axis but kill intent and af's own
+	// Lost/Dead/Archived verdicts (see unreachableDetail), as in the single-title
+	// form: whatever the row last showed cannot be confirmed while unanswered.
+	if detail, ok := unreachableDetail(d); ok {
+		return watchStopUnreachable, detail
 	}
 	// A pending account swap is a durable replacement transaction whose mission
 	// delivery may not have settled, and it reaches the watch path populated
@@ -153,6 +164,23 @@ func classifyWatchStop(d session.InstanceData) (watchStopReason, string) {
 	if d.PendingAccountSwap != nil &&
 		!d.StartupStateUnknown &&
 		(d.Liveness == session.LiveRunning || d.Liveness == session.LiveReady) {
+		return watchWorking, ""
+	}
+	// An in-flight off-box swap (#7793) is a settling row, not a settled
+	// startup-unknown one: its request crossed to the host and may still commit
+	// there, so the row is never idle — and never a terminal unknown — until
+	// the record's own definite verdict clears it or `af sessions kill`
+	// removes it. The fence restore deliberately forces StartupStateUnknown on
+	// the storage-backed read paths for exactly this record (a rolling-back
+	// binary loads it inert), so without this arm the row falls into the
+	// generic startup-unknown branch below and fleet watch reports a terminal
+	// `unknown` with "remove it explicitly" advice — telling a driver to kill a
+	// session whose swap may still commit, which is the precise outcome the
+	// durable record exists to prevent. Match session.ClassifyActivity, which
+	// checks this record ahead of its own startup-unknown arm for the same
+	// reason: a settling row reports pending, not the terminal verdict an
+	// unrelated startup-unknown row gets.
+	if d.OffBoxSwapInFlight != nil {
 		return watchWorking, ""
 	}
 	if d.StartupStateUnknown {
@@ -640,6 +668,8 @@ type fleetWatchDeps struct {
 	timeout  time.Duration
 	now      func() time.Time
 	sleep    func(time.Duration)
+	// notice writes a line for the user; nil means stderr.
+	notice func(string)
 }
 
 // watchFleet polls the whole fleet until at least one session transitions, and
@@ -654,6 +684,7 @@ func watchFleet(d fleetWatchDeps, includeCurrent bool) ([]watchEvent, error) {
 	watcher := newFleetWatcher(includeCurrent)
 	start := d.now()
 	baseline := watchSourceNone
+	noticed := false
 	for {
 		snapshot, source, err := d.list()
 		if err != nil {
@@ -679,7 +710,29 @@ func watchFleet(d fleetWatchDeps, includeCurrent bool) ([]watchEvent, error) {
 					"and comparing the two would report transitions that did not happen — re-run to start a fresh baseline",
 				baseline, source)
 		}
-		if events := watcher.observe(snapshot); len(events) > 0 {
+		events := watcher.observe(snapshot)
+		if source == watchSourceDisk {
+			// No daemon answered, so nobody is observing these sessions: a
+			// stored idle is not idle (#6976). Every other stop reason is af's
+			// own durable verdict and is still reported.
+			observed := events[:0]
+			for _, e := range events {
+				if e.Reason != watchStopIdle {
+					observed = append(observed, e)
+				}
+			}
+			if len(observed) < len(events) && !noticed {
+				noticed = true
+				line := "af sessions watch: the af daemon is not running, so no session can be confirmed idle; idle sessions are not reported until it comes back"
+				if d.notice != nil {
+					d.notice(line)
+				} else {
+					fmt.Fprintln(os.Stderr, line)
+				}
+			}
+			events = observed
+		}
+		if len(events) > 0 {
 			return events, nil
 		}
 		if d.timeout > 0 && !d.now().Before(start.Add(d.timeout)) {
@@ -720,10 +773,11 @@ var (
 func runFleetWatch() error {
 	// Same scoping as the single-title form: --repo confines the fleet to one
 	// repository, and an empty repoID watches every session the daemon reports.
-	repoID, err := resolveRepoIDForLookup()
+	scope, err := resolveLookupScope()
 	if err != nil {
 		return jsonError(err)
 	}
+	repoID := scope.RepoID
 
 	events, err := watchFleet(fleetWatchDeps{
 		list:     func() ([]session.InstanceData, watchSource, error) { return listSessionsInScope(repoID) },

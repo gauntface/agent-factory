@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,10 +42,15 @@ type tmuxModel struct {
 	// launching names a pane whose root is still af's launch shim, until the
 	// model makes the shim refuse; the pane then reads as its failOnStart pane.
 	launching map[string]*launchingPane
-	output    map[string]string
-	started   []string
-	killed    []string
-	missing   *exec.ExitError
+	// unkillable names sessions whose kill-session the server REFUSES while
+	// leaving the session alive — the failure shape close.go reports as
+	// ErrSessionStillAlive. nil (the zero value) means every kill-session
+	// succeeds, which is the behavior every existing tmuxModel test relies on.
+	unkillable map[string]bool
+	output     map[string]string
+	started    []string
+	killed     []string
+	missing    *exec.ExitError
 }
 
 func newTmuxModel(t *testing.T, alive ...string) *tmuxModel {
@@ -145,7 +151,9 @@ func (m *tmuxModel) answer(c *exec.Cmd) ([]byte, error) {
 	case name == "":
 		return nil, nil
 	case !m.alive[name]:
-		if strings.Contains(joined, "display-message") {
+		// A has-session chained with a display-message stops at the
+		// has-session, as tmux does, and fails.
+		if strings.Contains(joined, "display-message") && !strings.Contains(joined, "has-session") {
 			// tmux answers a missing target with the format's literal text and
 			// exit 0 (measured: `||`).
 			return []byte(paneFieldsBlank.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
@@ -153,6 +161,13 @@ func (m *tmuxModel) answer(c *exec.Cmd) ([]byte, error) {
 		return nil, m.gone(name)
 	case strings.Contains(joined, "kill-session"):
 		m.killed = append(m.killed, name)
+		if m.unkillable[name] {
+			// kill-session answered with a failure and the session stays up:
+			// close.go's probe confirms it alive and reports ErrSessionStillAlive
+			// rather than a timeout. Models a refused kill the way cleanupExec
+			// (tab_cleanup_retry_test.go) does for the close path.
+			return nil, errors.New("kill-session refused")
+		}
 		delete(m.alive, name)
 		delete(m.finished, name)
 		return nil, nil
@@ -223,17 +238,20 @@ func (p *launchingPane) refuses(now time.Time) bool {
 
 // paneFieldsBlank expands every pane field the way tmux does for a missing
 // target: pane-sourced fields stay empty, but the start-command equality still
-// evaluates — empty == empty answers 1 (measured on tmux 3.8: `||||||1`).
-// paneFieldsRunning is a running pane with no pid to hand out.
+// evaluates — empty == empty answers 1 (measured on tmux 3.8: `||||||1|`).
+// paneFieldsRunning is a running pane with no pid to hand out; its start
+// command is af's launch wrapper, the way every pane the model serves began.
 var (
 	paneFieldsBlank = strings.NewReplacer("#{pane_pid}", "", "#{pane_dead}", "",
 		"#{pane_dead_status}", "", "#{pane_dead_signal}", "", "#{pane_dead_time}", "",
 		"#{@af_pane_pid}", "", "#{@af_pane_deaths}", "", "#{pane_tty}", "",
-		"#{==:#{@af_pane_cmd},#{pane_start_command}}", "1")
+		"#{==:#{@af_pane_cmd},#{pane_start_command}}", "1",
+		"#{pane_start_command}", "")
 	paneFieldsRunning = strings.NewReplacer("#{pane_pid}", "", "#{pane_dead}", "0",
 		"#{pane_dead_status}", "", "#{pane_dead_signal}", "", "#{pane_dead_time}", "",
 		"#{@af_pane_pid}", "", "#{@af_pane_deaths}", "0", "#{pane_tty}", "/dev/pts/0",
-		"#{==:#{@af_pane_cmd},#{pane_start_command}}", "1")
+		"#{==:#{@af_pane_cmd},#{pane_start_command}}", "1",
+		"#{pane_start_command}", afPaneStart("true"))
 )
 
 func (m *tmuxModel) session(name, program string) *tmux.TmuxSession {
@@ -401,7 +419,7 @@ func TestAccountSwapStillRefusesARunningProcessTabThatVanishesUnobserved(t *test
 func TestAccountSwapKeepsAFinishedProcessPane(t *testing.T) {
 	name := scopeAgent + "__deploy"
 	m := newTmuxModel(t, scopeAgent)
-	m.finish(name, finishedPane{status: "7", at: "1726000000"}, "deployed")
+	m.finish(name, finishedPane{status: "7", at: "1726000000", start: afPaneStart("./deploy.sh")}, "deployed")
 	inst := swapInstance(t, m, processRow("deploy", "work"))
 
 	require.NoError(t, inst.StopForAccountSwap())
@@ -429,7 +447,7 @@ func TestAccountSwapStopsAFinishedPaneWhoseChildStillRuns(t *testing.T) {
 	root, survivor := finishedRootWithSurvivor(t)
 	name := scopeAgent + "__serve"
 	m := newTmuxModel(t, scopeAgent)
-	m.finish(name, finishedPane{pid: root, status: "0", at: "1726000000"}, "")
+	m.finish(name, finishedPane{pid: root, status: "0", at: "1726000000", start: afPaneStart("./serve.sh")}, "")
 	inst := swapInstance(t, m, processRow("serve", "work"))
 
 	require.NoError(t, inst.StopForAccountSwap())
@@ -479,7 +497,7 @@ func TestKillAndArchiveTearDownAFinishedProcessPane(t *testing.T) {
 			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 			name := scopeAgent + "__deploy"
 			m := newTmuxModel(t)
-			m.finish(name, finishedPane{status: "7", at: "1726000000"}, "deployed")
+			m.finish(name, finishedPane{status: "7", at: "1726000000", start: afPaneStart("./deploy.sh")}, "deployed")
 
 			state, blind, err := mode.close(m.session(name, "./deploy.sh"))
 			require.NoError(t, err)
@@ -494,7 +512,7 @@ func TestAddProcessTabReportsACommandThatFailsAtOnce(t *testing.T) {
 	m := newTmuxModel(t, scopeAgent)
 	inst := scopedInstance(t, m, "")
 	name := scopeAgent + "__deplyo"
-	m.failOnStart[name] = finishedPane{status: "127", at: "1726000000"}
+	m.failOnStart[name] = finishedPane{status: "127", at: "1726000000", start: afPaneStart("./deplyo.sh")}
 	m.output[name] = "sh: 1: ./deplyo.sh: not found"
 
 	_, err := inst.AddProcessTab("./deplyo.sh", "deplyo")
@@ -525,7 +543,7 @@ func TestAddProcessTabWaitsForTheLaunchShimBeforeWatching(t *testing.T) {
 	// its final image. macOS's /bin/sh re-execs itself, and an argv read across
 	// that exec fails, which reads as the pane having left the shim.
 	launcher := exec.Command("/bin/sh", "-c",
-		"echo ready; read line; : "+sessionenv.AccountEnvironmentExecMarker+" claude 0 work '' 0 ./slow.sh")
+		"echo ready; read line; : "+sessionenv.AccountEnvironmentExecMarker+" /tmp/af-claim/claim.sock tok ./slow.sh")
 	launcher.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	hold, err := launcher.StdinPipe()
 	require.NoError(t, err)
@@ -554,7 +572,7 @@ func TestAddProcessTabWaitsForTheLaunchShimBeforeWatching(t *testing.T) {
 		_ = hold.Close()
 		<-done
 	}}
-	m.failOnStart[name] = finishedPane{status: "127", at: "1726000000"}
+	m.failOnStart[name] = finishedPane{status: "127", at: "1726000000", start: afPaneStart("./slow.sh")}
 	m.output[name] = "af: could not start the filtered session process"
 	m.mu.Unlock()
 
@@ -568,7 +586,7 @@ func TestAddProcessTabRecordsACommandThatFinishedCleanly(t *testing.T) {
 	m := newTmuxModel(t, scopeAgent)
 	inst := scopedInstance(t, m, "")
 	name := scopeAgent + "__migrate"
-	m.failOnStart[name] = finishedPane{status: "0", at: "1726000000"}
+	m.failOnStart[name] = finishedPane{status: "0", at: "1726000000", start: afPaneStart("./migrate.sh")}
 
 	tab, err := inst.AddProcessTab("./migrate.sh", "migrate")
 	require.NoError(t, err)

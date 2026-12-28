@@ -147,6 +147,7 @@ nav:
       - Tasks: tasks.md
       - Accounts and usage limits: usage-limits.md
       - Backends and remote access:
+          - One daemon, many machines: topology.md
           - Backends: backends.md
           - Remote daemon access: remote-http-auth.md
           - Remote hooks: remote-hooks.md
@@ -174,6 +175,7 @@ nav:
       - Release process: dev/release-process.md
       - Release testing plan: dev/release-testing-plan.md
       - Lifecycle testing: dev/lifecycle-testing.md
+      - macOS smoke test: dev/mac-smoke.md
       - Release notes: dev/release-notes.md
       - Daemon memory: dev/daemon-memory.md
       - Proposal mode:

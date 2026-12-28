@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -44,26 +43,12 @@ func runKillGit(dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	// Own process group so the deadline kills git AND any child together, rather
 	// than exec.CommandContext's default of SIGKILLing only the git process.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		// Negative pid targets the whole group; a group already gone (ESRCH) maps to
-		// os.ErrProcessDone, which Wait ignores rather than reporting as a failure.
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
+	execgroup.Lead(cmd)
 	cmd.WaitDelay = killGitWaitDelay
 	out, err := cmd.Output()
-	if cmd.Process != nil {
-		// Reap any child that outlived git on every exit path so a wedged read never
-		// leaks a pipe-holding process; the group is led by the already-exited git,
-		// so this is ESRCH (ignored) in the common case.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// Reap any child that outlived git on every exit path so a wedged read never
+	// leaks a pipe-holding process.
+	execgroup.Reap(cmd)
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// git itself exited (a non-zero exit surfaces as an *exec.ExitError, not
 		// ErrWaitDelay); only a child held the pipe past killGitWaitDelay and was
@@ -79,42 +64,17 @@ func runKillGit(dir string, args ...string) ([]byte, error) {
 // prompt ONLY with positive evidence there is no unmerged work to lose; unknown
 // or unverifiable warns. Forgetting must be safe.
 
-// rootKillConfirmKey is the confirm key the kill dialog demands for the reserved
-// root agent (#1238). Deliberately NOT the ordinary 'y' so an inattentive D+y —
-// the exact gesture that silently decapitated root's event pipeline on
-// 2026-07-05 — cannot dispatch the kill; the key is surfaced in the rendered
-// prompt ("Press k to confirm").
-const rootKillConfirmKey = "k"
-
 // unmergedKillConfirmKey is the confirm key the kill dialog demands when the
-// session carries committed-but-unmerged-and-unpushed work (#2022). Like the
-// reserved-root guard (#1238) it is deliberately NOT the ordinary 'y': killing
-// force-deletes the branch with `git branch -D`, orphaning those commits for
-// good, and the muscle-memory D+y must not dispatch that permanent loss. The
-// user has to read the warning and press the named key surfaced in the prompt
-// ("Press k to confirm"). It shares the root key's value on purpose — both mean
-// "this kill is irreversible; press the named key".
+// session carries committed-but-unmerged-and-unpushed work (#2022). It is
+// deliberately NOT the ordinary 'y': killing force-deletes the branch with
+// `git branch -D`, orphaning those commits for good, and the muscle-memory D+y
+// must not dispatch that permanent loss. The user has to read the warning and
+// press the named key surfaced in the prompt ("Press k to confirm").
 const unmergedKillConfirmKey = "k"
 
-// killConfirmMessage builds the kill-confirmation copy for a session. The
-// reserved root agent (#1238) gets distinct, consequence-bearing copy instead of
-// the generic "[!] Kill session 'root'?" that killing any throwaway worktree
-// shows: killing root stops every scheduled/watch-task delivery to it (the
-// inbound event pipeline) until it self-heals or the daemon is restarted. This
-// mirrors the reserved-title guard the create path already applies
-// (app/handle_input.go). #1237 made root self-heal ~2 min after a kill, so the
-// copy names that recovery rather than the pre-#1237 "until the daemon restarts".
-func killConfirmMessage(title, warning string, reserved bool, impact *session.WorktreeCleanupImpact) string {
-	var message string
-	if reserved {
-		message = fmt.Sprintf(
-			"[!] '%s' is the daemon-managed root agent, not a scratch session.\n"+
-				"Killing it stops scheduled and watch-task delivery to '%s' until it\n"+
-				"self-heals (~2 min) or you restart the daemon.\n\n"+
-				"Delete the root session and its af-owned resources?", title, title)
-	} else {
-		message = fmt.Sprintf("Delete session '%s'?\nPermanently delete the session.", title)
-	}
+// killConfirmMessage builds the kill-confirmation copy for a session.
+func killConfirmMessage(title, warning string, impact *session.WorktreeCleanupImpact) string {
+	message := fmt.Sprintf("Delete session %q?\nPermanently delete the session.", title)
 	if impact != nil {
 		switch {
 		case impact.RemoveWorktree && impact.DeleteBranch:

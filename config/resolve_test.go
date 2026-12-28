@@ -34,13 +34,13 @@ func setupResolveTest(t *testing.T, globalConfig string) string {
 func captureLog(t *testing.T, logger **stdlog.Logger) *logtest.Buffer {
 	t.Helper()
 	resetRemovedAutoYesWarnings()
-	resetLegacyRootAgentsWarnings()
+	resetRemovedRootAgentWarnings()
 	resetConfigAliasWarnings()
 	resetShellValueWarnings()
 	resetUnknownTableLeafWarnings()
-	resetRemovedBacklogWarnings()
 	resetProjectBranchPrefixWarnings()
 	resetRetainedLegacyBareRepoConfigWarnings()
+	resetDeadShiftRuneWarnings()
 	var buf logtest.Buffer
 	old := *logger
 	*logger = stdlog.New(&buf, "", 0)

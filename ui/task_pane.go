@@ -1,8 +1,8 @@
 package ui
 
 import (
-	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,11 +10,11 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 
+	"github.com/charmbracelet/bubbles/runeutil"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	xansi "github.com/charmbracelet/x/ansi"
 )
 
 // programDefaultLabel is the selector option that resolves to an empty Program
@@ -36,23 +36,37 @@ var taskPlaceholderStyle = lipgloss.NewStyle().
 var taskFormMoreStyle = lipgloss.NewStyle().Foreground(activeTheme.InkMuted)
 
 // Edit-form focus stops, in tab order. The form is grouped: Essentials
-// (name, trigger, prompt) then Delivery (target session, on-complete, path,
-// program).
-// The trigger is a two-step stop: a cron|watch type selector followed by the
-// matching value input — only the selected trigger's field is shown, which
-// makes the exactly-one-trigger contract (#782) structural instead of a
+// (name, trigger, prompt) then Delivery (target session, on-complete, max
+// runs, path, program).
+// The trigger is a two-step stop: a cron|watch|none type selector followed by
+// the matching value input — only the selected trigger's field is shown, which
+// makes the at-most-one-trigger contract (#782) structural instead of a
 // validation error.
 const (
 	taskFocusName         = iota
-	taskFocusTrigger      // trigger-type selector: cron | watch
+	taskFocusTrigger      // trigger-type selector: cron | watch | none (edit only)
 	taskFocusTriggerValue // cron expression or watch command, per the selector
 	taskFocusPrompt
 	taskFocusTarget
+	taskFocusDeliver    // delivery mode: default | mail | prompt (task/deliver.go)
 	taskFocusOnComplete // spawned-session lifecycle: keep | archive | kill (#2595)
+	taskFocusMaxRuns    // watch-task in-flight session cap (#4180)
+	taskFocusHost       // listed host sessions are placed on (#5571 W6.3)
 	taskFocusPath
 	taskFocusProgram
 	taskFocusSave
 	taskFocusCount
+)
+
+// editTriggerKind is the form's trigger-type selection. It is the trigger's
+// own state — not derivable from the two value buffers, whose contents persist
+// across selection changes and can describe a trigger the task does not have.
+type editTriggerKind int
+
+const (
+	editTriggerCron editTriggerKind = iota
+	editTriggerWatch
+	editTriggerNone
 )
 
 // TaskPane renders an inline task editor in the right pane.
@@ -66,22 +80,38 @@ type TaskPane struct {
 	editing    bool
 	editName   textinput.Model
 	editPrompt textarea.Model
-	// Trigger state: editTriggerIsWatch selects which of the two buffers is
-	// shown, edited, and saved. Both buffers stay alive so flipping the
-	// selector back and forth never loses typed input; save resolves to
-	// exactly one via triggerValues.
-	editTriggerIsWatch bool
+	// Trigger state: editTrigger selects which trigger kind — and so which of
+	// the two value buffers — is shown, edited, and saved. "none" exists
+	// because a task can genuinely have no trigger (a disabled draft,
+	// task.ValidateTrigger): without it the form could only display such a
+	// task as a cron task, and the picker's reset defaults (daily 9:00) were
+	// silently written back on save (#8128). It is offered only in edit mode —
+	// a new task is armed on create, which requires a trigger — and saving it
+	// requires the task be disabled, which validateForm enforces.
+	// Both buffers stay alive so flipping the selector back and forth never
+	// loses typed input; save resolves to at most one via triggerValues.
+	editTrigger editTriggerKind
 	// schedule is the friendly cron-free picker that replaces the raw-cron
 	// input for a time trigger (#2057). It owns the generated cron; editWatch
 	// stays the plain command input for a watch trigger.
 	schedule   *schedulePicker
 	editWatch  textinput.Model
 	editTarget textinput.Model
-	editPath   textinput.Model
+	// editMaxRuns is the watch-task concurrency-cap input (#4180): a plain text
+	// input like Target, rendered only while the shape can carry a cap
+	// (task.CapApplies) — otherwise its row carries the reason instead.
+	editMaxRuns textinput.Model
+	// editHost is the listed host the task's sessions are placed on, by NAME. Free
+	// text rather than a picker: the store refuses a name outside the global host
+	// list with the same message every surface gives, so a typo cannot be saved.
+	editHost textinput.Model
+	editPath textinput.Model
 	// Program selector state. editProgramOptions is the list of choices shown
 	// inline (index 0 is always the "use config default" entry, followed by
-	// tmux.SupportedPrograms). Per-task Program is restricted to the agent
-	// enum (#658); per-task paths-with-flags are out of scope.
+	// tmux.SupportedPrograms, optionally followed by a trailing keep option
+	// preserving a stored value the local binary does not recognize — see
+	// setProgramFromValue). Per-task Program is restricted to the agent enum
+	// (#658); per-task paths-with-flags are out of scope.
 	editProgramOptions []string
 	editProgramIdx     int
 	// Spawned-session lifecycle selector state (#2595). editOnCompleteOptions
@@ -91,8 +121,11 @@ type TaskPane struct {
 	// enum the daemon owns).
 	editOnCompleteOptions []string
 	editOnCompleteIdx     int
-	editError             string // last validation error shown to the user
-	editErrorField        int    // focus stop the error is rendered under (-1 = none)
+	// editDeliver is the delivery mode in its stored form: "" (the default,
+	// resolved per run), task.DeliverMail or task.DeliverPrompt.
+	editDeliver    string
+	editError      string // last validation error shown to the user
+	editErrorField int    // focus stop the error is rendered under (-1 = none)
 	// listNotice is the list-mode counterpart of editError: edit mode hangs a
 	// validation message under the offending field, but list mode has no
 	// fields, so a refused action (r on a watch task) reported nothing and the
@@ -107,11 +140,17 @@ type TaskPane struct {
 	formScroll int
 
 	// Create mode
-	creating         bool
-	createPath       string
-	pendingCreate    bool
-	pendingTrigger   bool
-	pendingTriggerID string
+	creating   bool
+	createPath string
+	// createDefaultPath is the daemon-host project root the app layer seeds so a
+	// remote create form is prefilled with a path on the DAEMON'S host rather
+	// than the local cwd (ui/task_path_target.go). Set from m.repoRoot — which
+	// in remote mode comes from the daemon's registry, never from a local git
+	// probe — on startup and project switch, and cleared on a rescope.
+	createDefaultPath string
+	pendingCreate     bool
+	pendingTrigger    bool
+	pendingTriggerID  string
 
 	width, height int
 	dirty         bool
@@ -141,8 +180,14 @@ type TaskPane struct {
 	unconfirmedIDs        map[string]bool
 	settledDrafts         []string
 	unconfirmedQuitWarned bool
-	deleted               []task.Task
-	hasFocus              bool
+	// crossRepoRetargets names edits that a save retargeted out of the active
+	// project — the task landed in another repo, so the active-scope reload
+	// below drops its row from the pane. draining via
+	// TakeCrossRepoRetargetNotice surfaces where it landed instead of the silent
+	// drop that invites a re-edit (#1836). See task_pane_crossrepo.go.
+	crossRepoRetargets []crossRepoRetarget
+	deleted            []task.Task
+	hasFocus           bool
 
 	// now is inherited from the owning AutomationsPane and passed to each
 	// schedule picker for its custom-cron next-run preview.
@@ -169,17 +214,23 @@ func (s *TaskPane) SetSize(width, height int) {
 
 // The TaskPane's task-list, selection, dirty-tracking, and focus/mode state
 // accessors live in task_pane_state.go (SetTasks, GetTasks, SelectTask,
-// ConsumeDirty, ConsumeDeleted, IsDirty, focus/mode getters). This file keeps
-// the create/edit form, rendering, and key handling.
+// ConsumeDirty, ConsumeDeleted, IsDirty, focus/mode getters), and the
+// list-mode renderer and its row summaries live in task_pane_list.go. This
+// file keeps the create/edit form, the String dispatcher, and key handling.
 
 // initForm builds the shared create/edit field set. A nil task initializes an
 // empty create form (path prefilled with defaultPath); otherwise the fields
 // are seeded from the task being edited.
 func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
+	// NO CharLimit on these text fields: bubbles textinput.SetValue silently
+	// truncates to CharLimit, so seeding a stored value longer than the limit
+	// corrupted it on open and pressing Enter wrote the clipped value back
+	// (config_pane.go documents the same fix/rationale). The store imposes no
+	// length cap on any field, so long CLI/web values round-trip intact. maxRuns
+	// is exempt: strconv.Itoa(int) is always short, so its CharLimit can't truncate.
 	name := textinput.New()
 	name.Placeholder = "Task name"
 	name.PlaceholderStyle = taskPlaceholderStyle
-	name.CharLimit = 64
 	name.Focus()
 
 	prompt := textarea.New()
@@ -201,18 +252,26 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 	watch := textinput.New()
 	watch.Placeholder = "Long-running command · one output line triggers one run"
 	watch.PlaceholderStyle = taskPlaceholderStyle
-	watch.CharLimit = 256
 	watch.Blur()
+
+	host := textinput.New()
+	host.Placeholder = "(repo backend · a name from your hosts list)"
+	host.PlaceholderStyle = taskPlaceholderStyle
+	host.Blur()
 
 	target := textinput.New()
 	target.Placeholder = "(new session per run)"
 	target.PlaceholderStyle = taskPlaceholderStyle
-	target.CharLimit = 64
 	target.Blur()
+
+	maxRuns := textinput.New()
+	maxRuns.Placeholder = "0 · unlimited"
+	maxRuns.PlaceholderStyle = taskPlaceholderStyle
+	maxRuns.CharLimit = 24
+	maxRuns.Blur()
 
 	path := textinput.New()
 	path.PlaceholderStyle = taskPlaceholderStyle
-	path.CharLimit = 256
 	path.Blur()
 
 	if tsk != nil {
@@ -220,22 +279,41 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 		prompt.SetValue(tsk.Prompt)
 		watch.SetValue(tsk.WatchCmd)
 		target.SetValue(tsk.TargetSession)
+		host.SetValue(tsk.Host)
 		path.SetValue(tsk.ProjectPath)
-		s.editTriggerIsWatch = tsk.IsWatch()
+		if tsk.MaxConcurrentRuns > 0 {
+			// 0 stores as "unlimited" and seeds an empty field — the same
+			// empty-means-default convention the target field uses — so only a
+			// positive cap is shown as a value.
+			maxRuns.SetValue(strconv.Itoa(tsk.MaxConcurrentRuns))
+		}
+		switch {
+		case tsk.IsWatch():
+			s.editTrigger = editTriggerWatch
+		case strings.TrimSpace(tsk.CronExpr) != "":
+			s.editTrigger = editTriggerCron
+		default:
+			// A task with neither trigger is a draft. It must open as "none",
+			// not as the picker's reset defaults — showing it as a daily
+			// 9:00 cron is how a save silently WROTE that schedule (#8128).
+			s.editTrigger = editTriggerNone
+		}
 		s.setProgramFromValue(tsk.Program)
 		s.setOnCompleteFromValue(tsk.OnComplete)
+		s.editDeliver = tsk.DeliveryMode()
 		// Re-open an existing time trigger on its matching preset when the cron
 		// maps cleanly; otherwise ParseCron falls back to Custom with the raw
 		// expression shown, so nothing is lost (#2057).
-		if !s.editTriggerIsWatch && strings.TrimSpace(tsk.CronExpr) != "" {
+		if s.editTrigger == editTriggerCron {
 			sc, _ := schedule.ParseCron(tsk.CronExpr)
 			picker.seed(sc)
 		}
 	} else {
 		path.SetValue(defaultPath)
-		s.editTriggerIsWatch = false
+		s.editTrigger = editTriggerCron
 		s.setProgramFromValue("")
 		s.setOnCompleteFromValue("")
+		s.editDeliver = ""
 	}
 
 	s.editName = name
@@ -243,6 +321,8 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 	s.schedule = picker
 	s.editWatch = watch
 	s.editTarget = target
+	s.editMaxRuns = maxRuns
+	s.editHost = host
 	s.editPath = path
 	s.focusIndex = taskFocusName
 	s.editError = ""
@@ -252,13 +332,26 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 }
 
 // EnterCreateMode initializes empty edit fields for creating a new task. An
-// empty defaultPath (e.g. the in-pane "n" handler before any explicit create
-// entry set s.createPath) falls back to the current working directory so the
-// path field is prefilled with a sensible, usually-valid value rather than an
-// empty string the #924 path validation would immediately reject.
+// empty defaultPath (e.g. the in-pane "n" handler on a fresh pane, or after a
+// project switch dropped the remembered path) is seeded so the prefill never
+// names a checkout on the wrong host.
+//
+// Remotely (--daemon-url / W9.7) every project path names a checkout on the
+// DAEMON'S host, so this machine's cwd is the wrong machine's path and must
+// not be the prefill: the default comes from s.createDefaultPath (the active
+// project's repo root, set by the app from m.repoRoot, itself sourced from
+// the daemon's registry). An empty seed leaves the field empty for the user
+// to type a daemon-side checkout explicitly rather than silently binding the
+// task to a directory that does not exist on the daemon, or — when the same
+// path exists on both hosts — to a different directory there.
+//
+// Locally the #924 rationale stands: the cwd is a usually-valid prefill the
+// save-time path validation would otherwise reject as empty.
 func (s *TaskPane) EnterCreateMode(defaultPath string) {
 	if defaultPath == "" {
-		if cwd, err := os.Getwd(); err == nil {
+		if isRemoteTaskTarget() {
+			defaultPath = s.createDefaultPath
+		} else if cwd, err := os.Getwd(); err == nil {
 			defaultPath = cwd
 		}
 	}
@@ -270,33 +363,55 @@ func (s *TaskPane) EnterCreateMode(defaultPath string) {
 
 // setProgramFromValue initializes the selector state from a stored Program
 // string. An empty value selects "(use config default)"; a value matching a
-// SupportedPrograms entry pre-selects that canonical option; any non-enum
-// value (legacy task data from before #658) is treated as the default so
-// the user can re-pick a canonical option without losing edits to other
-// fields. Save-side validation rejects non-enum Program writes outright.
+// SupportedPrograms entry pre-selects that canonical option; any other value
+// is preserved verbatim as a trailing keep option so an untouched save
+// round-trips it unchanged.
+//
+// The keep option exists for client/daemon version skew: the daemon is
+// upgraded independently of its clients (docs/http-api.md), so a newer daemon
+// legitimately stores per-task agent values an older TUI binary's compile-time
+// SupportedPrograms list does not contain. Collapsing such a value to the
+// "Use config default" sentinel meant an untouched save silently rewrote it to
+// "" — durable loss of the task's explicit per-task agent assignment, with a
+// spurious program patch the daemon accepted (validation is skipped when the
+// merged value is empty). This mirrors the web UI's programChoices `keep`
+// choice (web/src/programs.ts): the daemon is the authority on what it
+// accepts, so a client that vetoed a value it merely does not recognize would
+// be the hardcoded-enum bug wearing a different hat. An untouched save now
+// emits no program patch at all (task.DiffTask sees the same value); the
+// daemon never validates a value the client does not recognize.
 func (s *TaskPane) setProgramFromValue(value string) {
-	opts := make([]string, 0, len(tmux.SupportedPrograms)+1)
+	opts := make([]string, 0, len(tmux.SupportedPrograms)+2)
 	opts = append(opts, programDefaultLabel)
 	opts = append(opts, tmux.SupportedPrograms...)
-	s.editProgramOptions = opts
 
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
+		s.editProgramOptions = opts
 		s.editProgramIdx = 0
 		return
 	}
 	for i, p := range tmux.SupportedPrograms {
 		if trimmed == p {
+			s.editProgramOptions = opts
 			s.editProgramIdx = i + 1
 			return
 		}
 	}
-	s.editProgramIdx = 0
+	// The stored value is not in the local binary's list. Append it as a
+	// trailing keep option and select it, so the selector faithfully displays
+	// and round-trips the daemon-valid value verbatim. Use the raw (untrimmed)
+	// value so an untouched save is byte-identical to the loaded original and
+	// task.DiffTask emits no patch.
+	opts = append(opts, value)
+	s.editProgramOptions = opts
+	s.editProgramIdx = len(opts) - 1
 }
 
 // programValue returns the Program string corresponding to the current
-// selector state: "" for the default option, or the canonical agent name
-// otherwise.
+// selector state: "" for the default option, a canonical agent name for a
+// SupportedPrograms entry, or the raw stored value verbatim for the keep
+// option (see setProgramFromValue).
 func (s *TaskPane) programValue() string {
 	if s.editProgramIdx <= 0 || s.editProgramIdx >= len(s.editProgramOptions) {
 		return ""
@@ -338,6 +453,38 @@ func (s *TaskPane) onCompleteApplies() bool {
 	return task.CanonicalTargetSession(s.editTarget.Value()) == ""
 }
 
+// capApplies reports whether the form's CURRENT shape can carry a concurrency
+// cap (#4180). It asks task.CapApplies — the one predicate, shared with
+// ValidateTrigger and the web's pinned twin — feeding it the form's own ground
+// truths: the trigger selector for "is a watch task" and the target field for
+// the canonical emptiness test. A form that answered either its own way would
+// offer a cap the daemon then refuses, which is the two-answers defect the
+// predicate exists to remove.
+func (s *TaskPane) capApplies() bool {
+	return task.CapApplies(s.editTrigger == editTriggerWatch, s.editTarget.Value())
+}
+
+// capValue returns the cap to save for the current input, in the STORED form:
+// 0 for unlimited, and 0 as well when the form's shape cannot carry one. That
+// is not the input being ignored — the row is rendered inapplicable in that
+// state and refuses input — it is the save agreeing with what the daemon's
+// merge would do anyway (task.clearInapplicableCap), so the patch DiffTask
+// emits cannot carry a cap ValidateTrigger would reject. ParseCapInput's
+// failure is unreachable here: validateForm gates the save on it.
+func (s *TaskPane) capValue() int {
+	if !s.capApplies() {
+		return 0
+	}
+	n, _ := task.ParseCapInput(s.editMaxRuns.Value())
+	return n
+}
+
+// deliverValue returns the Deliver mode to save, in the stored form: "" for
+// the default, so an untouched task's record stays byte-identical.
+func (s *TaskPane) deliverValue() string {
+	return s.editDeliver
+}
+
 // onCompleteValue returns the OnComplete verb to save for the current selector
 // state, in the STORED form: "" for keep, so an untouched task's record is
 // byte-identical to what it was before the field existed (task.canonicalizeOnComplete).
@@ -361,14 +508,116 @@ func (s *TaskPane) onCompleteValue() string {
 	return verb
 }
 
-// triggerValues resolves the two trigger buffers to the exactly-one contract:
+// triggerValues resolves the two trigger buffers to the at-most-one contract:
 // only the selected trigger type's value is returned; the inactive buffer is
-// discarded regardless of content, so a save can never produce both.
+// discarded regardless of content, so a save can never produce both. "none"
+// produces neither — a triggerless task saves triggerless instead of gaining
+// the picker's reset schedule (#8128).
 func (s *TaskPane) triggerValues() (cron, watch string) {
-	if s.editTriggerIsWatch {
+	switch s.editTrigger {
+	case editTriggerWatch:
 		return "", strings.TrimSpace(s.editWatch.Value())
+	case editTriggerCron:
+		return s.schedule.Cron(), ""
 	}
-	return s.schedule.Cron(), ""
+	return "", ""
+}
+
+// preservedCron returns the cron string to write for a time-triggered task on
+// save. The schedule picker canonicalizes its generated cron (no leading zeros,
+// Sunday as 0, a sorted day list) while schedule.ParseCron is deliberately
+// lenient and accepts those spellings as the same preset (#2057). Without
+// preservation, an untouched save rewrites the stored spelling and — because
+// dirty tracking is byte-based (task.DiffTask) — emits a spurious cron_expr
+// patch that can clobber a concurrent writer's trigger change (#8242, the
+// lost-update the field-level patch design exists to prevent).
+//
+// When the stored expression is semantically equivalent to the picker's
+// regeneration (schedule.EquivalentCron), the stored bytes are returned verbatim
+// so the trigger round-trips unchanged; otherwise the picker's canonical cron is
+// used. An empty stored expression (a watch/none task being switched to cron,
+// or the trigger being shed) always takes the generated value.
+func preservedCron(stored, generated string) string {
+	if strings.TrimSpace(stored) == "" {
+		return generated
+	}
+	if schedule.EquivalentCron(stored, generated) {
+		return stored
+	}
+	return generated
+}
+
+// preservedWatch returns the watch command to write for a watch-triggered task
+// on save. The form seeds the watch input via textinput SetValue, which runs
+// bubbles v0.20.0's rune sanitizer (\t/\r/\n collapse to a single space), and
+// triggerValues trims the buffer's surrounding whitespace; without preservation
+// an untouched save would rewrite a stored WatchCmd containing \t or \r —
+// interior control characters as well as legacy edge whitespace the CLI would
+// have trimmed on add — and the byte-based DiffTask would emit a spurious
+// watch_cmd patch that can clobber a concurrent writer's change (#8242). When
+// the trimmed buffer is the sanitized-and-trimmed rendering of the stored
+// original (the user left the field untouched), the stored bytes are returned
+// verbatim; a genuine edit uses the trimmed buffer.
+func preservedWatch(stored, generated string) string {
+	if sanitizeTextInputTrimmed(stored) == strings.TrimSpace(generated) {
+		return stored
+	}
+	return generated
+}
+
+// preservedTextField returns the value to persist for a text-input/textarea-
+// seeded field on save. bubbles v0.20.0 sanitizes the seeded value inside
+// SetValue (see sanitizeTextInput/sanitizeTextArea), so the widget buffer no
+// longer matches the loaded original even when the user changed nothing.
+// Writing the buffer back unconditionally would rewrite stored text containing
+// \t or \r (silent corruption of e.g. a tab-indented or CRLF prompt) and —
+// dirty tracking being byte-based (task.DiffTask) — emit a spurious patch that
+// can clobber a concurrent writer's change to that field (#8242/#2057's class,
+// extended to Name/Prompt/Target/Host). When the buffer is the sanitized
+// rendering of the stored original (the user left the field untouched), the
+// stored bytes are returned verbatim; a genuine edit uses the buffer.
+//
+// sanitize mirrors the seeding widget's sanitizer so the comparison matches
+// what SetValue produced when the form was opened.
+func preservedTextField(stored, buffer string, sanitize func(string) string) string {
+	if sanitize(stored) == buffer {
+		return stored
+	}
+	return buffer
+}
+
+// sanitizeTextInput mirrors bubbles textinput.Model.SetValue's rune sanitizer:
+// tabs, carriage returns, and newlines each collapse to a single space, and
+// every other control rune (plus utf8.RuneError) is dropped. The edit form
+// seeds Name/WatchCmd/TargetSession/Host via textinput SetValue, so this is the
+// sanitized rendering preservedTextField compares the buffer against. Watch is
+// already covered by preservedWatch (which trims); this helper applies the raw
+// sanitizer with no trimming.
+func sanitizeTextInput(s string) string {
+	san := runeutil.NewSanitizer(runeutil.ReplaceTabs(" "), runeutil.ReplaceNewlines(" "))
+	return string(san.Sanitize([]rune(s)))
+}
+
+// sanitizeTextInputTrimmed mirrors what the Host field's save path produces:
+// textinput sanitization (sanitizeTextInput) followed by the edge trim the
+// save branch applies (and the daemon re-applies on store). Host is stored
+// trimmed, so both sides of the preservation comparison trim.
+func sanitizeTextInputTrimmed(s string) string {
+	return strings.TrimSpace(sanitizeTextInput(s))
+}
+
+// sanitizeTextArea mirrors bubbles textarea.Model.SetValue's rune sanitizer:
+// tabs widen to four spaces, carriage returns and newlines both map to a single
+// newline, and every other control rune (plus utf8.RuneError) is dropped. The
+// textarea's SetValue splits the sanitized runes into rows and Value rejoins
+// them with "\n" (trimming the single trailing newline the rejoin appends),
+// which is identity for a sanitized string — so re-applying just the sanitizer
+// reproduces what the widget's Value() returns after seeding. The edit form
+// seeds Prompt via textarea SetValue, so this is the sanitized rendering
+// preservedTextField compares the buffer against.
+func sanitizeTextArea(s string) string {
+	san := runeutil.NewSanitizer()
+	return string(san.Sanitize([]rune(s)))
 }
 
 // HasPendingCreate returns true if a new task was submitted and needs saving.
@@ -398,6 +647,15 @@ type TaskDraft struct {
 	// (#2595): "" for keep, and "" as well when the draft names a target
 	// session, which cannot carry one. See TaskPane.onCompleteValue.
 	OnComplete string
+	// Deliver is the delivery mode in its stored form: "" for the default,
+	// "mail" or "prompt". See TaskPane.deliverValue.
+	Deliver string
+	// MaxConcurrentRuns is the watch-task concurrency cap in its STORED form
+	// (#4180): 0 for unlimited, and 0 as well when the draft's shape cannot
+	// carry one. See TaskPane.capValue.
+	MaxConcurrentRuns int
+	// Host is the listed host name the task's sessions are placed on, or "".
+	Host string
 }
 
 // ConsumePendingCreate returns the submitted create data and clears the pending flag.
@@ -405,14 +663,17 @@ func (s *TaskPane) ConsumePendingCreate() TaskDraft {
 	s.pendingCreate = false
 	cronVal, watchVal := s.triggerValues()
 	return TaskDraft{
-		Name:          s.editName.Value(),
-		Prompt:        s.editPrompt.Value(),
-		Cron:          cronVal,
-		WatchCmd:      watchVal,
-		TargetSession: s.editTarget.Value(),
-		Path:          s.editPath.Value(),
-		Program:       s.programValue(),
-		OnComplete:    s.onCompleteValue(),
+		Name:              s.editName.Value(),
+		Prompt:            s.editPrompt.Value(),
+		Cron:              cronVal,
+		WatchCmd:          watchVal,
+		TargetSession:     s.editTarget.Value(),
+		Path:              s.editPath.Value(),
+		Program:           s.programValue(),
+		OnComplete:        s.onCompleteValue(),
+		Deliver:           s.deliverValue(),
+		MaxConcurrentRuns: s.capValue(),
+		Host:              strings.TrimSpace(s.editHost.Value()),
 	}
 }
 
@@ -565,6 +826,16 @@ func (s *TaskPane) DeleteTask(id string) bool {
 		if s.tasks[i].ID == id {
 			s.selectedIdx = i
 			s.deleteSelectedTask()
+			// A delete confirmed from inside the edit form (the app layer
+			// routes edit-mode D through the same confirmation as list mode)
+			// returns the pane to list mode — mirroring Esc without dropping
+			// overlay focus — so the removed task's stale form is not left
+			// open over a shifted selection.
+			if s.editing {
+				s.editing = false
+				s.editError = ""
+				s.editErrorField = -1
+			}
 			return true
 		}
 	}
@@ -648,193 +919,4 @@ func (s *TaskPane) String() string {
 		return s.renderEditMode()
 	}
 	return s.renderListMode()
-}
-
-// watchTaskStatus derives the supervision state shown for a watch task from
-// the fields the daemon persists (#782 phase 2): the watcher supervisor
-// records "stopped" (script exited 0) and "errored" (crash loop) in
-// LastRunStatus — since #797 the latter as "errored: <why>", which the
-// errored detail row renders in full; any other value on an enabled watch
-// task means the daemon (re-)arms its watcher on start/reload, i.e.
-// "watching". A disabled watch task has no watcher, so it reads "stopped".
-func watchTaskStatus(tsk task.Task) string {
-	if !tsk.Enabled {
-		return "stopped"
-	}
-	switch {
-	case tsk.LastRunStatus == "stopped":
-		return "stopped"
-	case tsk.LastRunStatus == "errored" || strings.HasPrefix(tsk.LastRunStatus, "errored:"):
-		return "errored"
-	}
-	return "watching"
-}
-
-// taskTriggerSummary is the one-line trigger column for a list row: the cron
-// expression, or the watch command with its supervision status.
-func taskTriggerSummary(tsk task.Task) string {
-	if tsk.IsWatch() {
-		return fmt.Sprintf("watch: %s [%s]", tsk.WatchCmd, watchTaskStatus(tsk))
-	}
-	if tsk.CronExpr == "" {
-		return "No trigger"
-	}
-	return tsk.CronExpr
-}
-
-// taskDeliverySummary is the one-line delivery column: where a fire lands.
-func taskDeliverySummary(tsk task.Task) string {
-	if tsk.TargetSession != "" {
-		return "→ " + tsk.TargetSession
-	}
-	return "new session"
-}
-
-func (s *TaskPane) renderListMode() string {
-	if s.unavailable != "" {
-		return s.renderListRecovery("Cannot load tasks", "The last loaded tasks are retained. "+s.unavailable, "Check the task file.", true)
-	}
-	if len(s.tasks) == 0 {
-		return s.renderListRecovery("No tasks", "", "Press n to create one.", false)
-	}
-	t := CurrentTheme()
-	tStyle := DialogTitleStyle()
-	selectedStyle := lipgloss.NewStyle().Bold(true).Background(t.SurfaceRaised).Foreground(t.Ink)
-	enabledStyle := lipgloss.NewStyle().Foreground(t.Ink)
-	disabledStyle := lipgloss.NewStyle().Foreground(t.Ink)
-	detailStyle := lipgloss.NewStyle().Foreground(t.InkMuted)
-	erroredStyle := lipgloss.NewStyle().Foreground(t.Dead)
-
-	var b strings.Builder
-	b.WriteString(tStyle.Render("Tasks"))
-	b.WriteString("\n\n")
-
-	// Width available to the indented detail lines under the selected row.
-	detailWidth := s.width - 8
-	if detailWidth < 1 {
-		detailWidth = 1
-	}
-
-	selectedStart, selectedEnd := 2, 2
-	for i, tsk := range s.tasks {
-		if i == s.selectedIdx {
-			selectedStart = strings.Count(b.String(), "\n")
-		}
-		status := "[✓]"
-		style := enabledStyle
-		if !tsk.Enabled {
-			status = "[✗]"
-			style = disabledStyle
-		}
-
-		// Names and the next occurrence lead; mechanical details expand only
-		// beneath the selected task.
-		parts := []string{status}
-		if tsk.Name != "" {
-			parts = append(parts, tsk.Name)
-		}
-		if tsk.Enabled && tsk.NextRunAt != nil {
-			parts = append(parts, "next "+nextRunLabel(tsk, s.now()))
-		}
-		header := strings.Join(parts, "  ")
-
-		isSelected := i == s.selectedIdx
-		if isSelected && s.hasFocus {
-			b.WriteString(fitLine(SelectionMarker("▸ ")+selectedStyle.Render(header), s.width))
-		} else {
-			b.WriteString(fitLine(style.Render("  "+header), s.width))
-		}
-		b.WriteString("\n")
-
-		// An errored task gets its full failure summary on a detail line — the
-		// only always-on detail, and only when errored. Originally watch-only for
-		// a crash-looped watcher's #797 summary; a cron task's failure is just as
-		// actionable, and an arming refusal (#2929) may be the ONLY thing a task
-		// ever reports, since a task that never armed never runs to write a
-		// status of its own.
-		if strings.HasPrefix(tsk.LastRunStatus, "errored:") {
-			b.WriteString(erroredStyle.Render(fitLine("      "+tsk.LastRunStatus, s.width)))
-			b.WriteString("\n")
-		}
-
-		// The selected row expands with prompt + agent + last-run detail.
-		if isSelected {
-			for _, detail := range []string{taskTriggerSummary(tsk), taskDeliverySummary(tsk)} {
-				b.WriteString(detailStyle.Render(fitLine("      "+detail, s.width)) + "\n")
-			}
-			if snippet := promptSnippet(tsk.Prompt, detailWidth); snippet != "" {
-				b.WriteString(detailStyle.Render("      " + snippet))
-				b.WriteString("\n")
-			}
-			lastRun := "never"
-			if tsk.LastRunAt != nil {
-				lastRun = tsk.LastRunAt.Format("Jan 02 15:04")
-			}
-			programLabel := tsk.Program
-			if programLabel == "" {
-				programLabel = programDefaultLabel
-			}
-			detail := fmt.Sprintf("      %s · last: %s", programLabel, lastRun)
-			if tsk.LastRunStatus != "" {
-				// The full errored summary already has its own line above;
-				// keep this column short.
-				statusLabel := tsk.LastRunStatus
-				if strings.HasPrefix(statusLabel, "errored:") {
-					statusLabel = "errored"
-				}
-				detail += " · " + statusLabel
-			}
-			b.WriteString(detailStyle.Render(fitLine(detail, s.width)))
-			b.WriteString("\n")
-		}
-		b.WriteString("\n")
-		if isSelected {
-			selectedEnd = strings.Count(b.String(), "\n")
-		}
-	}
-
-	// A refused action reports directly above the hint row, styled like the
-	// editor's inline field error so the two surfaces read the same. It is
-	// word-wrapped rather than ellipsized: the consequential half of this
-	// message is its tail, and a clipped tail reads as no explanation at all
-	// (#1973). pinnedFooter keeps the notice on screen with the hint when a
-	// long task list would otherwise scroll it off.
-	pinnedFooter := 1
-	if s.listNotice != "" {
-		noticeStyle := lipgloss.NewStyle().Foreground(t.Dead).Bold(true)
-		noticeWidth := s.width - 4
-		if noticeWidth < 1 {
-			noticeWidth = 1
-		}
-		for i, line := range strings.Split(xansi.Wrap(s.listNotice, noticeWidth, ""), "\n") {
-			// The "! " marker leads the first line; continuations align under
-			// the text rather than under the marker.
-			indent := "    "
-			if i == 0 {
-				indent = "  ! "
-			}
-			b.WriteString(noticeStyle.Render(fitLine(indent+line, s.width)))
-			b.WriteString("\n")
-			pinnedFooter++
-		}
-	}
-
-	b.WriteString(ActionHint(fitLine(s.listModeHint(), s.width)))
-
-	return fitTaskList(b.String(), s.width, s.height, pinnedFooter, selectedStart, selectedEnd)
-}
-
-// promptSnippet collapses a prompt to a single line truncated to maxWidth,
-// for the selected list row's detail line.
-func promptSnippet(prompt string, maxWidth int) string {
-	fields := strings.Fields(prompt)
-	if len(fields) == 0 {
-		return ""
-	}
-	line := strings.Join(fields, " ")
-	runes := []rune(line)
-	if maxWidth > 1 && len(runes) > maxWidth {
-		return string(runes[:maxWidth-1]) + "…"
-	}
-	return line
 }

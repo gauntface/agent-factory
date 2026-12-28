@@ -29,6 +29,16 @@ import (
 // bounded either way, which is what the poll needs.
 const sandboxPushTimeout = session.AgentArchiveCallTimeout + 30*time.Second
 
+// instanceConfigRoot is the root a session's project config resolves from: the
+// worktree's repo root, else the instance path for a row whose worktree is not
+// reconstructable.
+func instanceConfigRoot(inst *session.Instance) string {
+	if root := inst.GetRepoPath(); root != "" {
+		return root
+	}
+	return inst.Path
+}
+
 // The force-reap suggestion renders the per-session escape hatch the refusals below
 // must name. A guard that blocks without naming its own release is #2917, so
 // every refusal in this file ends with this string.
@@ -45,12 +55,8 @@ func sessionRepoScope(instance *session.Instance) []string {
 	// it, an operator who ran the original command with --repo /b copies a
 	// title-only command that resolveRepoID re-resolves against their CWD — so it
 	// either misses the session or, worse, force-reaps a same-titled one in a
-	// different repo. Prefer the worktree's resolved repo root, falling back to the
-	// instance path for a row whose worktree is not reconstructable.
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	// different repo.
+	root := instanceConfigRoot(instance)
 	if root == "" {
 		return nil
 	}
@@ -87,7 +93,8 @@ func reapRefusalSuggestionFor(repoID string, instance *session.Instance) string 
 	if err := requireDurableSandboxBranch(repoID, instance); err != nil {
 		return err.Error()
 	}
-	return forceReapSuggestionFor(instance)
+	return forceReapSuggestionFor(instance) + " replaces the sandbox without pushing it, which deletes its workspace on the host " +
+		"and discards everything there that is not on origin: uncommitted and untracked files, and commits that were never pushed"
 }
 
 // preserveSandboxBeforeReap runs the push that makes a reachable sandbox's work
@@ -125,7 +132,46 @@ func reapRefusalSuggestionFor(repoID string, instance *session.Instance) string 
 // drift, or replace an executable force-reap with an unnecessarily destructive
 // kill (#4195).
 func (m *Manager) preserveSandboxBeforeReap(repoID, key string, instance *session.Instance, reapGuidance string) error {
+	// This push is af's own decision, not the user's, so it must not start
+	// succeeding just because the host can now get push credentials (#5571 W7.8,
+	// the owner's answer to Q4): the credential route refuses this row while the
+	// push runs. Only a CONFIRMED success lifts the fence. Any other ending — a
+	// timeout, a lost reply, a refusal, a daemon restart — may leave the
+	// in-sandbox archive running (it takes no context, and its git steps have no
+	// deadline), so the row stays fenced for as long as its current callback
+	// credential lives: until a replacement runtime gets a new one, or the
+	// session ends. The fence is persisted BEFORE the push starts; if it cannot
+	// be, the push does not run.
+	// Fenced against the runtime's callback IDENTITY, not the token the registry
+	// happens to hold right now: a row the daemon has no token for yet (one not
+	// reattached since a restart) is fenced all the same, and the token it gets
+	// re-derived later is still fenced.
+	var callbackRef string
+	if placement, ok := instancePushPlacement(instance); ok {
+		callbackRef = placement.CallbackRef
+	}
+	endFence, ferr := m.pushCreds.beginAutoPush(instance.ID, callbackRef, m.callbackRefSnapshot)
+	if ferr != nil {
+		return fmt.Errorf(
+			"refusing to replace the sandbox for %q: the record that keeps push credentials away from af's own "+
+				"preserve-push could not be written (%w), so the push that would make its work durable did not run. "+
+				"It stays recoverable. Recovery guidance: %s",
+			instance.Title, ferr, reapGuidance)
+	}
+	// The push is a remote op like any other (#5571 W11): a paused row's
+	// transport is down, so wake it through the resume gate first. In practice
+	// the callers of this path only reach Lost rows — a paused row is never
+	// Lost — but the gate is cheap on an awake row and honest if the states
+	// ever meet.
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		endFence(false)
+		return fmt.Errorf(
+			"refusing to replace the sandbox for %q: it could not be woken for the preserve-push (%w). "+
+				"It stays recoverable. Recovery guidance: %s",
+			instance.Title, err, reapGuidance)
+	}
 	branch, err := archiveWithin(instance.AgentServer(), sandboxPushTimeout)
+	endFence(err == nil)
 	if err != nil {
 		// Refuse, exactly as ArchiveSandbox refuses (AbortArchiveToLost) when its
 		// push fails. The session stays Lost and the retry loop keeps trying, which
@@ -239,7 +285,7 @@ func requireDurableSandboxBranch(repoID string, instance *session.Instance) erro
 	// Titles are reused — an archived name can be reclaimed — so a stored row
 	// belonging to a different instance says nothing about whether this
 	// sandbox's branch is durable.
-	if !stableIDMatchesForDaemon(rec.ID, instance.ID) {
+	if !stableIDCompatible(rec.ID, instance.ID) {
 		return fmt.Errorf(
 			"cannot replace the sandbox for %q: the stored record under that title belongs to a "+
 				"different session (stored ID %q, current ID %q), so af cannot confirm this sandbox's "+
@@ -289,7 +335,7 @@ func findPersistedInstance(repoID, title, instanceID string) (*session.InstanceD
 		if data[i].Title != title {
 			continue
 		}
-		if stableIDMatchesForDaemon(data[i].ID, instanceID) {
+		if stableIDCompatible(data[i].ID, instanceID) {
 			return &data[i], nil
 		}
 		if foreign == nil {
@@ -312,6 +358,16 @@ func requireKnownSandboxBranch(instance *session.Instance) error {
 		instance.Title, killSuggestionFor(instance))
 }
 
+// unreachableAge renders the outage's wall-clock span for refusal prose and
+// logs. Negative durations (clock skew between set and read) floor at zero.
+func unreachableAge(u *session.UnreachableData) string {
+	age := time.Since(u.Since)
+	if age < 0 {
+		age = 0
+	}
+	return age.Round(time.Second).String()
+}
+
 // refuseIndeterminateReap is the message for a sandbox whose reachability could
 // not be established at all — a transport failure or a timed-out probe.
 //
@@ -319,6 +375,16 @@ func requireKnownSandboxBranch(instance *session.Instance) error {
 // be holding hours of unpushed commits, so the decision is to refuse: stranded
 // cloud spend is visible on a bill and fixable afterwards, lost work is neither.
 func refuseIndeterminateReap(repoID string, instance *session.Instance) error {
+	// A row already carrying the outage flag earns the named version: the since
+	// and the last transport error are exactly the evidence the operator needs
+	// to decide between "wait" and "discard" (#5571 W1.3).
+	if u := instance.UnreachableSnapshot(); u != nil {
+		return fmt.Errorf(
+			"cannot restore %q: its sandbox has been unreachable for %s (last error: %s), so af cannot tell whether it is gone or merely unreachable, "+
+				"and replacing it would discard anything it has not pushed. "+
+				"It stays recoverable and the daemon keeps retrying. Recovery guidance: %s",
+			instance.Title, unreachableAge(u), u.Error, reapRefusalSuggestionFor(repoID, instance))
+	}
 	return fmt.Errorf(
 		"cannot restore %q: af could not determine whether its sandbox is gone or merely unreachable, "+
 			"and replacing it would discard anything it has not pushed. "+

@@ -7,7 +7,7 @@
 // (render.go:274-301).
 //
 // Shapes keep the low-contrast/color-blindness discipline: a spinner for
-// Working, a hollow circle for Dead, dashed for Lost, an archive for Archived, and a filled
+// Working, hollow for Dead, dashed for Lost, an archive for Archived, and a filled
 // diamond for LimitReached (see styles.css .af-dot-*).
 
 import {
@@ -89,10 +89,18 @@ export function idleReasonDetail(s: SessionData, now: Date = new Date()): string
   }
   let detail = label;
   if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
-    const { attempts, error } = s.lost_restore_failure;
+    const { attempts, error, kind } = s.lost_restore_failure;
     if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "attempt" : "attempts";
-      detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      // Mirror of session.LostRestoreFailure.Detail: a did-not-finish archive
+      // row carries the honest sentence as its error, not a restore give-up
+      // that never ran and not a refusal the rollback rows never saw (#7755).
+      // A retired account swap is the same: its sentence is the error (#8498).
+      if (kind === "archive-did-not-finish" || kind === "account-swap-did-not-finish") {
+        detail = error;
+      } else {
+        const noun = attempts === 1 ? "attempt" : "attempts";
+        detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      }
     }
   }
   // Mirror of session.LostRestoreWait.Detail — the wait names the error that
@@ -118,6 +126,85 @@ function idleReasonLabel(reason: IdleReason | undefined): string {
   return reason ? (IDLE_REASON_LABELS as Partial<Record<string, string>>)[reason] ?? "" : "";
 }
 
+/** Row detail for a live remote-probe outage (#5571 W1.3): static text, never
+ *  an animated indicator, mirroring the TUI's "unreachable <age> · <err>"
+ *  (render.go). It outranks the idle detail — the outage is why every other
+ *  fact on the row may be stale. Returns "" when the pair is incomplete, so a
+ *  malformed projection renders nothing rather than half a claim. */
+export function unreachableDetail(s: SessionData, now: Date = new Date()): string {
+  const u = s.unreachable;
+  if (!u?.since || !u.error) {
+    return "";
+  }
+  const since = new Date(u.since);
+  if (Number.isNaN(since.getTime())) {
+    return "";
+  }
+  return `unreachable ${formatPaneChurnAge(since, now)} ago · ${u.error}`;
+}
+
+/** Row detail for a deliberately suspended remote-hook session (#5571 W11):
+ *  static text like the outage detail, mirroring the TUI's "paused <age> ago ·
+ *  <reason>" / "resuming paused sandbox" (render.go). It outranks the idle
+ *  detail — the pause is why nothing on the row moves. Returns "" when the
+ *  marker is absent or its timestamp malformed, so a half-projection renders
+ *  nothing rather than a claim. */
+export function pausedDetail(s: SessionData, now: Date = new Date()): string {
+  const p = s.paused;
+  if (!p) {
+    return "";
+  }
+  if (s.resuming) {
+    return "resuming paused sandbox";
+  }
+  const since = p.since ? new Date(p.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const reason = p.reason?.trim() ?? "";
+  return reason === ""
+    ? `paused ${formatPaneChurnAge(since, now)} ago`
+    : `paused ${formatPaneChurnAge(since, now)} ago · ${reason}`;
+}
+
+/** Row detail for an off-box session whose post_worktree_commands are still
+ *  running (#5571 W2.6), mirroring the TUI's "setup running <age> · <last
+ *  output line>" (render.go). Returns "" when absent or malformed. */
+export function setupRunningDetail(s: SessionData, now: Date = new Date()): string {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} · ${last}`;
+}
+
+/** True for a committed kill that has not finished and has no op running on it. Its
+ *  own state stands in for the liveness it outdates (#8381), as in render.go. */
+export function isKillPending(s: SessionData): boolean {
+  return s.user_killed === true && !hasInFlightOp(s);
+}
+
+/** Row detail for a pending kill: how it is going, the way out, the last cause.
+ *  Mirrors session.KillPendingData.Summary and the TUI's killPendingDetail. */
+export function killPendingDetail(s: SessionData, now: Date = new Date()): string {
+  if (!isKillPending(s)) {
+    return "";
+  }
+  const k = s.kill_pending ?? {};
+  const since = k.since ? new Date(k.since) : null;
+  const age = since && !Number.isNaN(since.getTime()) ? formatPaneChurnAge(since, now) : "";
+  const failures = k.failures ?? 0;
+  if (failures <= 0) {
+    return age === "" ? "kill pending" : `kill pending for ${age}`;
+  }
+  const lead =
+    k.state === "failing" ? "kill keeps failing" : k.state === "stopped" ? "kill stopped" : "kill retrying";
+  const attempts = `${failures} failed ${failures === 1 ? "attempt" : "attempts"}${age === "" ? "" : ` in ${age}`}`;
+  return [lead, attempts, k.remedy ?? "", k.last_cause ?? ""].filter((part) => part !== "").join(" · ");
+}
+
 function formatPaneChurnAge(churn: Date, now: Date): string {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -137,15 +224,47 @@ const WORKING: RowStatus = { icon: "loader-circle", kind: "working", label: ROW_
  */
 export function rowStatus(s: SessionData): RowStatus {
   const op = s.in_flight_op ?? InFlightOp.None;
-  // The [deleting] title prefix (rowTitle) distinguishes kill/archive.
+  // The [deleting] title prefix (rowTitleParts) distinguishes kill/archive.
   if (op !== InFlightOp.None) {
     return WORKING;
+  }
+  if (isKillPending(s) && !isArchived(s)) {
+    return { icon: DEAD_ICON, kind: "dead", label: "Kill pending" };
   }
   return dotForLiveness(livenessOf(s));
 }
 
 export function isWorking(s: SessionData): boolean {
   return rowStatus(s).kind === "working";
+}
+
+/** True while ANY client-visible op is in flight (create, kill, archive, restore,
+ * replace, respawn). Every one of them either has no live pane yet or is about to
+ * end the current one — with one exception, isRestoringLiveSession, where the
+ * op respawns only the agent tab while sibling tabs stay live — so a row
+ * carrying one is not a place to open or stay bound to. One predicate rather
+ * than a list, so a new op is fenced by default (#6104). */
+export function hasInFlightOp(s: SessionData): boolean {
+  return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
+}
+
+/** True while a restore runs on a session that was LIVE — liveness Lost or
+ * Dead, so an Archived row's restore (the shelved-record case, nothing under
+ * it live) does not qualify. The restore respawns only the agent tab while
+ * its sibling tabs keep their own live tmux sessions, and the daemon keeps
+ * every tab's PTY broker — and each stream already attached to it — across
+ * the respawn (resetBrokerCaptures, #1682). Treating such a row as
+ * unopenable is what tore a live shell pane down mid-keystroke and swallowed
+ * the input typed into it (#8053), so the web keeps the row openable: the
+ * bound panes — and the keyboard routed to them — survive the op. The
+ * lifecycle verbs still stay withheld; the op fence keeps refusing the
+ * competing archive/restore mutation lifecycleActionFor exists to block. */
+export function isRestoringLiveSession(s: SessionData): boolean {
+  const lv = livenessOf(s);
+  return (
+    (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring &&
+    (lv === Liveness.Lost || lv === Liveness.Dead)
+  );
 }
 
 /** True only for the daemon-owned create operation. Unlike isWorking (which also
@@ -200,18 +319,34 @@ export function operatorKind(s: SessionData): OperatorKind {
 
 /** True when the agent asked for the user and the row is still live. The daemon
  * clears the request on Lost/Dead/Archived; this guard keeps a stale projection
- * from painting it over those glyphs. */
+ * from painting it over those glyphs. An open `af ask` question counts too. */
 export function hasAttention(s: SessionData): boolean {
-  if (!s.attention) {
+  if (!s.attention && !s.open_question) {
     return false;
   }
   const kind = rowKind(s);
   return kind === "ready" || kind === "working";
 }
 
-/** The reason the agent gave with its attention request, trimmed, or "". */
+/** How many sessions OTHER than `selectedId` are asking for the user. The
+ * selected session already shows its own chip; this is what a phone with the
+ * rail drawer closed cannot otherwise see (#6405). */
+export function otherAttentionCount(sessions: readonly SessionData[], selectedId: string | null): number {
+  return sessions.filter(s => s.id !== selectedId && hasAttention(s)).length;
+}
+
+/** "1 session needs attention" / "3 sessions need attention", or "" for none. */
+export function attentionWords(count: number): string {
+  if (count <= 0) return "";
+  return count === 1 ? "1 session needs attention" : `${count} sessions need attention`;
+}
+
+/** The reason the agent gave with its attention request, else the open question's
+ *  summary, trimmed, or "". */
 export function attentionReason(s: SessionData): string {
-  return hasAttention(s) ? (s.attention?.reason ?? "").trim() : "";
+  if (!hasAttention(s)) return "";
+  const reason = (s.attention?.reason ?? "").trim();
+  return reason !== "" ? reason : (s.open_question?.summary ?? "").trim();
 }
 
 export type GlyphKind = DotKind | "attention";
@@ -303,8 +438,8 @@ export function isArchived(s: SessionData): boolean {
  *
  *  This gates the action. It is NOT the whole story for display, and an earlier
  *  version of this note claimed otherwise: rowStatus above returns WORKING for any
- *  in-flight op, so a respawning row shows the working spinner and isWorking() counts it as
- *  working (project.ts). Only the "[limit] resets …" prefix from rowTitle survives,
+ *  in-flight op, so a respawning row shows the working circle and isWorking() counts it as
+ *  working (project.ts). Only the "[limit] resets …" prefix from rowTitleParts survives,
  *  because that arm keys on liveness. Consistent with every other op. */
 export function isLimitReached(s: SessionData): boolean {
   return (
@@ -313,18 +448,33 @@ export function isLimitReached(s: SessionData): boolean {
   );
 }
 
+/** True when the row's liveness is the limit wall — INCLUDING under a parked
+ * handoff fence, which isLimitReached deliberately excludes. The queued-
+ * transfer label needs the wall itself, not the fence-free badge shape
+ * (#6928 review MED). */
+export function hasLimitWallLiveness(s: SessionData): boolean {
+  return livenessOf(s) === Liveness.LimitReached;
+}
+
 /** True when an operator must inspect the pane before explicitly retrying a
  * manual handoff mission whose first submission may already have landed. The
  * verdict is transaction-scoped; session-wide prompt evidence may describe a
- * later, unrelated delivery. */
+ * later, unrelated delivery.
+ *
+ * Mirrors session.Instance.CanRetryPendingManualAccountSwapDelivery: the
+ * limit wall admits because the daemon's manual-swap resume re-pastes the
+ * mission, and startup-unknown admits at the same live livenesses because the
+ * committed-swap bypass resends past the startup gate — the marker
+ * suppresses only automatic retries, and the explicit retry IS the
+ * inspection it waits for. Dead liveness states still refuse: the daemon
+ * will not act on them. */
 export function isPendingManualHandoffDeliveryUnconfirmed(s: SessionData): boolean {
   const pending = s.pending_account_swap;
   const liveness = livenessOf(s);
   return (
     (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None &&
-    s.startup_state_unknown !== true &&
     s.user_killed !== true &&
-    (liveness === Liveness.Running || liveness === Liveness.Ready) &&
+    (liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached) &&
     pending?.manual === true &&
     pending.replacement_panes_started === true &&
     pending.mission_delivery_status !== undefined &&
@@ -354,7 +504,13 @@ function confirmableHandoffDelivery(status: PromptDeliveryStatus | undefined): b
  * probes the pane first and restores the runtime binding only if it answers,
  * then runs readiness and the send; a pane that does not answer refuses the
  * retry. Dead liveness states still refuse: restore owns a runtime that no
- * longer exists. Mirrors session.Instance.CanRetryPendingHandoffMissionDelivery. */
+ * longer exists. A startup-unknown row parked at its limit wall stays IN too
+ * — the admission is deliberately wide because the daemon routes on it —
+ * but its retry transfers the mission into the stored Prompt for the
+ * scheduled limit retry rather than submitting: nothing is sent and nothing
+ * is restarted, which is why the web labels that shape "Queue for limit
+ * resume" instead of "Retry handoff" (#6928 review MED).
+ * Mirrors session.Instance.CanRetryPendingHandoffMissionDelivery. */
 export function isPendingAgentHandoffDeliveryUnconfirmed(s: SessionData): boolean {
   const liveness = livenessOf(s);
   const status = s.pending_handoff_delivery_status;
@@ -367,7 +523,14 @@ export function isPendingAgentHandoffDeliveryUnconfirmed(s: SessionData): boolea
     ambiguousHandoffDelivery(status) &&
     s.user_killed !== true &&
     !dead &&
-    (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) &&
+    // Mirrors CanRetryPendingHandoffMissionDelivery: ADMISSION, not
+    // presentation — the daemon routes on this shape, and its limit arm
+    // transfers a startup-unknown-at-the-wall mission to scheduled retry
+    // rather than refusing it (#6928 review). The resend-vs-resume label
+    // split lives in the TUI picker; the web offers the retry the daemon
+    // admits.
+    (liveness === Liveness.Running || liveness === Liveness.Ready ||
+      s.startup_state_unknown === true) &&
     (op === InFlightOp.None || op === InFlightOp.Replacing)
   );
 }
@@ -399,13 +562,13 @@ export function isPendingAgentHandoffDeliveryConfirmable(s: SessionData): boolea
   );
 }
 
-/** True when a manual account swap's pending mission can be retired on the
+/** True when an account swap's pending mission can be retired on the
  * operator's attestation that it already landed — the account-swap half of
- * #4429's confirm verb. Unlike the retry gate this admits startup-unknown and
- * an orphaned respawn fence: the daemon probes the pane before honoring the
- * attestation. Mirrors
- * session.Instance.CanConfirmPendingManualAccountSwapDelivery. */
-export function isPendingManualSwapDeliveryConfirmable(s: SessionData): boolean {
+ * #4429's confirm verb, for a swap of either kind (#6767). Unlike the retry
+ * gate this admits startup-unknown and an orphaned respawn fence: the daemon
+ * probes the pane before honoring the attestation. Mirrors
+ * session.Instance.CanConfirmPendingAccountSwapDelivery. */
+export function isPendingSwapDeliveryConfirmable(s: SessionData): boolean {
   const pending = s.pending_account_swap;
   const liveness = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
@@ -413,7 +576,8 @@ export function isPendingManualSwapDeliveryConfirmable(s: SessionData): boolean 
     liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
   const status = pending?.mission_delivery_status;
   return (
-    pending?.manual === true &&
+    pending !== undefined &&
+    pending !== null &&
     pending.replacement_panes_started === true &&
     confirmableHandoffDelivery(status) &&
     s.user_killed !== true &&
@@ -440,24 +604,34 @@ export function canHandoff(s: SessionData): boolean {
   return s.can_handoff === true;
 }
 
-
-/**
- * Whether a session is the reserved root agent (#2513). The web CONSUMES the
- * daemon-projected `is_root` decision (InstanceData.IsRoot — the daemon's own
- * session.IsReservedTitle, scrubbed by ForStorage) rather than re-deriving the
- * reserved-title rule in the browser, the same "consume the decision, don't
- * re-implement it" discipline as can_kill/can_handoff/lifecycle_action. Absence or
- * false fails closed (treated as not root).
- */
-export function isRootSession(s: SessionData): boolean {
-  return s.is_root === true;
+/** True when the Handoff action is offered at all: an agent swap, or the move
+ *  back from a hook sandbox the daemon projects (#8656) — a hook session cannot
+ *  swap its agent, but it can move. */
+export function handoffActionVisible(s: SessionData): boolean {
+  return canHandoff(s) || s.move_to === "local";
 }
+
+/** True when the session's Proposal action is reachable — the gate for the
+ *  start/attach/detach modal (#6753). The daemon owns the verb-level rules and
+ *  states them in one place: start/attach refuse a session whose workspace is
+ *  off-box (refuseOffBox, proposal/service.go — the agent inside a docker/ssh/
+ *  sandbox workspace cannot open the proposal docs, which live on the daemon
+ *  host). isOffBoxWorkspace is the web's projected equivalent of that check,
+ *  so the button hides exactly where the primary verbs would refuse rather
+ *  than re-deriving the rule. The other half the client can pre-answer is
+ *  archival: an archived session is not loaded, so the session_id lookup
+ *  cannot resolve. Everything else — a taken slug, a dead tmux, a tab that
+ *  fails to open — the daemon answers itself and the modal shows verbatim. */
+export function canProposal(s: SessionData): boolean {
+  return !isArchived(s) && !isOffBoxWorkspace(s);
+}
+
 
 /**
  * The rail's session comparator, a line-for-line mirror of the TUI sidebar
  * (ui/sidebar_model.go partitionByArchived, #1605; ui/store/order.go
- * LessInstanceOrder, #1144): the reserved root agent pins to the top, then live
- * rows, then the archived group last. The two dated groups order OPPOSITELY —
+ * LessInstanceOrder, #1144): live rows first, then the archived group last.
+ * The two dated groups order OPPOSITELY —
  * live rows are oldest-created first (the projection's stable order), while
  * archived rows are NEWEST-created first, so the archive reads as a
  * most-recent-on-top history, the inverse of the live tree (#1605). Title breaks
@@ -473,15 +647,6 @@ export function compareSessionsForRail(a: SessionData, b: SessionData): number {
   if (aa !== bb) {
     return aa - bb;
   }
-  // Root pins to the top of its group by IDENTITY, before created_at — mirroring
-  // the TUI's LessInstanceOrder (a root re-ensure with a fresh created_at after a
-  // tmux death still leads). Root is live in practice, so this leaves it first of
-  // the live rows (#1144/#2513).
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
-  }
   const at = a.created_at ?? "";
   const bt = b.created_at ?? "";
   if (at !== bt) {
@@ -492,40 +657,82 @@ export function compareSessionsForRail(a: SessionData, b: SessionData): number {
   return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
 }
 
+/** The backend types whose workspace lives off-box (session/archive_sandbox.go
+ *  backendKindForType: docker, ssh, "sandbox", and "remote" — the hook runtime).
+ *  None of them can service tab management: every Add*Tab path needs a
+ *  daemon-side git worktree they do not have, so the daemon's
+ *  Capabilities().TabManagement is false for all four (#1874).
+ *
+ *  This list is the ONE place the web names backend types. It exists only because
+ *  the session envelope carries `backend_type` but not the daemon's capability
+ *  bits — the honest fix is to serialize the capability so no client re-derives
+ *  it (see #1874). Until then, a NEW off-box runtime must be added here, which is
+ *  what ui.test.ts pins. */
+const OFF_BOX_BACKENDS = new Set(["docker", "ssh", "sandbox", "remote"]);
+
+/** The existing backend-type fallback for off-box workspace ownership. */
+export function isOffBoxWorkspace(s: Pick<SessionData, "backend_type">): boolean {
+  return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
+}
+
+/** One prefix of a rail row's title. `reset` marks the "resets <t> " half of the
+ *  limit badge, which gives way before any bracketed badge text (#8712). */
+export interface RowTitlePart {
+  text: string;
+  reset?: boolean;
+}
+
 /**
- * Builds the row title with the same prefixes the TUI prepends (render.go:400-465),
- * in the same precedence for ordinary status prefixes, with the orthogonal model
- * diagnostic outermost so narrow rows cannot hide it. Archived rows carry NO
+ * The row title's prefixes, outermost first, and the bare name: the same prefixes
+ * the TUI prepends (render.go:400-465), in the same precedence for ordinary status
+ * prefixes, with the orthogonal model diagnostic outermost. Archived rows carry NO
  * word prefix (render.go:423-434) — the glyph + dimming say it, and an 11-char
- * prefix would eat the title cell.
+ * prefix would eat the title cell. The rail renders the prefixes and the name as
+ * separate elements so CSS shrinks the prefixes first and the name keeps its share
+ * (#8712, the TUI's fitNameAndBadge).
  */
-export function rowTitle(s: SessionData): string {
+export function rowTitleParts(s: SessionData): { prefixes: RowTitlePart[]; name: string } {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
-  let title = s.title;
-  if (s.backend_type === "remote") {
-    title = "[remote] " + title;
+  const killPending = isKillPending(s);
+  const prefixes: RowTitlePart[] = [];
+  const add = (text: string, reset = false) => prefixes.unshift(reset ? { text, reset } : { text });
+  if (isOffBoxWorkspace(s)) {
+    add("[remote] ");
   }
-  if (lv === Liveness.Lost) {
-    title = "[lost] " + title;
+  if (lv === Liveness.Lost && !killPending) {
+    add("[lost] ");
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
-    title = "[deleting] " + title;
+    add("[deleting] ");
   }
-  if (lv === Liveness.LimitReached) {
-    title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
+  if (lv === Liveness.LimitReached && !killPending) {
+    const reset = limitResetText(s);
+    if (reset !== "") {
+      add(`resets ${reset} `, true);
+    }
+    add("[limit] ");
   }
   if (archiveWarningText(s) !== "") {
-    title = "[archive incomplete] " + title;
+    add("[archive incomplete] ");
+  }
+  // Mirroring render.go: the outage marker is static text and sits just inside
+  // [model changed]; only a complete since/error pair earns it.
+  if (s.unreachable?.since && s.unreachable?.error && !killPending) {
+    add("[unreachable] ");
+  }
+  // Same slot, same static-text rule (#5571 W11): [resuming] wins while the
+  // wake is in flight so the row says which way the state is moving.
+  if (s.paused && !killPending) {
+    add(s.resuming ? "[resuming] " : "[paused] ");
+  }
+  if (killPending) {
+    add("[kill pending] ");
   }
   if (s.model_change) {
-    title = "[model changed] " + title;
+    add("[model changed] ");
   }
-  return title;
+  return { prefixes, name: s.title };
 }
 
 /** The daemon-projected, bounded incomplete-archive notice. Keeping the trim in
@@ -535,33 +742,91 @@ export function archiveWarningText(s: SessionData): string {
   return s.archive_warning?.trim() ?? "";
 }
 
-/** Mirrors session.RootRecreateContext.Note (session/root_recreate.go): the short
- *  note a re-created root carries when it did not demonstrably come back on its
- *  prior conversation (#2629). The switch is exhaustive over the values af writes
- *  and returns "" for anything else, so a value a newer daemon adds renders no
- *  note rather than a guessed one. */
-export function rootRecreateNote(s: SessionData): string {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
+/** The cross-surface phrase every surface renders before the reason a session
+ *  has no af callback (#5571 W3.1) — kept as one exported constant so the rail
+ *  banner, the row tooltip and the backend picker can never spell it three ways.
+ *  Mirrors session.CallbackUnavailablePrefix. */
+export const CALLBACK_UNAVAILABLE_PREFIX = "af callback unavailable: ";
+
+/** The daemon-projected callback-absence reason, rendered under the shared
+ *  prefix. "" means callback was delivered (or the backend injects none). */
+export function callbackUnavailableText(s: SessionData): string {
+  const reason = s.callback_unavailable?.trim() ?? "";
+  return reason === "" ? "" : CALLBACK_UNAVAILABLE_PREFIX + reason;
 }
 
-/** Mirrors ui/tree/render.go:limitBadgePrefix: "[limit] resets <t> " when a reset
- *  time is known, else a bare "[limit] ". */
-function limitBadgePrefix(s: SessionData): string {
+/** The cross-surface phrase every surface renders before the list of declared
+ *  agent-config files af could not place (#6337) — kept as one exported
+ *  constant so the rail banner and the row tooltip can never spell it two
+ *  ways. Mirrors session.AgentConfigSkippedPrefix. */
+export const AGENT_CONFIG_SKIPPED_PREFIX = "af agent config skipped: ";
+
+/** The daemon-projected skipped agent-config entries, joined under the shared
+ *  prefix the way the TUI row renders them. "" means every declared file
+ *  landed (or none applied). */
+export function agentConfigSkippedText(s: SessionData): string {
+  const entries = (s.agent_config_skipped ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
+  return entries.length === 0 ? "" : AGENT_CONFIG_SKIPPED_PREFIX + entries.join("; ");
+}
+
+/** The cross-surface phrase every surface renders before a session's
+ *  setup-hook failure note (#6667) — kept as one exported constant so the rail
+ *  banner and the row tooltip can never spell it two ways. Mirrors
+ *  session.SetupHookFailedPrefix. */
+export const SETUP_HOOK_FAILED_PREFIX = "af setup hook failed: ";
+
+/** The daemon-projected setup-hook failure note, rendered under the shared
+ *  prefix. "" means the hook ran clean (or the session has none). */
+export function setupHookFailedText(s: SessionData): string {
+  const note = s.setup_hook_failed?.trim() ?? "";
+  return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
+}
+
+/** The cross-surface phrase every surface renders before the credential
+ *  broker's verdict on a session's synced account (#8340). The verdict starts
+ *  with its own label, so the line reads "af account refresh failed: …".
+ *  Mirrors session.AccountRefreshPrefix. */
+export const ACCOUNT_REFRESH_PREFIX = "af account ";
+
+/** The daemon-projected broker verdict, rendered under the shared prefix. ""
+ *  means the account refreshes cleanly (or the session has none the daemon
+ *  refreshes). */
+export function accountRefreshText(s: SessionData): string {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
+
+/** Every session-level notice the persistent pane banner carries — the
+ *  incomplete-archive warning, the callback-absence advisory, the skipped
+ *  agent-config list, the setup-hook failure note, and the account-refresh
+ *  verdict — joined so a row carrying several cannot drop one. "" means there
+ *  is nothing to show. */
+export function sessionWarningText(s: SessionData): string {
+  return [
+    archiveWarningText(s),
+    callbackUnavailableText(s),
+    agentConfigSkippedText(s),
+    setupHookFailedText(s),
+    accountRefreshText(s),
+  ]
+    .filter((t) => t !== "")
+    .join(" · ");
+}
+
+
+/** Mirrors ui/tree/render.go:limitBadgePrefix: the reset time when one is known
+ *  (the badge reads "[limit] resets <t> "), else "" (a bare "[limit] "). */
+function limitResetText(s: SessionData): string {
   if (!s.limit_reset_at) {
-    return "[limit] ";
+    return "";
   }
   const reset = new Date(s.limit_reset_at);
   if (Number.isNaN(reset.getTime())) {
-    return "[limit] ";
+    return "";
   }
-  return `[limit] resets ${formatLimitReset(reset, new Date())} `;
+  return formatLimitReset(reset, new Date());
 }
 
 /**
@@ -583,4 +848,28 @@ function formatLimitReset(reset: Date, now: Date): string {
   }
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   return `${months[reset.getMonth()]} ${reset.getDate()} ${clock}`;
+}
+
+/** One word for a narrow rail row: the host's name, else the runtime type; empty
+ *  for a local session or a daemon that projects no placement. Mirrors Go
+ *  PlacementData.Short. */
+export function placementShort(s: SessionData): string {
+  const p = s.placement;
+  if (!p || p.kind !== "remote") return "";
+  return p.host || p.backend || "";
+}
+
+/** The full one-line place for a detail view. Mirrors Go PlacementData.Detail. */
+export function placementDetail(s: SessionData): string {
+  const p = s.placement;
+  if (!p) return "";
+  const parts: string[] = [];
+  if (p.kind === "remote") {
+    parts.push(placementShort(s));
+    if (p.host && p.backend) parts.push(p.backend);
+  } else {
+    parts.push("local");
+  }
+  if (p.location) parts.push(p.location);
+  return parts.filter(Boolean).join(" · ");
 }

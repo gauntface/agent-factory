@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
@@ -99,7 +101,7 @@ func newTestHome(t *testing.T) *home {
 	// default reaches EnsureDaemon, so close this seam even when polling is
 	// incidental. An error preserves rows a test preloaded; an empty success
 	// would reconcile them away. Tests needing fresh rows override this seam.
-	t.Cleanup(SetAllReposSnapshotFetcherForTest(func() ([]session.InstanceData, error) {
+	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, errTestFetcherUnstubbed
 	}))
 
@@ -108,7 +110,7 @@ func newTestHome(t *testing.T) *home {
 	// (mock-backed instances answer has-session) binds harmlessly instead of
 	// dialing the daemon. Tests exercising the live path swap in a recording fake.
 	origLiveTerm := newLiveTermPaneFn
-	newLiveTermPaneFn = func(title, repoID, tabID string, tab, width, height int) liveTermAttachment {
+	newLiveTermPaneFn = func(apiclient.StreamSession, string, int, int, int) liveTermAttachment {
 		return newFakeLiveTerm()
 	}
 	t.Cleanup(func() { newLiveTermPaneFn = origLiveTerm })
@@ -132,7 +134,10 @@ func newTestHome(t *testing.T) *home {
 		// regress this.) Tests exercising the fetch path assign their own fake to
 		// h.snapshotFetcher. The fetcher is a per-home field, not a shared global, so
 		// parallel tests can't race each other's swaps.
-		snapshotFetcher: func(string) (daemon.SnapshotResponse, error) {
+		// Same reason for the web-listener poll (#6386): Init arms it, so the
+		// harness must never reach the real fetcher, which dials the daemon.
+		webListenerFetcher: func() webListenerNoticeMsg { return webListenerNoticeMsg{} },
+		snapshotFetcher: func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 			return daemon.SnapshotResponse{}, fmt.Errorf("snapshot fetcher not stubbed in test")
 		},
 		// Default the #1160 poll-pause seams to no-ops so a test that incidentally
@@ -144,6 +149,10 @@ func newTestHome(t *testing.T) *home {
 		resumeStatusPoll: func(daemon.ResumeStatusPollRequest) error { return nil },
 		store:            proj,
 		repoID:           repoID,
+		// Many tests mint instances inside a fake snapshot builder and rely on
+		// their creation order (the store sorts by CreatedAt), so build serially
+		// by default; the #6423 tests opt into concurrency explicitly.
+		snapshotBuildWorkers: 1,
 	}
 	// Content capture routes through the daemon Preview RPC since #1592 PR6.
 	// Resolve the title back to the in-store instance and read it directly, so the
@@ -153,6 +162,11 @@ func newTestHome(t *testing.T) *home {
 	h.previewFetcher = testPreviewFetcher(h)
 
 	h.sidebar = ui.NewSidebar(proj)
+	// The same refused-name mark newHome wires (#8026): each render asks whether
+	// the row is the naming row with its title still armed for replace-on-type.
+	h.sidebar.SetNamingTitleRejectedCheck(func(inst *session.Instance) bool {
+		return inst != nil && inst == proj.Naming() && h.namingTitleRejected.Load()
+	})
 	wireTestPanes(h, proj)
 	return h
 }
@@ -250,8 +264,12 @@ func requireTUIInstancesEmpty(t *testing.T, h *home) {
 	t.Helper()
 	raw, err := config.DefaultState().GetInstances(h.repoID)
 	require.NoError(t, err)
-	empty := len(raw) == 0 || string(raw) == "[]" || string(raw) == "null"
-	require.True(t, empty,
+	// Decoded, not matched as text: the array's whitespace is not specified (#8861).
+	var rows []json.RawMessage
+	if len(raw) > 0 {
+		require.NoError(t, json.Unmarshal(raw, &rows))
+	}
+	require.Empty(t, rows,
 		"the TUI must hold no instances.json write path (daemon is the sole writer, #960): got %s", string(raw))
 }
 
@@ -287,7 +305,7 @@ func TestInstanceStarted_Success_UserStillWatching(t *testing.T) {
 	h.store.AddInstance(inst)
 	h.sidebar.SetSelectedInstance(0)
 
-	_, _ = h.Update(instanceStartedMsg{instance: inst, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, err: nil})
 
 	assert.Equal(t, session.Running, inst.GetStatus(), "status must flip to Running")
 	assert.Equal(t, stateHelp, h.state, "user on the new instance should see the attach-help modal")
@@ -307,7 +325,7 @@ func TestInstanceStarted_Success_UserMovedToAnotherInstance(t *testing.T) {
 	// User navigated to `other` while `creating` was still starting.
 	h.sidebar.SetSelectedInstance(1)
 
-	_, _ = h.Update(instanceStartedMsg{instance: creating, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: creating, err: nil})
 
 	assert.Equal(t, session.Running, creating.GetStatus(), "status must flip to Running")
 	assert.Equal(t, stateDefault, h.state, "user state must not flip to stateHelp")
@@ -331,7 +349,7 @@ func TestInstanceStarted_Success_UserCreatingAnotherInstance(t *testing.T) {
 	h.namingInstance = second
 	h.state = stateNew
 
-	_, _ = h.Update(instanceStartedMsg{instance: first, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: first, err: nil})
 
 	assert.Equal(t, session.Running, first.GetStatus(), "first instance should flip to Running")
 	assert.Equal(t, stateNew, h.state, "naming state must be preserved")
@@ -353,7 +371,7 @@ func TestInstanceStarted_Failure_RemovesByTitleNotBySelection(t *testing.T) {
 	// User moved to `innocent` while `failing` was still starting.
 	h.sidebar.SetSelectedInstance(1)
 
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: errors.New("boom")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: errors.New("boom")})
 
 	titles := collectTitles(h.store.GetInstances())
 	assert.NotContains(t, titles, "failing", "failed instance must be removed")
@@ -370,7 +388,7 @@ func TestInstanceStarted_Failure_OnFailedInstance(t *testing.T) {
 	h.store.AddInstance(failing)
 	h.sidebar.SetSelectedInstance(0)
 
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: errors.New("boom")})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: errors.New("boom")})
 
 	assert.Empty(t, h.store.GetInstances(), "failed instance must be removed")
 	assert.Nil(t, h.sidebar.GetSelectedInstance(), "no instance should remain selected")
@@ -421,7 +439,7 @@ func TestInstanceStartedRegistersRepoAfterStart(t *testing.T) {
 	h.sidebar.SetSelectedInstance(0)
 	require.Equal(t, 0, h.store.NumRepos())
 
-	_, _ = h.Update(instanceStartedMsg{instance: inst, err: nil})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: inst, err: nil})
 
 	assert.Equal(t, 1, h.store.NumRepos())
 }
@@ -446,7 +464,7 @@ func TestInstanceStarted_TimeoutError_SurfacesPaneSnippet(t *testing.T) {
 	h.errBox.SetSize(500, 1)
 
 	daemonErr := errors.New("failed to start instance: timed out waiting for program to start (1m0s)\nlast pane content:\n  Loading config...\n  Connecting to MCP server...")
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: daemonErr})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: daemonErr})
 
 	rendered := h.errBox.String()
 	assert.Contains(t, rendered, "timed out waiting for program to start")
@@ -466,7 +484,7 @@ func TestInstanceStarted_TimeoutError_EmptyContentOmitsHeader(t *testing.T) {
 	h.errBox.SetSize(500, 1)
 
 	daemonErr := errors.New("failed to start instance: timed out waiting for program to start (1m0s)")
-	_, _ = h.Update(instanceStartedMsg{instance: failing, err: daemonErr})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: failing, err: daemonErr})
 
 	rendered := h.errBox.String()
 	assert.Contains(t, rendered, "timed out waiting for program to start")
@@ -497,10 +515,168 @@ func TestInstanceStarted_ReplacesSwappedSameTitleRow(t *testing.T) {
 	started := newLoadingInstance(t, "scripts")
 	started.SetStartedForTest(true)
 
-	_, _ = h.Update(instanceStartedMsg{instance: placeholder, started: started})
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
 
 	instances := h.store.GetInstances()
 	require.Len(t, instances, 1, "one logical session must occupy exactly one sidebar row (#808)")
 	assert.Same(t, started, instances[0], "the started instance must replace the disk-built copy")
 	assert.Equal(t, session.Running, started.GetStatus())
+}
+
+// TestInstanceStarted_Success_CursorStaysOnStartedAcrossResort is the
+// create-success half of the drift class TestSwapSameTitleTabCursorSurvivesReplacementResort
+// pins for the snapshot-reconcile swap. ReplaceInstance silently re-points the
+// display binding to the replacement and then re-sorts by the daemon-assigned
+// CreatedAt (#1144); an interloper session created during the RPC flight (task
+// spawn, sandbox hook, a second client) lands between the placeholder and the
+// started row, moving the swapped-in row off the cursor's stale flat index.
+// The cursor-follow (followCursorRow) searches by pointer only, so the
+// swapped-out placeholder misses and the stale index is left naming the
+// interloper — which the trailing selectionChanged's pushSelection then commits
+// as the display binding, drifting the preview target, menu hints, rail
+// highlight, and row-verb resolution onto a session the user never selected.
+// The fix re-pins via SelectInstance(started), mirroring the snapshot swap
+// path's pre-pin (app/sync.go).
+func TestInstanceStarted_Success_CursorStaysOnStartedAcrossResort(t *testing.T) {
+	h := newTestHome(t)
+	base := time.Now().Add(-4 * time.Hour)
+
+	// older (T-2h) sorts first.
+	older := instanceWithFakeBackend(t, "older")
+	older.ID = "older-id"
+	older.CreatedAt = base
+	// The Loading placeholder the naming flow parked the cursor on (T0 =
+	// form-open). newLoadingInstance stamps time.Now(); override it.
+	placeholder := newLoadingInstance(t, "scripts")
+	placeholder.ID = "placeholder-id"
+	placeholder.CreatedAt = base.Add(2 * time.Hour)
+	// An interloper session another actor created during the RPC flight
+	// (T0+1m). It lands between the placeholder and the started row after the
+	// swap's re-sort, which is what moves the started row off the cursor's
+	// stale flat index.
+	interloper := instanceWithFakeBackend(t, "spawned-during-flight")
+	interloper.ID = "interloper-id"
+	interloper.CreatedAt = base.Add(2*time.Hour + time.Minute)
+
+	h.store.AddInstance(older)
+	h.store.AddInstance(placeholder)
+	h.store.AddInstance(interloper)
+	// Cursor parked on the placeholder — the state the naming flow's
+	// SelectInstance leaves and userStillWatching requires.
+	h.sidebar.SelectInstance(placeholder)
+	require.Same(t, placeholder, h.store.GetSelectedInstance(),
+		"precondition: the display binding is on the placeholder")
+	require.Same(t, placeholder, h.sidebar.GetSelectedInstance(),
+		"precondition: the cursor is on the placeholder")
+
+	// started carries the daemon's CreatedAt (T0+2m) — sorts after the
+	// interloper, moving the swapped-in row off the placeholder's old index.
+	started := newLoadingInstance(t, "scripts")
+	started.SetStartedForTest(true)
+	started.ID = "started-id"
+	started.CreatedAt = base.Add(2*time.Hour + 2*time.Minute)
+
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
+
+	// Both the store's display binding (preview target, menu hints, rail
+	// highlight, RowVerbTarget) and the sidebar cursor must stay on the session
+	// the user just created — not drift onto the interloper after the swap's
+	// re-sort.
+	require.Same(t, started, h.store.GetSelectedInstance(),
+		"the display binding must stay on the created session, not drift to the interloper")
+	require.Same(t, started, h.sidebar.GetSelectedInstance(),
+		"the sidebar cursor must stay on the created session, not drift to the interloper")
+	require.Same(t, started, h.sidebar.RowVerbTarget(),
+		"selection-scoped row verbs must target the created session, not the interloper")
+	sel := h.sidebar.GetSelection()
+	require.False(t, sel.IsHeader, "the cursor must rest on the started row, not a header")
+	instances := h.store.GetInstances()
+	require.GreaterOrEqual(t, sel.ItemIndex, 0)
+	require.Less(t, sel.ItemIndex, len(instances))
+	assert.Same(t, started, instances[sel.ItemIndex],
+		"the cursor's flat index must resolve to the started session")
+}
+
+// TestInstanceStarted_Success_NoInterloperKeepsSelection is the control run for
+// TestInstanceStarted_Success_CursorStaysOnStartedAcrossResort: without an
+// interloper the placeholder was the newest row at form-open and the started
+// session is newer still, so the swap's re-sort keeps the row at the
+// placeholder's old index and the stale cursor index already names the right
+// row. The SelectInstance assertion is a harmless re-pin here, so the common
+// single-user, single-client case the existing tests already cover is unaffected.
+func TestInstanceStarted_Success_NoInterloperKeepsSelection(t *testing.T) {
+	h := newTestHome(t)
+	base := time.Now().Add(-2 * time.Hour)
+
+	older := instanceWithFakeBackend(t, "older")
+	older.ID = "older-id"
+	older.CreatedAt = base
+	placeholder := newLoadingInstance(t, "scripts")
+	placeholder.ID = "placeholder-id"
+	placeholder.CreatedAt = base.Add(time.Hour)
+	h.store.AddInstance(older)
+	h.store.AddInstance(placeholder)
+	h.sidebar.SelectInstance(placeholder)
+	require.Same(t, placeholder, h.sidebar.GetSelectedInstance(), "precondition: cursor on placeholder")
+
+	started := newLoadingInstance(t, "scripts")
+	started.SetStartedForTest(true)
+	started.ID = "started-id"
+	started.CreatedAt = base.Add(2 * time.Hour)
+
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
+
+	require.Same(t, started, h.store.GetSelectedInstance(),
+		"the display binding must stay on the created session")
+	require.Same(t, started, h.sidebar.GetSelectedInstance(),
+		"the cursor must stay on the created session")
+}
+
+// TestInstanceStarted_Success_CursorStaysOnStartedWithPanesOpen covers the
+// NumOpenPanes() != 0 path the report flags: with panes already open the
+// handler does not open a new pane bound to started, so the preview binding
+// drift is the only visible symptom. The SelectInstance assertion re-pins the
+// cursor before the trailing selectionChanged commits the drifted neighbor.
+func TestInstanceStarted_Success_CursorStaysOnStartedWithPanesOpen(t *testing.T) {
+	h := newTestHome(t)
+	resizeHome(h, 200, 40)
+	base := time.Now().Add(-4 * time.Hour)
+
+	older := instanceWithFakeBackend(t, "older")
+	older.ID = "older-id"
+	older.CreatedAt = base
+	placeholder := newLoadingInstance(t, "scripts")
+	placeholder.ID = "placeholder-id"
+	placeholder.CreatedAt = base.Add(2 * time.Hour)
+	interloper := instanceWithFakeBackend(t, "spawned-during-flight")
+	interloper.ID = "interloper-id"
+	interloper.CreatedAt = base.Add(2*time.Hour + time.Minute)
+
+	h.store.AddInstance(older)
+	h.store.AddInstance(placeholder)
+	h.store.AddInstance(interloper)
+	// Open a pane on the older session so NumOpenPanes() != 0 — the handler
+	// takes the path that does NOT open a new pane bound to started.
+	openTestPane(t, h, older, 0)
+	require.Equal(t, 1, h.store.NumOpenPanes(), "precondition: a pane is already open")
+	// Re-select the placeholder after opening the pane moved focus.
+	h.sidebar.SelectInstance(placeholder)
+	require.Same(t, placeholder, h.sidebar.GetSelectedInstance(),
+		"precondition: cursor back on the placeholder")
+
+	started := newLoadingInstance(t, "scripts")
+	started.SetStartedForTest(true)
+	started.ID = "started-id"
+	started.CreatedAt = base.Add(2*time.Hour + 2*time.Minute)
+
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
+
+	require.Same(t, started, h.store.GetSelectedInstance(),
+		"the display binding must stay on the created session with panes open")
+	require.Same(t, started, h.sidebar.GetSelectedInstance(),
+		"the cursor must stay on the created session with panes open")
+	require.Same(t, started, h.sidebar.RowVerbTarget(),
+		"row verbs must target the created session with panes open")
+	// The handler did not open a new pane for started (panes were already open).
+	require.Equal(t, 1, h.store.NumOpenPanes(), "no new pane opened with panes already open")
 }

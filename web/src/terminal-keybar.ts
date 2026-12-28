@@ -1,4 +1,6 @@
 import { TerminalSoftInput } from "./terminal-soft-input.js";
+import { phoneMedia } from "./phone.js";
+import { voiceInput } from "./voice-input.js";
 
 export const ARROW_SUFFIXES: Record<string, string> = { "←": "D", "↑": "A", "↓": "B", "→": "C" };
 export const SPECIAL_BYTES: Record<string, string> = { Esc: "\x1b", Tab: "\t", "^C": "\x03" };
@@ -25,7 +27,18 @@ export function keyBytes(key: string, ctrl = false, alt = false, applicationCurs
   return (alt ? "\x1b" : "") + text;
 }
 
-export const KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "←", "↑", "↓", "→"]] as const;
+// The font-size pair (#5500) rides on the arrows page rather than earning a
+// third row: it is an occasional display control, not a PTY key, so it never
+// reaches sendUserInput — act() special-cases it before the byte path. Seven
+// keys keeps the row at the primary page's count, so the 44px/348px narrow
+// math already proven for that row holds here unchanged.
+export const KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "←", "↑", "↓", "→", "A−", "A+"]] as const;
+
+/** The font-size keys' accessible names — the glyph alone reads as letters. */
+const FONT_ZOOM_LABELS: Record<string, { delta: number; name: string }> = {
+  "A−": { delta: -1, name: "Decrease terminal text size" },
+  "A+": { delta: 1, name: "Increase terminal text size" },
+};
 
 export interface DecodedKeyBytes {
   key: string;
@@ -49,7 +62,8 @@ interface PhysicalKeyInput {
 }
 
 interface UserInputMarker {
-  source: "user" | "keybar";
+  /** "voice": voice input's own text and corrections (#8797), keybar-like. */
+  source: "user" | "keybar" | "voice";
   physical?: PhysicalKeyInput;
 }
 
@@ -275,9 +289,61 @@ export class StickyModifiers {
   }
 }
 
-export function keybarPointerDown(event: Pick<Event, "preventDefault">, act: () => void): void {
+export function keybarPointerDown(event: Pick<Event, "preventDefault">, act?: () => void): void {
   event.preventDefault(); // Cancel the browser's button-focus default before acting.
-  act();
+  act?.();
+}
+
+/**
+ * True only for a click no pointer produced — assistive-tech activation,
+ * keyboard Enter, a programmatic `.click()`. A real tap's click can also
+ * arrive at detail:0 once the press's pointerdown was canceled (Chromium
+ * zeroes the click count along with the compatibility mouse events it
+ * suppresses), so detail alone misreads it as assistive — pointerType is the
+ * honest discriminator (#5426).
+ */
+export function keybarClickIsPointerless(event: { detail: number; pointerType?: string }): boolean {
+  return event.detail === 0 && !event.pointerType;
+}
+
+/** The words on a keybar text sheet, and what its text goes through on the way in. */
+export interface SheetCopy {
+  title: string;
+  hint: string;
+  label: string;
+  placeholder: string;
+  send: string;
+  clean?: (text: string) => string;
+  /** Spoken sentences, not commands: keep the keyboard's capitals and correction. */
+  prose?: boolean;
+  retry?: { label: string; run(): void };
+}
+
+const PASTE_SHEET: SheetCopy = {
+  title: "Paste",
+  hint: "Couldn't read the clipboard — paste or type the text, then tap Send.",
+  label: "Text to paste",
+  placeholder: "Paste or type here",
+  send: "Send",
+};
+
+/**
+ * True while the sheet's opening-gesture marker is armed — whatever the
+ * backdrop click's own metadata reports (#5428). The marker arms only when a
+ * pointer gesture opened the sheet, and the click ending that gesture is the
+ * first click the fresh full-screen backdrop can receive; any genuinely new
+ * gesture disarms the marker at pointerdown before its click can arrive, so
+ * still-armed means this click IS the opening one. The event is deliberately
+ * not consulted: iOS Safari dispatches the trailing click as a plain
+ * MouseEvent with no pointer fields, or labels a touch click pointerType
+ * "mouse" (WebKit bug 282988) — either would fail an identity match and
+ * self-dismiss the sheet. Pointerless opens arm nothing, so every click
+ * still dismisses.
+ */
+export function keybarSheetClickIsOpeningGesture(
+  event: { pointerId?: number; pointerType?: string; detail?: number },
+  opening: { pointerId: number; pointerType: string } | undefined): boolean {
+  return opening !== undefined;
 }
 
 export class TerminalKeybar {
@@ -286,11 +352,14 @@ export class TerminalKeybar {
 
   private readonly modifiers = new StickyModifiers();
   private readonly bar = document.createElement("div");
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
   private readonly viewport = window.visualViewport;
   private readonly observer: ResizeObserver;
   private readonly textarea: (EventTarget & { value?: string }) | null;
   private focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images?: (files?: File[], sheet?: () => void, owned?: () => boolean) => void;
   private physicalInput = false;
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -309,11 +378,16 @@ export class TerminalKeybar {
   private readonly suppressedKeydowns = new WeakSet<Event>();
   private pasteSheet: HTMLElement | undefined;
   private pasteSheetArea: HTMLTextAreaElement | undefined;
+  private pasteSheetGesture: { pointerId: number; pointerType: string } | undefined;
+  // A pointerdown anywhere starts a NEW gesture — by definition later than the
+  // one whose trailing click the armed swallow exists for (#5428).
+  private readonly disarmPasteSheetGesture = (): void => { this.pasteSheetGesture = undefined; };
   private disposed = false;
 
   constructor(private readonly host: HTMLElement, private readonly input: (data: string) => void,
     private readonly paste: (data: string) => void,
-    private readonly refit: () => void, private readonly applicationCursor: () => boolean) {
+    private readonly refit: () => void, private readonly applicationCursor: () => boolean,
+    private readonly fontSizeStep: (delta: number) => void) {
     this.originalMaxHeight = host.style.maxHeight;
     this.textarea = host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea");
     this.bar.className = "af-terminal-keybar";
@@ -327,21 +401,66 @@ export class TerminalKeybar {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = key;
-        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : key);
-        const act = () => {
+        const zoom = FONT_ZOOM_LABELS[key];
+        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
+        const act = (event?: PointerEvent) => {
           if (!this.focused || !this.phone.matches) return;
           if (key === "Arrows" || key === "More keys") this.arrows = key === "Arrows";
+          // The A−/A+ keys step the shared terminal font size (#5500) — display
+          // state, not input — so they bypass the modifiers and the byte path
+          // entirely and leave an armed modifier armed for the next real key.
+          else if (zoom) this.fontSizeStep(zoom.delta);
           else if (key === "Ctrl" || key === "Alt") this.modifiers.tap(key, performance.now());
-          else if (key === "Paste") void this.requestPaste();
+          // The pointer that released on Paste is remembered through the read:
+          // if it falls back to the sheet, the tap's own trailing click must not
+          // dismiss it (#5428). A pointerless invocation arms nothing.
+          else if (key === "Paste") void this.requestPaste(
+            event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : undefined);
           // Resolve and consume at source. The marker preserves these bytes
           // without sending a keybar emission through the user decoder again.
-          else this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+          else this.sendBarKey(key);
           this.paint();
         };
-        button.addEventListener("pointerdown", event => keybarPointerDown(event, act));
-        // Assistive activation has no pointerdown. Compatibility clicks must not
-        // send twice (or turn a one-shot tap into a locked modifier).
-        button.addEventListener("click", event => { if (event.detail === 0) act(); });
+        // #5426: pointerdown is activation-triggering only for a mouse; on the
+        // touch and pen input this bar exists for, transient activation arrives
+        // at the release — pointerup. navigator.clipboard.readText is
+        // activation-gated on exactly those engines, so Paste acts on the
+        // release instead of the press, while every other key still acts at
+        // pointerdown. Its preventDefault still runs either way — without it
+        // the tap would steal xterm's focus before the release ever arrives.
+        const onRelease = key === "Paste";
+        // The release must complete a press that started on THIS key — plain
+        // click semantics. pointerup is paired to its pointerdown by pointerId
+        // (a finger landing elsewhere and lifting on the key never pastes;
+        // touch and pen already route their pointerup to the down-target via
+        // implicit pointer capture, so the pairing binds the mouse case), the
+        // release must land inside the key's box (capture still delivers a
+        // slid-off release to it), and pointercancel — the browser taking the
+        // gesture for a scroll — withdraws the press.
+        let pressedId: number | undefined;
+        button.addEventListener("pointerdown", event => {
+          if (onRelease) pressedId = event.pointerId;
+          keybarPointerDown(event, onRelease ? undefined : act);
+        });
+        if (onRelease) {
+          button.addEventListener("pointerup", event => {
+            if (event.pointerId !== pressedId) return;
+            pressedId = undefined;
+            const rect = button.getBoundingClientRect();
+            if (event.clientX >= rect.left && event.clientX < rect.right &&
+              event.clientY >= rect.top && event.clientY < rect.bottom) act(event);
+          });
+          button.addEventListener("pointercancel", event => {
+            if (event.pointerId === pressedId) pressedId = undefined;
+          });
+          // A mouse press dragged off the key releases elsewhere — its stale
+          // id must not pair with a later release that lands on the key.
+          button.addEventListener("pointerleave", () => { pressedId = undefined; });
+        }
+        // Assistive activation has no pointer at all, so its click gets the
+        // act() the pointer events already gave a real tap — and the tap's
+        // own click, pointer-derived, must not fire a second one.
+        button.addEventListener("click", event => { if (keybarClickIsPointerless(event)) act(); });
         if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button);
         row.append(button);
       }
@@ -382,17 +501,17 @@ export class TerminalKeybar {
     this.userInput = undefined;
     this.userInputGeneration += 1;
     const output = this.softInput.transform(text, (value, compositionTrailing) =>
-      this.focused && this.phone.matches && marker?.source !== "keybar"
+      this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice"
         ? this.modifiers.input(value, compositionTrailing ? "user" : source,
           compositionTrailing ? undefined : marker?.physical) : value);
     this.paint();
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical?: PhysicalKeyInput, keybar = false): void {
+  markUserInput(physical?: PhysicalKeyInput, keybar = false, voice = false): void {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key, shiftKey: physical.shiftKey, altKey: physical.altKey,
         ctrlKey: physical.ctrlKey, metaKey: physical.metaKey,
@@ -403,6 +522,11 @@ export class TerminalKeybar {
     };
     // Synchronous onKey and term.input paths own only the current event turn.
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource(): UserInputMarker["source"] | undefined {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput(): void {
@@ -448,21 +572,30 @@ export class TerminalKeybar {
     this.markUserInput(options.physical, options.keybar);
     this.input(data);
   }
+  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
+   *  key, not a keydown: while voice input listens it only stops listening,
+   *  and nothing reaches the agent (#8736). */
+  sendBarKey(key: string): void {
+    if (key === "Esc" && voiceInput().escape()) return;
+    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+  }
   /**
    * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
-   * tap's synchronous stack so the request lands inside the browser's
-   * user-activation window — iOS Safari answers with its own paste bubble and
-   * Android Chrome may ask for clipboard permission once; both are fine.
+   * synchronous stack of the tap's activation-bearing event — pointerup, not
+   * pointerdown, which carries transient user activation for a mouse alone
+   * (#5426) — so the request lands inside the browser's user-activation window.
+   * iOS Safari answers with its own paste bubble and Android Chrome may ask
+   * for clipboard permission once; both are fine.
    *
    * Three failure shapes collapse into the one never-silent fallback: no
    * readText at all (Firefox, an insecure context), a rejection (permission
    * denied), and an empty read each open the paste sheet — the textarea route
    * is how paste works on browsers that block readText.
    */
-  async requestPaste(): Promise<void> {
+  async requestPaste(gesture?: { pointerId: number; pointerType: string }): Promise<void> {
     const clipboard = navigator.clipboard;
     if (!clipboard?.readText) {
-      this.openPasteSheet();
+      this.openPasteSheet(gesture);
       return;
     }
     try {
@@ -476,7 +609,11 @@ export class TerminalKeybar {
         return;
       }
     } catch { /* readText also rejects on denied permission. */ }
-    if (!this.disposed && this.focused) this.openPasteSheet();
+    if (!this.disposed && this.focused) this.images
+      // The clipboard image read keeps the text read's rule: the pane must
+      // still own the keyboard once the read settles (`owned`).
+      ? this.images(undefined, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused)
+      : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -488,14 +625,30 @@ export class TerminalKeybar {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text: string): void {
+  sendPaste(text: string, voice = false): void {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  private emitPaste(text: string): void {
-    this.markUserInput(undefined, true);
+  private emitPaste(text: string, voice: boolean): void {
+    this.markUserInput(undefined, true, voice);
     this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count: number): void {
+    if (this.disposed || count <= 0) return;
+    const run = (): void => {
+      this.markUserInput(undefined, true, true);
+      this.input("\x7f".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
   }
   /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
@@ -503,42 +656,48 @@ export class TerminalKeybar {
    * and Send routes the text through the same sendPaste path a direct
    * clipboard read would. The card reuses the app's modal chrome classes;
    * Escape, Cancel, and a backdrop tap all dismiss.
+   *
+   * `gesture` is the pointer that invoked Paste, when there was one: the sheet
+   * is appended while that gesture is still in flight, and the tap's own
+   * trailing click would otherwise hit-test the fresh backdrop and dismiss it
+   * inside the same gesture (#5428).
    */
-  private openPasteSheet(): void {
+  private openPasteSheet(gesture?: { pointerId: number; pointerType: string }, copy: SheetCopy = PASTE_SHEET): void {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;
     }
-    // Never pop the sheet over a pane the user has already left.
-    if (this.disposed || !this.focused) return;
+    // Never pop the sheet over a pane the user has already left. Voice input
+    // decides that itself: its button lives outside the terminal (#8736).
+    if (this.disposed || (!this.focused && copy === PASTE_SHEET)) return;
     // Focusing the sheet blurs xterm's helper textarea — and a blur mid-flight
     // drops a just-committed IME composition before its zero-delay finalizer
     // reads it. Open behind that commit instead, the same deferral sendPaste
     // takes, so the text the user finished lands before the sheet takes focus.
-    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet())) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture, copy))) return;
     const title = document.createElement("h2");
     title.className = "af-modal-title";
-    title.textContent = "Paste";
+    title.textContent = copy.title;
     const hint = document.createElement("p");
     hint.className = "af-modal-hint";
-    hint.textContent = "Couldn't read the clipboard — paste or type the text, then tap Send.";
+    hint.textContent = copy.hint;
     const area = document.createElement("textarea");
     area.className = "af-input af-textarea";
-    area.setAttribute("aria-label", "Text to paste");
-    area.placeholder = "Paste or type here";
-    // This field carries terminal text — disable the mobile keyboard's
+    area.setAttribute("aria-label", copy.label);
+    area.placeholder = copy.placeholder;
+    // A pasted field carries terminal text — disable the mobile keyboard's
     // capitalization/correction/spellcheck, the same way xterm's helper
-    // textarea does, so `ls` doesn't arrive as `Ls`.
-    area.setAttribute("autocapitalize", "none");
-    area.setAttribute("autocorrect", "off");
-    area.spellcheck = false;
+    // textarea does, so `ls` doesn't arrive as `Ls`. Dictated prose keeps them.
+    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
+    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
+    area.spellcheck = Boolean(copy.prose);
     const body = document.createElement("div");
     body.className = "af-modal-body";
     body.append(hint, area);
     const send = document.createElement("button");
     send.type = "button";
     send.className = "af-primary";
-    send.textContent = "Send";
+    send.textContent = copy.send;
     send.disabled = true;
     area.addEventListener("input", () => { send.disabled = !area.value; });
     const cancel = document.createElement("button");
@@ -547,12 +706,46 @@ export class TerminalKeybar {
     cancel.textContent = "Cancel";
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
-    foot.append(cancel, send);
+    const buttons: HTMLButtonElement[] = [cancel, send];
+    // A photo for the agent (#8902), picked inside this tap so the picker
+    // opens. The input lives hidden inside the sheet: some Safari versions drop
+    // the change event of an input that is not in the page. accept names the
+    // four types af takes, which is what makes an iPhone hand over a JPEG
+    // rather than a HEIC photo; the refusal notice covers anything else.
+    const images = this.images;
+    const input = document.createElement("input");
+    if (images && copy === PASTE_SHEET) {
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/gif,image/webp";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        const files = [...input.files ?? []];
+        this.closePasteSheet(false);
+        images(files);
+      });
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => input.click());
+      buttons.unshift(pick);
+    }
+    if (copy.retry) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "af-ghost";
+      retry.textContent = copy.retry.label;
+      retry.addEventListener("click", () => { this.closePasteSheet(false); copy.retry?.run(); });
+      buttons.unshift(retry);
+    }
+    foot.append(...buttons);
+    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
-    card.setAttribute("aria-label", "Paste");
+    card.setAttribute("aria-label", copy.title);
     card.tabIndex = -1;
     card.append(title, body, foot);
     // A tap inside the card must not reach the backdrop's dismiss.
@@ -562,7 +755,7 @@ export class TerminalKeybar {
       if (event.key === "Tab") {
         // aria-modal says the rest of the page is inert — keep Tab inside the
         // ring so focus cannot escape to controls behind the sheet.
-        const ring = [area, cancel, send].filter(el => !(el as HTMLButtonElement).disabled);
+        const ring = [area, ...buttons].filter(el => !(el as HTMLButtonElement).disabled);
         const at = ring.indexOf(document.activeElement as HTMLTextAreaElement | HTMLButtonElement);
         event.preventDefault();
         ring[(at + (event.shiftKey ? -1 : 1) + ring.length) % ring.length]?.focus();
@@ -571,20 +764,42 @@ export class TerminalKeybar {
     const backdrop = document.createElement("div");
     backdrop.className = "af-modal-backdrop";
     backdrop.append(card);
-    backdrop.addEventListener("click", () => this.closePasteSheet(false));
+    backdrop.addEventListener("click", event => {
+      // The click that ends the opening gesture hit-tests a backdrop that did
+      // not exist when its pointerdown ran — swallowing it keeps the sheet
+      // open past its own tap (#5428). Consumed either way; a later, separate
+      // interaction always dismisses.
+      const opening = this.pasteSheetGesture;
+      if (keybarSheetClickIsOpeningGesture(event, opening)) {
+        this.pasteSheetGesture = undefined;
+        return;
+      }
+      this.closePasteSheet(false);
+    });
     cancel.addEventListener("click", () => this.closePasteSheet(false));
-    send.addEventListener("click", () => this.closePasteSheet(true));
+    send.addEventListener("click", () => this.closePasteSheet(true, copy.clean));
     this.pasteSheet = backdrop;
     this.pasteSheetArea = area;
+    this.pasteSheetGesture = gesture;
+    document.addEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     document.body.append(backdrop);
     area.focus();
   }
-  private closePasteSheet(send: boolean): void {
+  /** Voice input's fallback (#8736): the same sheet, where the phone keyboard's
+   *  own dictation key works without the page needing a microphone or https.
+   *  Opens synchronously, so a tap that calls it also raises the iOS keyboard. */
+  openDictationSheet(copy: SheetCopy): void {
+    this.openPasteSheet(undefined, copy);
+  }
+  private closePasteSheet(send: boolean, clean: (text: string) => string = text => text): void {
     const area = this.pasteSheetArea;
     this.pasteSheet?.remove();
     this.pasteSheet = undefined;
     this.pasteSheetArea = undefined;
-    if (send && area?.value) this.sendPaste(area.value);
+    this.pasteSheetGesture = undefined;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
+    const text = send && area ? clean(area.value) : "";
+    if (text) this.sendPaste(text);
     // Focusing the sheet blurred the terminal's textarea; hand the focus back
     // so the keybar returns to the session the text was sent to.
     (this.textarea as { focus?: () => void } | null)?.focus?.();
@@ -614,7 +829,13 @@ export class TerminalKeybar {
       // A media query would read the layout viewport; the bar is sized from the
       // visual viewport, and the two disagree under pinch zoom — drive the
       // narrow-keys rule off the width the bar actually gets (#5380).
-      this.bar.classList.toggle("af-keybar-narrow", width < 348);
+      const narrow = width < 348;
+      this.bar.classList.toggle("af-keybar-narrow", narrow);
+      // "More keys" cannot fit a 44px key; its accessible name is unchanged (#6407).
+      for (const button of this.bar.querySelectorAll<HTMLButtonElement>("button[aria-label='More keys']")) {
+        const text = narrow ? "More" : "More keys";
+        if (button.textContent !== text) button.textContent = text;
+      }
       this.bar.style.top = `${bottom - this.bar.getBoundingClientRect().height}px`;
       const height = Math.max(0, bottom - this.bar.getBoundingClientRect().height - this.host.getBoundingClientRect().top);
       this.host.style.maxHeight = `${height}px`;
@@ -626,6 +847,8 @@ export class TerminalKeybar {
     this.pasteSheet?.remove();
     this.pasteSheet = undefined;
     this.pasteSheetArea = undefined;
+    this.pasteSheetGesture = undefined;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     this.host.removeEventListener("keydown", this.onKeyDown, true);
     this.host.removeEventListener("keyup", this.onKeyUp, true);
     this.softInput.dispose();

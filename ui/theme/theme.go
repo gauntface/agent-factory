@@ -15,7 +15,7 @@ func Colors() map[string]lipgloss.AdaptiveColor {
 	return map[string]lipgloss.AdaptiveColor{
 		"accent":           {Light: "#2d6271", Dark: "#2296f3"},
 		"archived":         {Light: "#4c566a", Dark: "#d8dee9"},
-		"attention":        {Light: "#b88700", Dark: "#f5c400"},
+		"attention":        {Light: "#856200", Dark: "#f5c400"},
 		"border":           {Light: "#657084", Dark: "#3d3d3d"},
 		"callout-decision": {Light: "#2c6440", Dark: "#a8d8b4"},
 		"callout-question": {Light: "#8a4600", Dark: "#f2b880"},
@@ -124,4 +124,21 @@ func Styles() StyleSet {
 		Dialog:   body.Background(c["surface-raised"]).Border(border(m["radius-dialog"])).BorderForeground(c["border"]).Padding(0, m["space-3"]),
 		Error:    body.Foreground(c["dead"]),
 	}
+}
+
+// ProjectColor resolves a project's user-chosen display colour — the #rrggbb
+// value `af projects color` stores — for the TUI's project swatch. It is the one
+// colour the TUI draws that these tokens do not own: data a user picked, not a
+// palette role, so it is built here beside the palette rather than in a caller.
+// ok is false for anything but #rrggbb, which callers render as no colour.
+func ProjectColor(hex string) (color lipgloss.Color, ok bool) {
+	if len(hex) != 7 || hex[0] != '#' {
+		return "", false
+	}
+	for _, r := range hex[1:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return "", false
+		}
+	}
+	return lipgloss.Color(hex), true
 }

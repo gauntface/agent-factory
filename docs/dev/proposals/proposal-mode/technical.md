@@ -5,13 +5,41 @@
 There is one git repository for each project:
 
 ```
-<AF_HOME>/repos/<repoID>/proposals/      a git repo (git init on first use)
-  .lock                                  flock for every write and commit
-  auth-rework/
-    goals.md  technical.md  api.md
-  search-v2/
-    goals.md
+<AF_HOME>/repos/<repoID>/
+  proposals/                             the work tree: docs only
+    auth-rework/
+      goals.md  technical.md  api.md
+    search-v2/
+      goals.md
+  proposals.git/                         the git dir (git init on first use)
+  proposals.lock                         flock for every write and commit
 ```
+
+- Agents edit `proposals/` with their own file tools, so af treats
+  everything in it as untrusted:
+  - The git dir and the lock live beside the work tree, never in it. Every
+    git command passes `--git-dir` and `--work-tree`, so a `.git` folder or
+    `gitdir:` file that an agent plants in `proposals/` is ignored. A
+    `.gitattributes` there cannot name a filter or diff driver, because
+    drivers are defined only in config, and no config that git reads is in
+    the work tree. As a second guard, every command pins
+    `core.hooksPath`, `core.fsmonitor` and `core.attributesFile`, and diffs run
+    with `--no-ext-diff --no-textconv`.
+  - git never scans `proposals/`. af reads each doc (`<slug>/<name>.md`)
+    itself, writes it with `hash-object --no-filters`, and commits with
+    `update-index`, `write-tree`, `commit-tree` and `update-ref`. A
+    `.gitignore`, `.gitattributes` or nested repository in the folder
+    cannot hide a doc, change it, or get into the history. Patches are made
+    with `--text`.
+  - af does not follow a symlink inside `proposals/`. Each read and write
+    opens the store, slug and doc through directory fds with `O_NOFOLLOW`, and a
+    doc must be a regular file.
+- Builds before this layout kept the git dir at `proposals/.git`. On first use,
+  af imports its history once into `proposals.git`. It copies only
+  `objects/` (without alternates), `refs/` and `packed-refs`, and it does not
+  copy the config, hooks or attributes. If a symlink or special file is in
+  those folders, the import stops. When the import is done, af deletes the
+  old `.git`.
 
 - `<AF_HOME>` is `config.GetConfigDir()`. `<repoID>` is the project's ID. All
   worktrees of a repo share that ID (`config.ResolveMainRepoRoot`), so all
@@ -23,8 +51,8 @@ There is one git repository for each project:
 
 ## Templates
 
-- `af` embeds five built-in templates: `goals`, `technical`, `api`, `ui` and
-  `future`. `future` lists what later features or additions may need, so that
+- `af` embeds built-in templates: `goals`, `technical`, `api`, `ui`, `steps`
+  and `future`. `future` lists what later features or additions may need, so that
   the current design does not block them.
 - The user can override a template, or add a new one, at
   `<AF_HOME>/templates/proposal/<name>.md`. A user file overrides the
@@ -60,6 +88,7 @@ When a session is attached to a proposal, a ref exists in the proposals repo:
 ```
 refs/af/cursor/<session id>     → the last commit this session has seen
 refs/af/attach/<session id>     → a blob that holds the slug
+refs/af/brief/<session id>      → a blob that holds the slug and briefing state (owed|done|unconfirmed); only with deliver_rules
 ```
 
 - A session is attached to at most one proposal. When it attaches to a second
@@ -69,8 +98,6 @@ refs/af/attach/<session id>     → a blob that holds the slug
   cursor to `HEAD`.
 - `checkpoint` takes the snapshot, commits the agent's own edits, and moves
   the cursor to `HEAD`. Then `changes` does not show the agent its own edits.
-- Push (step 3) calls the same code as `changes`. Push and pull move the same
-  cursor, so the agent never gets the same edit twice.
 
 ### Limit of step 1
 
@@ -125,70 +152,6 @@ next save.
 - The check does not commit. The next read, save, `changes` or `checkpoint`
   snapshots the change as before.
 - The list of attachments is read again only when the attach refs change.
-
-## Push (step 3)
-
-The daemon sends a session its unseen edits as a prompt, so the agent does not
-have to pull them. `api.md` (Push) has the routes, the status shape and the
-prompt.
-
-### Conditions
-
-In auto mode, the daemon sends when all of these are true:
-
-1. The last human save (`SaveProposalDoc`) was 10 s or more ago. A save
-   records its time for every session attached to the proposal.
-2. The session is `Ready` (it is idle and waits for input). For Claude this is
-   reliable: `task/claude_working.go` keeps a session `Running` through a
-   mid-turn pause behind a still pane.
-3. No TUI is attached full-screen to the session (the same pause lease that
-   holds task deliveries, #1586), so a push does not submit what the user is
-   typing in the pane.
-4. `changes` for that session would not be empty.
-5. The push is not held, and no earlier push is unconfirmed.
-
-**Send now** skips the 10 s wait, the hold and condition 3. It still waits
-for `Ready` and for an unconfirmed delivery.
-
-### Code
-
-- `proposal.DecidePush` is a pure function from one session's state and the
-  time to a push state and a send decision. It holds every timing rule, so
-  `proposal/push_test.go` tests the rules without a daemon.
-- `proposal.Service` keeps one push entry for each attached session: mode,
-  last human save, hold, send now, delivery in flight, the time of an
-  unconfirmed delivery, a retry time, and a cached unsent count. The count
-  comes from `git log` with no diff, and it is counted again after each
-  commit through the daemon, each pull or checkpoint, and every 30 s.
-- The poll loop calls `ScanProposals` and then `pushProposals`
-  (`daemon/proposals_push.go`). That builds one `PushTarget` for each loaded
-  session: the push mode of each Docs tab, `Ready` from the liveness, and the
-  TUI pause lease. A send runs on its own goroutine, so a slow delivery never
-  holds the poll loop.
-- The push mode is stored on the Docs tab (`push_mode` in the tab record), so
-  it stays after a restart. The rest of the state is in memory. After a
-  daemon restart, a push starts again with the next human save.
-
-### Send
-
-1. The daemon runs the same store call as `changes`, which moves the cursor.
-2. It builds the prompt from the edits (`proposal.PushPrompt`). Above 8 KB of
-   patches the prompt names the files only.
-3. It calls `SendPromptWithStatus`, the path of `af sessions send-prompt`.
-4. `delivered` confirms the push. `sent-unverified`, `could-not-confirm` and
-   an ambiguous send error leave it unconfirmed: no other push goes to the
-   session until the daemon sees it busy, or for 60 s. A refusal before any
-   byte reached the pane (`prompt not delivered`) or `not-delivered` puts the
-   cursor back with a compare-and-swap ref update, and the push tries again
-   after 10 s.
-
-### Web
-
-The Docs tab reads the push status from `GetProposal` and follows
-`proposal.push` events, which `web/src/index.ts` relays to open tabs through
-`docs_tab.ts`. `docs_push.ts` turns a status into the chip text and button, and
-re-renders once a second during a countdown. All push calls are in
-`proposal_api.ts`. `ui.md` (Push chip) has the copy.
 
 ## Code layout
 

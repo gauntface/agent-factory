@@ -55,6 +55,12 @@ type daemonCalls struct {
 // list/get fall back to the disk the tests seed; read-path tests override it.
 func stubDaemon(t *testing.T) *daemonCalls {
 	t.Helper()
+	// See useTempConfig: an af-pane test run carries a resolvable caller.
+	t.Setenv("TMUX", "")
+	// The stubs intercept the LOCAL control-socket indirections only; a remote
+	// target bypasses them, so an ambient AF_DAEMON_URL would silently change
+	// the route under test.
+	localTarget(t)
 	calls := &daemonCalls{}
 
 	origAdd := daemonAddTask
@@ -64,7 +70,7 @@ func stubDaemon(t *testing.T) *daemonCalls {
 	origTrigger := daemonTriggerTask
 	origList := daemonListTasksNoSpawn
 
-	daemonAddTask = func(tk task.Task, _ task.Actor) error {
+	daemonAddTask = func(tk task.Task, _ task.Actor, _ string) error {
 		if calls.addErr != nil {
 			return calls.addErr
 		}
@@ -103,7 +109,7 @@ func stubDaemon(t *testing.T) *daemonCalls {
 		calls.lastExpect = expect
 		return calls.restartErr
 	}
-	daemonTriggerTask = func(id string, expect task.ProjectExpectation) error {
+	daemonTriggerTask = func(id string, expect task.ProjectExpectation, _ task.Actor) error {
 		calls.triggered = append(calls.triggered, id)
 		calls.lastExpect = expect
 		return calls.runErr
@@ -123,10 +129,18 @@ func stubDaemon(t *testing.T) *daemonCalls {
 }
 
 // useTempConfig redirects AGENT_FACTORY_HOME to a temp dir so task
-// persistence is isolated per-test.
+// persistence is isolated per-test. TMUX is cleared too: a test run inside
+// an af pane would otherwise carry the caller's pane identity, and the
+// session claim `tasks add` now sends (#8235 PR 3) resolves it — or refuses
+// — against the test's empty daemon home.
 func useTempConfig(t *testing.T) {
 	t.Helper()
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	t.Setenv("TMUX", "")
+	// The temp home isolates the saved target; the flag/env spellings need an
+	// explicit pin or an ambient AF_DAEMON_URL turns the local-socket tests
+	// into remote dials.
+	localTarget(t)
 }
 
 // resetUpdateFlags clears the package-level update flag variables so
@@ -293,7 +307,7 @@ func TestTasksAdd_CommittedReloadFailureIsNotRetryable(t *testing.T) {
 	stubDaemon(t)
 	repo := setupAddRepo(t)
 
-	daemonAddTask = func(tk task.Task, _ task.Actor) error {
+	daemonAddTask = func(tk task.Task, _ task.Actor, _ string) error {
 		require.NoError(t, task.AddTask(tk))
 		return committedTaskMutationTestError{}
 	}
@@ -709,6 +723,24 @@ func TestTasksTrigger_RunsThroughDaemon(t *testing.T) {
 	err := tasksRunCmd.RunE(tasksRunCmd, []string{"t6abcd"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t6abcd"}, calls.triggered)
+}
+
+// TestTasksTrigger_DuringADaemonStopSaysToRetryAfterItRestarts: a trigger that
+// reaches a daemon in the middle of its stop is refused with a clear reason,
+// and the CLI prints it as the user's next step, not an opaque abort (#7440).
+// The stub returns the text net/rpc delivers for the daemon's refusal.
+func TestTasksTrigger_DuringADaemonStopSaysToRetryAfterItRestarts(t *testing.T) {
+	useTempConfig(t)
+	calls := stubDaemon(t)
+	calls.runErr = errors.New("agent-factory daemon is shutting down; retry after it restarts")
+	seedTask(t, task.Task{ID: "t7440ab", Name: "n", Prompt: "p", CronExpr: "0 9 * * *", Enabled: true})
+
+	var err error
+	stderr := captureStderr(t, func() { err = tasksRunCmd.RunE(tasksRunCmd, []string{"t7440ab"}) })
+
+	require.Error(t, err)
+	require.True(t, daemon.IsDaemonStoppingErr(err), "the stopping daemon's refusal must reach the caller as such: %v", err)
+	assert.Contains(t, stderr, "failed to trigger task: agent-factory daemon is shutting down; retry after it restarts")
 }
 
 func TestTasksTrigger_RejectsInvalidTaskID(t *testing.T) {
@@ -1333,4 +1365,79 @@ func TestTasksAdd_WatchTaskWithCapPersists(t *testing.T) {
 	require.Len(t, tasks, 1)
 	assert.Equal(t, 3, tasks[0].MaxConcurrentRuns)
 	assert.Equal(t, 1, calls.writes)
+}
+
+// addCronOutputs runs `af tasks add --cron expr` and returns its stdout JSON
+// and its stderr.
+func addCronOutputs(t *testing.T, expr string) (map[string]any, string) {
+	t.Helper()
+	resetAddFlags(t)
+	taskAddNameFlag, taskAddPromptFlag, taskAddCronFlag = "n", "p", expr
+	var stdout string
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() { require.NoError(t, tasksAddCmd.RunE(tasksAddCmd, nil)) })
+	})
+	var out map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &out), "stdout must stay parseable JSON: %q", stdout)
+	return out, stderr
+}
+
+// TestTasksAdd_WarnsOnCronThatMatchesNoDate pins #8874: February 30th is saved,
+// with the same JSON on stdout, plus one warning line on stderr naming the fix.
+func TestTasksAdd_WarnsOnCronThatMatchesNoDate(t *testing.T) {
+	useTempConfig(t)
+	stubDaemon(t)
+	setupAddRepo(t)
+
+	healthy, healthyErr := addCronOutputs(t, "0 9 * * *")
+	assert.Empty(t, healthyErr)
+	leap, leapErr := addCronOutputs(t, "0 0 29 2 *")
+	assert.Empty(t, leapErr, "a leap day is a real date and must not warn")
+	assert.Equal(t, healthy["project_path"], leap["project_path"])
+
+	dead, stderr := addCronOutputs(t, "0 0 30 2 *")
+	assert.Equal(t, healthy["project_path"], dead["project_path"], "stdout must be the same JSON as for a healthy add")
+	assert.Len(t, dead, len(healthy))
+	id, _ := dead["id"].(string)
+	require.NotEmpty(t, id)
+	assert.Equal(t, "warning: "+noOccurrenceVerdict+"; check its day and month, and change it with `af tasks update "+id+" --cron`\n", stderr)
+
+	tasks, err := task.LoadTasks()
+	require.NoError(t, err)
+	assert.Len(t, tasks, 3, "the dead task must still be saved")
+}
+
+// TestTasksUpdate_WarnsOnlyWhenSettingDeadCron pins the update half of #8874:
+// setting a date that does not exist warns (even with --enabled false), and an
+// edit that leaves an already-dead expression alone does not.
+func TestTasksUpdate_WarnsOnlyWhenSettingDeadCron(t *testing.T) {
+	useTempConfig(t)
+	stubDaemon(t)
+	seedTask(t, task.Task{ID: "t3", Prompt: "p", CronExpr: "0 9 * * *", Enabled: true})
+
+	run := func(set func()) (string, string) {
+		resetUpdateFlags(t)
+		set()
+		var stdout string
+		stderr := captureStderr(t, func() {
+			stdout = captureStdout(t, func() { require.NoError(t, tasksUpdateCmd.RunE(tasksUpdateCmd, []string{"t3"})) })
+		})
+		var out task.Task
+		require.NoError(t, json.Unmarshal([]byte(stdout), &out), "stdout must stay parseable JSON: %q", stdout)
+		return out.CronExpr, stderr
+	}
+
+	expr, stderr := run(func() { taskUpdateCronFlag = "0 0 29 2 *" })
+	assert.Equal(t, "0 0 29 2 *", expr)
+	assert.Empty(t, stderr)
+
+	expr, stderr = run(func() { taskUpdateCronFlag = "0 0 30 2 *" })
+	assert.Equal(t, "0 0 30 2 *", expr)
+	assert.Equal(t, "warning: "+noOccurrenceVerdict+"; check its day and month, and change it with `af tasks update t3 --cron`\n", stderr)
+
+	_, stderr = run(func() { taskUpdateNameFlag = "renamed" })
+	assert.Empty(t, stderr, "an edit without --cron must not repeat the verdict")
+
+	_, stderr = run(func() { taskUpdateCronFlag, taskUpdateEnabledFlag = "0 0 31 4 *", "false" })
+	assert.Contains(t, stderr, noOccurrenceVerdict, "a disabled task still warns: the date does not exist")
 }

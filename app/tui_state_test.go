@@ -23,11 +23,11 @@ func TestNewHomeRegistryModeSkipsRepoScopedTUIViewState(t *testing.T) {
 	// refreshSidebarProjects and the real cross-repo fetcher, so without a stub it
 	// spends the daemon HTTP timeout dialing a daemon no unit test has. Stub
 	// BEFORE newHome: the fetch happens during construction.
-	t.Cleanup(SetAllReposSnapshotFetcherForTest(func() ([]session.InstanceData, error) {
+	t.Cleanup(SetAllReposSnapshotFetcherForTest(func(context.Context) ([]session.InstanceData, error) {
 		return nil, nil
 	}))
 
-	h := newHome(context.Background(), "bash", nil)
+	h := newHome(context.Background(), "bash", "", nil)
 
 	require.Empty(t, h.repoID, "a nil repo must exercise registry mode")
 	require.NotContains(t, warnings.String(), "invalid repo id: empty",
@@ -406,4 +406,28 @@ func tuiStateTestInstance(t *testing.T, title string) *session.Instance {
 	inst.AddTabForTest("agent", session.TabKindAgent)
 	inst.AddTabForTest("shell", session.TabKindShell)
 	return inst
+}
+
+// TestTUIViewStateRestoredPaneSaysReconnecting is #8596: a restored pane's
+// window is new, and it painted blank for seconds until its first capture
+// landed. It now shows a static "Reconnecting…" hint until then.
+func TestTUIViewStateRestoredPaneSaysReconnecting(t *testing.T) {
+	h := newTestHome(t)
+	h.initialPaneOpened = false
+	alpha := tuiStateTestInstance(t, "alpha")
+	h.store.AddInstance(alpha)
+	require.NoError(t, config.SaveTUIRepoViewState(h.repoID, config.TUIRepoViewState{
+		OpenPanes: []config.TUIStateOpenPane{{
+			Key:        tuiPaneKeyForInstance(alpha, "agent"),
+			InstanceID: alpha.ID,
+			Title:      alpha.Title,
+			TabName:    "agent",
+			FocusRank:  1,
+		}},
+	}))
+
+	require.Equal(t, 1, h.restoreTUIViewStateOnLaunch())
+	resizeHome(h, 200, 40)
+	assert.Contains(t, h.View(), "Reconnecting…",
+		"a restored pane says it is reconnecting until its first capture lands")
 }

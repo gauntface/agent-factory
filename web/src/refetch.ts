@@ -49,18 +49,58 @@ export function createLatestRequestGate(): LatestRequestGate {
 }
 
 /** One projection's fenced refetch: `refresh()` issues a request; `invalidate()`
- *  disowns whatever is already in flight without issuing one. */
+ *  disowns whatever is already in flight without issuing one. The returned promise
+ *  settles when THIS request does — committed, disowned by a newer one, or errored —
+ *  so a caller whose work is not done until the read has landed can await it. It
+ *  never rejects: the failure is reported through onError inside the fence —
+ *  unless `silent` is set, for a background retry whose caller owns the error
+ *  surface: a mid-loop failure must not paint a toast the next attempt is
+ *  about to recover. */
 export interface FencedRefetcher {
-  refresh(): void;
+  refresh(options?: { silent?: boolean }): Promise<void>;
   invalidate(): void;
+}
+
+/** A bounded background retry for a read whose first attempt degraded to a
+ *  fallback. `attempt` reports whether ITS read landed; `alive` gates every
+ *  wait so a disconnect or a newer connect ends the loop before another
+ *  request goes out. Resolves true on a landed read, false once the delay
+ *  list runs out — the list bounds it, so a permanently failing read cannot
+ *  poll forever. The attempt itself is trusted not to reject (the fence's
+ *  refresh() never does; its failures report through onError inside it). */
+export async function retryWithBackoff(
+  attempt: () => Promise<boolean>,
+  alive: () => boolean,
+  delays: readonly number[],
+  sleep: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  for (const delay of delays) {
+    await sleep(delay);
+    if (!alive()) {
+      return false;
+    }
+    if (await attempt()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface FencedRefetchSpec<T> {
   /** The installed credential. `null` is disconnected and no request goes out; ""
    *  is the authorized tokenless credential (#1696) and is a normal token here. */
   readToken: () => string | null;
-  /** The single RPC this projection reads. */
-  fetch: (token: string) => Promise<T>;
+  /** The single RPC this projection reads. When timeoutMs is set the request
+   *  also receives an AbortSignal; a fetch that ignores it simply settles late
+   *  and is disowned by the expiry fence below. */
+  fetch: (token: string, signal?: AbortSignal) => Promise<T>;
+  /** Bounds each request. fetch carries no deadline of its own, so without this
+   *  a read the daemon accepts and never answers holds a per-origin connection
+   *  slot open for the life of the page — and a caller that retries (a conflict
+   *  timer, a mutation's settle refetch) piles up one more each round (#4888
+   *  review). On expiry the request is aborted and disowned: a late answer can
+   *  still resolve the promise but commits nothing. */
+  timeoutMs?: number;
   /** Commits the answer. Called only for the newest request, and only while the
    *  credential it was issued under is still installed. */
   commit: (value: T) => void;
@@ -77,24 +117,47 @@ export interface FencedRefetchSpec<T> {
 export function createFencedRefetcher<T>(spec: FencedRefetchSpec<T>): FencedRefetcher {
   const gate = createLatestRequestGate();
   return {
-    refresh(): void {
+    refresh(options?: { silent?: boolean }): Promise<void> {
       const tok = spec.readToken();
       // `=== null` not `!tok`: "" is the authorized tokenless credential (#1696).
       if (tok === null) {
-        return;
+        return Promise.resolve();
       }
       const request = gate.begin();
-      const isNewest = (): boolean => request.isCurrent() && spec.readToken() === tok;
-      void spec
-        .fetch(tok)
+      // The timeout's own fence: an expired request cannot commit even when it
+      // still looks newest — the gate only sees requests that began after it,
+      // and nothing newer may ever begin.
+      let expired = false;
+      const isNewest = (): boolean => !expired && request.isCurrent() && spec.readToken() === tok;
+      let controller: AbortController | undefined;
+      // ReturnType — DOM says number, Node says Timeout; the clear call takes
+      // either, and this file runs under both.
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      if (spec.timeoutMs !== undefined) {
+        controller = new AbortController();
+        const own = controller;
+        // globalThis, not window: refetch.ts also runs under node:test, where
+        // no window exists — and the same timers do anyway.
+        bound = globalThis.setTimeout(() => {
+          expired = true;
+          own.abort();
+        }, spec.timeoutMs);
+      }
+      return spec
+        .fetch(tok, controller?.signal)
         .then((value) => {
           if (isNewest()) {
             spec.commit(value);
           }
         })
         .catch((error: unknown) => {
-          if (isNewest()) {
+          if (isNewest() && !options?.silent) {
             spec.onError?.(error);
+          }
+        })
+        .finally(() => {
+          if (bound !== undefined) {
+            globalThis.clearTimeout(bound);
           }
         });
     },

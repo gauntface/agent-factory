@@ -6176,7 +6176,6 @@ var TERMINAL_ANSI = {
 };
 
 // src/theme.ts
-var THEME_CHOICES = ["light", "dark", "system"];
 var STORAGE_KEY = "af-theme";
 function connectionAttemptMayCommit(request, installedToken, candidate) {
   return request.isCurrent() && installedToken === candidate;
@@ -6206,14 +6205,18 @@ function currentMode() {
     return "dark";
   }
 }
-function surface(mode) {
+function surface(mode, token2 = "--af-surface") {
   const probe = document.createElement("span");
   probe.dataset.afTheme = mode;
   probe.hidden = true;
   document.documentElement.append(probe);
-  const color = getComputedStyle(probe).getPropertyValue("--af-surface").trim();
+  const color = getComputedStyle(probe).getPropertyValue(token2).trim();
   probe.remove();
   return color;
+}
+function themeSurfaces() {
+  const both = (mode) => [surface(mode), surface(mode, "--af-surface-raised")];
+  return { light: both("light"), dark: both("dark") };
 }
 function themeColorMetaContents(choice) {
   return { light: surface(choice === "system" ? "light" : choice), dark: surface(choice === "system" ? "dark" : choice) };
@@ -6276,6 +6279,9 @@ function renderMutationOutcome(notice) {
   if (notice.kind === "uncertain") {
     return mutationNotice("Outcome not confirmed", notice.detail, "Check the session before acting.", false);
   }
+  if (notice.kind === "held") {
+    return mutationNotice("Move held", notice.detail, "Watch the session's row; it runs again once the sandbox is gone.");
+  }
   if (notice.kind === "confirmed") {
     return mutationNotice("Operation completed", notice.detail, "Review the result before acting.", false);
   }
@@ -6283,7 +6289,7 @@ function renderMutationOutcome(notice) {
 }
 function appendMutationOutcome(previous, next) {
   return {
-    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
+    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "held" || next.kind === "held" ? "held" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
     detail: [previous?.detail, next.detail].filter(Boolean).join("\n\n")
   };
 }
@@ -6453,6 +6459,574 @@ async function copyText(text) {
   }
 }
 
+// src/types.ts
+var Liveness = {
+  Unset: 0,
+  Running: 1,
+  Ready: 2,
+  Lost: 3,
+  Dead: 4,
+  Archived: 5,
+  LimitReached: 6
+};
+var TabKind = {
+  Agent: 0,
+  Shell: 1,
+  Process: 2,
+  /** A URL/iframe tab (no PTY): rendered as an iframe, not an xterm. A loopback
+   *  target is reverse-proxied by the daemon (/v1/webtab/...); an external URL is
+   *  iframed directly. Mirrors session.TabKindWeb (session/tab.go). */
+  Web: 3,
+  /** A VS Code editor tab (no PTY, and no URL either): a daemon-managed
+   *  per-session code-server rooted at the session's worktree, reachable only
+   *  through the daemon proxy (/v1/webtab/...). Mirrors session.TabKindVSCode
+   *  (session/tab.go) — the kind travels as a bare int, so this MUST stay in
+   *  lockstep with the Go enum. */
+  VSCode: 4,
+  /** A proposal Docs tab (no PTY, no URL): the proposal named by `proposal`.
+   *  Mirrors session.TabKindDocs (session/tab.go). */
+  Docs: 5
+};
+var InFlightOp = {
+  None: 0,
+  Creating: 1,
+  Killing: 2,
+  Archiving: 3,
+  Restoring: 4,
+  Replacing: 5,
+  Respawning: 6
+};
+var Status = {
+  Running: 0,
+  Ready: 1,
+  Loading: 2,
+  Deleting: 3,
+  Dead: 4,
+  Lost: 5,
+  Archived: 6
+};
+
+// src/time.ts
+function formatDuration(ms) {
+  const age = Math.max(0, ms);
+  const minute = 6e4, hour = 60 * minute, day = 24 * hour;
+  if (age < minute) return "<1m";
+  if (age < hour) return `${Math.floor(age / minute)}m`;
+  if (age < day) return `${Math.floor(age / hour)}h`;
+  return `${Math.floor(age / day)}d`;
+}
+function formatTime(value, now = /* @__PURE__ */ new Date()) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Unknown time";
+  const delta = date.getTime() - now.getTime();
+  if (Math.abs(delta) < 24 * 60 * 6e4) {
+    const duration = formatDuration(Math.abs(delta));
+    return delta >= 0 ? `in ${duration}` : `${duration} ago`;
+  }
+  return date.toLocaleString(void 0, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+// src/status.ts
+var OPERATOR_KIND_LABELS = {
+  attention: "Needs attention",
+  "needs-you": "Idle",
+  working: "Working",
+  "waiting-limit": "Waiting on a limit",
+  broken: "Broken",
+  archived: "Archived"
+};
+var ROW_KIND_LABELS = {
+  ready: "Ready",
+  working: "Working",
+  lost: "Lost",
+  dead: "Dead",
+  limit: "Limit reached",
+  archived: "Archived"
+};
+var IDLE_REASON_LABELS = {
+  "usage-limit": "usage limit",
+  "process-exited": "process exited",
+  "restore-gave-up": "restore gave up",
+  "restore-waiting-on-environment": "restore waiting on environment",
+  "recreate-pending": "recreate notice pending",
+  "prompt-not-delivered": "prompt not delivered",
+  "delivery-unconfirmed": "delivery unknown",
+  "no-pane-change-since-delivery": "no change after delivery",
+  "settled-after-pane-change": "pane changed"
+};
+function idleReasonDetail(s, now = /* @__PURE__ */ new Date()) {
+  const label = idleReasonLabel(s.idle_reason);
+  if (!label) {
+    return "";
+  }
+  let detail = label;
+  if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
+    const { attempts, error, kind } = s.lost_restore_failure;
+    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
+      if (kind === "archive-did-not-finish" || kind === "account-swap-did-not-finish") {
+        detail = error;
+      } else {
+        const noun = attempts === 1 ? "attempt" : "attempts";
+        detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+      }
+    }
+  }
+  if (s.idle_reason === "restore-waiting-on-environment" && s.lost_restore_wait) {
+    const { attempts, error } = s.lost_restore_wait;
+    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
+      const noun = attempts === 1 ? "environmental failure" : "environmental failures";
+      detail = `restore is waiting on the environment (${attempts} ${noun}): ${error}`;
+    }
+  }
+  if (s.last_pane_churn_at) {
+    const churn = new Date(s.last_pane_churn_at);
+    if (!Number.isNaN(churn.getTime())) {
+      const age = `${formatPaneChurnAge(churn, now)} ago`;
+      detail += s.idle_reason === "settled-after-pane-change" ? ` \xB7 ${age}` : ` \xB7 pane changed ${age}`;
+    }
+  }
+  return detail;
+}
+function idleReasonLabel(reason) {
+  return reason ? IDLE_REASON_LABELS[reason] ?? "" : "";
+}
+function unreachableDetail(s, now = /* @__PURE__ */ new Date()) {
+  const u = s.unreachable;
+  if (!u?.since || !u.error) {
+    return "";
+  }
+  const since = new Date(u.since);
+  if (Number.isNaN(since.getTime())) {
+    return "";
+  }
+  return `unreachable ${formatPaneChurnAge(since, now)} ago \xB7 ${u.error}`;
+}
+function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
+  const p = s.paused;
+  if (!p) {
+    return "";
+  }
+  if (s.resuming) {
+    return "resuming paused sandbox";
+  }
+  const since = p.since ? new Date(p.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const reason = p.reason?.trim() ?? "";
+  return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
+}
+function setupRunningDetail(s, now = /* @__PURE__ */ new Date()) {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} \xB7 ${last}`;
+}
+function isKillPending(s) {
+  return s.user_killed === true && !hasInFlightOp(s);
+}
+function killPendingDetail(s, now = /* @__PURE__ */ new Date()) {
+  if (!isKillPending(s)) {
+    return "";
+  }
+  const k = s.kill_pending ?? {};
+  const since = k.since ? new Date(k.since) : null;
+  const age = since && !Number.isNaN(since.getTime()) ? formatPaneChurnAge(since, now) : "";
+  const failures = k.failures ?? 0;
+  if (failures <= 0) {
+    return age === "" ? "kill pending" : `kill pending for ${age}`;
+  }
+  const lead = k.state === "failing" ? "kill keeps failing" : k.state === "stopped" ? "kill stopped" : "kill retrying";
+  const attempts = `${failures} failed ${failures === 1 ? "attempt" : "attempts"}${age === "" ? "" : ` in ${age}`}`;
+  return [lead, attempts, k.remedy ?? "", k.last_cause ?? ""].filter((part) => part !== "").join(" \xB7 ");
+}
+function formatPaneChurnAge(churn, now) {
+  return formatDuration(now.getTime() - churn.getTime());
+}
+var DEAD_ICON = "circle";
+var LOST_ICON = "circle-dashed";
+var ARCHIVED_ICON = "archive";
+var LIMIT_ICON = "diamond";
+var WORKING = { icon: "loader-circle", kind: "working", label: ROW_KIND_LABELS.working };
+function rowStatus(s) {
+  const op = s.in_flight_op ?? InFlightOp.None;
+  if (op !== InFlightOp.None) {
+    return WORKING;
+  }
+  if (isKillPending(s) && !isArchived(s)) {
+    return { icon: DEAD_ICON, kind: "dead", label: "Kill pending" };
+  }
+  return dotForLiveness(livenessOf(s));
+}
+function isWorking(s) {
+  return rowStatus(s).kind === "working";
+}
+function hasInFlightOp(s) {
+  return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
+}
+function isRestoringLiveSession(s) {
+  const lv = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Restoring && (lv === Liveness.Lost || lv === Liveness.Dead);
+}
+function isCreating(s) {
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
+}
+function rowKind(s) {
+  return rowStatus(s).kind;
+}
+function operatorKind(s) {
+  const displayed = rowKind(s);
+  if (hasAttention(s)) {
+    return "attention";
+  }
+  if (displayed === "working") {
+    return "working";
+  }
+  if (displayed === "archived") {
+    return "archived";
+  }
+  if (displayed === "limit" || s.idle_reason === "usage-limit") {
+    return "waiting-limit";
+  }
+  if (displayed === "lost" || displayed === "dead" || s.idle_reason === "process-exited" || s.idle_reason === "prompt-not-delivered") {
+    return "broken";
+  }
+  return "needs-you";
+}
+function hasAttention(s) {
+  if (!s.attention && !s.open_question) {
+    return false;
+  }
+  const kind = rowKind(s);
+  return kind === "ready" || kind === "working";
+}
+function otherAttentionCount(sessions, selectedId) {
+  return sessions.filter((s) => s.id !== selectedId && hasAttention(s)).length;
+}
+function attentionWords(count) {
+  if (count <= 0) return "";
+  return count === 1 ? "1 session needs attention" : `${count} sessions need attention`;
+}
+function attentionReason(s) {
+  if (!hasAttention(s)) return "";
+  const reason = (s.attention?.reason ?? "").trim();
+  return reason !== "" ? reason : (s.open_question?.summary ?? "").trim();
+}
+function rowDot(s) {
+  if (hasAttention(s)) {
+    return { icon: "circle", kind: "attention" };
+  }
+  const status = rowStatus(s);
+  if (status.kind !== "ready") {
+    return status.icon ? { icon: status.icon, kind: status.kind } : null;
+  }
+  switch (operatorKind(s)) {
+    case "broken":
+      return { icon: DEAD_ICON, kind: "dead" };
+    case "waiting-limit":
+      return { icon: LIMIT_ICON, kind: "limit" };
+    default:
+      return null;
+  }
+}
+function livenessOf(s) {
+  const lv = s.liveness ?? Liveness.Unset;
+  if (lv !== Liveness.Unset) {
+    return lv;
+  }
+  switch (s.status) {
+    case Status.Ready:
+      return Liveness.Ready;
+    case Status.Dead:
+      return Liveness.Dead;
+    case Status.Lost:
+      return Liveness.Lost;
+    case Status.Archived:
+      return Liveness.Archived;
+    // Running and the transient values (Loading/Deleting, which never persist)
+    // fall through to the working dot, matching render.go's LivenessUnset arm.
+    default:
+      return Liveness.Running;
+  }
+}
+function dotForLiveness(lv) {
+  switch (lv) {
+    case Liveness.Ready:
+      return { icon: null, kind: "ready", label: ROW_KIND_LABELS.ready };
+    case Liveness.Lost:
+      return { icon: LOST_ICON, kind: "lost", label: ROW_KIND_LABELS.lost };
+    case Liveness.Dead:
+      return { icon: DEAD_ICON, kind: "dead", label: ROW_KIND_LABELS.dead };
+    case Liveness.Archived:
+      return { icon: ARCHIVED_ICON, kind: "archived", label: ROW_KIND_LABELS.archived };
+    case Liveness.LimitReached:
+      return { icon: LIMIT_ICON, kind: "limit", label: ROW_KIND_LABELS.limit };
+    // LiveRunning and LivenessUnset both render as working (render.go:285, 297).
+    case Liveness.Running:
+    case Liveness.Unset:
+    default:
+      return WORKING;
+  }
+}
+function isArchived(s) {
+  return livenessOf(s) === Liveness.Archived;
+}
+function isLimitReached(s) {
+  return livenessOf(s) === Liveness.LimitReached && (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None;
+}
+function hasLimitWallLiveness(s) {
+  return livenessOf(s) === Liveness.LimitReached;
+}
+function isPendingManualHandoffDeliveryUnconfirmed(s) {
+  const pending = s.pending_account_swap;
+  const liveness = livenessOf(s);
+  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None && s.user_killed !== true && (liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached) && pending?.manual === true && pending.replacement_panes_started === true && pending.mission_delivery_status !== void 0 && pending.mission_delivery_status !== "not-delivered";
+}
+function ambiguousHandoffDelivery(status) {
+  return status === "sent-unverified" || status === "could-not-confirm";
+}
+function confirmableHandoffDelivery(status) {
+  return ambiguousHandoffDelivery(status) || status === "delivered";
+}
+function isPendingAgentHandoffDeliveryUnconfirmed(s) {
+  const liveness = livenessOf(s);
+  const status = s.pending_handoff_delivery_status;
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
+  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && ambiguousHandoffDelivery(status) && s.user_killed !== true && !dead && // Mirrors CanRetryPendingHandoffMissionDelivery: ADMISSION, not
+  // presentation — the daemon routes on this shape, and its limit arm
+  // transfers a startup-unknown-at-the-wall mission to scheduled retry
+  // rather than refusing it (#6928 review). The resend-vs-resume label
+  // split lives in the TUI picker; the web offers the retry the daemon
+  // admits.
+  (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) && (op === InFlightOp.None || op === InFlightOp.Replacing);
+}
+function isPendingAgentHandoffDeliveryConfirmable(s) {
+  const liveness = livenessOf(s);
+  const status = s.pending_handoff_delivery_status;
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
+  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Replacing) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
+}
+function isPendingSwapDeliveryConfirmable(s) {
+  const pending = s.pending_account_swap;
+  const liveness = livenessOf(s);
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
+  const status = pending?.mission_delivery_status;
+  return pending !== void 0 && pending !== null && pending.replacement_panes_started === true && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Respawning) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
+}
+function canHandoff(s) {
+  return s.can_handoff === true;
+}
+function handoffActionVisible(s) {
+  return canHandoff(s) || s.move_to === "local";
+}
+function canProposal(s) {
+  return !isArchived(s) && !isOffBoxWorkspace(s);
+}
+function compareSessionsForRail(a, b) {
+  const aArchived = isArchived(a);
+  const aa = aArchived ? 1 : 0;
+  const bb = isArchived(b) ? 1 : 0;
+  if (aa !== bb) {
+    return aa - bb;
+  }
+  const at = a.created_at ?? "";
+  const bt = b.created_at ?? "";
+  if (at !== bt) {
+    const asc = at < bt ? -1 : 1;
+    return aArchived ? -asc : asc;
+  }
+  return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
+}
+var OFF_BOX_BACKENDS = /* @__PURE__ */ new Set(["docker", "ssh", "sandbox", "remote"]);
+function isOffBoxWorkspace(s) {
+  return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
+}
+function rowTitleParts(s) {
+  const lv = livenessOf(s);
+  const op = s.in_flight_op ?? InFlightOp.None;
+  const killPending = isKillPending(s);
+  const prefixes = [];
+  const add = (text, reset = false) => prefixes.unshift(reset ? { text, reset } : { text });
+  if (isOffBoxWorkspace(s)) {
+    add("[remote] ");
+  }
+  if (lv === Liveness.Lost && !killPending) {
+    add("[lost] ");
+  }
+  if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
+    add("[deleting] ");
+  }
+  if (lv === Liveness.LimitReached && !killPending) {
+    const reset = limitResetText(s);
+    if (reset !== "") {
+      add(`resets ${reset} `, true);
+    }
+    add("[limit] ");
+  }
+  if (archiveWarningText(s) !== "") {
+    add("[archive incomplete] ");
+  }
+  if (s.unreachable?.since && s.unreachable?.error && !killPending) {
+    add("[unreachable] ");
+  }
+  if (s.paused && !killPending) {
+    add(s.resuming ? "[resuming] " : "[paused] ");
+  }
+  if (killPending) {
+    add("[kill pending] ");
+  }
+  if (s.model_change) {
+    add("[model changed] ");
+  }
+  return { prefixes, name: s.title };
+}
+function archiveWarningText(s) {
+  return s.archive_warning?.trim() ?? "";
+}
+var CALLBACK_UNAVAILABLE_PREFIX = "af callback unavailable: ";
+function callbackUnavailableText(s) {
+  const reason = s.callback_unavailable?.trim() ?? "";
+  return reason === "" ? "" : CALLBACK_UNAVAILABLE_PREFIX + reason;
+}
+var AGENT_CONFIG_SKIPPED_PREFIX = "af agent config skipped: ";
+function agentConfigSkippedText(s) {
+  const entries = (s.agent_config_skipped ?? []).map((entry) => entry.trim()).filter((entry) => entry !== "");
+  return entries.length === 0 ? "" : AGENT_CONFIG_SKIPPED_PREFIX + entries.join("; ");
+}
+var SETUP_HOOK_FAILED_PREFIX = "af setup hook failed: ";
+function setupHookFailedText(s) {
+  const note = s.setup_hook_failed?.trim() ?? "";
+  return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
+}
+var ACCOUNT_REFRESH_PREFIX = "af account ";
+function accountRefreshText(s) {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
+function sessionWarningText(s) {
+  return [
+    archiveWarningText(s),
+    callbackUnavailableText(s),
+    agentConfigSkippedText(s),
+    setupHookFailedText(s),
+    accountRefreshText(s)
+  ].filter((t) => t !== "").join(" \xB7 ");
+}
+function limitResetText(s) {
+  if (!s.limit_reset_at) {
+    return "";
+  }
+  const reset = new Date(s.limit_reset_at);
+  if (Number.isNaN(reset.getTime())) {
+    return "";
+  }
+  return formatLimitReset(reset, /* @__PURE__ */ new Date());
+}
+function formatLimitReset(reset, now) {
+  const h12 = (reset.getHours() + 11) % 12 + 1;
+  const ampm = reset.getHours() < 12 ? "am" : "pm";
+  const min = reset.getMinutes();
+  const clock = min === 0 ? `${h12}${ampm}` : `${h12}:${String(min).padStart(2, "0")}${ampm}`;
+  const sameDay = reset.getFullYear() === now.getFullYear() && reset.getMonth() === now.getMonth() && reset.getDate() === now.getDate();
+  if (sameDay) {
+    return clock;
+  }
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[reset.getMonth()]} ${reset.getDate()} ${clock}`;
+}
+function placementShort(s) {
+  const p = s.placement;
+  if (!p || p.kind !== "remote") return "";
+  return p.host || p.backend || "";
+}
+function placementDetail(s) {
+  const p = s.placement;
+  if (!p) return "";
+  const parts = [];
+  if (p.kind === "remote") {
+    parts.push(placementShort(s));
+    if (p.host && p.backend) parts.push(p.backend);
+  } else {
+    parts.push("local");
+  }
+  if (p.location) parts.push(p.location);
+  return parts.filter(Boolean).join(" \xB7 ");
+}
+
+// src/backends.ts
+function moveTargetOption(backends) {
+  return backends.find((b) => b.move_target === true && b.status === "available") ?? null;
+}
+var HOST_VALUE_PREFIX = "host:";
+function hostFromChoiceValue(value) {
+  return value.startsWith(HOST_VALUE_PREFIX) ? value.slice(HOST_VALUE_PREFIX.length) : "";
+}
+var REPO_DEFAULT = "";
+var BUILTIN_DEFAULT_SOURCE = "built-in default";
+function backendChoices(catalog) {
+  if (catalog === null) {
+    return [{ value: REPO_DEFAULT, label: "Repo default", status: "available", reason: "" }];
+  }
+  const callbackAdvisory = (opt) => {
+    if (opt?.status !== "available") return "";
+    const parts = [];
+    if (opt.note) parts.push(`Host ${opt.note}`);
+    if (opt.callback_unavailable_reason) parts.push(CALLBACK_UNAVAILABLE_PREFIX + opt.callback_unavailable_reason);
+    return parts.join(" \xB7 ");
+  };
+  const resolvedDefault = catalog.backends.find((opt) => opt.name === catalog.default);
+  const choices = [
+    {
+      value: REPO_DEFAULT,
+      // "Repo default" with no parenthetical when the daemon reports no default:
+      // that is the misconfigured case, where naming a backend would be inventing
+      // one. The reason says what is wrong with the key.
+      label: catalog.default === "" ? "Repo default" : catalog.default_source && catalog.default_source !== BUILTIN_DEFAULT_SOURCE ? `Default (${resolvedDefault?.label ?? catalog.default} \xB7 ${catalog.default_source})` : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+      // Taken from the daemon, not inferred here. A repo whose declared default is
+      // broken resolves to that broken backend and FAILS — it does not quietly run
+      // local — so the default is not automatically a safe harbour.
+      status: catalog.default_status,
+      // A repo `backend` that overrode the user's default_backend is said here,
+      // before the create, so nobody learns afterwards where the session ran.
+      reason: catalog.default_status === "available" ? [catalog.default_note ?? "", callbackAdvisory(resolvedDefault)].filter((p) => p !== "").join(" \xB7 ") : catalog.default_reason ?? ""
+    }
+  ];
+  for (const opt of catalog.backends) {
+    choices.push({
+      value: opt.name,
+      label: opt.label,
+      status: opt.status,
+      reason: opt.status === "available" ? callbackAdvisory(opt) : opt.reason ?? ""
+    });
+  }
+  for (const h2 of catalog.hosts ?? []) {
+    const parts = [`host: ${h2.name}`];
+    if (h2.address) parts[0] += ` (${h2.address})`;
+    if (h2.name === catalog.default_host) parts[0] += " \xB7 default";
+    choices.push({
+      value: HOST_VALUE_PREFIX + h2.name,
+      label: parts[0],
+      status: h2.status,
+      reason: h2.status === "available" ? "" : h2.reason ?? ""
+    });
+  }
+  return choices;
+}
+function backendNotice(choices, selected) {
+  const choice = choices.find((c) => c.value === selected);
+  return choice === void 0 ? "" : choice.reason;
+}
+function backendSelectable(choices, selected) {
+  const choice = choices.find((c) => c.value === selected);
+  return choice === void 0 || choice.status === "available";
+}
+
 // src/api.ts
 var TOKEN_KEY = "af.token";
 function loadToken() {
@@ -6483,7 +7057,7 @@ function clearToken() {
   }
 }
 function shouldForgetToken(e) {
-  return e instanceof ApiError && (e.status === 401 || e.status === 403);
+  return isApiError(e) && (e.status === 401 || e.status === 403);
 }
 function errorText(e, fallback = "unknown error") {
   if (e instanceof Error) {
@@ -6528,6 +7102,7 @@ function isDaemonRejection(err, status) {
   return err?.daemon_rejected === true && status !== 502 && status !== 504 && envelopeErrorCode(err) !== MUTATION_COMMITTED_ERROR_CODE;
 }
 var MUTATION_COMMITTED_ERROR_CODE = "mutation_committed";
+var PROJECT_REBOUND_ERROR_CODE = "project_rebound";
 var ApiError = class extends Error {
   status;
   code;
@@ -6541,14 +7116,27 @@ var ApiError = class extends Error {
     this.daemonRejected = daemonRejected;
   }
 };
+function isApiError(e) {
+  if (e instanceof ApiError) return true;
+  const r = e;
+  return e instanceof Error && typeof r?.status === "number" && typeof r.code === "string" && typeof r.daemonRejected === "boolean";
+}
 function isMutationCommittedError(e) {
-  return e instanceof ApiError && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
+  return isApiError(e) && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
+}
+function isProjectReboundError(e) {
+  return isApiError(e) && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
 }
 function isMutationOutcomeUncertain(e) {
-  return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
+  return isMutationCommittedError(e) || !isApiError(e) || !e.daemonRejected;
 }
-async function af(method, body, token2) {
-  const headers = { "Content-Type": "application/json" };
+var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
+var CLIENT_VERSION = "web";
+async function af(method, body, token2, signal) {
+  const headers = {
+    "Content-Type": "application/json",
+    [CLIENT_VERSION_HEADER]: CLIENT_VERSION
+  };
   if (token2 !== "") {
     headers.Authorization = `Bearer ${token2}`;
   }
@@ -6557,7 +7145,8 @@ async function af(method, body, token2) {
     resp = await fetch(`/v1/${method}`, {
       method: "POST",
       headers,
-      body: JSON.stringify(body ?? {})
+      body: JSON.stringify(body ?? {}),
+      signal: signal ?? null
     });
   } catch (e) {
     throw new ApiError(0, `cannot reach the daemon: ${errorText(e)}`);
@@ -6577,14 +7166,33 @@ async function af(method, body, token2) {
   }
   return env?.data;
 }
+var ARCHIVED_PAGE_SIZE = 50;
 async function fetchSessionSnapshot(token2) {
-  const resp = await af("Snapshot", { repo_id: "" }, token2);
+  const resp = await af("Snapshot", { repo_id: "", lazy_archive: true }, token2);
   return {
     sessions: resp.instances ?? [],
+    archived: resp.archived_total === void 0 ? void 0 : { total: resp.archived_total, byProject: resp.archived_by_project ?? {} },
     operationLockTimeoutMs: resp.operation_lock_timeout_ms,
     operationClockMs: resp.operation_clock_ms,
-    daemonBootId: resp.boot_id
+    daemonBootId: resp.boot_id,
+    skippedRepos: resp.skipped_repos
   };
+}
+async function fetchArchivedPage(token2, opts) {
+  const resp = await af("Snapshot", {
+    repo_id: "",
+    statuses: ["archived"],
+    newest_first: true,
+    limit: opts.limit ?? ARCHIVED_PAGE_SIZE,
+    ...opts.project ? { project_path: opts.project } : {},
+    ...opts.before ? { before: opts.before } : {}
+  }, token2);
+  return { sessions: resp.instances ?? [], next: resp.next_before ?? null };
+}
+async function fetchSessionsById(token2, ids) {
+  if (ids.length === 0) return [];
+  const resp = await af("Snapshot", { repo_id: "", ids }, token2);
+  return resp.instances ?? [];
 }
 async function probeAuthRequired() {
   let resp;
@@ -6618,15 +7226,22 @@ async function createSession(input, token2) {
     title_base: input.title,
     repo_path: input.repoPath,
     program: input.program,
-    prompt: input.prompt
+    prompt: input.prompt,
+    validate_first: true
   };
   const backend = (input.backend ?? "").trim();
-  if (backend !== "") {
+  const host = hostFromChoiceValue(backend);
+  if (host !== "") {
+    body.host = host;
+  } else if (backend !== "") {
     body.backend = backend;
   }
   const account = (input.account ?? "").trim();
   if (account !== "") {
     body.account = account;
+  }
+  if (input.inPlace === true) {
+    body.in_place = true;
   }
   const resp = await af("CreateSession", body, token2);
   if (resp.warning) {
@@ -6643,8 +7258,16 @@ async function killSession(id, title, token2) {
     throw new ApiError(200, result.warning, MUTATION_COMMITTED_ERROR_CODE);
   }
 }
-async function clearAttention(id, token2) {
-  await af("SetAttention", { id, clear: true }, token2);
+async function fetchKeptBranch(id, title, token2) {
+  try {
+    const r = await af("WorkspaceFacts", { id, title, repo_id: "" }, token2);
+    return r.kept_branch ?? {};
+  } catch {
+    return { unreadable: true };
+  }
+}
+async function clearAttention(id, setAt, token2) {
+  await af("SetAttention", { id, clear: true, set_at: setAt }, token2);
 }
 async function archiveSession(id, title, token2) {
   const result = await af("ArchiveSession", { id, title, repo_id: "" }, token2);
@@ -6665,12 +7288,13 @@ async function restoreSession(id, title, token2, expectedDaemonBootId) {
 }
 async function resumeFromLimit(id, title, token2) {
   const result = await af("ResumeFromLimit", { id, title, repo_id: "" }, token2);
-  if (!result.ok) {
-    throw new Error(result.reason || "resume was not performed");
-  }
   if (result.warning) {
     throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);
   }
+  if (!result.ok) {
+    throw new Error(result.reason || "resume was not performed");
+  }
+  return result.reason ?? null;
 }
 var CONFIRM_HANDOFF_UNSUPPORTED = "daemon does not serve ConfirmHandoffDelivery (likely an older daemon \u2014 upgrade it); the pending mission was left untouched";
 async function confirmHandoffDelivery(id, title, token2) {
@@ -6703,7 +7327,7 @@ async function handoffSession(id, title, to, token2, account = "") {
     throw e;
   }
   const requestedAccount = account.trim();
-  if (requestedAccount && result.to_account !== requestedAccount) {
+  if (requestedAccount && result.to && result.to_account !== requestedAccount) {
     const mismatch = `daemon did not honor the requested account ${JSON.stringify(requestedAccount)} (likely an older daemon \u2014 upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces`;
     throw new ApiError(200, result.warning ? `${result.warning}
 ${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
@@ -6724,16 +7348,48 @@ async function registerProject(path, token2) {
   const resp = await af("RegisterProject", { path }, token2);
   return resp.project;
 }
-async function rebindProject(id, path, token2) {
-  const resp = await af("RebindProject", { id, path }, token2);
+var SCP_LIKE_GIT_URL = /^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9._~/-]+$/;
+function looksLikeGitURL(value) {
+  const trimmed = value.trim();
+  return trimmed.includes("://") || SCP_LIKE_GIT_URL.test(trimmed);
+}
+async function registerProjectURL(url, token2) {
+  const resp = await af("RegisterProject", { url }, token2);
+  return resp.project;
+}
+var GUARDED_REBIND_UNSUPPORTED = "this daemon predates guarded rebinds \u2014 upgrade it, or rebind from the daemon host";
+async function rebindProject(id, path, token2, expectedRoot = null, expectedCheckoutID = null) {
+  const request = {
+    id,
+    path
+  };
+  if (expectedRoot !== null && expectedRoot !== "") {
+    request.expected_root = expectedRoot;
+  }
+  if (expectedCheckoutID !== null && expectedCheckoutID !== "") {
+    request.expected_checkout_id = expectedCheckoutID;
+  }
+  if (request.expected_root !== void 0 || request.expected_checkout_id !== void 0) {
+    let resp2;
+    try {
+      resp2 = await af("RebindProjectGuarded", request, token2);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404 && (e.daemonRejected || e.code === "" && e.message === 'unknown route "/v1/RebindProjectGuarded"')) {
+        throw new ApiError(404, GUARDED_REBIND_UNSUPPORTED, e.code, true);
+      }
+      throw e;
+    }
+    return resp2.project;
+  }
+  const resp = await af("RebindProject", request, token2);
   return resp.project;
 }
 async function setProjectColor(id, color, token2) {
   const resp = await af("SetProjectColor", { id, color }, token2);
   return resp.project;
 }
-async function listProjects(token2) {
-  const resp = await af("ListProjects", {}, token2);
+async function listProjects(token2, signal) {
+  const resp = await af("ListProjects", {}, token2, signal);
   return resp.projects ?? [];
 }
 async function listDirectory(path, token2) {
@@ -6787,26 +7443,6 @@ async function reorderTab(id, title, tabName, index, tabId, token2) {
   return af("ReorderTab", { id, title, repo_id: "", tab_id: tabId, tab_name: tabName, new_index: index }, token2);
 }
 var WEBTAB_ERROR_HEADER = "x-af-webtab-error";
-async function fetchPreviewOrigin(sessionId, tabId, token2) {
-  const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
-  const headers = {};
-  if (token2 !== "") {
-    headers.Authorization = `Bearer ${token2}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "GET", headers, cache: "no-store" });
-    if (!resp.ok) {
-      return "";
-    }
-    const env = await resp.json();
-    if (env?.error != null) {
-      return "";
-    }
-    return env?.data?.origin ?? "";
-  } catch {
-    return "";
-  }
-}
 async function probeWebTab(path, token2, timeoutMs) {
   const headers = {};
   if (token2 !== "") {
@@ -6849,41 +7485,82 @@ function requireTaskID(id, action) {
   }
 }
 async function addTask(task, token2) {
-  await af("AddTask", { task }, token2);
+  await af("AddTask", { task, validate_path: true }, token2);
 }
 function projectExpectation(task) {
   return { enforce: true, project_path: task.project_path ?? "" };
 }
 async function updateTask(task, update, token2) {
   requireTaskID(task.id, "update a task");
-  await af("UpdateTask", { id: task.id, update, expect: projectExpectation(task) }, token2);
+  await af("UpdateTask", { id: task.id, update, expect: projectExpectation(task), validate_path: true }, token2);
 }
 async function triggerTask(task, token2) {
   requireTaskID(task.id, "trigger a task");
-  await af("TriggerTask", { id: task.id, expect: projectExpectation(task) }, token2);
+  const result = await af("TriggerTask", { id: task.id, expect: projectExpectation(task) }, token2);
+  if (result.warning) {
+    throw new ApiError(200, result.warning, MUTATION_COMMITTED_ERROR_CODE);
+  }
 }
 async function removeTask(task, token2) {
   requireTaskID(task.id, "remove a task");
   await af("RemoveTask", { id: task.id, expect: projectExpectation(task) }, token2);
 }
-async function getConfig(token2) {
-  const resp = await af("GetConfig", {}, token2);
-  return { entries: resp?.entries ?? [], path: resp?.path ?? "" };
+async function getConfig(token2, repoPath = "") {
+  const body = {};
+  if (repoPath) body.repo_path = repoPath;
+  const resp = await af("GetConfig", body, token2);
+  return {
+    entries: resp?.entries ?? [],
+    path: resp?.path ?? "",
+    project_root: resp?.project_root ?? "",
+    project_error: resp?.project_error ?? ""
+  };
 }
 async function setConfigValue(key, value, token2) {
   return af("SetConfigValue", { key, value }, token2);
+}
+async function editHosts(edit, token2) {
+  return af(
+    "SetConfigValue",
+    { key: "hosts", hosts_edit: edit },
+    token2
+  );
+}
+async function checkHost(name, token2) {
+  return af("CheckHost", { host: name }, token2);
+}
+async function daemonHealth(token2) {
+  const headers = {
+    [CLIENT_VERSION_HEADER]: CLIENT_VERSION
+  };
+  if (token2 !== "") {
+    headers.Authorization = `Bearer ${token2}`;
+  }
+  try {
+    const resp = await fetch("/v1/health", { headers });
+    if (!resp.ok) return null;
+    const env = await resp.json();
+    return env?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+async function explainConfig(key, token2, repoPath) {
+  const body = { key };
+  if (repoPath) body.repo_path = repoPath;
+  return af("ExplainConfig", body, token2);
 }
 function spawnConfigAssistant(token2) {
   return af("config-assistant", {}, token2);
 }
 async function reapConfigAssistant(token2) {
-  const headers = {};
+  const headers = { "Content-Type": "application/json" };
   if (token2 !== "") {
     headers.Authorization = `Bearer ${token2}`;
   }
   let resp;
   try {
-    resp = await fetch("/v1/config-assistant", { method: "DELETE", headers });
+    resp = await fetch("/v1/config-assistant", { method: "DELETE", headers, body: "{}" });
   } catch (e) {
     throw new ApiError(0, `cannot reach the daemon: ${errorText(e)}`);
   }
@@ -6904,6 +7581,10 @@ async function listAccounts(token2, repoPath = "") {
   const body = repoPath === "" ? {} : { repo_path: repoPath };
   const resp = await af("ListAccounts", body, token2);
   return { entries: resp?.entries ?? [], agents: resp?.agents ?? [], defaults: resp?.defaults ?? {}, resolved_agents: resp?.resolved_agents ?? {} };
+}
+async function quotaReport(token2) {
+  const resp = await af("QuotaReport", {}, token2);
+  return { agents: resp?.agents ?? [], warnings: resp?.warnings ?? [], accounts: resp?.accounts ?? [], mover: resp?.mover ?? "" };
 }
 async function registerAccount(agent, name, token2) {
   return af("RegisterAccount", { agent, name }, token2);
@@ -6932,66 +7613,197 @@ function nextSelection(orderedIds, selectedId, delta) {
   }
   return orderedIds[next] ?? null;
 }
-function decideKey(key, ctx, mods = {}) {
-  if (ctx.modalOpen) {
-    return key === "Escape" ? { kind: "closeModal" } : { kind: "none" };
-  }
-  if (mods.alt === true && (key === "j" || key === "k" || key === "w")) {
-    if (ctx.view !== "sessions" || !ctx.selectedId) {
-      return { kind: "none" };
+var KEY_GROUPS = [
+  { id: "navigation", title: "Navigation" },
+  { id: "attach", title: "Attach and detach" },
+  { id: "tabs", title: "Tabs" },
+  { id: "panes", title: "Panes" }
+];
+var anyFocus = (ctx) => !ctx.modalOpen;
+var onRail = (ctx) => !ctx.modalOpen && ctx.focus === "rail";
+var onRailSessions = (ctx) => onRail(ctx) && ctx.view === "sessions";
+var onRailSessionsSelected = (ctx) => onRailSessions(ctx) && ctx.selectedId !== null;
+var KEY_BINDINGS = [
+  // Split-pane keys (feat: drag-and-drop split tabs): an Alt chord over the
+  // j/k/w movement vocabulary so they read as "same motion, on PANES not the
+  // rail". They fire in EITHER focus mode — a split is only meaningful while
+  // attached, and in terminal mode a bare j/k/w must still reach the agent; the
+  // Alt guard is what keeps them from leaking there. They are consumed even
+  // with no selection / outside the sessions view: a pane action with no panes
+  // is a no-op, never a rail navigation.
+  {
+    group: "panes",
+    chords: [
+      { key: "j", mods: { alt: true }, label: "Alt+j" },
+      { key: "k", mods: { alt: true }, label: "Alt+k" }
+    ],
+    description: "Cycle pane focus",
+    when: anyFocus,
+    action: (chord, ctx) => ctx.view === "sessions" && ctx.selectedId ? { kind: "cyclePane", delta: chord.key === "j" ? 1 : -1 } : { kind: "none" }
+  },
+  {
+    group: "panes",
+    chords: [{ key: "w", mods: { alt: true }, label: "Alt+w" }],
+    description: "Close the focused pane",
+    when: anyFocus,
+    action: (_chord, ctx) => ctx.view === "sessions" && ctx.selectedId ? { kind: "closePane" } : { kind: "none" }
+  },
+  // ctrl+] is the terminal-detach chord (#2517), mirroring the TUI's
+  // tea.KeyCtrlCloseBracket (app/interactive.go). It is guarded against
+  // Alt/AltGr: on Windows AltGr arrives as ctrl+alt, and "]" is an AltGr key on
+  // many EU layouts (German AltGr+9, Spanish, French, Italian, …), so a "]"
+  // typed via AltGr must NOT be read as the chord — it has to reach the agent.
+  // Both altKey and the AltGraph modifier are excluded (Chromium on Linux
+  // signals AltGr through the latter, not ctrlKey), matching clipboard.ts's
+  // Ctrl-chord guard. Ordered before the bare ] view cycle so a habitual repeat
+  // after detaching is inert, not a view switch; its toRail is a no-op when
+  // already on the rail.
+  {
+    group: "attach",
+    chords: [{ key: "]", mods: { ctrl: true, alt: false, altGraph: false }, label: "Ctrl+]" }],
+    description: "Detach the terminal and return to the rail",
+    when: anyFocus,
+    action: (_chord, ctx) => ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" }
+  },
+  // Rail navigation (the default): j/k and the arrows move the selection. These
+  // are the SESSIONS view's model, like the tab keys below — the tasks view is
+  // a mouse/button-driven list surface, so they pass through there.
+  {
+    group: "navigation",
+    chords: [
+      { key: "j" },
+      { key: "k" },
+      { key: "ArrowDown", label: "\u2193" },
+      { key: "ArrowUp", label: "\u2191" }
+    ],
+    description: "Move the rail selection",
+    when: onRailSessions,
+    action: (chord, ctx) => {
+      const next = nextSelection(
+        ctx.orderedIds,
+        ctx.selectedId,
+        chord.key === "j" || chord.key === "ArrowDown" ? 1 : -1
+      );
+      return next ? { kind: "select", id: next } : { kind: "none" };
     }
-    if (key === "j") {
-      return { kind: "cyclePane", delta: 1 };
+  },
+  // The rail is a tree (#8899): → shows the rows under the selected row, ← folds
+  // them. A row with nothing below ignores both.
+  {
+    group: "navigation",
+    chords: [
+      { key: "ArrowRight", label: "\u2192" },
+      { key: "ArrowLeft", label: "\u2190" }
+    ],
+    description: "Show or fold the sessions under the selected one",
+    when: onRailSessionsSelected,
+    action: (chord) => ({ kind: "fold", open: chord.key === "ArrowRight" })
+  },
+  // View switching: [ / ] cycle the top-level view. Rail-mode ONLY — a modal
+  // owns the keyboard (every other row's when starts there) and a focused
+  // terminal forwards them to the agent — shared across every view, unlike the
+  // session keys above and below.
+  {
+    group: "navigation",
+    chords: [{ key: "[" }, { key: "]" }],
+    description: "Cycle the Sessions \xB7 Tasks \xB7 Config views",
+    when: onRail,
+    action: (chord, ctx) => ({ kind: "switchView", view: cycleView(ctx.view, chord.key === "]" ? 1 : -1) })
+  },
+  // `?` opens the keys overlay (#8270) — the web's analogue of the TUI's `?`
+  // help (KeyHelp). Rail mode only: a focused terminal must receive a typed `?`
+  // for the agent (shells need it), and a modal owns the keyboard.
+  {
+    group: "navigation",
+    chords: [{ key: "?" }],
+    description: "Show or close these keys",
+    when: onRail,
+    action: () => ({ kind: "openKeys" })
+  },
+  // Escape closes an open modal — the modal owns the keyboard while open, so it
+  // is the one row gated ON a modal rather than around it. In rail mode with
+  // nothing open Escape is a pass-through; attached, it is the agents'
+  // INTERRUPT key (#2517) and forwards like every other key.
+  {
+    group: "navigation",
+    chords: [{ key: "Escape" }],
+    description: "Close a modal or menu",
+    when: (ctx) => ctx.modalOpen,
+    action: () => ({ kind: "closeModal" })
+  },
+  // Enter attaches the current selection to the terminal and hands it the
+  // keyboard.
+  {
+    group: "attach",
+    chords: [{ key: "Enter" }],
+    description: "Attach the selected session",
+    when: onRailSessions,
+    action: (_chord, ctx) => ctx.selectedId ? { kind: "attach" } : { kind: "none" }
+  },
+  // Tab management, mirroring the TUI's nav-mode tab keys (#930 t/w/1-9). Rail
+  // mode + a selected session only: in terminal mode these reach the agent (a
+  // shell needs t/w/digits), exactly like the TUI forwards everything while
+  // interactive.
+  {
+    group: "tabs",
+    chords: ["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((key) => ({ key })),
+    display: ["1\u20139"],
+    description: "Select a tab",
+    when: onRailSessionsSelected,
+    // A digit past the last tab or onto the already-active tab is a no-op.
+    action: (chord, ctx) => {
+      const index = Number(chord.key) - 1;
+      return index < ctx.tabCount && index !== ctx.activeTab ? { kind: "switchTab", index } : { kind: "none" };
     }
-    if (key === "k") {
-      return { kind: "cyclePane", delta: -1 };
-    }
-    return { kind: "closePane" };
-  }
-  if (key === "]" && mods.ctrl === true && mods.alt !== true && mods.altGraph !== true) {
-    return ctx.focus === "terminal" ? { kind: "toRail" } : { kind: "none" };
-  }
-  if (ctx.focus === "terminal") {
-    return { kind: "none" };
-  }
-  if (key === "[") {
-    return { kind: "switchView", view: cycleView(ctx.view, -1) };
-  }
-  if (key === "]") {
-    return { kind: "switchView", view: cycleView(ctx.view, 1) };
-  }
-  if (ctx.view !== "sessions") {
-    return { kind: "none" };
-  }
-  if (key === "Enter") {
-    return ctx.selectedId ? { kind: "attach" } : { kind: "none" };
-  }
-  if (ctx.selectedId) {
-    if (key.length === 1 && key >= "1" && key <= "9") {
-      const index = key.charCodeAt(0) - "1".charCodeAt(0);
-      if (index < ctx.tabCount && index !== ctx.activeTab) {
-        return { kind: "switchTab", index };
-      }
-      return { kind: "none" };
-    }
-    if (key === "t" || key === "T") {
-      const tabKind = key === "t" ? "shell" : "vscode";
+  },
+  // t opens a terminal tab, T a VS Code tab; creation uses the daemon's
+  // per-kind verdict. The mod guards keep browser chords: Ctrl/Cmd+Shift+T
+  // reopens a closed tab; Shift+Alt+T focuses Chrome's toolbar.
+  {
+    group: "tabs",
+    chords: [
+      { key: "t", mods: { ctrl: false, meta: false, alt: false } },
+      { key: "T", mods: { ctrl: false, meta: false, alt: false } }
+    ],
+    description: "New terminal tab \xB7 new VS Code tab",
+    when: onRailSessionsSelected,
+    // Caps Lock flips the reported case; Shift, not case, picks the kind.
+    action: (chord, ctx, mods) => {
+      const tabKind = mods.shift ?? chord.key === "T" ? "vscode" : "shell";
       return ctx.newTabKinds.includes(tabKind) ? { kind: "newTab", tabKind } : { kind: "none" };
     }
-    if (key === "w") {
-      return ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" };
+  },
+  // w closes the active non-agent tab — never the agent tab, and only when the
+  // daemon's CloseTab allows it (a live, unarchived session).
+  {
+    group: "tabs",
+    chords: [{ key: "w" }],
+    description: "Close the active tab",
+    when: onRailSessionsSelected,
+    action: (_chord, ctx) => ctx.tabClosable && ctx.activeTab > 0 ? { kind: "closeTab" } : { kind: "none" }
+  }
+];
+function chordMatches(chord, key, mods) {
+  if (chord.key !== key) {
+    return false;
+  }
+  const need = chord.mods;
+  if (!need) {
+    return true;
+  }
+  return (need.alt === void 0 || mods.alt === true === need.alt) && (need.ctrl === void 0 || mods.ctrl === true === need.ctrl) && (need.altGraph === void 0 || mods.altGraph === true === need.altGraph) && (need.shift === void 0 || mods.shift === true === need.shift) && (need.meta === void 0 || mods.meta === true === need.meta);
+}
+function decideKey(key, ctx, mods = {}) {
+  for (const binding of KEY_BINDINGS) {
+    if (!binding.when(ctx)) {
+      continue;
+    }
+    const chord = binding.chords.find((c) => chordMatches(c, key, mods));
+    if (chord) {
+      return binding.action(chord, ctx, mods);
     }
   }
-  let delta;
-  if (key === "ArrowDown" || key === "j") {
-    delta = 1;
-  } else if (key === "ArrowUp" || key === "k") {
-    delta = -1;
-  } else {
-    return { kind: "none" };
-  }
-  const next = nextSelection(ctx.orderedIds, ctx.selectedId, delta);
-  return next ? { kind: "select", id: next } : { kind: "none" };
+  return { kind: "none" };
 }
 
 // node_modules/lucide/dist/esm/icons/archive-restore.mjs
@@ -7152,11 +7964,35 @@ var Link = [
 // node_modules/lucide/dist/esm/icons/loader-circle.mjs
 var LoaderCircle = [["path", { d: "M21 12a9 9 0 1 1-6.219-8.56" }]];
 
+// node_modules/lucide/dist/esm/icons/mail.mjs
+var Mail = [
+  ["path", { d: "m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7" }],
+  ["rect", { x: "2", y: "4", width: "20", height: "16", rx: "2" }]
+];
+
 // node_modules/lucide/dist/esm/icons/menu.mjs
 var Menu = [
   ["path", { d: "M4 5h16" }],
   ["path", { d: "M4 12h16" }],
   ["path", { d: "M4 19h16" }]
+];
+
+// node_modules/lucide/dist/esm/icons/message-square-check.mjs
+var MessageSquareCheck = [
+  [
+    "path",
+    {
+      d: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"
+    }
+  ],
+  ["path", { d: "m9 11 2 2 4-4" }]
+];
+
+// node_modules/lucide/dist/esm/icons/mic.mjs
+var Mic = [
+  ["path", { d: "M12 19v3" }],
+  ["path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }],
+  ["rect", { x: "9", y: "2", width: "6", height: "13", rx: "3" }]
 ];
 
 // node_modules/lucide/dist/esm/icons/octagon-x.mjs
@@ -7242,6 +8078,17 @@ var TriangleAlert = [
   ["path", { d: "M12 17h.01" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/wifi-off.mjs
+var WifiOff = [
+  ["path", { d: "M12 20h.01" }],
+  ["path", { d: "M8.5 16.429a5 5 0 0 1 7 0" }],
+  ["path", { d: "M5 12.859a10 10 0 0 1 5.17-2.69" }],
+  ["path", { d: "M19 12.859a10 10 0 0 0-2.007-1.523" }],
+  ["path", { d: "M2 8.82a15 15 0 0 1 4.177-2.643" }],
+  ["path", { d: "M22 8.82a15 15 0 0 0-11.288-3.764" }],
+  ["path", { d: "m2 2 20 20" }]
+];
+
 // node_modules/lucide/dist/esm/icons/x.mjs
 var X = [
   ["path", { d: "M18 6 6 18" }],
@@ -7259,6 +8106,7 @@ var ICONS = {
   "chevron-down": ChevronDown,
   circle: Circle,
   "circle-dashed": CircleDashed,
+  "wifi-off": WifiOff,
   "circle-question": CircleQuestionMark,
   diamond: Diamond,
   ellipsis: Ellipsis,
@@ -7267,10 +8115,13 @@ var ICONS = {
   folder: Folder,
   "folder-git": FolderGit2,
   funnel: Funnel,
+  "loader-circle": LoaderCircle,
   "git-branch": GitBranch,
   link: Link,
-  "loader-circle": LoaderCircle,
+  mail: Mail,
   menu: Menu,
+  "message-check": MessageSquareCheck,
+  mic: Mic,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
   pencil: Pencil,
@@ -7304,6 +8155,581 @@ function icon(name, className = "") {
     svg.append(child);
   }
   return svg;
+}
+
+// src/phone.ts
+var PHONE_MEDIA_QUERY = "(max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px)";
+function phoneMedia() {
+  return window.matchMedia(PHONE_MEDIA_QUERY);
+}
+function isPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
+// src/flash_notice.ts
+function flashNotice(message) {
+  try {
+    const hint = document.createElement("div");
+    hint.className = "af-copy-hint";
+    hint.textContent = message;
+    hint.setAttribute("role", "alert");
+    document.body.appendChild(hint);
+    window.setTimeout(() => hint.remove(), 2500);
+  } catch {
+  }
+}
+
+// src/voice-input.ts
+var INSTEAD = " \u2014 tap the microphone again to dictate with the keyboard instead.";
+var AGAIN = " \u2014 tap the microphone to start again.";
+var VOICE_INSECURE = "Speech recognition needs https or localhost \u2014 tap to dictate with the keyboard instead.";
+var VOICE_UNSUPPORTED = "This browser has no speech recognition \u2014 tap to dictate with the keyboard instead.";
+var VOICE_FAILED = "Speech recognition failed in this browser \u2014 tap to dictate with the keyboard, or try voice again from there.";
+var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
+var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
+var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
+var VOICE_SILENT = "Voice input stopped answering";
+var VOICE_ENDED = "This browser ended voice input";
+var VOICE_IDLE = "Voice input turned off after 10 minutes without words";
+var VOICE_EMPTY = "Voice input ended without hearing anything";
+var EDIT_MS = 250;
+var FINISH_MS = 3e3;
+var SILENT_MS = 3e4;
+var RESTART_MS = 250;
+var QUICK_ENDS = 3;
+var QUIET_MS = 1e4;
+var MIN_WORDS = 3;
+var CONFIDENT = 0.8;
+function voiceUnsure(heard) {
+  return `Heard "${sanitiseSpeech(heard)}" \xB7 after a pause, say three words or tap the microphone again`;
+}
+var IDLE_MS = 10 * 6e4;
+var EMPTY_END_MS = 2e3;
+function voiceErrorReason(error) {
+  switch (error) {
+    case "network":
+      return { reason: "This browser's speech service is unreachable", passing: true };
+    case "not-allowed":
+      return { reason: VOICE_BLOCKED, passing: false };
+    case "audio-capture":
+      return { reason: "No microphone found", passing: false };
+    case "service-not-allowed":
+    case "language-not-supported":
+      return { reason: "This browser won't recognise speech here", passing: false };
+    default:
+      return { reason: "", passing: true };
+  }
+}
+function voiceStopMessage(reason, soft) {
+  if (reason === VOICE_BLOCKED) return reason;
+  return reason + (soft ? AGAIN : INSTEAD);
+}
+function sanitiseSpeech(text) {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
+}
+var segmenter;
+function graphemes(text) {
+  if (segmenter === void 0) {
+    const Segmenter = Intl.Segmenter;
+    segmenter = Segmenter ? new Segmenter(void 0, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+function voiceEdit(typed, want) {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+var wordSegmenter;
+function speechWords(text) {
+  const words = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === void 0) {
+        const Segmenter = Intl.Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(void 0, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+function joinWords(words) {
+  return words.join("").replace(/^ /, "");
+}
+function runWords(results) {
+  const texts = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0, confidence: best?.confidence ?? 0 });
+  }
+  const run = [];
+  const confidence = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final, confidence: sure }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    if (text) run.push(text);
+    for (let n = speechWords(text).length; n > 0; n--) confidence.push(sure);
+    if (settling) settled = speechWords(run.join(" ")).length;
+  });
+  return { words: speechWords(run.join(" ")), settled, final: settling, confidence };
+}
+function earlyText(text) {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
+}
+var VoiceInput = class {
+  constructor(host) {
+    this.host = host;
+  }
+  target = null;
+  recogniser = null;
+  current = "idle";
+  generation = 0;
+  /** finish: the graceful stop's limit. watch: a new browser's first event.
+   *  edit: the pending interim edit. restart: the next run. idle: no words for
+   *  IDLE_MS. Every stop clears them all. */
+  timers = {};
+  closePrompt = null;
+  listeners = /* @__PURE__ */ new Set();
+  /** "" when recognition can start here, else why the button opens the text
+   *  sheet instead, in one sentence. */
+  unavailable() {
+    if (!this.host.create) return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
+    return this.host.store.get("failed") ? VOICE_FAILED : "";
+  }
+  /** The state as seen from `target`'s button: idle unless it is the one listening. */
+  state(target) {
+    return target === void 0 || target === this.target ? this.current : "idle";
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  /** The button: start, or stop gracefully when this target is listening. A
+   *  stop hands the keyboard back to the terminal, so Enter is there; a start
+   *  does so only off a phone, where it would raise the on-screen keyboard
+   *  over the screen. */
+  toggle(target) {
+    const state = this.state(target);
+    if (state === "idle" && this.unavailable()) {
+      this.openSheet(target);
+      return;
+    }
+    if (state === "listening") this.finish();
+    else if (state === "idle") void this.start(target);
+    else this.abort();
+    if (state !== "idle" || !this.host.touch) target.focus();
+  }
+  /** The fallback: the keyboard's own dictation into a text sheet. */
+  openSheet(target) {
+    this.abort();
+    target.sheet({
+      title: "Dictate",
+      hint: this.host.touch ? "Tap the microphone on your keyboard and speak, then tap Insert \u2014 nothing is sent until you press Enter." : "Start your system's dictation (Windows key+H, or the Dictation shortcut on a Mac) and speak, then click Insert \u2014 nothing is sent until you press Enter.",
+      label: "Text to insert",
+      placeholder: "Speak or type here",
+      send: "Insert",
+      clean: sanitiseSpeech,
+      prose: true,
+      retry: this.host.create ? { label: "Try voice again", run: () => {
+        this.host.store.set("failed", false);
+        void this.start(target);
+      } } : void 0
+    });
+  }
+  async start(target) {
+    this.abort();
+    if (!this.host.create) {
+      this.openSheet(target);
+      return;
+    }
+    const { host } = this;
+    const generation = this.generation;
+    this.target = target;
+    this.set("starting");
+    let local = false;
+    try {
+      local = await host.available?.({ langs: [host.lang], processLocally: true }) === "available";
+    } catch {
+    }
+    if (generation !== this.generation) return;
+    if (!local && !host.store.get("privacy-noted")) {
+      const asked = new AbortController();
+      this.closePrompt = () => asked.abort();
+      const ok = await host.confirmPrivacy(VOICE_PRIVACY, asked.signal);
+      if (generation !== this.generation) return;
+      this.closePrompt = null;
+      if (!ok) {
+        this.abort();
+        return;
+      }
+      host.store.set("privacy-noted", true);
+      if (!host.touch) target.focus();
+    }
+    const recogniser = host.create();
+    this.recogniser = recogniser;
+    recogniser.lang = host.lang;
+    recogniser.continuous = true;
+    recogniser.interimResults = true;
+    if (local) recogniser.processLocally = true;
+    let closed = 0;
+    let typed = "";
+    let lead = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
+    let wrote = target.continues();
+    let heard = false;
+    let startedAt = 0;
+    let runs = 0;
+    let quickEnds = 0;
+    let lastWords = host.now();
+    let unsureSaid = false;
+    let held = "";
+    const sayHeld = () => {
+      if (held !== "" && !unsureSaid) target.notice(voiceUnsure(held));
+      if (held !== "") unsureSaid = true;
+      held = "";
+    };
+    const awake = () => this.arm("idle", IDLE_MS, () => {
+      target.notice(voiceStopMessage(VOICE_IDLE, true));
+      this.abort();
+    });
+    const fail = (reason, passing) => {
+      const soft = passing && host.store.get("worked");
+      if (!soft) host.store.set("failed", true);
+      target.notice(voiceStopMessage(reason, soft));
+      this.abort();
+    };
+    const sync = () => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += speechWords(typed.replace(/^ /, "")).length;
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest = null;
+    const apply = (now) => {
+      if (!latest) return;
+      held = "";
+      sync();
+      const { words, settled, final, confidence } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
+        if (settled < words.length) {
+          held = joinWords(open);
+          return;
+        }
+        if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
+          if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
+          unsureSaid = true;
+          closed = words.length;
+          return;
+        }
+      }
+      if (open.length === 0) {
+        if (final && typed !== "") typed = "";
+        return;
+      }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        if (want === "") lead = "";
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
+        host.store.set("worked", true);
+        host.store.set("failed", false);
+        lastWords = host.now();
+        unsureSaid = false;
+        awake();
+      }
+      if (settles) {
+        closed += fixed;
+        typed = typed.slice(head.length);
+        lead = typed.startsWith(" ") ? " " : "";
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      heard = true;
+      latest = event.results;
+      apply(false);
+    };
+    recogniser.onerror = (event) => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      const { reason, passing } = voiceErrorReason(event.error);
+      if (!reason) return;
+      if (runs > 0 && (event.error === "not-allowed" || event.error === "service-not-allowed")) {
+        target.notice(voiceStopMessage(VOICE_ENDED, true));
+        this.abort();
+        return;
+      }
+      fail(reason, passing);
+    };
+    const begin = () => {
+      try {
+        recogniser.start();
+      } catch {
+        return false;
+      }
+      startedAt = host.now();
+      heard = false;
+      return true;
+    };
+    recogniser.onend = () => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      if (this.timers.edit !== void 0) {
+        this.clear("edit");
+        apply(true);
+      }
+      sayHeld();
+      if (this.current !== "listening") {
+        this.abort();
+        return;
+      }
+      closed = 0;
+      typed = "";
+      latest = null;
+      quickEnds = !heard && host.now() - startedAt < EMPTY_END_MS ? quickEnds + 1 : 0;
+      if (quickEnds >= QUICK_ENDS) {
+        fail(VOICE_EMPTY, host.store.get("worked"));
+        return;
+      }
+      this.arm("restart", RESTART_MS * 2 ** quickEnds, () => {
+        runs += 1;
+        if (!begin()) {
+          target.notice(voiceStopMessage(VOICE_ENDED, true));
+          this.abort();
+        }
+      });
+    };
+    if (!begin()) {
+      fail(voiceErrorReason("audio-capture").reason, false);
+      return;
+    }
+    this.set("listening");
+    awake();
+    if (!host.store.get("worked")) this.arm("watch", SILENT_MS, () => fail(VOICE_SILENT, false));
+  }
+  /** The graceful stop: results already spoken still arrive, then idle. */
+  finish() {
+    if (this.current !== "listening" || !this.recogniser) return;
+    if (this.timers.restart !== void 0) {
+      this.abort();
+      return;
+    }
+    this.set("finishing");
+    try {
+      this.recogniser.stop();
+    } catch {
+      this.abort();
+      return;
+    }
+    this.clear("idle");
+    this.arm("finish", FINISH_MS, () => this.abort());
+  }
+  /** Stops at once and drops anything still in flight, the privacy question
+   *  included. */
+  abort() {
+    this.generation += 1;
+    for (const timer of Object.values(this.timers)) this.host.clearTimer(timer);
+    this.timers = {};
+    const close = this.closePrompt;
+    this.closePrompt = null;
+    close?.();
+    const recogniser = this.recogniser;
+    this.recogniser = null;
+    this.target = null;
+    if (recogniser) {
+      recogniser.onresult = recogniser.onerror = recogniser.onend = null;
+      try {
+        recogniser.abort();
+      } catch {
+      }
+    }
+    this.set("idle");
+  }
+  /** The active session and tab now show `target` (null for none): listening
+   *  for any other terminal stops. */
+  shown(target) {
+    if (this.target && this.target !== target) this.abort();
+    for (const listener of this.listeners) listener();
+  }
+  /** Something now covers the terminal or hides the button (a dialog, a
+   *  sheet, the phone drawer): a microphone never stays on out of sight. The
+   *  privacy notice that start() itself opens is the one exception. */
+  covered() {
+    if (this.current !== "idle" && !this.closePrompt) this.abort();
+  }
+  /** Its terminal closed or disconnected. */
+  release(target) {
+    if (this.target === target) this.abort();
+  }
+  /** Esc while listening only stops listening; the caller swallows the key so
+   *  it never reaches the agent as an interrupt. Not inside an open dialog:
+   *  that Esc belongs to the dialog. */
+  escape(inDialog = false) {
+    if (inDialog || this.current !== "listening" && this.current !== "finishing") return false;
+    this.abort();
+    return true;
+  }
+  arm(slot, ms, run) {
+    this.clear(slot);
+    const generation = this.generation;
+    this.timers[slot] = this.host.setTimer(() => {
+      delete this.timers[slot];
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
+  }
+  clear(slot) {
+    const timer = this.timers[slot];
+    if (timer === void 0) return;
+    this.host.clearTimer(timer);
+    delete this.timers[slot];
+  }
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  armEdit(ms, run) {
+    if (this.timers.edit === void 0) this.arm("edit", ms, run);
+  }
+  set(state) {
+    if (this.current === state) return;
+    this.current = state;
+    for (const listener of this.listeners) listener();
+  }
+};
+var privacyPrompt = async () => false;
+var shared;
+function setVoicePrivacyPrompt(prompt) {
+  privacyPrompt = prompt;
+}
+function voiceInput() {
+  if (shared) return shared;
+  const sw = globalThis;
+  const Ctor = sw.SpeechRecognition ?? sw.webkitSpeechRecognition;
+  const available = sw.SpeechRecognition?.available;
+  const storage = () => {
+    try {
+      return sw.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const voice = shared = new VoiceInput({
+    create: Ctor ? () => new Ctor() : void 0,
+    available: available ? (options) => available.call(sw.SpeechRecognition, options) : void 0,
+    secure: sw.isSecureContext ?? false,
+    lang: sw.navigator?.language || "en-US",
+    touch: sw.matchMedia?.("(pointer: coarse)").matches ?? false,
+    confirmPrivacy: (message, signal) => privacyPrompt(message, signal),
+    store: {
+      get: (fact) => storage()?.getItem(`af.voice.${fact}`) === "1",
+      // Unsaved facts are only asked or tried again next time.
+      set: (fact, on) => {
+        try {
+          if (on) storage()?.setItem(`af.voice.${fact}`, "1");
+          else storage()?.removeItem(`af.voice.${fact}`);
+        } catch {
+        }
+      }
+    },
+    now: () => Date.now(),
+    setTimer: (run, ms) => setTimeout(run, ms),
+    clearTimer: (timer) => clearTimeout(timer)
+  });
+  if (typeof window === "undefined" || typeof document === "undefined") return voice;
+  window.addEventListener("pagehide", () => voice.abort());
+  const dialogs = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
+    if (document.querySelector('[aria-modal="true"]')) voice.covered();
+  });
+  voice.subscribe(() => {
+    if (voice.state() === "idle") dialogs?.disconnect();
+    else dialogs?.observe(document.body, { childList: true, subtree: true });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) voice.abort();
+  });
+  window.addEventListener("keydown", (event) => {
+    const inDialog = Boolean(event.target?.closest?.('[aria-modal="true"]'));
+    if (event.key === "Escape" && voice.escape(inDialog)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  return voice;
+}
+var LABELS = { idle: "Voice", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
+function voiceButton(className, target) {
+  const voice = voiceInput();
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  const words = document.createElement("span");
+  words.className = "af-voice-words";
+  const word = /* @__PURE__ */ new Map();
+  for (const state of Object.keys(LABELS)) {
+    const span = document.createElement("span");
+    span.textContent = LABELS[state];
+    word.set(state, span);
+    words.append(span);
+  }
+  button.append(icon("mic"), words);
+  const paint = () => {
+    const t = target();
+    const state = voice.state(t);
+    const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
+    for (const [s, span] of word) span.setAttribute("data-current", String(s === state));
+    button.setAttribute("aria-label", state === "idle" ? "Voice input" : `Voice input \u2014 ${LABELS[state]}`);
+    button.setAttribute("aria-disabled", String(!t));
+    button.setAttribute("data-state", state);
+    button.setAttribute("aria-pressed", String(state !== "idle"));
+    if (why) button.setAttribute("aria-description", why);
+    else button.removeAttribute("aria-description");
+    button.title = state !== "idle" ? "Stop voice input \xB7 Esc" : why || "Type what you say into this session \xB7 Never submitted";
+  };
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    const t = target();
+    if (t) voice.toggle(t);
+    else flashNotice(VOICE_NO_TERMINAL);
+    paint();
+  });
+  const unsubscribe = voice.subscribe(paint);
+  paint();
+  return { button, dispose: unsubscribe };
 }
 
 // src/components.ts
@@ -7353,18 +8779,19 @@ function placeMenu(trigger, panel) {
   for (let node = trigger.parentElement; node; node = node.parentElement) {
     const overflow = getComputedStyle(node).overflowY;
     if (overflow === "visible" || overflow === "") continue;
-    const box = node.getBoundingClientRect();
-    top = Math.max(top, box.top);
-    bottom = Math.min(bottom, box.bottom);
+    const clip = node.getBoundingClientRect();
+    top = Math.max(top, clip.top);
+    bottom = Math.min(bottom, clip.bottom);
   }
-  const needed = panel.getBoundingClientRect().height;
+  const box = panel.getBoundingClientRect();
+  const needed = box.height + Math.max(0, box.top - anchor.bottom);
   const below = bottom - anchor.bottom;
   const above = anchor.top - top;
   if (needed > below && above > below) panel.classList.add("af-menu-up");
 }
-function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"), beforeSync = () => {
+function appbarControls(controls, phone = phoneMedia(), beforeSync = () => {
 }, onDismiss = () => {
-}) {
+}, emptyFocus = () => null) {
   const menu = actionsDisclosure("More app controls", () => phone.matches, onDismiss);
   menu.el.className = "af-appbar-tools-wrap";
   menu.trigger.className = "af-appbar-more";
@@ -7378,8 +8805,11 @@ function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"
   const hasContent = () => Array.from(menu.panel.children).some((child) => !child.hidden);
   const syncTrigger = () => {
     const empty = !hasContent();
-    if (empty && menu.trigger.getAttribute("aria-expanded") === "true") menu.close();
+    const strand = empty && menu.trigger.getAttribute("aria-expanded") === "true";
+    const hadFocus = strand && menu.panel.contains(document.activeElement);
+    if (strand) menu.close();
     menu.trigger.hidden = !phone.matches || empty;
+    if (hadFocus) emptyFocus()?.focus();
   };
   const sync = () => {
     beforeSync();
@@ -7420,6 +8850,17 @@ function sessionFirstComposition(moves) {
     }
   } };
 }
+function applyTerminalTitle(el2, title) {
+  el2.textContent = title;
+  el2.title = title;
+  el2.setAttribute("aria-label", title);
+}
+function applyTerminalPlacement(el2, detail, remote) {
+  const shown = remote && detail !== "";
+  el2.hidden = !shown;
+  el2.textContent = shown ? detail : "";
+  el2.title = shown ? `Where this session runs: ${detail}` : "";
+}
 function terminalChrome(opts) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
@@ -7441,7 +8882,11 @@ function terminalChrome(opts) {
     );
     button.setAttribute("aria-label", name);
     button.hidden = true;
-    button.addEventListener("click", () => {
+    button.addEventListener("mousedown", (event) => {
+      if (event.detail > 1) event.preventDefault();
+    });
+    button.addEventListener("click", (event) => {
+      if (event.detail > 1) return;
       menu.close();
       button.blur();
       opts.newTab(kind);
@@ -7452,8 +8897,10 @@ function terminalChrome(opts) {
   const newVSCode = newTabButton("vscode", "VS Code", "panels", "New VS Code tab");
   const docsShortcuts2 = h("div", { class: "af-term-docs-group" });
   const newTabs = h("div", { class: "af-term-new-group" }, docsShortcuts2, newTerminal, newVSCode);
-  const title = h("span", { class: "af-term-title", title: opts.title }, opts.title);
-  title.setAttribute("aria-label", opts.title);
+  const title = h("span", { class: "af-term-title" });
+  applyTerminalTitle(title, opts.title);
+  const placement = h("span", { class: "af-term-placement" });
+  applyTerminalPlacement(placement, opts.placement?.detail ?? "", opts.placement?.remote ?? false);
   const titleBox = h("div", { class: "af-term-head-main" }, title, h("span", { class: "af-term-title-separator", ariaHidden: "true" }, " \xB7 "));
   const tabs = h("div", { class: "af-tabbar", role: "tablist" });
   tabs.setAttribute("aria-label", "Session tabs");
@@ -7466,16 +8913,87 @@ function terminalChrome(opts) {
   deliver.hidden = true;
   const handoff = action("Handoff", "", opts.handoff);
   handoff.title = "Continue this session under another agent or account";
+  const proposal = action("Proposal", "", opts.proposal);
+  proposal.title = "Start a proposal, attach the session to one, or detach it";
+  proposal.hidden = true;
   const copy = action("Copy link", "af-copy-link", opts.copyLink);
   copy.title = "Copy link to this session";
+  const fontDecrease = action("A\u2212", "af-term-zoom", () => opts.fontSizeStep?.(-1));
+  fontDecrease.title = "Decrease terminal text size";
+  fontDecrease.setAttribute("aria-label", "Decrease terminal text size");
+  const fontIncrease = action("A+", "af-term-zoom", () => opts.fontSizeStep?.(1));
+  fontIncrease.title = "Increase terminal text size";
+  fontIncrease.setAttribute("aria-label", "Increase terminal text size");
   const tabUnavailable = h("span", { class: "af-tab-new-unavailable" });
   tabUnavailable.hidden = true;
   const closePane = action("Hide pane", "af-phone-pane-close", () => opts.closePane?.());
   closePane.hidden = true;
-  menu.panel.append(tabUnavailable, copy, handoff, deliver, actions2, closePane);
+  menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
-  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, retry, menu.el);
-  return { head, title, tabs, attention, retry, deliver, handoff, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
+  const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const answered = actionsDisclosure(answeredLabel(0));
+  answered.trigger.className = "af-ghost af-term-action af-term-answered";
+  answered.trigger.replaceChildren(icon("message-check"));
+  answered.el.className += " af-term-answered-wrap";
+  answered.panel.className += " af-answered-menu";
+  answered.el.hidden = true;
+  const mail = actionsDisclosure("Mail from agents");
+  mail.trigger.className = "af-ghost af-term-action af-term-mail";
+  mail.trigger.title = "Mail from agents";
+  mail.trigger.replaceChildren(icon("mail"));
+  mail.el.className += " af-term-mail-wrap";
+  mail.panel.className += " af-mail-menu";
+  const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {
+  });
+  menu.panel.append(mailEntry);
+  const answeredEscape = (event) => {
+    if (event.key !== "Escape") return;
+    const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
+    if (!open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    open.close();
+    if (open === mail) ([mail.trigger, menu.trigger, opts.mailFocus?.()].find((el2) => el2 && el2.offsetParent !== null) ?? mail.trigger).focus();
+  };
+  document.addEventListener("keydown", answeredEscape, true);
+  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
+  return {
+    head,
+    title,
+    placement,
+    tabs,
+    attention,
+    voice: voice.button,
+    answered,
+    mail,
+    mailEntry,
+    answeredEscape,
+    retry,
+    deliver,
+    handoff,
+    proposal,
+    closePane,
+    actions: actions2,
+    newTabs,
+    newTerminal,
+    newVSCode,
+    docsShortcuts: docsShortcuts2,
+    tabUnavailable,
+    menu,
+    dispose: () => {
+      voice.dispose();
+      voice.button.parentNode?.removeChild(voice.button);
+      menu.dispose();
+      answered.dispose();
+      answered.el.parentNode?.removeChild(answered.el);
+      mail.dispose();
+      mail.el.parentNode?.removeChild(mail.el);
+      document.removeEventListener("keydown", answeredEscape, true);
+    }
+  };
+}
+function answeredLabel(total) {
+  return `Answered questions (${total})`;
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -7488,10 +9006,14 @@ function attentionChip(onDismiss) {
   });
   const el2 = h("div", { class: "af-term-attention", role: "status" }, icon("bell", "af-term-attention-bell"), label, dismiss);
   el2.hidden = true;
-  const patch = (on, reason) => {
+  const patch = (on, reason, dismissable = true) => {
     el2.hidden = !on;
+    dismiss.hidden = !dismissable;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
-    if (el2.title !== title) el2.title = title;
+    if (el2.title !== title) {
+      el2.title = title;
+      el2.setAttribute("aria-label", title);
+    }
   };
   return { el: el2, dismiss, patch };
 }
@@ -7533,6 +9055,7 @@ function viewNavigation(onSelect) {
   }
   return { el: el2, tabs };
 }
+var activeModalTrap = null;
 function modalChrome(opts) {
   const body = h("div", { class: "af-modal-body" });
   const errorLine = h("div", { class: "af-modal-error", role: "alert" });
@@ -7551,7 +9074,10 @@ function modalChrome(opts) {
   card.setAttribute("aria-modal", "true");
   card.setAttribute("aria-label", opts.title);
   card.tabIndex = -1;
-  card.addEventListener("keydown", (event) => {
+  const backdrop = h("div", { class: "af-modal-backdrop" }, card);
+  backdrop.addEventListener("click", () => opts.onCancel());
+  const trap = (event) => {
+    if (!backdrop.isConnected) return;
     if (event.key !== "Tab") return;
     const controls = [...card.querySelectorAll(
       "button, input, select, textarea, a[href], summary, [tabindex]"
@@ -7564,14 +9090,21 @@ function modalChrome(opts) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     }
-  });
+  };
+  const installTrap = () => {
+    if (activeModalTrap) document.removeEventListener("keydown", activeModalTrap, true);
+    document.addEventListener("keydown", trap, true);
+    activeModalTrap = trap;
+  };
+  installTrap();
   card.addEventListener("click", (e) => e.stopPropagation());
-  const backdrop = h("div", { class: "af-modal-backdrop" }, card);
-  backdrop.addEventListener("click", () => opts.onCancel());
   cancelBtn.addEventListener("click", () => opts.onCancel());
   const handle = {
     el: backdrop,
     setBusy(busy) {
+      if (busy && card.isConnected && (document.activeElement === confirmBtn || document.activeElement === cancelBtn)) {
+        card.focus();
+      }
       confirmBtn.disabled = busy;
       cancelBtn.disabled = busy;
       card.classList.toggle("af-modal-busy", busy);
@@ -7580,6 +9113,9 @@ function modalChrome(opts) {
       if (msg) {
         errorLine.replaceChildren(mutationNotice(`${opts.title} failed`, msg, `Check the error, then ${opts.confirmLabel.toLowerCase()} again.`));
         errorLine.hidden = false;
+        if (card.isConnected && !card.contains(document.activeElement)) {
+          card.focus();
+        }
       } else {
         errorLine.textContent = "";
         errorLine.hidden = true;
@@ -7587,6 +9123,9 @@ function modalChrome(opts) {
     },
     close() {
       backdrop.remove();
+    },
+    reactivate() {
+      installTrap();
     }
   };
   return { handle, body, confirmBtn, cancelBtn, errorLine };
@@ -7609,152 +9148,53 @@ function defaultsDisclosure() {
 function emptyAccountsState() {
   return { entries: [], agents: [], error: "", status: null, loaded: false };
 }
-var ACCOUNT_INPUT_ATTR = "data-account-input";
-var ACCOUNTS_NOTE = "Sign in with the agent\u2019s login flow. Follow the URL in the pane.";
-function renderAccountsSection(state, actions2, registration = { open: false, agent: "" }) {
-  const section = h("section", { class: "af-accounts" });
-  section.setAttribute("aria-label", "Accounts");
-  if (state.loaded === false && !state.error) {
-    section.append(h("p", {}, "Connecting\u2026"));
-    return section;
+
+// src/quota.ts
+function emptyQuotaState() {
+  return { agents: [], warnings: [], accounts: [], mover: "", loaded: false, error: "" };
+}
+
+// src/hosts.ts
+function emptyHostsState() {
+  return { editable: null, checks: {}, status: null, busy: [] };
+}
+function hostRows(entries) {
+  let raw = "{}";
+  let defaultName = "";
+  for (const e of entries) {
+    if (e.key === "hosts") raw = e.value;
+    if (e.key === "default_host") defaultName = e.value;
   }
-  const head = h(
-    "div",
-    { class: "af-accounts-head" },
-    h("span", { class: "af-accounts-title" }, "Accounts"),
-    h("span", { class: "af-view-count" }, String(state.entries.length))
-  );
-  section.append(head, h("p", { class: "af-accounts-note" }, ACCOUNTS_NOTE));
-  if (state.error !== "") {
-    section.append(
-      h("p", { class: "af-accounts-error", role: "alert" }, `Accounts could not be read: ${state.error}`)
-    );
-    return section;
+  let table;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { rows: [], defaultName, parseError: `hosts is ${raw}, not a table of entries` };
+    }
+    table = parsed;
+  } catch (err) {
+    return { rows: [], defaultName, parseError: `hosts could not be read: ${err instanceof Error ? err.message : String(err)}` };
   }
-  if (state.agents.length === 0) {
-    section.append(
-      h(
-        "p",
-        { class: "af-accounts-empty" },
-        "No agents support accounts."
-      )
-    );
-    return section;
+  const rows = Object.keys(table).sort().map((name) => ({ name, entry: table[name], isDefault: name === defaultName }));
+  return { rows, defaultName, parseError: "" };
+}
+function effectiveHostKeyPosture(entry, entries) {
+  if (entry.use_ssh_config === true) {
+    return "";
   }
-  const list = h("div", { class: "af-accounts-list" });
-  for (const agent of state.agents) {
-    const mine = state.entries.filter((e) => e.agent === agent);
-    if (mine.length) list.append(h("div", { class: "af-accounts-agent" }, agent));
-    for (const entry of mine) {
-      list.append(renderAccountRow(entry, state.status, actions2));
+  if (entry.host_key_verification) {
+    return entry.host_key_verification;
+  }
+  for (const e of entries) {
+    if (e.key === "ssh.host_key_verification") {
+      return e.value === "" ? "strict" : e.value;
     }
   }
-  const add = h("details", { class: "af-account-disclosure" });
-  add.open = registration.open;
-  add.addEventListener("toggle", () => {
-    registration.open = add.open;
-  });
-  const agentSelect = h("select", { class: "af-input" });
-  agentSelect.setAttribute("aria-label", "Account agent");
-  for (const agent of state.agents) agentSelect.append(h("option", { value: agent }, agent));
-  agentSelect.value = state.agents.includes(registration.agent) ? registration.agent : state.agents[0];
-  registration.agent = agentSelect.value;
-  const forms = state.agents.map((agent) => renderRegisterRow(agent, state.status, actions2));
-  const sync = () => {
-    registration.agent = agentSelect.value;
-    forms.forEach((form, i) => {
-      form.hidden = state.agents[i] !== registration.agent;
-    });
-  };
-  agentSelect.addEventListener("change", sync);
-  sync();
-  add.append(h("summary", {}, "Add account"), h("label", { class: "af-modal-field" }, "Agent", agentSelect), ...forms);
-  section.append(list, add);
-  if (state.entries.length === 0 && !registration.open) {
-    add.hidden = true;
-    const empty = recoveryScreen({ condition: "No accounts", action: "Add account", run: () => {
-      empty.remove();
-      add.hidden = false;
-      add.open = true;
-      registration.open = true;
-      add.querySelector(".af-accounts-register:not([hidden]) input")?.focus();
-    } });
-    section.prepend(empty);
-  }
-  return section;
+  return "strict";
 }
-function renderAccountRow(entry, status, actions2) {
-  const row = h("div", { class: "af-accounts-row" });
-  row.setAttribute("data-account", `${entry.agent}/${entry.name}`);
-  const stateLabel = entry.logged_in ? "Logged in" : "Not logged in";
-  row.append(
-    h(
-      "div",
-      { class: "af-accounts-label" },
-      h("span", { class: "af-accounts-name" }, entry.name),
-      // A claim about a FILE, not about a working identity: af answers it by stat
-      // and never opens the credential, so a revoked or expired one still reads as
-      // present. The copy says "logged in", never "valid".
-      h("span", { class: entry.logged_in ? "af-accounts-state-on" : "af-accounts-state-off" }, stateLabel),
-      h("span", { class: "af-accounts-dir" }, entry.dir)
-    )
-  );
-  const button = h(
-    "button",
-    { type: "button", class: "af-ghost af-accounts-login" },
-    entry.logged_in ? "Log in again" : "Log in"
-  );
-  button.addEventListener("click", () => actions2.login(entry.agent, entry.name));
-  row.append(button);
-  if (entry.registration_only) {
-    row.append(
-      h(
-        "div",
-        { class: "af-accounts-notice" },
-        `${entry.agent} accounts support login only; sessions cannot use them yet.`
-      )
-    );
-  }
-  appendStatus(row, status, entry.agent, entry.name);
-  return row;
-}
-function renderRegisterRow(agent, status, actions2) {
-  const row = h("div", { class: "af-accounts-row af-accounts-register" });
-  const input = h("input", {
-    type: "text",
-    class: "af-input af-accounts-input",
-    placeholder: `new ${agent} account name`
-  });
-  input.setAttribute("aria-label", `New ${agent} account name`);
-  input.setAttribute(ACCOUNT_INPUT_ATTR, agent);
-  const submit = () => {
-    const name = input.value.trim();
-    if (name === "") {
-      return;
-    }
-    actions2.register(agent, name);
-  };
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submit();
-    }
-  });
-  const button = h("button", { type: "button", class: "af-ghost af-accounts-add" }, "Register");
-  button.addEventListener("click", submit);
-  row.append(h("div", { class: "af-accounts-label" }, field("Name", input)), button);
-  appendStatus(row, status, agent, "");
-  return row;
-}
-function appendStatus(row, status, agent, name) {
-  if (status === null || status.agent !== agent || status.name !== name) {
-    return;
-  }
-  if (status.error) {
-    row.append(h("div", { class: "af-accounts-error", role: "alert" }, status.message));
-    return;
-  }
-  row.append(h("div", { class: "af-accounts-echo" }, status.message));
+function hostsEditRefusal(version) {
+  const v = version !== void 0 && version !== "" ? ` (${version})` : "";
+  return `the running daemon${v} cannot apply a host-list edit atomically; run \`af daemon restart\` to upgrade it, then retry (nothing was written)`;
 }
 
 // src/scrollkeep.ts
@@ -7774,45 +9214,13 @@ function rebuildKeepingScroll(el2, previous, next, rebuild) {
 }
 
 // src/config.ts
-var CONFIG_LIST_TOKEN = "config";
-function themeLabel(choice) {
-  switch (choice) {
-    case "system":
-      return "System";
-    case "light":
-      return "Light";
-    case "dark":
-      return "Dark";
-  }
-}
-function tiersInOrder(entries) {
-  const seen = /* @__PURE__ */ new Map();
-  for (const e of entries) {
-    if (!seen.has(e.tier)) {
-      seen.set(e.tier, e.tier_name);
-    }
-  }
-  return [...seen.entries()].sort((a, b) => a[0] - b[0]).map(([tier, name]) => ({ tier, name }));
-}
-var TIER_ADVANCED = 3;
-function controlKind(e) {
-  if (e.type === "bool") {
-    return "checkbox";
-  }
-  if (e.enum && e.enum.length > 0 && e.type !== "table") {
-    return "select";
-  }
-  return "text";
-}
-function canCommit(shown, current) {
-  return shown !== current;
-}
-function shouldCloseSavedField(status, editing, statusIsNew) {
-  return statusIsNew && status !== null && !status.error && status.key === editing;
-}
+var GLOBAL_CONFIG_SCOPE = { requested: "", root: "", error: "" };
 function saveNotice(resp) {
   const parts = [];
-  const warnings = resp.warnings ?? [];
+  let warnings = resp.warnings ?? [];
+  if (warnings.length === 0) {
+    warnings = resp.result.warnings ?? [];
+  }
   if ((resp.result.requires_restart || warnings.length > 0) && resp.restart_notice !== "") {
     parts.push(resp.restart_notice);
   }
@@ -7838,339 +9246,130 @@ function createKeyedQueue() {
     return next;
   };
 }
-var ConfigPane = class {
-  constructor(actions2) {
-    this.actions = actions2;
-    this.el = h("section", { class: "af-config" });
-    this.el.setAttribute("aria-label", "Config");
+
+// src/terminal-font.ts
+var WEB_ENTRY = "web";
+var CONFIG_KEY_PHONE = "web.terminal_font_size_phone";
+var CONFIG_KEY_DESKTOP = "web.terminal_font_size_desktop";
+var TERMINAL_FONT_SIZE_MIN = 4;
+var TERMINAL_FONT_SIZE_MAX = 32;
+var TERMINAL_FONT_STEP_PHONE = 0.5;
+var TERMINAL_FONT_STEP_DESKTOP = 1;
+var TERMINAL_FONT_SIZE_PHONE_DEFAULT = 6.5;
+var TERMINAL_FONT_SIZE_DESKTOP_DEFAULT = 13;
+var PERSIST_DEBOUNCE_MS = 400;
+var sizes = {
+  phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT,
+  desktop: TERMINAL_FONT_SIZE_DESKTOP_DEFAULT
+};
+var listeners = /* @__PURE__ */ new Set();
+var persist = null;
+var persistTimers = /* @__PURE__ */ new Map();
+var pendingSaves = /* @__PURE__ */ new Map();
+function terminalFontSizeFor(phone) {
+  return phone ? sizes.phone : sizes.desktop;
+}
+function subscribeTerminalFontSizes(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function bindTerminalFontPersist(save) {
+  persist = save;
+}
+function terminalFontClassForKey(key) {
+  if (key === CONFIG_KEY_PHONE) return "phone";
+  if (key === CONFIG_KEY_DESKTOP) return "desktop";
+  return null;
+}
+function terminalFontSizesFromConfig(entries) {
+  const next = { phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT, desktop: TERMINAL_FONT_SIZE_DESKTOP_DEFAULT };
+  const entry = entries.find((e) => e.key === WEB_ENTRY);
+  if (entry === void 0) {
+    return next;
   }
-  el;
-  entries = [];
-  registration = { open: false, agent: "" };
-  path = "";
-  status = null;
-  /** The Accounts section's data (#3385). It is rendered by this view but is not
-   *  config: see accounts.ts. */
-  accounts = emptyAccountsState();
-  theme = "system";
-  showAdvanced = false;
-  /** The key whose field is open, if any. Only one row edits at a time: a config
-   *  write is per-key (like `af config set`), so a multi-row "save all" would
-   *  imply an atomicity across keys that the writer does not offer. */
-  editing = null;
-  draft = "";
-  // The live controls a rebuild replaces, so focus can be handed back to whichever of
-  // them had it (#2933). Null whenever that control is not currently rendered.
-  editingInput = null;
-  /** The config key whose input held DOM focus when the in-progress rebuild started,
-   *  so render() can re-point `editingInput` at that row's replacement even when the
-   *  row is no longer the open edit. Live only for the duration of one render (set
-   *  and cleared around the single `this.render()` call). */
-  restoreKey = null;
-  advancedToggle = null;
-  lastEntries = null;
-  lastStatus = null;
-  lastAccounts = null;
-  lastTheme = null;
-  /** Feeds the pane fresh manifest rows. Re-rendering is skipped when nothing
-   *  changed, matching the rest of the shell's patch-in-place model. */
-  update(entries, path, status, accounts, theme = this.theme) {
-    if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts && this.lastTheme === theme) {
+  let table;
+  try {
+    const parsed = JSON.parse(entry.value);
+    if (typeof parsed !== "object" || parsed === null) {
+      return next;
+    }
+    table = parsed;
+  } catch {
+    return next;
+  }
+  const leaf = (name, fallback) => {
+    const value = table[name];
+    return typeof value === "number" && Number.isFinite(value) && value >= TERMINAL_FONT_SIZE_MIN && value <= TERMINAL_FONT_SIZE_MAX ? value : fallback;
+  };
+  return {
+    phone: leaf("terminal_font_size_phone", next.phone),
+    desktop: leaf("terminal_font_size_desktop", next.desktop)
+  };
+}
+function setTerminalFontSizes(next) {
+  let changed = false;
+  for (const cls of ["phone", "desktop"]) {
+    if (persistTimers.has(cls) || pendingSaves.has(cls) || next[cls] === sizes[cls]) {
+      continue;
+    }
+    sizes[cls] = next[cls];
+    changed = true;
+  }
+  if (changed) {
+    for (const listener of listeners) {
+      listener();
+    }
+  }
+}
+function stepTerminalFontSize(direction, phone = isPhone()) {
+  const cls = phone ? "phone" : "desktop";
+  const step = phone ? TERMINAL_FONT_STEP_PHONE : TERMINAL_FONT_STEP_DESKTOP;
+  const next = clampTerminalFontSize(sizes[cls] + Math.sign(direction) * step);
+  if (next === sizes[cls]) {
+    return;
+  }
+  sizes[cls] = next;
+  for (const listener of listeners) {
+    listener();
+  }
+  schedulePersist(cls);
+}
+function clampTerminalFontSize(size) {
+  return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(size * 100) / 100));
+}
+function schedulePersist(cls) {
+  const prior = persistTimers.get(cls);
+  if (prior !== void 0) {
+    clearTimeout(prior);
+  }
+  persistTimers.set(cls, setTimeout(() => {
+    persistTimers.delete(cls);
+    const save = persist;
+    if (save === null) {
       return;
     }
-    const statusIsNew = status !== this.lastStatus;
-    const registrationSucceeded = accounts.status !== this.accounts.status && accounts.status && accounts.status.name === "" && !accounts.status.error;
-    if (registrationSucceeded) {
-      const submitted = this.accountInput(accounts.status.agent);
-      if (submitted) submitted.value = "";
-    }
-    this.lastEntries = entries;
-    this.lastStatus = status;
-    this.lastAccounts = accounts;
-    this.lastTheme = theme;
-    this.theme = theme;
-    this.entries = entries.filter((entry) => entry.key !== "theme" && !entry.key.startsWith("theme."));
-    this.path = path;
-    this.status = status;
-    this.accounts = accounts;
-    if (shouldCloseSavedField(status, this.editing, statusIsNew)) {
-      this.editing = null;
-      this.draft = "";
-    }
-    this.rerenderKeepingUserState();
-  }
-  /**
-   * Re-renders the pane without throwing away what the user was in the middle of.
-   *
-   * Every rebuild replaces the controls, which costs three things the render itself
-   * cannot recover: the reader's scroll offset, focus, and the caret. The typed text
-   * already survives (render reads `draft`); focus did not, and that is the one that
-   * bites hardest — the app's document-level keys are gated on
-   * `isNativeControl(document.activeElement)` (index.ts), so once focus falls back to
-   * <body> the REST of what the user types stops being a value and starts being
-   * shortcuts: a "[" or "]" in a path cycles the view out from under them mid-edit.
-   *
-   * Focus is handed back only to a control that genuinely HAD it, so a rebuild can
-   * never steal focus from wherever the user actually is. Both re-render paths go
-   * through here — the data update and the advanced-settings toggle — because a toggle
-   * that drops its own focus cannot be operated twice from the keyboard.
-   */
-  rerenderKeepingUserState() {
-    const active = document.activeElement;
-    const accountDrafts = this.readAccountDrafts();
-    const accountAgentFocused = active?.getAttribute("aria-label") === "Account agent";
-    const accountSummaryFocused = active === this.el.querySelector(".af-account-disclosure summary");
-    const focusedAccount = active instanceof HTMLInputElement ? active.getAttribute(ACCOUNT_INPUT_ATTR) : null;
-    const accountCaret = focusedAccount !== null && active instanceof HTMLInputElement ? { start: active.selectionStart, end: active.selectionEnd } : null;
-    const wasEditing = this.editingInput !== null && active === this.editingInput;
-    const caretStart = wasEditing ? this.editingInput?.selectionStart ?? null : null;
-    const caretEnd = wasEditing ? this.editingInput?.selectionEnd ?? null : null;
-    const wasToggle = this.advancedToggle !== null && active === this.advancedToggle;
-    const wasTheme = active instanceof HTMLSelectElement && active.classList.contains("af-theme-select");
-    this.restoreKey = wasEditing ? this.editingInput?.getAttribute("aria-label") ?? null : null;
-    rebuildKeepingScroll(this.el, CONFIG_LIST_TOKEN, CONFIG_LIST_TOKEN, () => this.render());
-    this.restoreKey = null;
-    this.restoreAccountDrafts(accountDrafts);
-    if (wasEditing && this.editingInput) {
-      this.editingInput.focus({ preventScroll: true });
-      if (caretStart !== null) {
-        this.editingInput.setSelectionRange(caretStart, caretEnd ?? caretStart);
-      }
-    } else if (wasToggle && this.advancedToggle) {
-      this.advancedToggle.focus({ preventScroll: true });
-    } else if (wasTheme) {
-      this.el.querySelector(".af-theme-select")?.focus({ preventScroll: true });
-    } else if (accountAgentFocused) {
-      this.el.querySelector('[aria-label="Account agent"]')?.focus({ preventScroll: true });
-    } else if (accountSummaryFocused) {
-      this.el.querySelector(".af-account-disclosure summary")?.focus({ preventScroll: true });
-    } else if (focusedAccount !== null) {
-      const field2 = this.accountInput(focusedAccount);
-      field2?.focus({ preventScroll: true });
-      if (field2 && accountCaret?.start != null) {
-        field2.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
-      }
-    }
-  }
-  /** Every register field's current text, keyed by agent. */
-  readAccountDrafts() {
-    const drafts = /* @__PURE__ */ new Map();
-    for (const field2 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
-      const agent = field2.getAttribute(ACCOUNT_INPUT_ATTR);
-      if (agent !== null && field2.value !== "") {
-        drafts.set(agent, field2.value);
-      }
-    }
-    return drafts;
-  }
-  /** Puts them back on the freshly rendered fields. An agent whose row is gone —
-   *  a roster that shrank between renders — simply drops its draft; there is no
-   *  field left to hold it. */
-  restoreAccountDrafts(drafts) {
-    for (const [agent, value] of drafts) {
-      const field2 = this.accountInput(agent);
-      if (field2) {
-        field2.value = value;
-      }
-    }
-  }
-  accountInput(agent) {
-    return this.el.querySelector(
-      `input[${ACCOUNT_INPUT_ATTR}="${CSS.escape(agent)}"]`
-    );
-  }
-  render() {
-    this.editingInput = null;
-    this.advancedToggle = null;
-    const head = h(
-      "div",
-      { class: "af-config-head" },
-      h("span", { class: "af-config-title" }, "Config"),
-      h("span", { class: "af-view-count" }, String(this.entries.length))
-    );
-    if (this.path !== "") {
-      head.append(h("span", { class: "af-config-path" }, `Daemon ${location.host} \xB7 ${this.path}`));
-    }
-    const assistantBtn = h(
-      "button",
-      { type: "button", class: "af-ghost af-config-assistant-btn" },
-      "Configure with assistant"
-    );
-    assistantBtn.addEventListener("click", () => this.actions.openAssistant());
-    head.append(assistantBtn);
-    const sections = [];
-    for (const { tier, name } of tiersInOrder(this.entries)) {
-      const inTier = this.entries.filter((e) => e.tier === tier);
-      if (inTier.length === 0) {
-        continue;
-      }
-      const folded = tier === TIER_ADVANCED && !this.showAdvanced;
-      const heading = h("div", { class: "af-config-tier" }, h("span", { class: "af-config-tier-name" }, name.charAt(0).toUpperCase() + name.slice(1)));
-      if (tier === TIER_ADVANCED) {
-        const toggle = h(
-          "button",
-          { type: "button", class: "af-ghost af-config-toggle" },
-          folded ? `Show ${inTier.length} advanced settings` : "Hide advanced settings"
-        );
-        toggle.addEventListener("click", () => {
-          this.showAdvanced = !this.showAdvanced;
-          this.rerenderKeepingUserState();
-        });
-        this.advancedToggle = toggle;
-        heading.append(toggle);
-      }
-      sections.push(heading);
-      if (folded) {
-        continue;
-      }
-      for (const e of inTier) {
-        sections.push(this.renderRow(e));
-      }
-    }
-    const content = sections.length > 0 ? sections : [
-      h(
-        "p",
-        { class: "af-config-empty" },
-        "No settings available. Try Configure with assistant."
-      )
-    ];
-    this.el.replaceChildren(
-      head,
-      h("div", { class: "af-config-list" }, ...this.renderBrowser(), ...content),
-      renderAccountsSection(this.accounts, this.actions.accounts, this.registration)
-    );
-  }
-  /** Theme and the saved token live in this browser's localStorage, not in
-   *  config.toml, so neither goes through `save`. */
-  renderBrowser() {
-    const heading = h("div", { class: "af-config-tier" }, h("span", { class: "af-config-tier-name" }, "This browser"));
-    const select = h("select", { class: "af-input af-config-input af-theme-select" });
-    select.setAttribute("aria-label", "Theme");
-    for (const choice of THEME_CHOICES) {
-      const opt = h("option", { value: choice }, themeLabel(choice));
-      opt.selected = choice === this.theme;
-      select.append(opt);
-    }
-    select.addEventListener("change", () => this.actions.setTheme(select.value));
-    const row = h(
-      "div",
-      { class: "af-config-row af-theme-row" },
-      h(
-        "div",
-        { class: "af-config-label" },
-        h("span", { class: "af-config-key" }, "Theme"),
-        h("span", { class: "af-config-purpose" }, "Color scheme for this browser. System follows your device setting.")
-      ),
-      h("div", { class: "af-config-control" }, select)
-    );
-    const disconnect2 = h("button", { type: "button", class: "af-ghost af-config-disconnect" }, "Log out");
-    disconnect2.addEventListener("click", () => this.actions.disconnect());
-    const tokenRow = h(
-      "div",
-      { class: "af-config-row af-disconnect-row" },
-      h(
-        "div",
-        { class: "af-config-label" },
-        h("span", { class: "af-config-key" }, "Saved token"),
-        h("span", { class: "af-config-purpose" }, "Forget the token saved in this browser and go back to the login screen.")
-      ),
-      h("div", { class: "af-config-control" }, disconnect2)
-    );
-    return [heading, row, tokenRow];
-  }
-  /** One key: its name, purpose, control, and — when it is the row just written
-   *  or just refused — the echo or the error. */
-  renderRow(e) {
-    const row = h("div", { class: "af-config-row" });
-    row.setAttribute("data-key", e.key);
-    const label = h(
-      "div",
-      { class: "af-config-label" },
-      h("span", { class: "af-config-key" }, e.key),
-      h("span", { class: "af-config-purpose" }, e.purpose)
-    );
-    row.append(label);
-    row.append(this.renderControl(e));
-    const status = this.status;
-    if (status && status.key === e.key) {
-      if (status.error !== "") {
-        row.append(h("div", { class: "af-config-error", role: "alert" }, status.error));
+    pendingSaves.set(cls, (pendingSaves.get(cls) ?? 0) + 1);
+    const settle = () => {
+      const left = (pendingSaves.get(cls) ?? 1) - 1;
+      if (left > 0) {
+        pendingSaves.set(cls, left);
       } else {
-        row.append(h("div", { class: "af-config-echo" }, `set ${status.key} = ${status.value}`));
-        if (status.notice !== "") {
-          row.append(h("div", { class: "af-config-notice" }, status.notice));
-        }
+        pendingSaves.delete(cls);
       }
-    }
-    return row;
-  }
-  /** The control for one key, chosen from the manifest's own description of it:
-   *  a picker when the values are enumerated, a checkbox for a bool, and a text
-   *  field otherwise. Structured rows use the compact JSON CurrentValue emits.
-   *
-   *  The enum and type come from the manifest; Go-side coverage separately pins
-   *  every global row to the real writer so a rendered field cannot dead-end at
-   *  a save the writer refuses. */
-  renderControl(e) {
-    const kind = controlKind(e);
-    if (kind === "checkbox") {
-      const box = h("input", { type: "checkbox", class: "af-config-check" });
-      box.checked = e.value === "true";
-      box.setAttribute("aria-label", e.key);
-      box.addEventListener("change", () => this.actions.save(e.key, box.checked ? "true" : "false"));
-      return h("div", { class: "af-config-control" }, box);
-    }
-    if (kind === "select") {
-      const select = h("select", { class: "af-input af-config-input" });
-      select.setAttribute("aria-label", e.key);
-      for (const v of e.enum ?? []) {
-        const opt = h("option", { value: v }, v);
-        if (v === e.value) {
-          opt.selected = true;
-        }
-        select.append(opt);
-      }
-      select.addEventListener("change", () => this.actions.save(e.key, select.value));
-      return h("div", { class: "af-config-control" }, select);
-    }
-    const input = h("input", { type: "text", class: "af-input af-config-input", autocomplete: "off" });
-    input.value = this.editing === e.key ? this.draft : e.value;
-    if (this.editing === e.key) {
-      this.editingInput = input;
-    }
-    if (this.restoreKey === e.key && this.editingInput === null) {
-      this.editingInput = input;
-    }
-    input.setAttribute("aria-label", e.key);
-    const save = h("button", { type: "button", class: "af-primary af-config-save" }, "Save");
-    const dirty = h("span", { class: "af-config-dirty", role: "status" }, "Unsaved");
-    const commit = () => {
-      if (!canCommit(input.value, e.value)) {
-        return;
-      }
-      this.actions.save(e.key, input.value);
     };
-    const syncSave = () => {
-      save.disabled = !canCommit(input.value, e.value);
-      dirty.hidden = save.disabled;
-    };
-    input.addEventListener("input", () => {
-      this.editing = e.key;
-      this.draft = input.value;
-      this.editingInput = input;
-      syncSave();
-    });
-    input.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        commit();
-      }
-    });
-    save.addEventListener("click", commit);
-    syncSave();
-    return h("div", { class: "af-config-control" }, input, dirty, save);
-  }
-};
+    try {
+      void Promise.resolve(save(configKeyFor(cls), formatTerminalFontSize(sizes[cls]))).then(settle, settle);
+    } catch {
+      settle();
+    }
+  }, PERSIST_DEBOUNCE_MS));
+}
+function configKeyFor(cls) {
+  return cls === "phone" ? CONFIG_KEY_PHONE : CONFIG_KEY_DESKTOP;
+}
+function formatTerminalFontSize(size) {
+  return String(size);
+}
 
 // src/account_scope.ts
 var AMBIENT_ACCOUNT = "";
@@ -8305,6 +9504,7 @@ function wsScheme() {
 function sessionStreamEndpoint(sessionId, tabId, tab) {
   return {
     composerNewline: tab === 0,
+    imageSession: sessionId,
     url(token2, since) {
       const base = `${wsScheme()}//${window.location.host}/v1/sessions/${encodeURIComponent(sessionId)}/stream`;
       const params = new URLSearchParams();
@@ -8350,6 +9550,27 @@ function accountLoginStreamEndpoint(agent, name) {
       return `${base}?${params.toString()}`;
     }
   };
+}
+
+// src/user-input.ts
+var REPLY = /^\x1b\[(?:[\d;?>=]*[Rcnt]|\?[\d;]*\$y|[IO])$/;
+var STRING_REPLY = /^\x1b[\]P][\s\S]*(?:\x07|\x1b\\)$/;
+var SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]$/;
+var URXVT_MOUSE = /^\x1b\[(\d+);\d+;\d+M$/;
+var X10_MOUSE = /^\x1b\[M([\s\S])[\s\S]{2}$/;
+function click(button) {
+  return (button & 64) === 0 && (button & 32) === 0;
+}
+function isUserInput(data, marked) {
+  if (marked) return true;
+  if (REPLY.test(data) || STRING_REPLY.test(data)) return false;
+  const sgr = SGR_MOUSE.exec(data);
+  if (sgr) return click(Number(sgr[1]));
+  const urxvt = URXVT_MOUSE.exec(data);
+  if (urxvt) return click(Number(urxvt[1]) - 32);
+  const x10 = X10_MOUSE.exec(data);
+  if (x10) return click(x10[1].charCodeAt(0) - 32);
+  return true;
 }
 
 // src/terminal-soft-input.ts
@@ -8729,7 +9950,11 @@ function keyBytes(key, ctrl = false, alt = false, applicationCursor = false) {
   const text = ctrl && key.length === 1 && key.charCodeAt(0) <= 127 ? ctrlModifiedEmission(key) ?? key : key;
   return (alt ? "\x1B" : "") + text;
 }
-var KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "\u2190", "\u2191", "\u2193", "\u2192"]];
+var KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "\u2190", "\u2191", "\u2193", "\u2192", "A\u2212", "A+"]];
+var FONT_ZOOM_LABELS = {
+  "A\u2212": { delta: -1, name: "Decrease terminal text size" },
+  "A+": { delta: 1, name: "Increase terminal text size" }
+};
 var SIGNAL_BYTES = /* @__PURE__ */ new Set(["", "", ""]);
 function userSequence(text) {
   if (text.length < 3 || text.charCodeAt(0) !== 27) return void 0;
@@ -8878,15 +10103,29 @@ var StickyModifiers = class {
 };
 function keybarPointerDown(event, act) {
   event.preventDefault();
-  act();
+  act?.();
+}
+function keybarClickIsPointerless(event) {
+  return event.detail === 0 && !event.pointerType;
+}
+var PASTE_SHEET = {
+  title: "Paste",
+  hint: "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.",
+  label: "Text to paste",
+  placeholder: "Paste or type here",
+  send: "Send"
+};
+function keybarSheetClickIsOpeningGesture(event, opening) {
+  return opening !== void 0;
 }
 var TerminalKeybar = class {
-  constructor(host, input, paste, refit, applicationCursor) {
+  constructor(host, input, paste, refit, applicationCursor, fontSizeStep) {
     this.host = host;
     this.input = input;
     this.paste = paste;
     this.refit = refit;
     this.applicationCursor = applicationCursor;
+    this.fontSizeStep = fontSizeStep;
     this.originalMaxHeight = host.style.maxHeight;
     this.textarea = host.querySelector(".xterm-helper-textarea");
     this.bar.className = "af-terminal-keybar";
@@ -8900,18 +10139,41 @@ var TerminalKeybar = class {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = key;
-        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : key);
-        const act = () => {
+        const zoom = FONT_ZOOM_LABELS[key];
+        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
+        const act = (event) => {
           if (!this.focused || !this.phone.matches) return;
           if (key === "Arrows" || key === "More keys") this.arrows = key === "Arrows";
+          else if (zoom) this.fontSizeStep(zoom.delta);
           else if (key === "Ctrl" || key === "Alt") this.modifiers.tap(key, performance.now());
-          else if (key === "Paste") void this.requestPaste();
-          else this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+          else if (key === "Paste") void this.requestPaste(
+            event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : void 0
+          );
+          else this.sendBarKey(key);
           this.paint();
         };
-        button.addEventListener("pointerdown", (event) => keybarPointerDown(event, act));
+        const onRelease = key === "Paste";
+        let pressedId;
+        button.addEventListener("pointerdown", (event) => {
+          if (onRelease) pressedId = event.pointerId;
+          keybarPointerDown(event, onRelease ? void 0 : act);
+        });
+        if (onRelease) {
+          button.addEventListener("pointerup", (event) => {
+            if (event.pointerId !== pressedId) return;
+            pressedId = void 0;
+            const rect = button.getBoundingClientRect();
+            if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) act(event);
+          });
+          button.addEventListener("pointercancel", (event) => {
+            if (event.pointerId === pressedId) pressedId = void 0;
+          });
+          button.addEventListener("pointerleave", () => {
+            pressedId = void 0;
+          });
+        }
         button.addEventListener("click", (event) => {
-          if (event.detail === 0) act();
+          if (keybarClickIsPointerless(event)) act();
         });
         if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button);
         row.append(button);
@@ -8942,11 +10204,14 @@ var TerminalKeybar = class {
   rows = [];
   modifiers = new StickyModifiers();
   bar = document.createElement("div");
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   viewport = window.visualViewport;
   observer;
   textarea;
   focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images;
   physicalInput = false;
   onKeyDown = (event) => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -8965,6 +10230,12 @@ var TerminalKeybar = class {
   suppressedKeydowns = /* @__PURE__ */ new WeakSet();
   pasteSheet;
   pasteSheetArea;
+  pasteSheetGesture;
+  // A pointerdown anywhere starts a NEW gesture — by definition later than the
+  // one whose trailing click the armed swallow exists for (#5428).
+  disarmPasteSheetGesture = () => {
+    this.pasteSheetGesture = void 0;
+  };
   disposed = false;
   setFocused(focused) {
     this.focused = focused;
@@ -8984,7 +10255,7 @@ var TerminalKeybar = class {
     const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
     this.userInput = void 0;
     this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" ? this.modifiers.input(
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
       value,
       compositionTrailing ? "user" : source,
       compositionTrailing ? void 0 : marker?.physical
@@ -8993,10 +10264,10 @@ var TerminalKeybar = class {
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false) {
+  markUserInput(physical, keybar = false, voice = false) {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key,
         shiftKey: physical.shiftKey,
@@ -9009,6 +10280,11 @@ var TerminalKeybar = class {
       if (this.userInputGeneration === generation) this.userInput = void 0;
     };
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput() {
@@ -9048,21 +10324,30 @@ var TerminalKeybar = class {
     this.markUserInput(options.physical, options.keybar);
     this.input(data);
   }
+  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
+   *  key, not a keydown: while voice input listens it only stops listening,
+   *  and nothing reaches the agent (#8736). */
+  sendBarKey(key) {
+    if (key === "Esc" && voiceInput().escape()) return;
+    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+  }
   /**
    * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
-   * tap's synchronous stack so the request lands inside the browser's
-   * user-activation window — iOS Safari answers with its own paste bubble and
-   * Android Chrome may ask for clipboard permission once; both are fine.
+   * synchronous stack of the tap's activation-bearing event — pointerup, not
+   * pointerdown, which carries transient user activation for a mouse alone
+   * (#5426) — so the request lands inside the browser's user-activation window.
+   * iOS Safari answers with its own paste bubble and Android Chrome may ask
+   * for clipboard permission once; both are fine.
    *
    * Three failure shapes collapse into the one never-silent fallback: no
    * readText at all (Firefox, an insecure context), a rejection (permission
    * denied), and an empty read each open the paste sheet — the textarea route
    * is how paste works on browsers that block readText.
    */
-  async requestPaste() {
+  async requestPaste(gesture) {
     const clipboard = navigator.clipboard;
     if (!clipboard?.readText) {
-      this.openPasteSheet();
+      this.openPasteSheet(gesture);
       return;
     }
     try {
@@ -9074,7 +10359,7 @@ var TerminalKeybar = class {
       }
     } catch {
     }
-    if (!this.disposed && this.focused) this.openPasteSheet();
+    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused) : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -9086,14 +10371,30 @@ var TerminalKeybar = class {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text) {
+  sendPaste(text, voice = false) {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  emitPaste(text) {
-    this.markUserInput(void 0, true);
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
     this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
   }
   /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
@@ -9101,34 +10402,39 @@ var TerminalKeybar = class {
    * and Send routes the text through the same sendPaste path a direct
    * clipboard read would. The card reuses the app's modal chrome classes;
    * Escape, Cancel, and a backdrop tap all dismiss.
+   *
+   * `gesture` is the pointer that invoked Paste, when there was one: the sheet
+   * is appended while that gesture is still in flight, and the tap's own
+   * trailing click would otherwise hit-test the fresh backdrop and dismiss it
+   * inside the same gesture (#5428).
    */
-  openPasteSheet() {
+  openPasteSheet(gesture, copy = PASTE_SHEET) {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;
     }
-    if (this.disposed || !this.focused) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet())) return;
+    if (this.disposed || !this.focused && copy === PASTE_SHEET) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture, copy))) return;
     const title = document.createElement("h2");
     title.className = "af-modal-title";
-    title.textContent = "Paste";
+    title.textContent = copy.title;
     const hint = document.createElement("p");
     hint.className = "af-modal-hint";
-    hint.textContent = "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.";
+    hint.textContent = copy.hint;
     const area = document.createElement("textarea");
     area.className = "af-input af-textarea";
-    area.setAttribute("aria-label", "Text to paste");
-    area.placeholder = "Paste or type here";
-    area.setAttribute("autocapitalize", "none");
-    area.setAttribute("autocorrect", "off");
-    area.spellcheck = false;
+    area.setAttribute("aria-label", copy.label);
+    area.placeholder = copy.placeholder;
+    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
+    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
+    area.spellcheck = Boolean(copy.prose);
     const body = document.createElement("div");
     body.className = "af-modal-body";
     body.append(hint, area);
     const send = document.createElement("button");
     send.type = "button";
     send.className = "af-primary";
-    send.textContent = "Send";
+    send.textContent = copy.send;
     send.disabled = true;
     area.addEventListener("input", () => {
       send.disabled = !area.value;
@@ -9139,19 +10445,51 @@ var TerminalKeybar = class {
     cancel.textContent = "Cancel";
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
-    foot.append(cancel, send);
+    const buttons = [cancel, send];
+    const images = this.images;
+    const input = document.createElement("input");
+    if (images && copy === PASTE_SHEET) {
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/gif,image/webp";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        const files = [...input.files ?? []];
+        this.closePasteSheet(false);
+        images(files);
+      });
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => input.click());
+      buttons.unshift(pick);
+    }
+    if (copy.retry) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "af-ghost";
+      retry.textContent = copy.retry.label;
+      retry.addEventListener("click", () => {
+        this.closePasteSheet(false);
+        copy.retry?.run();
+      });
+      buttons.unshift(retry);
+    }
+    foot.append(...buttons);
+    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
-    card.setAttribute("aria-label", "Paste");
+    card.setAttribute("aria-label", copy.title);
     card.tabIndex = -1;
     card.append(title, body, foot);
     card.addEventListener("click", (event) => event.stopPropagation());
     card.addEventListener("keydown", (event) => {
       if (event.key === "Escape") this.closePasteSheet(false);
       if (event.key === "Tab") {
-        const ring = [area, cancel, send].filter((el2) => !el2.disabled);
+        const ring = [area, ...buttons].filter((el2) => !el2.disabled);
         const at = ring.indexOf(document.activeElement);
         event.preventDefault();
         ring[(at + (event.shiftKey ? -1 : 1) + ring.length) % ring.length]?.focus();
@@ -9160,20 +10498,38 @@ var TerminalKeybar = class {
     const backdrop = document.createElement("div");
     backdrop.className = "af-modal-backdrop";
     backdrop.append(card);
-    backdrop.addEventListener("click", () => this.closePasteSheet(false));
+    backdrop.addEventListener("click", (event) => {
+      const opening = this.pasteSheetGesture;
+      if (keybarSheetClickIsOpeningGesture(event, opening)) {
+        this.pasteSheetGesture = void 0;
+        return;
+      }
+      this.closePasteSheet(false);
+    });
     cancel.addEventListener("click", () => this.closePasteSheet(false));
-    send.addEventListener("click", () => this.closePasteSheet(true));
+    send.addEventListener("click", () => this.closePasteSheet(true, copy.clean));
     this.pasteSheet = backdrop;
     this.pasteSheetArea = area;
+    this.pasteSheetGesture = gesture;
+    document.addEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     document.body.append(backdrop);
     area.focus();
   }
-  closePasteSheet(send) {
+  /** Voice input's fallback (#8736): the same sheet, where the phone keyboard's
+   *  own dictation key works without the page needing a microphone or https.
+   *  Opens synchronously, so a tap that calls it also raises the iOS keyboard. */
+  openDictationSheet(copy) {
+    this.openPasteSheet(void 0, copy);
+  }
+  closePasteSheet(send, clean = (text) => text) {
     const area = this.pasteSheetArea;
     this.pasteSheet?.remove();
     this.pasteSheet = void 0;
     this.pasteSheetArea = void 0;
-    if (send && area?.value) this.sendPaste(area.value);
+    this.pasteSheetGesture = void 0;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
+    const text = send && area ? clean(area.value) : "";
+    if (text) this.sendPaste(text);
     this.textarea?.focus?.();
   }
   paint() {
@@ -9203,7 +10559,12 @@ var TerminalKeybar = class {
       this.bar.style.left = `${this.viewport?.offsetLeft ?? 0}px`;
       const width = this.viewport?.width ?? window.innerWidth;
       this.bar.style.width = `${width}px`;
-      this.bar.classList.toggle("af-keybar-narrow", width < 348);
+      const narrow = width < 348;
+      this.bar.classList.toggle("af-keybar-narrow", narrow);
+      for (const button of this.bar.querySelectorAll("button[aria-label='More keys']")) {
+        const text = narrow ? "More" : "More keys";
+        if (button.textContent !== text) button.textContent = text;
+      }
       this.bar.style.top = `${bottom - this.bar.getBoundingClientRect().height}px`;
       const height = Math.max(0, bottom - this.bar.getBoundingClientRect().height - this.host.getBoundingClientRect().top);
       this.host.style.maxHeight = `${height}px`;
@@ -9215,6 +10576,8 @@ var TerminalKeybar = class {
     this.pasteSheet?.remove();
     this.pasteSheet = void 0;
     this.pasteSheetArea = void 0;
+    this.pasteSheetGesture = void 0;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
     this.host.removeEventListener("keydown", this.onKeyDown, true);
     this.host.removeEventListener("keyup", this.onKeyUp, true);
     this.softInput.dispose();
@@ -9231,6 +10594,30 @@ var TerminalKeybar = class {
 // src/terminal.ts
 var import_addon_fit = __toESM(require_addon_fit(), 1);
 var import_xterm = __toESM(require_xterm(), 1);
+
+// src/chunk_loader.ts
+function chunkLoader(load) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
+      return;
+    }
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
+    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
+  };
+}
+function importLazyChunk(path) {
+  return import(new URL(path, import.meta.url).href);
+}
 
 // src/frame.ts
 var RESIZE_PAYLOAD_LEN = 4;
@@ -9779,25 +11166,53 @@ function terminalLinkHandler(open, setTooltip) {
 }
 
 // src/terminal.ts
+var termDiagSeq = 0;
+var TERM_DIAG_LIMIT = 4e3;
+function termDiagSite() {
+  const stack = new Error().stack ?? "";
+  return stack.split("\n").slice(3, 6).map((line) => line.trim().replace(/^at /, "").replace(/\s*\(.*$/, "")).join("<-");
+}
 function holdClockMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 var BACKOFF_BASE_MS = 500;
 var BACKOFF_MAX_MS = 1e4;
 var RESIZE_DEBOUNCE_MS = 120;
+var VISIBLE_FIT_TIMER_MS = 250;
+var VISIBLE_FIT_MAX_ATTEMPTS = 60;
+var FOREIGN_ECHO_YIELD_MS = 1500;
 var TOUCH_PRESS_MAX_ROWS = 32;
+function terminalFontSize(phone) {
+  return terminalFontSizeFor(phone);
+}
+var loadImagePaste = chunkLoader(() => importLazyChunk("./lazy/image-paste.js"));
+function takeImages(host, signal, images) {
+  const take = (e) => {
+    const d = e.clipboardData ?? e.dataTransfer;
+    if (!d?.types.includes("Files") || e.type == "paste" && d.getData("text")) return;
+    e.preventDefault();
+    if (e.type != "dragover") {
+      e.stopImmediatePropagation();
+      images([...d.files]);
+    }
+  };
+  for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
+}
 var AttachTerminal = class {
   constructor(container, token2, endpoint, cb) {
     this.container = container;
     this.token = token2;
     this.endpoint = endpoint;
     this.cb = cb;
+    this.diag("ctor", { cls: container.className });
     this.mouseOverride = terminalMouseOverride(navigator.platform);
     this.term = new import_xterm.Terminal({
       allowProposedApi: true,
       cursorBlink: true,
       fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
-      fontSize: 13,
+      // Half the desktop pitch at phone width (#5492); the "change" listener
+      // below re-picks it if the viewport crosses the breakpoint.
+      fontSize: terminalFontSize(this.phone.matches),
       // Born in the active theme (theme.ts derives the xterm palette from the same
       // tokens as the CSS chrome); setTheme() re-applies live on a toggle.
       theme: terminalSurface(container, currentXtermTheme()),
@@ -9827,9 +11242,26 @@ var AttachTerminal = class {
       // block a desktop Ctrl+V produces — and the delivery hold reads the
       // PASTE_START wrapper as a draft (web/src/delivery_hold.ts).
       (data) => (this.stopCoast(), this.term.paste(data)),
-      () => this.scheduleVisibleFit(),
-      () => this.term.modes.applicationCursorKeysMode
+      () => {
+        this.diag("sig-keybar");
+        this.scheduleVisibleFit();
+      },
+      () => this.term.modes.applicationCursorKeysMode,
+      // The keybar's A−/A+ keys step the device class's shared size (#5500) —
+      // this terminal is one subscriber among the panes that pick it up.
+      stepTerminalFontSize
     );
+    const sessionId = endpoint.imageSession;
+    if (sessionId) {
+      const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
+      const images = this.keybar.images = (files, sheet, owned) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
+        target.live,
+        sheet ?? (() => flashNotice("Image paste did not load"))
+      );
+      takeImages(container, this.imageListeners.signal, images);
+    }
+    this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
     this.mouseCaptureHint.className = "af-mouse-capture-hint";
     this.mouseCaptureHint.setAttribute("role", "status");
@@ -9857,8 +11289,15 @@ var AttachTerminal = class {
       textarea.addEventListener("beforeinput", () => this.stopCoast());
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => this.sendInput(this.keybar.transform(data)));
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onData((data) => {
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== void 0)) this.userInputSent(data);
+      this.sendInput(this.keybar.transform(data));
+    });
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type === "keydown") {
@@ -9883,10 +11322,16 @@ var AttachTerminal = class {
       if (!accepted) this.keybar.markKeydownSuppressed(ev);
       return accepted;
     });
-    this.ro = new ResizeObserver(() => this.scheduleFit());
+    this.ro = new ResizeObserver(() => {
+      this.diag("sig-ro");
+      this.parked = false;
+      this.scheduleFit();
+    });
     this.ro.observe(container);
     this.io = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.target === container && entry.isIntersecting)) {
+        this.diag("sig-io");
+        this.parked = false;
         this.scheduleVisibleFit();
       }
     });
@@ -9894,6 +11339,7 @@ var AttachTerminal = class {
     window.addEventListener("focus", this.onWindowFocus);
     window.addEventListener("blur", this.onWindowBlur);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.phone.addEventListener("change", this.onPhoneChange);
     container.addEventListener("pointerenter", this.onPointerEnter);
     container.addEventListener("wheel", this.onWheel, { capture: true, passive: true });
     container.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: true });
@@ -9911,7 +11357,39 @@ var AttachTerminal = class {
   term;
   fit;
   keybar;
+  /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  /** The last input was dictation (#8736): set after its paste, whose onData
+   *  fires synchronously, and cleared by any later input. */
+  dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  lineStart = false;
+  userInputSent(data) {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
+  voiceTarget = {
+    paste: (text) => {
+      this.keybar.sendPaste(text, true);
+      this.dictated = true;
+    },
+    erase: (count) => {
+      this.keybar.sendErase(count);
+      this.dictated = true;
+    },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
+    continues: () => this.dictated,
+    notice: (message) => flashNotice(message),
+    focus: () => this.focus(),
+    sheet: (copy) => this.keybar.openDictationSheet(copy)
+  };
   enc = new TextEncoder();
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
   pendingInput = new PendingInput();
@@ -9921,6 +11399,11 @@ var AttachTerminal = class {
   midLineTimer = null;
   ro;
   io;
+  diagId = ++termDiagSeq;
+  // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
+  // appbarControls() hold the same query. It picks the halved default pitch
+  // (#5492) at construction, and its "change" listener re-fits across it.
+  phone = phoneMedia();
   ws = null;
   stopped = false;
   everOpened = false;
@@ -9929,6 +11412,35 @@ var AttachTerminal = class {
   reconnectTimer = null;
   resizeTimer = null;
   visibleFitFrame = null;
+  visibleFitTimer = null;
+  visibleFitAttempts = 0;
+  /** Stamped into every armed fit delivery and advanced on each concession.
+   *  cancelVisibleFitFrame clears the armed handles, but a callback the browser
+   *  already dispatched — an rAF mid-flight, a debounce timer on its way to the
+   *  queue — cannot be recalled: it lands ~one frame after the yield and would
+   *  refit the emulator off the authoritative grid and write the conceded size
+   *  back out (#6964). A delivery stamped before the concession does nothing at
+   *  all: it must not even touch the pair's handles, which may already point at
+   *  newer work. */
+  fitEpoch = 0;
+  /** Whether this page is currently unpaintable, detected the only way the
+   *  platform exposes it: a scheduled fit whose armed rAF never ran and whose
+   *  250ms timer had to deliver instead. An occluded page keeps
+   *  visibilityState='visible' while its frames starve — document.hidden is
+   *  not a sufficient probe — so the starved frame IS the parked signal. A
+   *  parked page must never write the shared PTY grid: with no user present its
+   *  resizes cannot be activations, and a parked client stealing the grid is
+   *  the multi-window hazard the reclaim semantics exist to prevent. Cleared by
+   *  any genuinely page-coupled signal — a delivered frame, an observer
+   *  callback, window focus, or a TRUSTED input event.
+   *
+   *  Null until the first probe delivery classifies the page — UNKNOWN, not
+   *  "not parked": a socket that opens inside the probe window (the onopen
+   *  force-resize included) must not let a write through on the default, or a
+   *  terminal constructed on an occluded page would stamp its grid onto the
+   *  shared PTY before its frames had a chance to starve. Every signal that
+   *  writes a boolean here IS itself a classification. */
+  parked = null;
   viewportRestoreFrame = null;
   mouseOverride;
   mouseCaptureHint;
@@ -9999,32 +11511,106 @@ var AttachTerminal = class {
   // an authoritative echo that matches is a no-op.
   lastRows = 0;
   lastCols = 0;
+  // A force write that could not leave — dropped before the parked
+  // classification landed, or withheld by a parked/hidden page — is still owed
+  // as a CLAIM, not just as a size: the flush that eventually carries it is an
+  // ordinary deduped write, and applyEchoedSize credits lastRows/lastCols from
+  // every echo. When the subscribe replay carries the same grid the claim was
+  // about to assert (the pane's own fit already matched the authority), the
+  // credit lands first and the deferred write dedups to nothing — the claim
+  // evaporates without a frame ever reaching the broker (#6635, run
+  // 42361281090: B's subscribe claim never produced its echo). The flag rides
+  // onto the next write attempt and survives until ANY frame leaves, a yield
+  // concedes it, or a new socket starts the epoch over.
+  owedForceResize = false;
+  // When this pane last re-contested each foreign authoritative grid. A repeat
+  // of the same foreign grid inside FOREIGN_ECHO_YIELD_MS is an insistent
+  // writer and wins unchallenged; anything else gets one reclaim. The history
+  // is per-grid, not last-only: alternating peers (three visible clients
+  // fitting the shared PTY to different hosts) would otherwise overwrite each
+  // other's contest record and reclaim every echo — an indefinite resize
+  // ping-pong. Entries older than the window are pruned on each use.
+  contestedEchoes = /* @__PURE__ */ new Map();
+  // Whether this connection has consumed its subscribe admission — the FIRST
+  // delivered echo after (re)connect, divergent or not. The broker replays the
+  // current authority to every fresh subscriber, so that echo is the grid the
+  // world already had, not a contested answer to a claim this pane had not yet
+  // made. Recording it would let the peer's FIRST real answer to our claim read
+  // as a repeat inside the yield window — the activation would stand down to
+  // the grid it was meant to take (#6635, the #2347 recurrence). Spending it
+  // only on a divergent echo has the mirror defect: a pane that already owns
+  // the authority sees its replay as a no-op, so the peer's first real write
+  // takes the admission's pass instead, leaves the contest record un-seeded,
+  // and the peer's counter reads as a fresh sighting this pane re-claims —
+  // landing on the peer as the repeat it then yields to (#6635, the
+  // 2026-11-06 recurrence).
+  admittedEcho = false;
   // A peer resize can temporarily collapse this client's scrollback (for example,
   // 60 lines fit in a peer's 111-row grid). Anchor the actual visible buffer line,
   // not a one-time distance from the bottom: output can keep arriving while this
   // client is inactive. Null means no peer-owned grid is pending reconciliation.
   pendingViewport = null;
   exited = false;
+  unsubscribeFontSizes = null;
   // A peer is allowed to resize the one shared PTY and every client obeys that
   // authoritative echo. When this window becomes active again, its visible host
   // becomes the local writer: refit once instead of leaving a peer-sized emulator in
   // an unchanged container until the user physically resizes the window (#2347).
-  onWindowFocus = () => this.scheduleVisibleFit();
+  //
+  // A user-coupled activation does two things, not one: it un-parks the page
+  // AND starts a new contest epoch. contestedEchoes timestamps are wall-clock
+  // only, so a foreign grid echoed again inside FOREIGN_ECHO_YIELD_MS reads as
+  // an insistent writer no matter when the sighting was recorded — including
+  // sightings from BEFORE this activation, which are not answers to the claim
+  // it is about to produce but the previous contest's echoes arriving late.
+  // Counting them stands the fresh activation down to the very write it was
+  // meant to take (#6635, run 42370084465: the counter-echo landed ~16ms after
+  // the activation claim, ~820ms after the pre-claim sighting, and the yield
+  // branch stranded the pane on the peer's rows). Only signals the platform
+  // ties to a user qualify — trusted input, window focus, a real visibility
+  // or phone-boundary change. Observer and layout deliveries (Intersection-
+  // Observer, ResizeObserver, the scheduled-fit pair) wake a page without
+  // user intent and must not erase a concession another client just won.
+  noteActivation() {
+    this.diag("activate");
+    this.parked = false;
+    this.contestedEchoes.clear();
+  }
+  onWindowFocus = () => {
+    this.diag("sig-wfocus");
+    this.noteActivation();
+    this.scheduleVisibleFit();
+  };
   onWindowBlur = () => {
     this.mouseOverrideKeyHeld = false;
     this.endHandedOffDrag();
   };
   onVisibilityChange = () => {
     if (document.visibilityState === "visible") {
+      this.diag("sig-vis");
+      this.noteActivation();
       this.scheduleVisibleFit();
     } else {
       this.mouseOverrideKeyHeld = false;
     }
   };
+  // A crossing of the phone boundary re-picks the default pitch (#5492) —
+  // a phone rotated, or a desktop window dragged narrow and back.
+  onPhoneChange = () => {
+    this.diag("sig-phone");
+    this.noteActivation();
+    this.applyDeviceFontSize();
+  };
   // Entering a pane is the earliest reliable activation signal for side-by-side
   // clients: reconcile before the wheel gesture arrives so xterm can consume that
   // first gesture rather than making the user scroll twice.
-  onPointerEnter = () => this.fitVisibleHost();
+  onPointerEnter = (event) => {
+    this.diag("sig-enter", { trusted: event.isTrusted });
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
+    this.fitVisibleHost();
+  };
   // A scroll can target an already-focused window after another client resized the
   // PTY without the pointer ever leaving this pane. Capture repairs that less-common
   // path; pointer entry above handles the ordinary first gesture. The pending-peer
@@ -10033,6 +11619,7 @@ var AttachTerminal = class {
     if (!event.isTrusted) {
       return;
     }
+    this.noteActivation();
     this.stopCoast();
     this.handleUserScroll("wheel");
     if (!terminalMouseOverrideHeld(event, this.mouseOverride) && !this.mouseOverrideKeyHeld && this.applicationOwnsWheel()) {
@@ -10102,6 +11689,9 @@ var AttachTerminal = class {
     event.preventDefault();
   };
   onTouchMove = (event) => {
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     this.handleUserScroll("touch");
     const touch = event.touches[0];
     const moved = event.touches.length !== 1 || !touchPressStillHeld(this.touchOriginX, this.touchOriginY, touch?.clientX, touch?.clientY);
@@ -10143,6 +11733,9 @@ var AttachTerminal = class {
   };
   onPointerDown = (event) => {
     this.lastPointerWasTouch = event.pointerType === "touch";
+    if (event.isTrusted) {
+      this.noteActivation();
+    }
     this.stopCoast();
     const viewport = this.container.querySelector(".xterm-viewport");
     if (event.target === viewport) {
@@ -10187,7 +11780,11 @@ var AttachTerminal = class {
     if (this.pendingViewport === null) {
       return;
     }
-    const plan = terminalUserScrollPlan(source, this.visibleFitFrame !== null);
+    this.diag("sig-scroll", { src: source });
+    const plan = terminalUserScrollPlan(
+      source,
+      this.visibleFitFrame !== null || this.visibleFitTimer !== null
+    );
     if (plan.cancelScheduledVisibleFit) {
       this.cancelTouchLongPress();
       this.disposeTouchPressMarker();
@@ -10200,6 +11797,8 @@ var AttachTerminal = class {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose() {
     this.stopped = true;
+    this.imageListeners.abort();
+    voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     this.releaseMidLine();
     this.pendingInput.clear();
@@ -10223,6 +11822,7 @@ var AttachTerminal = class {
     window.removeEventListener("focus", this.onWindowFocus);
     window.removeEventListener("blur", this.onWindowBlur);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.phone.removeEventListener("change", this.onPhoneChange);
     this.container.removeEventListener("pointerenter", this.onPointerEnter);
     this.container.removeEventListener("wheel", this.onWheel, true);
     this.container.removeEventListener("touchstart", this.onTouchStart, true);
@@ -10235,9 +11835,16 @@ var AttachTerminal = class {
     this.container.removeEventListener("mousedown", this.onMouseDownCapture, true);
     this.container.removeEventListener("copy", this.onCopy);
     this.endHandedOffDrag();
+    this.unsubscribeFontSizes?.();
+    this.unsubscribeFontSizes = null;
     this.closeSocket();
     this.container.removeAttribute("title");
-    this.term.dispose();
+    const term = this.term;
+    term.element?.remove();
+    window.setTimeout(() => {
+      window.requestAnimationFrame(() => term.dispose());
+      window.setTimeout(() => term.dispose(), 200);
+    }, 0);
   }
   applicationOwnsMouse() {
     return this.term.modes.mouseTrackingMode !== "none";
@@ -10544,7 +12151,7 @@ var AttachTerminal = class {
    *  into rows. Falls back to a font-size estimate before the first row exists. */
   rowHeight() {
     const renderedRow = this.container.querySelector(".xterm-rows > div");
-    return renderedRow?.getBoundingClientRect().height ?? (this.term.options.fontSize ?? 13) * 1.2;
+    return renderedRow?.getBoundingClientRect().height ?? (this.term.options.fontSize ?? terminalFontSizeFor(this.phone.matches)) * 1.2;
   }
   handleHistoryWheel(event) {
     if (!this.applicationOwnsWheel() || !terminalMouseOverrideHeld(event, this.mouseOverride) && !this.mouseOverrideKeyHeld) {
@@ -10561,6 +12168,7 @@ var AttachTerminal = class {
   /** Gives the terminal the keyboard (focuses xterm's helper textarea) so typed
    *  keys reach the agent — the attach half of the #1693 nav/attach model. */
   focus() {
+    this.diag("sig-focus");
     this.fitVisibleHost();
     this.term.focus();
   }
@@ -10568,6 +12176,7 @@ var AttachTerminal = class {
    *  Coalesced onto the next painted frame so CSS has settled; the measurable-host
    *  gate in fitVisibleHost keeps hidden or zero-sized panes inert. */
   refit() {
+    this.diag("sig-refit");
     this.scheduleVisibleFit();
   }
   /** Takes the keyboard away from the terminal (blurs it) so document-level rail
@@ -10586,6 +12195,7 @@ var AttachTerminal = class {
     if (this.stopped) {
       return;
     }
+    this.diag("connect");
     this.cb.onStatus(this.everOpened ? "reconnecting" : "connecting");
     const url = this.endpoint.url(this.token, this.seeded ? this.cursor : null);
     let ws;
@@ -10597,12 +12207,18 @@ var AttachTerminal = class {
     }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.contestedEchoes.clear();
+    this.admittedEcho = false;
+    this.owedForceResize = false;
     ws.onopen = () => {
       this.retry = 0;
       this.everOpened = true;
       this.exited = false;
+      this.diag("open");
       this.cb.onStatus("open");
-      this.sendResize(this.term.rows, this.term.cols, true);
+      if (this.container.clientWidth > 0 && this.container.clientHeight > 0) {
+        this.sendResize(this.term.rows, this.term.cols, true);
+      }
       this.flushPendingInput();
     };
     ws.onmessage = (e) => this.onMessage(e.data);
@@ -10677,6 +12293,7 @@ var AttachTerminal = class {
 `);
       this.cb.onStatus("exited");
       this.stopped = true;
+      voiceInput().release(this.voiceTarget);
       this.closeSocket();
     }
   }
@@ -10685,8 +12302,9 @@ var AttachTerminal = class {
       return;
     }
     this.ws = null;
-    this.cb.onStatus("reconnecting");
+    voiceInput().release(this.voiceTarget);
     const delay2 = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
+    this.cb.onStatus("reconnecting", Date.now() + delay2);
     this.retry += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -10709,22 +12327,131 @@ var AttachTerminal = class {
     this.ws = null;
   }
   // --- resize ----------------------------------------------------------------
-  /** Fits on the next painted frame, after visibility/layout changes have settled.
-   *  Repeated activation signals coalesce into one frame; unlike the resize debounce,
-   *  this is not a time guess and never repeats on its own. */
-  scheduleVisibleFit() {
-    if (this.stopped || this.visibleFitFrame !== null) {
+  /** Re-derives the default pitch from the phone breakpoint (#5492). A real
+   *  crossing re-assigns xterm's fontSize — its option setter re-measures cell
+   *  metrics synchronously — then refits on the next painted frame, where the
+   *  changed grid goes out as an ordinary OpResize. The size guard keeps a
+   *  repeated call from scheduling a no-op fit. */
+  applyDeviceFontSize() {
+    const size = terminalFontSize(this.phone.matches);
+    if (this.term.options.fontSize === size) {
       return;
     }
-    this.visibleFitFrame = window.requestAnimationFrame(() => {
+    this.diag("sig-font", { size });
+    this.term.options.fontSize = size;
+    this.scheduleVisibleFit();
+  }
+  /** Fits on the next painted frame, after visibility/layout changes have settled.
+   *  Repeated activation signals coalesce into one scheduled attempt; unlike the
+   *  resize debounce, this is not a time guess and never repeats on its own.
+   *
+   *  The attempt is delivered two ways: the frame, and a timer armed beside it.
+   *  A page the compositor has parked — exactly what a stranded multi-client pane
+   *  looks like, with a peer's tab holding the screen — starves rAF outright, and
+   *  a frame that never fires would leave visibleFitFrame set forever, coalescing
+   *  every later activation into a no-op. The timer still fires on that page, so
+   *  the reclaim cannot be lost with the frame. */
+  scheduleVisibleFit() {
+    if (this.stopped) {
+      return;
+    }
+    this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
+    this.queueVisibleFit();
+  }
+  /** Arms the delivery pair. The frame side is RE-armed, not trusted: an armed
+   *  handle is only a promise — the callback can already have been eaten by a
+   *  parked epoch, leaving a latched handle that would suppress every later
+   *  trigger — the strand. cancelAnimationFrame on a dead handle is a no-op,
+   *  and re-requesting a live one just moves the fit to the next frame. The
+   *  timer side coalesces: one live timer is enough to verify the frame. */
+  queueVisibleFit() {
+    if (this.stopped) {
+      return;
+    }
+    this.diag("arm-pair", { attempts: this.visibleFitAttempts });
+    const epoch = this.fitEpoch;
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
+    }
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
+    if (this.visibleFitTimer === null) {
+      this.visibleFitTimer = window.setTimeout(() => this.onVisibleFit(false, epoch), VISIBLE_FIT_TIMER_MS);
+    }
+  }
+  /** Arms ONLY the frame probe — the wake detector for a resize this page is
+   *  not allowed to write yet. A parked or hidden page defers rAF until it
+   *  paints again, so a queued frame costs nothing while withheld and its
+   *  delivery IS the reactivation. The timer twin is never armed here: on a
+   *  withheld write its delivery can change nothing — it would fit, suppress,
+   *  and re-arm forever, a perpetual 250ms poll on a dormant page.
+   *
+   *  The probe carries a fit budget too: a transient measurement bail on the
+   *  wake frame must retry through the delivery pair like any scheduled fit.
+   *  Seeding here covers the arms that happen outside a fit — a suppressed
+   *  force-send on a parked page — where no budget is running; a fit that
+   *  withholds mid-flight instead preserves its own, because onVisibleFit no
+   *  longer zeroes the attempts while a probe is armed. Without either, the
+   *  first wake bail decremented below zero and stranded the owed write until
+   *  an unrelated activation signal. A live budget is left alone: the probe
+   *  borrows it rather than extending it. */
+  armWakeProbe() {
+    if (this.stopped) {
+      return;
+    }
+    this.diag("arm-wake");
+    if (this.visibleFitAttempts <= 0) {
+      this.visibleFitAttempts = VISIBLE_FIT_MAX_ATTEMPTS;
+    }
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
+    }
+    const epoch = this.fitEpoch;
+    this.visibleFitFrame = window.requestAnimationFrame(() => this.onVisibleFit(true, epoch));
+  }
+  /** Whichever of the twin triggers delivers first runs the fit and drops the
+   *  other. The channel the delivery arrived on is the parked detector: the
+   *  timer only wins when the frame armed beside it starved, so a timer
+   *  delivery marks the page parked and this fit writes nothing. A fit that
+   *  still cannot measure the host retries within the attempt budget — a
+   *  transient bail used to be FINAL, which is how one bad instant could strand
+   *  the pane on a peer's grid permanently. */
+  onVisibleFit(deliveredByFrame, epoch) {
+    if (epoch !== this.fitEpoch) {
+      this.diag("stale-fit", { epoch, fitEpoch: this.fitEpoch });
+      return;
+    }
+    this.parked = !deliveredByFrame;
+    if (this.visibleFitTimer !== null) {
+      window.clearTimeout(this.visibleFitTimer);
+      this.visibleFitTimer = null;
+    }
+    if (this.visibleFitFrame !== null) {
+      window.cancelAnimationFrame(this.visibleFitFrame);
       this.visibleFitFrame = null;
-      this.fitVisibleHost();
-    });
+    }
+    if (this.stopped) {
+      return;
+    }
+    const settled = this.fitVisibleHost();
+    this.diag("fire", { ch: deliveredByFrame ? "raf" : "timer", ok: settled });
+    if (settled || --this.visibleFitAttempts <= 0 || this.container.isConnected === false) {
+      if (this.visibleFitFrame === null) {
+        this.visibleFitAttempts = 0;
+      }
+      return;
+    }
+    this.queueVisibleFit();
   }
   /** Drops activation work queued before a direct user scroll. Leaving that frame
    * alive lets it run after the input fit and rebase the restore onto the new user
    * revision, which makes the first gesture appear inert. */
   cancelVisibleFitFrame() {
+    this.diag("cancel");
+    this.visibleFitAttempts = 0;
+    if (this.visibleFitTimer !== null) {
+      window.clearTimeout(this.visibleFitTimer);
+      this.visibleFitTimer = null;
+    }
     if (this.visibleFitFrame === null) {
       return;
     }
@@ -10734,32 +12461,45 @@ var AttachTerminal = class {
   /** Reconciles xterm's grid with this host only when the host is measurable and the
    *  FitAddon proposes a real change. A peer-owned MsgResize remains authoritative
    *  while this client is inactive; activation/wheel makes this client the newest
-   *  writer once, without a resize-echo ping-pong between visible clients. */
+   *  writer once, without a resize-echo ping-pong between visible clients.
+   *
+   *  Returns whether the pane reached a settled answer — measured the host and
+   *  either fit or decided no fit was due. False means the measurement itself
+   *  failed (xterm metrics mid-invalidation, the element mid-move, a detach
+   *  between proposal and fit): a transient the scheduled path retries within
+   *  its attempt budget. A zero-size pane reports settled — it is genuinely
+   *  hidden, and the intersection observer already owns refitting it when it
+   *  comes back. */
   fitVisibleHost() {
     if (this.stopped) {
-      return;
+      return true;
+    }
+    const host = { width: this.container.clientWidth, height: this.container.clientHeight };
+    this.diag("fit", { w: host.width, h: host.height });
+    if (host.width <= 0 || host.height <= 0) {
+      return true;
     }
     let proposed;
     try {
       proposed = this.fit.proposeDimensions();
     } catch {
-      return;
+      return false;
     }
-    const host = { width: this.container.clientWidth, height: this.container.clientHeight };
-    if (!hasVisibleTerminalGeometry(host, proposed)) {
-      return;
+    if (proposed === void 0) {
+      return false;
     }
     const needsFit = shouldRefitVisibleTerminal(host, { rows: this.term.rows, cols: this.term.cols }, proposed);
     if (needsFit) {
       try {
         this.fit.fit();
       } catch {
-        return;
+        return false;
       }
-      this.sendResize(this.term.rows, this.term.cols, false);
     }
+    this.sendResize(this.term.rows, this.term.cols, false);
     this.scheduleViewportRestore(this.term.rows, this.term.cols);
     this.connectAfterInitialFit();
+    return true;
   }
   /** Restores the pre-peer reading position after xterm has rendered its new grid.
    *  resize() schedules the buffer reflow: reading baseY synchronously after fit can
@@ -10774,6 +12514,7 @@ var AttachTerminal = class {
     const scheduledUserScroll = this.userScrollRevision;
     this.viewportRestoreFrame = window.requestAnimationFrame(() => {
       this.viewportRestoreFrame = null;
+      this.diag("vp-fire", { r: rows, c: cols });
       if (this.stopped || this.term.rows !== rows || this.term.cols !== cols) {
         return;
       }
@@ -10813,55 +12554,197 @@ var AttachTerminal = class {
     this.pendingViewport = null;
   }
   scheduleFit() {
+    this.diag("arm-ro");
+    const epoch = this.fitEpoch;
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
     }
     this.resizeTimer = window.setTimeout(() => {
       this.resizeTimer = null;
-      if (this.stopped) {
+      this.diag("fire-ro");
+      if (this.stopped || epoch !== this.fitEpoch) {
         return;
       }
-      this.fitVisibleHost();
+      if (!this.fitVisibleHost()) {
+        this.scheduleVisibleFit();
+      }
     }, RESIZE_DEBOUNCE_MS);
   }
   /** Sends an OpResize for the given size unless it's unchanged. `force` re-sends
-   *  even an unchanged size (used on connect to (re)assert our size to the server). */
+   *  even an unchanged size (used on connect to (re)assert our size to the server).
+   *  A parked page never writes the shared grid: its fit still runs so xterm's
+   *  DOM stays honest, but no OpResize may leave — an unpainted page's resize
+   *  cannot be an activation, and it must not steal a live visible peer's grid.
+   *  document.visibilityState covers hidden pages; `parked` covers occluded
+   *  pages that still report 'visible' while their frames starve.
+   *
+   *  An owed write re-arms only a channel that can change its outcome.
+   *  Withheld on a parked/hidden page, that is the frame probe alone — its
+   *  delivery IS the reactivation, and it costs nothing while queued. The
+   *  timer twin is never armed for a withheld write (each tick would just
+   *  fit-and-withhold again — a perpetual poll), and a dead socket arms
+   *  nothing at all: the connect path force-sends the current size on open.
+   *  lastRows/lastCols are only credited once send() reports the frame
+   *  actually left — crediting a dropped write would erase the divergence
+   *  marker and silence every later attempt (the phantom-sent strand). */
   sendResize(rows, cols, force) {
     if (rows <= 0 || cols <= 0) {
       return;
     }
-    if (!force && rows === this.lastRows && cols === this.lastCols) {
+    if (this.parked === null) {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "unclassified" });
       return;
     }
-    this.lastRows = rows;
-    this.lastCols = cols;
-    this.send(encode(resizeFrame(rows, cols)));
+    if (this.parked || typeof document !== "undefined" && document.visibilityState !== "visible") {
+      this.owedForceResize ||= force;
+      this.diag("send", { r: rows, c: cols, f: force, out: "withheld" });
+      this.retryOwedResize(rows, cols);
+      return;
+    }
+    force ||= this.owedForceResize;
+    if (!force && rows === this.lastRows && cols === this.lastCols) {
+      this.diag("send", { r: rows, c: cols, f: force, out: "dedupe" });
+      return;
+    }
+    if (this.send(encode(resizeFrame(rows, cols)))) {
+      this.lastRows = rows;
+      this.lastCols = cols;
+      this.owedForceResize = false;
+      this.diag("send", { r: rows, c: cols, f: force, out: "wire" });
+      return;
+    }
+    this.diag("send", { r: rows, c: cols, f: force, out: "dropped" });
+  }
+  /** Keeps the wake probe armed while a resize is owed — withheld by a
+   *  parked/hidden page. Self-limiting: the check re-reads the divergence,
+   *  so a converged grid stops re-arming — UNLESS the owed write is a claim,
+   *  which has no wire-visible effect to converge against and must still
+   *  reach the broker (owedForceResize). Re-arms ONLY the frame probe —
+   *  the channel whose delivery can change the outcome; arming the timer
+   *  would just fit-and-withhold again on every tick. */
+  retryOwedResize(rows, cols) {
+    if (this.owedForceResize || rows !== this.lastRows || cols !== this.lastCols) {
+      this.armWakeProbe();
+    }
   }
   /** Applies the server's authoritative size to xterm without echoing it back out
    *  as an OpResize (which would ping-pong). Records it as our last-known size so a
    *  later identical local fit doesn't re-send. */
   applyEchoedSize(rows, cols) {
+    this.diag("echo", { r: rows, c: cols });
     this.lastRows = rows;
     this.lastCols = cols;
-    if (rows !== this.term.rows || cols !== this.term.cols) {
-      if (this.pendingViewport === null) {
-        const buffer = this.term.buffer.active;
-        const atBottom = buffer.viewportY >= buffer.baseY;
-        let marker = null;
-        if (!atBottom) {
-          try {
-            marker = this.term.registerMarker(viewportMarkerOffset(buffer));
-          } catch {
-          }
-        }
-        this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
-      }
-      this.cancelViewportRestoreFrame();
-      try {
-        this.term.resize(cols, rows);
-      } catch {
-      }
+    const admitted = this.admittedEcho;
+    this.admittedEcho = true;
+    if (rows === this.term.rows && cols === this.term.cols) {
+      return;
     }
+    if (this.pendingViewport === null) {
+      const buffer = this.term.buffer.active;
+      const atBottom = buffer.viewportY >= buffer.baseY;
+      let marker = null;
+      if (!atBottom) {
+        try {
+          marker = this.term.registerMarker(viewportMarkerOffset(buffer));
+        } catch {
+        }
+      }
+      this.pendingViewport = { marker, line: buffer.viewportY, atBottom };
+      this.diag("vp-cap", { atBottom });
+    }
+    if (this.container.clientWidth <= 0 || this.container.clientHeight <= 0) {
+      this.diag("echo-hidden", { r: rows, c: cols });
+      this.applyForeignEchoToEmulator(rows, cols);
+      return;
+    }
+    if (!admitted) {
+      this.diag("echo-admit", { r: rows, c: cols });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    const now = Date.now();
+    const key = `${rows}x${cols}`;
+    const last = this.contestedEchoes.get(key);
+    if (last === void 0 || now - last >= FOREIGN_ECHO_YIELD_MS) {
+      for (const [k, at] of this.contestedEchoes) {
+        if (now - at >= FOREIGN_ECHO_YIELD_MS) {
+          this.contestedEchoes.delete(k);
+        }
+      }
+      this.contestedEchoes.set(key, now);
+      this.diag("echo-contest", { key, dt: last === void 0 ? -1 : Math.round(now - last) });
+      if (!this.reassertHostFit()) {
+        this.applyForeignEchoToEmulator(rows, cols);
+      }
+      return;
+    }
+    this.diag("echo-yield", { key, dt: Math.round(now - last) });
+    this.cancelVisibleFitFrame();
+    this.fitEpoch += 1;
+    this.owedForceResize = false;
+    this.applyForeignEchoToEmulator(rows, cols);
+  }
+  /** Applies a foreign grid the pane has accepted as authoritative — the
+   *  yielded concession, a pane too hidden to contest, or the transient
+   *  apply while an unmeasurable host's reclaim retries through the pair. A
+   *  contested echo never reaches this: reassertHostFit refits the emulator
+   *  in the same task, so resizing here would only churn the buffer. */
+  applyForeignEchoToEmulator(rows, cols) {
+    this.cancelViewportRestoreFrame();
+    try {
+      this.term.resize(cols, rows);
+    } catch {
+    }
+  }
+  /** Re-asserts this host's fit after a foreign echo moved the emulator — in
+   *  the same task, not on a scheduled frame. A measurable visible host owns
+   *  its grid, so the emulator is refit before the echo handler returns and
+   *  the foreign size is never painted: a grid that does not fit its host is
+   *  not merely ugly for a frame, it is a lie anything can read (the #6215
+   *  flake sampled one as this pane's own baseline). A host that cannot be
+   *  measured at this instant — xterm's metrics mid-invalidation, the element
+   *  mid-move — falls back to the scheduled-fit pair, which retries within
+   *  its attempt budget like any other failed measurement.
+   *
+   *  The wire reclaim is a different matter: a stale `parked === false`
+   *  cannot clear it. Every flag-clearing signal is trusted input or a
+   *  rendering-step delivery — neither can arrive on an occluded page — but
+   *  a resize echo is a NETWORK event and can land exactly there, where
+   *  visibilityState still reads 'visible' and frames have already starved.
+   *  Writing on that stale 'live' would resize the shared PTY out from under
+   *  the active peer — the violation the parked latch exists to prevent. So
+   *  a `false` reading is downgraded to unclassified before the fit: the
+   *  local refit still runs at once, while the write defers to the delivery
+   *  pair, whose first delivery classifies the page and flushes whatever is
+   *  owed (a starved twin marks the page parked and the wake probe alone
+   *  owns the flush — never a timer poll). */
+  reassertHostFit() {
+    this.diag("reassert", { parked: this.parked });
+    if (this.parked === false) {
+      this.parked = null;
+    }
+    const settled = this.fitVisibleHost();
+    if (!settled || this.parked === null) {
+      this.scheduleVisibleFit();
+    }
+    return settled;
+  }
+  /** Appends one #6964 trace entry when the page opted in — see the module
+   *  header above. Every arm, delivery, decision and write of the resize
+   *  machinery funnels here so a late OpResize names its producer. */
+  diag(ev, d) {
+    const w = globalThis.window;
+    if (w === void 0 || w.__afTermDiag !== true) {
+      return;
+    }
+    const trace = w.__afTermTrace ?? (w.__afTermTrace = []);
+    if (trace.length >= TERM_DIAG_LIMIT) {
+      return;
+    }
+    trace.push({ t: holdClockMs(), id: this.diagId, ev, d, site: termDiagSite() });
   }
   /** Writes a frame if the socket can carry one right now. Returns whether it
    *  went out, so the ONE caller whose payload must not be lost — typed input —
@@ -10901,7 +12784,7 @@ var AttachTerminal = class {
       return;
     }
     if (!this.pendingInput.push(frame)) {
-      this.flashNotice("Terminal disconnected \u2014 typing was not delivered");
+      flashNotice("Terminal disconnected \u2014 typing was not delivered");
       return;
     }
     this.noteQueuedInput(text);
@@ -10920,7 +12803,7 @@ var AttachTerminal = class {
       return;
     }
     if (!this.pendingInput.push(frame)) {
-      this.flashNotice("Terminal disconnected \u2014 typing was not delivered");
+      flashNotice("Terminal disconnected \u2014 typing was not delivered");
     }
   }
   /** Hands the PTY everything typed while the socket was down, in order, then
@@ -11021,19 +12904,7 @@ var AttachTerminal = class {
    *  ancestor. Its component class resolves entirely through the app's semantic
    *  tokens, so it follows the active light/dark/custom theme. */
   flashCopyHint() {
-    this.flashNotice("Copy failed \u2014 clipboard unavailable");
-  }
-  /** The toast itself, for any condition that must not pass silently. */
-  flashNotice(message) {
-    try {
-      const hint = document.createElement("div");
-      hint.className = "af-copy-hint";
-      hint.textContent = message;
-      hint.setAttribute("role", "alert");
-      document.body.appendChild(hint);
-      window.setTimeout(() => hint.remove(), 2500);
-    } catch {
-    }
+    flashNotice("Copy failed \u2014 clipboard unavailable");
   }
 };
 
@@ -11069,7 +12940,7 @@ function openAccountLogin(opts) {
   const note = h(
     "p",
     { class: "af-assistant-note" },
-    `Running ${login.program} on the daemon host with this account's credential directory. af never reads the credential. The pane prints a URL and a device code \xB7 sign in on any device, then paste the code back here.`
+    `Running ${login.program} on the daemon host with this account's credential directory. af never handles your sign-in. The pane prints a URL and a device code \xB7 sign in on any device, then paste the code back here.`
   );
   const termHost2 = h("div", { class: "af-assistant-term" });
   const body = h("div", { class: "af-assistant-body" }, note, termHost2);
@@ -11274,6 +13145,12 @@ function openConfigAssistant(opts) {
   return { close };
 }
 
+// src/move_modal_slot.ts
+var MOVE_DIALOG_FAILED = "Couldn't load the move dialog \u2014 check the connection and click again to retry.";
+function moveModalLoader(load = () => importLazyChunk("./lazy/move-modal.js")) {
+  return chunkLoader(load);
+}
+
 // src/events.ts
 var BACKOFF_BASE_MS2 = 500;
 var BACKOFF_MAX_MS2 = 1e4;
@@ -11372,8 +13249,8 @@ var EventStream = class {
       return;
     }
     this.ws = null;
-    this.cb.onStatus("reconnecting");
     const delay2 = Math.min(BACKOFF_BASE_MS2 * 2 ** this.retry, BACKOFF_MAX_MS2);
+    this.cb.onStatus("reconnecting", Date.now() + delay2);
     this.retry += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -11387,12 +13264,6 @@ var EventStream = class {
     }
   }
 };
-
-// src/handoff_accounts.ts
-function handoffAccountChoices(accounts, agent, currentAccount = "") {
-  const rows = accountChoices(accounts, agent);
-  return accounts.entries.filter((entry) => entry.agent === agent && entry.name !== currentAccount && !entry.registration_only).map((entry) => ({ ...rows.find((row) => row.value === entry.name), logged_in: entry.logged_in }));
-}
 
 // src/account_selection.ts
 var AccountSelection = class {
@@ -11420,45 +13291,6 @@ var AccountSelection = class {
     return this.picked && this.value !== AMBIENT_ACCOUNT;
   }
 };
-
-// src/backends.ts
-var REPO_DEFAULT = "";
-function backendChoices(catalog) {
-  if (catalog === null) {
-    return [{ value: REPO_DEFAULT, label: "Repo default", status: "available", reason: "" }];
-  }
-  const choices = [
-    {
-      value: REPO_DEFAULT,
-      // "Repo default" with no parenthetical when the daemon reports no default:
-      // that is the misconfigured case, where naming a backend would be inventing
-      // one. The reason says what is wrong with the key.
-      label: catalog.default === "" ? "Repo default" : `Repo default (${catalog.backends.find((opt) => opt.name === catalog.default)?.label ?? catalog.default})`,
-      // Taken from the daemon, not inferred here. A repo whose declared default is
-      // broken resolves to that broken backend and FAILS — it does not quietly run
-      // local — so the default is not automatically a safe harbour.
-      status: catalog.default_status,
-      reason: catalog.default_status === "available" ? "" : catalog.default_reason ?? ""
-    }
-  ];
-  for (const opt of catalog.backends) {
-    choices.push({
-      value: opt.name,
-      label: opt.label,
-      status: opt.status,
-      reason: opt.status === "available" ? "" : opt.reason ?? ""
-    });
-  }
-  return choices;
-}
-function backendNotice(choices, selected) {
-  const choice = choices.find((c) => c.value === selected);
-  return choice === void 0 ? "" : choice.reason;
-}
-function backendSelectable(choices, selected) {
-  const choice = choices.find((c) => c.value === selected);
-  return choice === void 0 || choice.status === "available";
-}
 
 // src/dirpicker.ts
 var INITIAL_PICKER_STATE = { listing: null, error: null, loading: false };
@@ -11650,32 +13482,28 @@ function directoryPicker(callbacks) {
 
 // src/programs.ts
 var PROGRAM_REPO_DEFAULT = "";
-function programChoices(catalog, keep = "") {
+function notFound(catalog, name) {
+  return catalog?.programs.some((p) => p.name === name && p.not_found === true) ?? false;
+}
+function programLabel(catalog, name) {
+  return notFound(catalog, name) ? `${name} (not on PATH)` : name;
+}
+function programChoices(catalog, keep = "", marked = false) {
+  const marks = marked ? catalog : null;
   const choices = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default})`
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " \xB7 not on PATH" : ""})`
     }
   ];
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: opt.name });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
   const extra = keep.trim();
   if (extra !== "" && !choices.some((c) => c.value === extra)) {
     choices.push({ value: extra, label: extra });
-  }
-  return choices;
-}
-function handoffAgentChoices(catalog, current) {
-  const cur = current.trim();
-  const choices = [];
-  for (const opt of catalog?.programs ?? []) {
-    if (opt.name === cur) {
-      continue;
-    }
-    choices.push({ value: opt.name, label: opt.name });
   }
   return choices;
 }
@@ -11692,6 +13520,7 @@ function asForm(card, onSubmit) {
     onSubmit();
   });
 }
+var IN_PLACE_HINT = "No worktree \xB7 the session works on the checkout's current branch";
 function newSessionModal(projects, defaultProject2, callbacks) {
   const { handle, body, confirmBtn } = modalChrome({
     title: "New session",
@@ -11726,6 +13555,9 @@ function newSessionModal(projects, defaultProject2, callbacks) {
   const backendHint = h("p", { class: "af-modal-hint af-backend-hint" });
   backendHint.setAttribute("role", "status");
   let choices = backendChoices(null);
+  const inPlaceBox = h("input", { type: "checkbox" });
+  inPlaceBox.setAttribute("aria-label", "Work in the project checkout");
+  const inPlaceHint = h("p", { class: "af-modal-hint af-inplace-hint" }, IN_PLACE_HINT);
   const accountSelect = h("select", { class: "af-input" });
   accountSelect.setAttribute("aria-label", "Account");
   const accountHint = h("p", { class: "af-modal-hint af-account-hint" });
@@ -11745,12 +13577,15 @@ function newSessionModal(projects, defaultProject2, callbacks) {
     accountHint.textContent = accountNotice(accountRows, accountSelect.value);
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
+    } else if (accountSelection.namedChoicePending && !programsPending && accounts !== null && !accountsFailed && programCatalog !== null && !accountAgentFor(programSelect.value, programCatalog)) {
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select) => (select.selectedOptions[0]?.textContent ?? "Loading\u2026").replace(/^Repo default \((.*)\)$/, "$1 (default)").replace(/^Use configured default \((.*)\)$/, "$1 (default)");
     const accountNeedsChoice = !!accountHint.textContent || accountSelection.picked || accountRows.length > 2 && !accountDefaultFor(accounts, accountAgentFor(programSelect.value, programCatalog));
     defaults.setSummary([
       `Program: ${choiceLabel(programSelect)}`,
       `Backend: ${choiceLabel(backendSelect)}`,
+      ...inPlaceBox.checked ? ["Project checkout"] : [],
       ...accountNeedsChoice ? [] : [`Account: ${choiceLabel(accountSelect)}`]
     ]);
     const accountParent = accountNeedsChoice ? accountSlot : defaults.body;
@@ -11761,7 +13596,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       if (ownsFocus) focused.focus();
     }
     accountSlot.hidden = !accountNeedsChoice;
-    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT) defaults.el.open = true;
+    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT || inPlaceBox.checked) defaults.el.open = true;
     confirmBtn.disabled = busy || projects.length === 0 || !backendSelectable(choices, backendSelect.value) || !accountSelectable(accountRows, accountSelect.value) || (accounts === null || programsPending || !accountAgentFor(programSelect.value, programCatalog)) && accountSelection.namedChoicePending;
   };
   const chromeSetBusy = handle.setBusy.bind(handle);
@@ -11819,7 +13654,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       }
       programsPending = false;
       programCatalog = catalog;
-      programs = programChoices(catalog);
+      programs = programChoices(catalog, "", true);
       renderPrograms();
     }).catch(() => {
       if (seq !== loadSeq) {
@@ -11866,10 +13701,13 @@ function newSessionModal(projects, defaultProject2, callbacks) {
   projectSelect.addEventListener("change", () => loadCatalogsFor(projectSelect.value));
   const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Initial prompt (optional)", rows: 3 });
   promptArea.setAttribute("aria-label", "Initial prompt");
+  inPlaceBox.addEventListener("change", syncSubmitState);
   defaults.body.append(
     field("Program", programSelect),
     field("Backend", backendSelect),
     backendHint,
+    h("label", { class: "af-check-row" }, inPlaceBox, h("span", {}, "Work in the project checkout")),
+    inPlaceHint,
     accountBlock
   );
   body.append(field("Title", titleInput), field("Project", projectSelect), field("Prompt", promptArea), accountSlot, defaults.el);
@@ -11907,148 +13745,32 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       backend: backendSelect.value,
       // AMBIENT_ACCOUNT ("") when the user did not choose — createSession then omits
       // `account` entirely and the daemon applies its default, if any (#3844).
-      account: accountSelect.value
+      // The select DISPLAYS that default once the registry lands, but a
+      // preselect is not a choice: only a deliberate pick may travel as an
+      // explicit account, or off-box backends see the default as a user
+      // request and refuse the create outright (#6695).
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT,
+      inPlace: inPlaceBox.checked
     });
   });
   queueMicrotask(() => titleInput.focus());
   return handle;
 }
-function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: `Hand off ${sessionTitle}`,
-    confirmLabel: "Hand off",
-    confirmClass: "af-primary",
-    onCancel: callbacks.onCancel
-  });
-  let accounts = { entries: [], agents: [] };
-  let accountsLoaded = !callbacks.loadAccounts;
-  let accountsFailed = false;
-  const resolvedAgent = (agent) => accounts.resolved_agents?.[agent] ?? agent;
-  const scopableTarget = (agent) => accountsFailed || accountAgentSupported(accounts, resolvedAgent(agent));
-  const isCurrentAgent = (agent) => handoffTargetIsCurrent(currentAgent, agent, resolvedAgent(agent), recordedProgram);
-  const requiresAccount = (agent) => isCurrentAgent(agent) || !!callbacks.currentAccount && scopableTarget(agent);
-  let accountRows = [];
-  const accountHint = h("p", { class: "af-modal-hint af-account-hint", role: "status" });
-  const accountSelect = h("select", { class: "af-input" });
-  accountSelect.setAttribute("aria-label", "New account");
-  const syncAccountSelection = () => {
-    const target = agentSelect.value;
-    const resolved = resolvedAgent(target);
-    accountHint.textContent = callbacks.currentAccount && !scopableTarget(target) ? resolved !== target ? `${target} launches ${resolved}, which cannot carry an account \u2014 the "${callbacks.currentAccount}" scope is dropped on handoff.` : `${target} cannot carry an account \u2014 the "${callbacks.currentAccount}" scope is dropped on handoff.` : (resolved !== "" && resolved !== target ? `${target} launches ${resolved} \u2014 the account must be a ${resolved} account. ` : "") + (accountRows.find((choice) => choice.value === accountSelect.value)?.note ?? "");
-    confirmBtn.disabled = !accountsLoaded || !agentSelect.value || requiresAccount(agentSelect.value) && !accountSelect.value;
-  };
-  const refreshAccounts2 = () => {
-    const agent = agentSelect.value;
-    const choices = handoffAccountChoices(
-      accounts,
-      resolvedAgent(agent),
-      isCurrentAgent(agent) ? callbacks.currentAccount : ""
-    );
-    accountRows = choices;
-    accountSelect.replaceChildren();
-    if (!requiresAccount(agent)) accountSelect.append(h("option", { value: "" }, "Ambient identity"));
-    else if (!choices.some((choice) => choice.logged_in)) accountSelect.append(h("option", { value: "" }, "Choose an account"));
-    for (const choice of choices) accountSelect.append(h("option", { value: choice.value }, choice.label));
-    const fallback = accounts.defaults?.[resolvedAgent(agent)];
-    const selected = choices.find((choice) => choice.value === fallback && choice.logged_in) ?? (requiresAccount(agent) ? choices.find((choice) => choice.logged_in) : void 0);
-    accountSelect.value = selected?.value ?? "";
-    accountSelect.disabled = choices.length === 0;
-    syncAccountSelection();
-  };
-  const agentSelect = h("select", { class: "af-input" });
-  agentSelect.setAttribute("aria-label", "New agent");
-  confirmBtn.disabled = true;
-  let catalogChoices = null;
-  const renderChoices = (choices) => {
-    agentSelect.replaceChildren();
-    for (const choice of choices) {
-      agentSelect.append(h("option", { value: choice.value }, choice.label));
-    }
-    confirmBtn.disabled = choices.length === 0;
-  };
-  const refreshAgentChoices = () => {
-    if (catalogChoices === null || !accountsLoaded) return;
-    const hasAccount = (agent) => handoffAccountChoices(
-      accounts,
-      resolvedAgent(agent),
-      isCurrentAgent(agent) ? callbacks.currentAccount : ""
-    ).length > 0;
-    const currentTarget = handoffSameAgentTarget(
-      catalogChoices.map((choice) => choice.value),
-      currentAgent,
-      recordedProgram,
-      accounts.resolved_agents
-    );
-    const choices = catalogChoices.filter((choice) => !isCurrentAgent(choice.value) && (!callbacks.currentAccount || hasAccount(choice.value) || resolvedAgent(choice.value) !== "" && !scopableTarget(choice.value)));
-    if (accountsLoaded && !accountsFailed && currentTarget && hasAccount(currentTarget)) {
-      choices.unshift({ value: currentTarget, label: currentTarget + " (another account)" });
-    }
-    const previous = agentSelect.value;
-    renderChoices(choices);
-    if (choices.some((choice) => choice.value === previous)) agentSelect.value = previous;
-    refreshAccounts2();
-    if (accountsLoaded) handle.setError(choices.length === 0 ? callbacks.currentAccount ? "No registered target account is available to hand off to." : "No other agent is available to hand off to." : null);
-  };
-  body.append(
-    field("New agent", agentSelect),
-    field("New account", accountSelect),
-    accountHint,
-    h(
-      "p",
-      { class: "af-modal-text" },
-      "Start a new agent with a summary. Keep the worktree and branch."
-    )
-  );
-  void callbacks.loadPrograms().then((catalog) => {
-    catalogChoices = handoffAgentChoices(catalog, "");
-    refreshAgentChoices();
-  }).catch(() => {
-    renderChoices([]);
-    handle.setError("Could not load the agent list. Try again.");
-  });
-  agentSelect.addEventListener("change", refreshAccounts2);
-  accountSelect.addEventListener("change", syncAccountSelection);
-  if (callbacks.loadAccounts) {
-    void callbacks.loadAccounts().then((result) => {
-      accounts = result;
-      accountsLoaded = true;
-      refreshAgentChoices();
-    }).catch(() => {
-      accountsLoaded = true;
-      accountsFailed = true;
-      refreshAgentChoices();
-      handle.setError(callbacks.currentAccount ? "Could not load accounts. Try again to choose a registered target account." : "Could not load accounts. You can still hand off to another agent using its ambient identity.");
-    });
+function keptBranchNote(kept) {
+  if (kept?.name) {
+    return `Branch '${kept.name}' is checked out in the worktree and af does not own it \xB7 the branch and its commits are kept in the repo.`;
   }
-  const card = handle.el.firstElementChild;
-  asForm(card, () => {
-    const target = agentSelect.value;
-    if (target === "") {
-      handle.setError("Pick an agent to hand off to.");
-      return;
-    }
-    handle.setError(null);
-    if (!accountsLoaded || requiresAccount(target) && !accountSelect.value) {
-      handle.setError("Pick another registered account.");
-      return;
-    }
-    callbacks.onSubmit(target, accountSelect.value);
-  });
-  queueMicrotask(() => agentSelect.focus());
-  return handle;
-}
-function handoffTargetIsCurrent(currentAgent, target, resolved, recordedProgram) {
-  if (resolved !== "") {
-    return currentAgent !== "" && resolved === currentAgent;
+  if (kept?.unreadable) {
+    return "Could not read the worktree's current branch \xB7 a branch you created there, and its commits, would be kept in the repo.";
   }
-  return recordedProgram !== "" && recordedProgram === target;
-}
-function handoffSameAgentTarget(catalogValues, currentAgent, recordedProgram, resolvedAgents) {
-  const matched = catalogValues.find((value) => handoffTargetIsCurrent(currentAgent, value, resolvedAgents?.[value] ?? value, recordedProgram));
-  if (matched !== void 0) return matched;
-  return resolvedAgents === void 0 ? currentAgent : void 0;
+  return "";
 }
 function deletionConfirmationBody(opts) {
+  const base = deletionBaseBody(opts);
+  const kept = opts.offBox || opts.externalWorktree ? "" : keptBranchNote(opts.keptBranch);
+  return kept ? `${base} ${kept}` : base;
+}
+function deletionBaseBody(opts) {
   if (opts.archived && opts.offBox) {
     return "Permanently deletes the session record. Its branch stays published from the archive. Restore instead to use the session again.";
   }
@@ -12075,7 +13797,7 @@ function confirmModal(opts) {
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime."
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime."
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
@@ -12120,57 +13842,42 @@ function confirmModal(opts) {
       if (message && card.isConnected) confirmBtn.focus();
     };
   }
-  let acknowledgment;
-  if (opts.action === "kill" && opts.isRoot) {
-    body.append(h(
-      "p",
-      { class: "af-modal-text af-modal-danger" },
-      `\u201C${opts.sessionTitle}\u201D is the daemon-managed root agent. Deleting it stops scheduled and watch-task delivery to it until it self-heals (usually about two minutes) or you restart the daemon.`
-    ));
-    acknowledgment = h("input", { type: "checkbox", class: "af-config-check", required: true });
-    body.append(h("label", { class: "af-modal-text" }, acknowledgment, " I understand that deleting this root session interrupts task delivery."));
-  }
   asForm(card, () => {
-    if (acknowledgment && !acknowledgment.checked) {
-      handle.setError("Acknowledge the interruption to root task delivery before deleting this session.");
-      return;
-    }
     handle.setError(null);
     opts.onConfirm();
   });
-  if (acknowledgment) {
-    const checkbox = acknowledgment;
-    const focusAcknowledgment = () => {
-      if (card.isConnected) (checkbox.disabled ? card : checkbox).focus({ preventScroll: true });
-    };
-    card.addEventListener("focus", () => {
-      if (!checkbox.disabled) focusAcknowledgment();
-    });
-    queueMicrotask(focusAcknowledgment);
-  }
   return handle;
 }
+function deleteProjectMessage(statement) {
+  if (!statement.checked) {
+    return `Could not check live sessions \u2014 ${statement.reason}. You can delete once the session counts are current.`;
+  }
+  const { sessionCount, inPlaceCount } = statement;
+  const word = sessionCount === 1 ? "session" : "sessions";
+  let message = sessionCount === 0 ? "No live sessions to archive. Remove the project; the repo stays and you can add it again." : `Archive ${sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
+  if (inPlaceCount > 0) {
+    const inPlaceWord = inPlaceCount === 1 ? "session is" : "sessions are";
+    message = `${inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
+    if (sessionCount > 0) message += ` Archive ${sessionCount} regular ${word}; restore those sessions anytime.`;
+    message += " Remove the project; the repo stays.";
+  }
+  if (sessionCount === 0 && inPlaceCount === 0) {
+    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
+  }
+  return message;
+}
 function confirmDeleteProjectModal(opts) {
-  const word = opts.sessionCount === 1 ? "session" : "sessions";
-  const { handle, body } = modalChrome({
+  const { handle, body, confirmBtn } = modalChrome({
     title: `Delete project ${opts.projectLabel}?`,
     confirmLabel: "Delete project",
     confirmClass: "af-primary",
     onCancel: opts.onCancel
   });
-  let message = opts.sessionCount === 0 ? "No live sessions to archive. Remove the project; the repo stays and you can add it again." : `Archive ${opts.sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
-  if (opts.inPlaceCount > 0) {
-    const inPlaceWord = opts.inPlaceCount === 1 ? "session is" : "sessions are";
-    message = `${opts.inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
-    if (opts.sessionCount > 0) message += ` Archive ${opts.sessionCount} regular ${word}; restore those sessions anytime.`;
-    message += " Remove the project; the repo stays.";
-  }
-  if (opts.sessionCount === 0 && opts.inPlaceCount === 0) {
-    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
-  }
-  body.append(h("p", { class: "af-modal-text" }, message));
+  body.append(h("p", { class: "af-modal-text" }, deleteProjectMessage(opts.statement)));
+  confirmBtn.disabled = !opts.statement.checked;
   const card = handle.el.firstElementChild;
   asForm(card, () => {
+    if (!opts.statement.checked) return;
     handle.setError(null);
     opts.onConfirm();
   });
@@ -12180,17 +13887,19 @@ function addProjectModal(callbacks) {
   return checkoutPathModal({
     title: "Add project",
     confirmLabel: "Add project",
-    hint: "Enter an absolute repo path on the daemon host (~ works).",
+    fieldLabel: "Repository path or git URL",
+    placeholder: "/path/to/repo  \xB7  ~/repo  \xB7  https://host/owner/repo",
+    hint: "An absolute repo path on the daemon host (~ works), or a git URL for the daemon to clone and register: https://host/owner/repo, ssh://host/owner/repo, or git@host:owner/repo.",
     ...callbacks
   });
 }
 function rebindProjectModal(opts) {
-  const { projectLabel: projectLabel2, ...shared } = opts;
+  const { projectLabel: projectLabel2, ...shared2 } = opts;
   return checkoutPathModal({
     title: `Rebind project ${projectLabel2}`,
     confirmLabel: "Rebind",
     hint: "Enter the checkout this project should track now \u2014 an absolute repo path on the daemon host (~ works).",
-    ...shared
+    ...shared2
   });
 }
 function checkoutPathModal(opts) {
@@ -12200,13 +13909,14 @@ function checkoutPathModal(opts) {
     confirmClass: "af-primary",
     onCancel: opts.onCancel
   });
+  const fieldLabel = opts.fieldLabel ?? "Repository path";
   const pathInput = h("input", {
     type: "text",
     class: "af-input",
-    placeholder: "/path/to/repo  or  ~/repo",
+    placeholder: opts.placeholder ?? "/path/to/repo  or  ~/repo",
     autocomplete: "off"
   });
-  pathInput.setAttribute("aria-label", "Repository path");
+  pathInput.setAttribute("aria-label", fieldLabel);
   const { loadDirectory, errorText: errorText2 } = opts;
   let picker = null;
   if (loadDirectory && errorText2) {
@@ -12229,7 +13939,7 @@ function checkoutPathModal(opts) {
     );
   }
   body.append(
-    field("Repository path", pathInput),
+    field(fieldLabel, pathInput),
     h(
       "p",
       { class: "af-modal-hint" },
@@ -12286,53 +13996,12 @@ function markDeliveredModal(sessionTitle, onConfirm, onCancel) {
   asForm(handle.el.firstElementChild, onConfirm);
   return handle;
 }
-
-// src/types.ts
-var Liveness = {
-  Unset: 0,
-  Running: 1,
-  Ready: 2,
-  Lost: 3,
-  Dead: 4,
-  Archived: 5,
-  LimitReached: 6
-};
-var TabKind = {
-  Agent: 0,
-  Shell: 1,
-  Process: 2,
-  /** A URL/iframe tab (no PTY): rendered as an iframe, not an xterm. A loopback
-   *  target is reverse-proxied by the daemon (/v1/webtab/...); an external URL is
-   *  iframed directly. Mirrors session.TabKindWeb (session/tab.go). */
-  Web: 3,
-  /** A VS Code editor tab (no PTY, and no URL either): a daemon-managed
-   *  per-session code-server rooted at the session's worktree, reachable only
-   *  through the daemon proxy (/v1/webtab/...). Mirrors session.TabKindVSCode
-   *  (session/tab.go) — the kind travels as a bare int, so this MUST stay in
-   *  lockstep with the Go enum. */
-  VSCode: 4,
-  /** A proposal Docs tab (no PTY, no URL): the proposal named by `proposal`.
-   *  Mirrors session.TabKindDocs (session/tab.go). */
-  Docs: 5
-};
-var InFlightOp = {
-  None: 0,
-  Creating: 1,
-  Killing: 2,
-  Archiving: 3,
-  Restoring: 4,
-  Replacing: 5,
-  Respawning: 6
-};
-var Status = {
-  Running: 0,
-  Ready: 1,
-  Loading: 2,
-  Deleting: 3,
-  Dead: 4,
-  Lost: 5,
-  Archived: 6
-};
+function voicePrivacyModal(message, onContinue, onCancel) {
+  const { handle, body } = modalChrome({ title: "Voice input", confirmLabel: "Continue", confirmClass: "af-primary", onCancel });
+  body.append(h("p", { class: "af-modal-text" }, message));
+  asForm(handle.el.firstElementChild, onContinue);
+  return handle;
+}
 
 // src/delete_tab_modal.ts
 function confirmDeleteTabModal(opts) {
@@ -12429,322 +14098,373 @@ var InstallAffordance = class {
   }
 };
 
-// src/time.ts
-function formatDuration(ms) {
-  const age = Math.max(0, ms);
-  const minute = 6e4, hour = 60 * minute, day = 24 * hour;
-  if (age < minute) return "<1m";
-  if (age < hour) return `${Math.floor(age / minute)}m`;
-  if (age < day) return `${Math.floor(age / hour)}h`;
-  return `${Math.floor(age / day)}d`;
+// src/notifications.ts
+function notifyState(env) {
+  if (env.secure && env.serviceWorker && !env.pushManager && env.standaloneProp && !env.standalone) return "home-screen";
+  if (!env.secure || !env.serviceWorker || !env.pushManager || env.permission === "unavailable") return "unsupported";
+  if (env.permission === "denied") return "blocked";
+  return env.subscribed && env.permission === "granted" ? "on" : "off";
 }
-function formatTime(value, now = /* @__PURE__ */ new Date()) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Unknown time";
-  const delta = date.getTime() - now.getTime();
-  if (Math.abs(delta) < 24 * 60 * 6e4) {
-    const duration = formatDuration(Math.abs(delta));
-    return delta >= 0 ? `in ${duration}` : `${duration} ago`;
+function base64UrlToBytes(s) {
+  const pad = "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function sameKey(have, want) {
+  if (!have) return false;
+  const a = new Uint8Array(have);
+  return a.length === want.length && a.every((b, i) => b === want[i]);
+}
+async function currentSubscription() {
+  if (!("serviceWorker" in navigator)) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return await reg?.pushManager?.getSubscription() ?? null;
+}
+async function readNotifyEnv() {
+  const nav = navigator;
+  let subscribed = false;
+  try {
+    subscribed = await currentSubscription() !== null;
+  } catch {
   }
-  return date.toLocaleString(void 0, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return {
+    secure: window.isSecureContext,
+    serviceWorker: "serviceWorker" in navigator,
+    pushManager: "PushManager" in window,
+    standaloneProp: "standalone" in nav,
+    standalone: nav.standalone === true || matchMedia("(display-mode: standalone)").matches,
+    permission: typeof Notification === "undefined" ? "unavailable" : Notification.permission,
+    subscribed
+  };
+}
+var browserDevice = {
+  env: readNotifyEnv,
+  current: currentSubscription,
+  subscribe: async (key) => (await navigator.serviceWorker.ready).pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }),
+  requestPermission: () => Notification.requestPermission(),
+  badge: setBadge
+};
+var CHOICE_KEY = "af.notifications";
+var localChoice = {
+  get: () => {
+    try {
+      const v = localStorage.getItem(CHOICE_KEY);
+      return v === "on" || v === "off" ? v : null;
+    } catch {
+      return null;
+    }
+  },
+  set: (choice) => {
+    try {
+      localStorage.setItem(CHOICE_KEY, choice);
+    } catch {
+    }
+  }
+};
+function adoptLegacyChoice(state, permission) {
+  if (state === "on") return "on";
+  if (state === "blocked" || state === "off" && permission === "granted") return "off";
+  return null;
+}
+var NotificationsControl = class {
+  constructor(opts) {
+    this.opts = opts;
+    this.device = opts.device ?? browserDevice;
+    this.choices = opts.choices ?? localChoice;
+    void this.refresh();
+  }
+  device;
+  choices;
+  state = "unsupported";
+  permission = "unavailable";
+  secure = true;
+  healed = false;
+  unconfirmed = false;
+  resubscribed = false;
+  /** Asked on this page: once per page open even when nothing can be stored. */
+  asked = false;
+  /** The turn-on in flight, so two taps never run two against one subscription. */
+  enabling = null;
+  lastView = "";
+  count = 0;
+  listener = null;
+  /** The background work refresh or a tap started, if any; tests await it. */
+  healing = Promise.resolve();
+  getState() {
+    return this.state;
+  }
+  view() {
+    return { state: this.state, unconfirmed: this.state === "on" && this.unconfirmed, secure: this.secure, choice: this.choices.get() };
+  }
+  watch(listener) {
+    this.listener = listener;
+  }
+  /** The number of sessions that need the user. Shown on the icon only while
+   *  notifications are on. */
+  setCount(count) {
+    this.count = count;
+    if (this.state === "on") this.device.badge(count);
+  }
+  /** Re-reads the state from the browser (local, no network). When this
+   *  browser is subscribed, the daemon is told about it once per app open, in
+   *  the background, so a daemon that lost it learns it back. A device whose
+   *  choice is on but holds no subscription, with permission already granted,
+   *  subscribes again without asking, once per app open. */
+  async refresh() {
+    const env = await this.device.env();
+    this.secure = env.secure;
+    this.permission = env.permission;
+    const state = notifyState(env);
+    if (this.choices.get() === null) {
+      const legacy = adoptLegacyChoice(state, env.permission);
+      if (legacy) this.choices.set(legacy);
+    }
+    this.setState(state);
+    if (this.opts.token() === null) return this.state;
+    if (this.state === "on" && !this.healed) {
+      this.healed = true;
+      this.healing = this.heal().then(
+        () => {
+          this.unconfirmed = false;
+          this.changed();
+        },
+        () => {
+          this.healed = false;
+          this.unconfirmed = true;
+          this.changed();
+        }
+      );
+    } else if (this.state === "off" && env.permission === "granted" && this.choices.get() === "on" && !this.resubscribed) {
+      this.resubscribed = true;
+      this.healing = this.quietly(Promise.resolve("granted"));
+    }
+    return this.state;
+  }
+  /** The first tap in the app (#8901): a device that never chose is asked
+   *  once. Called from a capturing click listener, so the tap still does what
+   *  it was meant to; the question is asked synchronously, before any await.
+   *  A tap on the Configuration row itself is left to the row. */
+  onTap(target) {
+    if (this.asked || this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
+    if (!this.opts.ready() || this.opts.token() === null) return;
+    if (target?.closest?.(".af-notify-row")) return;
+    this.asked = true;
+    this.choices.set("off");
+    this.healing = this.quietly(this.device.requestPermission());
+  }
+  /** Turns on from a tap without a word on screen: a refusal or a failure
+   *  leaves the state to the Configuration row. */
+  async quietly(asked) {
+    this.resubscribed = true;
+    const run = this.enable(asked);
+    this.enabling = run;
+    try {
+      await run;
+    } catch {
+    } finally {
+      this.enabling = null;
+    }
+    await this.refresh().catch(() => this.state);
+  }
+  setState(next) {
+    const was = this.state;
+    this.state = next;
+    if (next !== "on") this.unconfirmed = false;
+    if (was === "on" && next !== "on") this.device.badge(0);
+    if (next === "on") this.device.badge(this.count);
+    this.changed();
+  }
+  /** Tells the row, only when what it shows changed. */
+  changed() {
+    const v = this.view();
+    const key = `${v.state}|${v.unconfirmed}|${v.secure}|${v.choice}`;
+    if (key === this.lastView) return;
+    this.lastView = key;
+    this.listener?.();
+  }
+  /** Subscribed under the daemon's current key, and the daemon told about it,
+   *  so a lost store or a replaced key heals itself. Permission is already
+   *  granted, so re-subscribing asks nothing. */
+  async heal() {
+    const sub = await this.device.current();
+    if (!sub) return;
+    await this.send(await this.underKey(sub));
+  }
+  /** The subscription, made again under the daemon's key if it differs. */
+  async underKey(sub) {
+    const { public_key: key } = await af("NotificationsKey", {}, this.opts.token() ?? "");
+    const want = base64UrlToBytes(key);
+    if (sub && sameKey(sub.options.applicationServerKey, want)) return sub;
+    if (sub) await sub.unsubscribe();
+    return this.device.subscribe(want);
+  }
+  async send(sub) {
+    const json = sub.toJSON();
+    await af("NotificationsSubscribe", { endpoint: json.endpoint, keys: { p256dh: json.keys?.p256dh, auth: json.keys?.auth } }, this.opts.token() ?? "");
+  }
+  /** Each verb re-reads the state when it settles, so the row repaints. */
+  async settle(action) {
+    try {
+      return await action;
+    } finally {
+      await this.refresh().catch(() => this.state);
+    }
+  }
+  turnOn() {
+    if (this.enabling) return this.enabling;
+    this.resubscribed = true;
+    const asked = this.permission === "granted" ? Promise.resolve("granted") : this.device.requestPermission();
+    const run = this.settle(this.enable(asked)).finally(() => {
+      this.enabling = null;
+    });
+    this.enabling = run;
+    return run;
+  }
+  async enable(asked) {
+    const permission = await asked;
+    if (permission !== "granted") {
+      this.choices.set("off");
+      throw new Error(permission === "denied" ? "Notifications were blocked. Allow them in the browser's site settings." : "Notifications were not allowed.");
+    }
+    this.choices.set("on");
+    const sub = await this.underKey(await this.device.current());
+    try {
+      await this.send(sub);
+    } catch (err) {
+      await sub.unsubscribe().catch(() => {
+      });
+      throw err;
+    }
+    this.healed = true;
+    this.unconfirmed = false;
+    return "Notifications are on. Send a test to check this device.";
+  }
+  confirm() {
+    return this.settle(this.confirmNow());
+  }
+  turnOff() {
+    return this.settle(this.turnOffNow());
+  }
+  test() {
+    return this.settle(this.testNow());
+  }
+  async confirmNow() {
+    await this.heal();
+    this.healed = true;
+    this.unconfirmed = false;
+    return "This device is confirmed.";
+  }
+  async turnOffNow() {
+    this.choices.set("off");
+    const sub = await this.device.current();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe();
+      await af("NotificationsUnsubscribe", { endpoint }, this.opts.token() ?? "");
+    }
+    return "Notifications are off for this device.";
+  }
+  async testNow() {
+    const sub = await this.device.current();
+    if (!sub) throw new Error("This device is no longer subscribed. Turn notifications on again.");
+    const r = await af("NotificationsTest", { endpoint: sub.endpoint }, this.opts.token() ?? "");
+    if (!r.sent) throw new Error(`The test was not sent: ${r.error ?? "unknown error"}.`);
+    return "Test sent. It should arrive within a few seconds.";
+  }
+};
+var lastBadge = -1;
+function setBadge(count) {
+  const nav = navigator;
+  if (count === lastBadge || !nav.setAppBadge) return;
+  lastBadge = count;
+  const done = count > 0 ? nav.setAppBadge(count) : nav.clearAppBadge?.();
+  void done?.catch(() => {
+    lastBadge = -1;
+  });
+}
+function resetBadgeMemo() {
+  lastBadge = -1;
 }
 
-// src/status.ts
-var OPERATOR_KIND_LABELS = {
-  attention: "Needs attention",
-  "needs-you": "Idle",
-  working: "Working",
-  "waiting-limit": "Waiting on a limit",
-  broken: "Broken",
-  archived: "Archived"
-};
-var ROW_KIND_LABELS = {
-  ready: "Ready",
-  working: "Working",
-  lost: "Lost",
-  dead: "Dead",
-  limit: "Limit reached",
-  archived: "Archived"
-};
-var IDLE_REASON_LABELS = {
-  "usage-limit": "usage limit",
-  "process-exited": "process exited",
-  "restore-gave-up": "restore gave up",
-  "restore-waiting-on-environment": "restore waiting on environment",
-  "recreate-pending": "recreate notice pending",
-  "prompt-not-delivered": "prompt not delivered",
-  "delivery-unconfirmed": "delivery unknown",
-  "no-pane-change-since-delivery": "no change after delivery",
-  "settled-after-pane-change": "pane changed"
-};
-function idleReasonDetail(s, now = /* @__PURE__ */ new Date()) {
-  const label = idleReasonLabel(s.idle_reason);
-  if (!label) {
-    return "";
+// src/keys_overlay.ts
+function bindingLabels(binding) {
+  return binding.display ?? binding.chords.map((chord) => chord.label ?? chord.key);
+}
+function keysGroup(id, title) {
+  const rows = KEY_BINDINGS.filter((binding) => binding.group === id);
+  if (rows.length === 0) {
+    return null;
   }
-  let detail = label;
-  if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
-    const { attempts, error } = s.lost_restore_failure;
-    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "attempt" : "attempts";
-      detail = `restore gave up after ${attempts} ${noun}: ${error}`;
+  const list = h("div", { class: "af-keys-rows" });
+  for (const row of rows) {
+    const chords = h("span", { class: "af-keys-chords" });
+    bindingLabels(row).forEach((label, i) => {
+      if (i > 0) {
+        chords.append(h("span", { class: "af-keys-sep", ariaHidden: "true" }, "\xB7"));
+      }
+      chords.append(h("kbd", { class: "af-keys-kbd" }, label));
+    });
+    list.append(h("div", { class: "af-keys-row" }, chords, h("span", { class: "af-keys-desc" }, row.description)));
+  }
+  return h("section", { class: "af-keys-group" }, h("h3", { class: "af-keys-group-title" }, title), list);
+}
+function keysOverlay(onCancel) {
+  const { handle, body, cancelBtn, confirmBtn } = modalChrome({
+    title: "Keyboard shortcuts",
+    confirmLabel: "Close",
+    confirmClass: "af-primary",
+    onCancel
+  });
+  cancelBtn.hidden = true;
+  confirmBtn.addEventListener("click", (event) => {
+    event.preventDefault();
+    onCancel();
+  });
+  for (const group of KEY_GROUPS) {
+    const section = keysGroup(group.id, group.title);
+    if (section) {
+      body.append(section);
     }
   }
-  if (s.idle_reason === "restore-waiting-on-environment" && s.lost_restore_wait) {
-    const { attempts, error } = s.lost_restore_wait;
-    if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      const noun = attempts === 1 ? "environmental failure" : "environmental failures";
-      detail = `restore is waiting on the environment (${attempts} ${noun}): ${error}`;
+  const onQuestionMark = (event) => {
+    if (event.key !== "?") {
+      return;
     }
-  }
-  if (s.last_pane_churn_at) {
-    const churn = new Date(s.last_pane_churn_at);
-    if (!Number.isNaN(churn.getTime())) {
-      const age = `${formatPaneChurnAge(churn, now)} ago`;
-      detail += s.idle_reason === "settled-after-pane-change" ? ` \xB7 ${age}` : ` \xB7 pane changed ${age}`;
+    event.preventDefault();
+    event.stopPropagation();
+    onCancel();
+  };
+  handle.el.addEventListener("keydown", onQuestionMark);
+  const innerClose = handle.close.bind(handle);
+  handle.close = () => {
+    handle.el.removeEventListener("keydown", onQuestionMark);
+    innerClose();
+  };
+  return handle;
+}
+
+// src/tab_create.ts
+function tabCreateKey(generation, sessionId, kind) {
+  return `${generation}\0${sessionId}\0${kind}`;
+}
+function shortcutRepeatGuard() {
+  let held = null;
+  return {
+    arm(code) {
+      held = code;
+    },
+    release(code) {
+      if (held === code) held = null;
+    },
+    swallow(e) {
+      if (held !== e.code) return false;
+      if (e.repeat) return true;
+      held = null;
+      return false;
     }
-  }
-  return detail;
-}
-function idleReasonLabel(reason) {
-  return reason ? IDLE_REASON_LABELS[reason] ?? "" : "";
-}
-function formatPaneChurnAge(churn, now) {
-  return formatDuration(now.getTime() - churn.getTime());
-}
-var DEAD_ICON = "circle";
-var LOST_ICON = "circle-dashed";
-var ARCHIVED_ICON = "archive";
-var LIMIT_ICON = "diamond";
-var WORKING = { icon: "loader-circle", kind: "working", label: ROW_KIND_LABELS.working };
-function rowStatus(s) {
-  const op = s.in_flight_op ?? InFlightOp.None;
-  if (op !== InFlightOp.None) {
-    return WORKING;
-  }
-  return dotForLiveness(livenessOf(s));
-}
-function isWorking(s) {
-  return rowStatus(s).kind === "working";
-}
-function isCreating(s) {
-  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.Creating;
-}
-function rowKind(s) {
-  return rowStatus(s).kind;
-}
-function operatorKind(s) {
-  const displayed = rowKind(s);
-  if (hasAttention(s)) {
-    return "attention";
-  }
-  if (displayed === "working") {
-    return "working";
-  }
-  if (displayed === "archived") {
-    return "archived";
-  }
-  if (displayed === "limit" || s.idle_reason === "usage-limit") {
-    return "waiting-limit";
-  }
-  if (displayed === "lost" || displayed === "dead" || s.idle_reason === "process-exited" || s.idle_reason === "prompt-not-delivered") {
-    return "broken";
-  }
-  return "needs-you";
-}
-function hasAttention(s) {
-  if (!s.attention) {
-    return false;
-  }
-  const kind = rowKind(s);
-  return kind === "ready" || kind === "working";
-}
-function attentionReason(s) {
-  return hasAttention(s) ? (s.attention?.reason ?? "").trim() : "";
-}
-function rowDot(s) {
-  if (hasAttention(s)) {
-    return { icon: "circle", kind: "attention" };
-  }
-  const status = rowStatus(s);
-  if (status.kind !== "ready") {
-    return status.icon ? { icon: status.icon, kind: status.kind } : null;
-  }
-  switch (operatorKind(s)) {
-    case "broken":
-      return { icon: DEAD_ICON, kind: "dead" };
-    case "waiting-limit":
-      return { icon: LIMIT_ICON, kind: "limit" };
-    default:
-      return null;
-  }
-}
-function livenessOf(s) {
-  const lv = s.liveness ?? Liveness.Unset;
-  if (lv !== Liveness.Unset) {
-    return lv;
-  }
-  switch (s.status) {
-    case Status.Ready:
-      return Liveness.Ready;
-    case Status.Dead:
-      return Liveness.Dead;
-    case Status.Lost:
-      return Liveness.Lost;
-    case Status.Archived:
-      return Liveness.Archived;
-    // Running and the transient values (Loading/Deleting, which never persist)
-    // fall through to the working dot, matching render.go's LivenessUnset arm.
-    default:
-      return Liveness.Running;
-  }
-}
-function dotForLiveness(lv) {
-  switch (lv) {
-    case Liveness.Ready:
-      return { icon: null, kind: "ready", label: ROW_KIND_LABELS.ready };
-    case Liveness.Lost:
-      return { icon: LOST_ICON, kind: "lost", label: ROW_KIND_LABELS.lost };
-    case Liveness.Dead:
-      return { icon: DEAD_ICON, kind: "dead", label: ROW_KIND_LABELS.dead };
-    case Liveness.Archived:
-      return { icon: ARCHIVED_ICON, kind: "archived", label: ROW_KIND_LABELS.archived };
-    case Liveness.LimitReached:
-      return { icon: LIMIT_ICON, kind: "limit", label: ROW_KIND_LABELS.limit };
-    // LiveRunning and LivenessUnset both render as working (render.go:285, 297).
-    case Liveness.Running:
-    case Liveness.Unset:
-    default:
-      return WORKING;
-  }
-}
-function isArchived(s) {
-  return livenessOf(s) === Liveness.Archived;
-}
-function isLimitReached(s) {
-  return livenessOf(s) === Liveness.LimitReached && (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None;
-}
-function isPendingManualHandoffDeliveryUnconfirmed(s) {
-  const pending = s.pending_account_swap;
-  const liveness = livenessOf(s);
-  return (s.in_flight_op ?? InFlightOp.None) === InFlightOp.None && s.startup_state_unknown !== true && s.user_killed !== true && (liveness === Liveness.Running || liveness === Liveness.Ready) && pending?.manual === true && pending.replacement_panes_started === true && pending.mission_delivery_status !== void 0 && pending.mission_delivery_status !== "not-delivered";
-}
-function ambiguousHandoffDelivery(status) {
-  return status === "sent-unverified" || status === "could-not-confirm";
-}
-function confirmableHandoffDelivery(status) {
-  return ambiguousHandoffDelivery(status) || status === "delivered";
-}
-function isPendingAgentHandoffDeliveryUnconfirmed(s) {
-  const liveness = livenessOf(s);
-  const status = s.pending_handoff_delivery_status;
-  const op = s.in_flight_op ?? InFlightOp.None;
-  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && ambiguousHandoffDelivery(status) && s.user_killed !== true && !dead && (liveness === Liveness.Running || liveness === Liveness.Ready || s.startup_state_unknown === true) && (op === InFlightOp.None || op === InFlightOp.Replacing);
-}
-function isPendingAgentHandoffDeliveryConfirmable(s) {
-  const liveness = livenessOf(s);
-  const status = s.pending_handoff_delivery_status;
-  const op = s.in_flight_op ?? InFlightOp.None;
-  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  return s.pending_handoff_mission !== void 0 && s.pending_handoff_mission !== "" && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Replacing) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
-}
-function isPendingManualSwapDeliveryConfirmable(s) {
-  const pending = s.pending_account_swap;
-  const liveness = livenessOf(s);
-  const op = s.in_flight_op ?? InFlightOp.None;
-  const dead = liveness === Liveness.Lost || liveness === Liveness.Dead || liveness === Liveness.Archived;
-  const status = pending?.mission_delivery_status;
-  return pending?.manual === true && pending.replacement_panes_started === true && confirmableHandoffDelivery(status) && s.user_killed !== true && !dead && (op === InFlightOp.None || op === InFlightOp.Respawning) && (s.startup_state_unknown === true || liveness === Liveness.Running || liveness === Liveness.Ready || liveness === Liveness.LimitReached);
-}
-function canHandoff(s) {
-  return s.can_handoff === true;
-}
-function isRootSession(s) {
-  return s.is_root === true;
-}
-function compareSessionsForRail(a, b) {
-  const aArchived = isArchived(a);
-  const aa = aArchived ? 1 : 0;
-  const bb = isArchived(b) ? 1 : 0;
-  if (aa !== bb) {
-    return aa - bb;
-  }
-  const ar = isRootSession(a) ? 0 : 1;
-  const br = isRootSession(b) ? 0 : 1;
-  if (ar !== br) {
-    return ar - br;
-  }
-  const at = a.created_at ?? "";
-  const bt = b.created_at ?? "";
-  if (at !== bt) {
-    const asc = at < bt ? -1 : 1;
-    return aArchived ? -asc : asc;
-  }
-  return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
-}
-function rowTitle(s) {
-  const lv = livenessOf(s);
-  const op = s.in_flight_op ?? InFlightOp.None;
-  let title = s.title;
-  if (s.backend_type === "remote") {
-    title = "[remote] " + title;
-  }
-  if (lv === Liveness.Lost) {
-    title = "[lost] " + title;
-  }
-  if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
-    title = "[deleting] " + title;
-  }
-  if (lv === Liveness.LimitReached) {
-    title = limitBadgePrefix(s) + title;
-  }
-  const recreate = rootRecreateNote(s);
-  if (recreate) {
-    title = `[${recreate}] ` + title;
-  }
-  if (archiveWarningText(s) !== "") {
-    title = "[archive incomplete] " + title;
-  }
-  if (s.model_change) {
-    title = "[model changed] " + title;
-  }
-  return title;
-}
-function archiveWarningText(s) {
-  return s.archive_warning?.trim() ?? "";
-}
-function rootRecreateNote(s) {
-  switch (s.root_recreate_context) {
-    case "fresh":
-      return "fresh context";
-    case "unknown":
-      return "context unknown";
-    default:
-      return "";
-  }
-}
-function limitBadgePrefix(s) {
-  if (!s.limit_reset_at) {
-    return "[limit] ";
-  }
-  const reset = new Date(s.limit_reset_at);
-  if (Number.isNaN(reset.getTime())) {
-    return "[limit] ";
-  }
-  return `[limit] resets ${formatLimitReset(reset, /* @__PURE__ */ new Date())} `;
-}
-function formatLimitReset(reset, now) {
-  const h12 = (reset.getHours() + 11) % 12 + 1;
-  const ampm = reset.getHours() < 12 ? "am" : "pm";
-  const min = reset.getMinutes();
-  const clock = min === 0 ? `${h12}${ampm}` : `${h12}:${String(min).padStart(2, "0")}${ampm}`;
-  const sameDay = reset.getFullYear() === now.getFullYear() && reset.getMonth() === now.getMonth() && reset.getDate() === now.getDate();
-  if (sameDay) {
-    return clock;
-  }
-  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  return `${months[reset.getMonth()]} ${reset.getDate()} ${clock}`;
+  };
 }
 
 // src/filter.ts
@@ -12954,8 +14674,9 @@ function defaultProject(sessions, tasks, registeredRoots = []) {
   }
   return bestTask?.project_path ?? summaries[0]?.root ?? null;
 }
-function reconcileProject(sessions, tasks, persisted, current, registeredRoots = []) {
+function reconcileProject(sessions, tasks, persisted, current, registeredRoots = [], visitedRoot = null) {
   const valid = validRoots(sessions, tasks, registeredRoots);
+  if (visitedRoot) valid.add(visitedRoot);
   if (current && valid.has(current)) {
     return current;
   }
@@ -12982,6 +14703,20 @@ function projectDeletionBreakdown(sessions, root2) {
   const live = sessions.filter((s) => s.worktree?.repo_path === root2 && !isArchived(s));
   const inPlaceCount = live.filter((s) => s.worktree?.external_worktree === true).length;
   return { sessionCount: live.length - inPlaceCount, inPlaceCount };
+}
+function deleteProjectStatement(view, settled, root2) {
+  if (view.live !== "open") return { checked: false, reason: "the live connection is down" };
+  if (!settled) return { checked: false, reason: "the session list is still catching up with the daemon" };
+  const skipped = view.skippedRepos?.length ?? 0;
+  if (skipped > 0) {
+    return { checked: false, reason: `the daemon could not load ${skipped} repo${skipped === 1 ? "" : "s"}, so some sessions are hidden` };
+  }
+  return { checked: true, ...projectDeletionBreakdown(view.sessions, root2) };
+}
+function sameDeleteProjectStatement(a, b) {
+  if (a.checked && b.checked) return a.sessionCount === b.sessionCount && a.inPlaceCount === b.inPlaceCount;
+  if (!a.checked && !b.checked) return a.reason === b.reason;
+  return false;
 }
 
 // src/sessions.ts
@@ -13096,11 +14831,32 @@ function leaves(node) {
 function leafCount(node) {
   return leaves(node).length;
 }
+function invisiblePaneCount(fitHidden, leafIds, focusedId, sessionFirstBand) {
+  if (!sessionFirstBand) {
+    return fitHidden.length;
+  }
+  const invisible = new Set(fitHidden);
+  for (const id of leafIds) {
+    if (id !== focusedId) {
+      invisible.add(id);
+    }
+  }
+  return invisible.size;
+}
 function findLeaf(node, id) {
   if (node.kind === "leaf") {
     return node.id === id ? node : null;
   }
   return findLeaf(node.a, id) ?? findLeaf(node.b, id);
+}
+function findSplitById(node, id) {
+  if (node.kind === "leaf") {
+    return null;
+  }
+  if (node.id === id) {
+    return node;
+  }
+  return findSplitById(node.a, id) ?? findSplitById(node.b, id);
 }
 function mapLeaf(node, id, fn) {
   if (node.kind === "leaf") {
@@ -13153,6 +14909,25 @@ function siblingSubtreeOf(root2, leafId) {
     return siblingSubtreeOf(root2.a, leafId);
   }
   return siblingSubtreeOf(root2.b, leafId);
+}
+function focusSuccessorAfterDrop(prev, droppedId, survivors) {
+  const siblings = [];
+  let node = prev;
+  while (node && node.kind === "split") {
+    const inA = findLeaf(node.a, droppedId);
+    if (!inA && !findLeaf(node.b, droppedId)) {
+      return null;
+    }
+    siblings.unshift(inA ? node.b : node.a);
+    node = inA ? node.a : node.b;
+  }
+  for (const sib of siblings) {
+    const hit = leaves(sib).find((l) => survivors.has(l.id));
+    if (hit) {
+      return hit.id;
+    }
+  }
+  return null;
 }
 function dedupeExcept(root2, tab, keepId) {
   const dupes = leaves(root2).filter((l) => l.tab === tab && l.id !== keepId);
@@ -13224,6 +14999,70 @@ function setRatio(root2, splitId, ratio) {
   };
   return rec(root2);
 }
+var PANE_MIN_WIDTH_PX = 320;
+var PANE_MIN_HEIGHT_PX = 80;
+var PANE_DIVIDER_PX = 4;
+function minSubtreeSize(node, dir, leafMinPx, dividerPx, visible) {
+  if (node.kind === "leaf") {
+    return visible !== void 0 && !visible.has(node.id) ? 0 : leafMinPx;
+  }
+  const a = minSubtreeSize(node.a, dir, leafMinPx, dividerPx, visible);
+  const b = minSubtreeSize(node.b, dir, leafMinPx, dividerPx, visible);
+  if (node.dir !== dir) {
+    return Math.max(a, b);
+  }
+  if (a === 0 || b === 0) {
+    return Math.max(a, b);
+  }
+  const r = Math.min(Math.max(node.ratio, 0.01), 0.99);
+  return Math.max(a / r, b / (1 - r)) + dividerPx;
+}
+function leafSizes(root2, w, h2, dividerPx) {
+  const out = /* @__PURE__ */ new Map();
+  const walk = (node, nw, nh) => {
+    if (node.kind === "leaf") {
+      out.set(node.id, { w: nw, h: nh });
+      return;
+    }
+    if (node.dir === "row") {
+      const content = Math.max(0, nw - dividerPx);
+      walk(node.a, content * node.ratio, nh);
+      walk(node.b, content * (1 - node.ratio), nh);
+    } else {
+      const content = Math.max(0, nh - dividerPx);
+      walk(node.a, nw, content * node.ratio);
+      walk(node.b, nw, content * (1 - node.ratio));
+    }
+  };
+  walk(root2, w, h2);
+  return out;
+}
+function fitToSize(root2, w, h2, protectedId) {
+  let tree = root2;
+  const hidden = [];
+  for (; ; ) {
+    const sizes2 = leafSizes(tree, w, h2, PANE_DIVIDER_PX);
+    const ids = leaves(tree).map((l) => l.id);
+    const violators = new Set(
+      [...sizes2].filter(([, s]) => s.w < PANE_MIN_WIDTH_PX || s.h < PANE_MIN_HEIGHT_PX).map(([id]) => id)
+    );
+    if (violators.size === 0 || ids.length <= 1) {
+      break;
+    }
+    const droppable = [...ids].reverse().filter((id) => id !== protectedId);
+    const drop = droppable.find((id) => violators.has(id)) ?? droppable[0];
+    if (drop === void 0) {
+      break;
+    }
+    const next = closeLeaf(tree, drop);
+    if (next === null) {
+      break;
+    }
+    tree = next;
+    hidden.push(drop);
+  }
+  return { tree, hidden };
+}
 function validate(root2, tabCount) {
   const max = Math.max(0, tabCount - 1);
   const clamped = mapAllLeaves(root2, (leaf) => leaf.tab > max ? { ...leaf, tab: max } : leaf);
@@ -13250,7 +15089,48 @@ function tabsRebound(prevIds, prevKinds, prevTargets, ids, kinds, targets) {
     targets.map((t) => t ?? "")
   );
 }
-function remapByIdentity(root2, prevIds, ids) {
+var isSynth = (id) => /^\d+:/.test(id);
+function synthIdentities(kinds, names) {
+  return kinds.map((k, i) => `${k}:${names[i] ?? ""}`);
+}
+function adoptedSynthIdentities(prevIds, ids, nextSynth) {
+  const shared2 = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
+  const isNewReal = (id) => id !== "" && !isSynth(id) && !prevIds.includes(id);
+  const adopted = /* @__PURE__ */ new Set();
+  const fallback = /* @__PURE__ */ new Set();
+  const vanished = new Set(prevIds.filter((id) => id !== "" && isSynth(id) && !ids.includes(id)));
+  const unpaired = /* @__PURE__ */ new Set();
+  ids.forEach((id, i) => {
+    if (!isNewReal(id)) {
+      return;
+    }
+    const synth = nextSynth?.[i];
+    if (synth !== void 0 && vanished.has(synth) && !adopted.has(synth)) {
+      adopted.add(synth);
+    } else {
+      unpaired.add(i);
+    }
+  });
+  const gapOfNew = /* @__PURE__ */ new Set();
+  let key = "";
+  ids.forEach((id, i) => {
+    if (shared2.has(id)) {
+      key = id;
+    } else if (unpaired.has(i)) {
+      gapOfNew.add(key);
+    }
+  });
+  key = "";
+  for (const id of prevIds) {
+    if (shared2.has(id)) {
+      key = id;
+    } else if (vanished.has(id) && !adopted.has(id) && gapOfNew.has(key)) {
+      fallback.add(id);
+    }
+  }
+  return { exact: adopted, fallback };
+}
+function remapByIdentity(root2, prevIds, ids, nextSynth) {
   if (prevIds.length === 0) {
     return root2;
   }
@@ -13279,6 +15159,29 @@ function remapByIdentity(root2, prevIds, ids) {
       cur = closeLeaf(cur, leaf.id) ?? cur;
     }
   }
+  const max = ids.length - 1;
+  const maxLeaf = leaves(cur).find((l) => l.tab === max) ?? null;
+  if (maxLeaf) {
+    const { exact, fallback } = adoptedSynthIdentities(prevIds, ids, nextSynth);
+    const adopted = /* @__PURE__ */ new Set([...exact, ...fallback]);
+    const deadIdentity = (tab) => {
+      const prev = prevIds[tab];
+      if (prev === void 0 || prev === "") {
+        return true;
+      }
+      return !isSynth(prev) || !adopted.has(prev);
+    };
+    const exactHolderAtMax = moved.has(maxLeaf.id) || exact.has(prevIds[maxLeaf.tab] ?? "");
+    const tentative = (tab) => fallback.has(prevIds[tab] ?? "");
+    for (const leaf of leaves(cur)) {
+      if (!moved.has(leaf.id) && leaf.tab >= ids.length && (deadIdentity(leaf.tab) || exactHolderAtMax && tentative(leaf.tab))) {
+        cur = closeLeaf(cur, leaf.id) ?? cur;
+      }
+    }
+    if (!moved.has(maxLeaf.id) && deadIdentity(maxLeaf.tab) && leaves(cur).some((l) => !moved.has(l.id) && l.tab >= ids.length && !deadIdentity(l.tab))) {
+      cur = closeLeaf(cur, maxLeaf.id) ?? cur;
+    }
+  }
   return cur;
 }
 function resolveDragTab(drag, tabRealIds, tabIds, tabCount) {
@@ -13303,7 +15206,7 @@ function placeNewDocsTabs(tree, tabIds, tabKinds, seen, key, narrow) {
       return;
     }
     seen.add(k);
-    if (narrow) {
+    if (narrow || leaves(out).some((l) => tabKinds[l.tab] === TabKind.Web || tabKinds[l.tab] === TabKind.VSCode)) {
       return;
     }
     out = placeDocs(out, tab, tabKinds);
@@ -13343,6 +15246,12 @@ function showTab(tree, focusedId, tab, tabKinds, narrow, ratio) {
   const next = replaceTab(tree, focusedId, tab);
   return { tree: next, focus: leaves(next).find((l) => l.tab === tab)?.id ?? focusedId };
 }
+function rebindTab(tree, focusedId, tab, tabKinds, narrow, ratio) {
+  if (leaves(tree).find((l) => l.id === focusedId)?.tab === tab) {
+    return { tree, focus: focusedId };
+  }
+  return showTab(tree, focusedId, tab, tabKinds, narrow, ratio);
+}
 
 // src/docs_tab.ts
 var docsModule = null;
@@ -13356,21 +15265,21 @@ function loadDocsModule() {
   }
   return docsModule;
 }
-var listeners = /* @__PURE__ */ new Set();
+var listeners2 = /* @__PURE__ */ new Set();
 function publishProposalChange(change) {
-  for (const fn of listeners) fn(change);
+  for (const fn of listeners2) fn(change);
 }
 function subscribe(fn) {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
+  listeners2.add(fn);
+  return () => listeners2.delete(fn);
 }
-var pushListeners = /* @__PURE__ */ new Set();
-function publishProposalPush(status) {
-  for (const fn of pushListeners) fn(status);
+var resyncListeners = /* @__PURE__ */ new Set();
+function publishProposalResync() {
+  for (const fn of resyncListeners) fn();
 }
-function subscribePush(fn) {
-  pushListeners.add(fn);
-  return () => pushListeners.delete(fn);
+function subscribeResync(fn) {
+  resyncListeners.add(fn);
+  return () => resyncListeners.delete(fn);
 }
 function mountDocsTab(host, opts) {
   let disposed = false;
@@ -13399,7 +15308,7 @@ function mountDocsTab(host, opts) {
     notice("Loading editor\u2026", false);
     loadDocsModule().then(
       (mod) => {
-        if (!disposed) pane = new mod.DocsPane(host, { ...opts, subscribe, subscribePush });
+        if (!disposed) pane = new mod.DocsPane(host, { ...opts, subscribe, subscribeResync });
       },
       (e) => {
         if (!disposed) notice(`Could not load the editor: ${errorText(e)}`, true);
@@ -13506,11 +15415,6 @@ function canUsePreviewOrigin(loc) {
   }
   return isLoopbackHost(loc.hostname);
 }
-function previewOriginSrc(origin, target) {
-  const base = `${origin.replace(/\/$/, "")}/${targetPathOf(target)}`;
-  const query = targetQueryOf(target);
-  return query ? `${base}?${query}` : base;
-}
 function webSandbox(isVSCode, onPreviewOrigin) {
   const base = "allow-scripts allow-forms allow-popups allow-modals";
   if (isVSCode) {
@@ -13569,9 +15473,6 @@ function isRenameableTab(kind) {
 
 // src/split.ts
 var EDGE_BAND = 0.3;
-function phoneWidth() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 768px)").matches : false;
-}
 function el(tag, cls) {
   const node = document.createElement(tag);
   node.className = cls;
@@ -13580,61 +15481,6 @@ function el(tag, cls) {
 function webFallbackMs() {
   const override = globalThis.__afWebtabFallbackMs;
   return typeof override === "number" ? override : 2500;
-}
-var PREVIEW_PROBE_HOST = "afprobe.localhost";
-var PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
-function previewProbeMs() {
-  const override = globalThis.__afPreviewProbeMs;
-  return typeof override === "number" ? override : 2500;
-}
-var previewReachable = /* @__PURE__ */ new Map();
-function previewOriginReachable(origin, fresh = false) {
-  let port;
-  try {
-    port = new URL(origin).port;
-  } catch {
-    return Promise.resolve(false);
-  }
-  if (fresh) {
-    previewReachable.delete(port);
-  } else {
-    const cached = previewReachable.get(port);
-    if (cached !== void 0) {
-      return cached;
-    }
-  }
-  const probe = new Promise((resolve) => {
-    const frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
-    frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.setAttribute("aria-hidden", "true");
-    frame.style.display = "none";
-    let done = false;
-    const finish = (ok) => {
-      if (done) {
-        return;
-      }
-      done = true;
-      window.clearTimeout(timer);
-      window.removeEventListener("message", onMessage);
-      frame.remove();
-      if (!ok && previewReachable.get(port) === probe) {
-        previewReachable.delete(port);
-      }
-      resolve(ok);
-    };
-    const onMessage = (e) => {
-      if (e.source === frame.contentWindow && e.data === PREVIEW_PROBE_MESSAGE) {
-        finish(true);
-      }
-    };
-    const timer = window.setTimeout(() => finish(false), previewProbeMs());
-    window.addEventListener("message", onMessage);
-    frame.src = `http://${PREVIEW_PROBE_HOST}:${port}/`;
-    document.body.appendChild(frame);
-  });
-  previewReachable.set(port, probe);
-  return probe;
 }
 function hostLabel(target) {
   try {
@@ -13646,11 +15492,21 @@ function hostLabel(target) {
 function probeFallbackMsg(health, host) {
   return health === "unreachable" ? `Could not reach the daemon to check ${host}.` : `No dev server is answering at ${host} yet.`;
 }
+var tabOriginChunk = null;
+function loadTabOrigin() {
+  return tabOriginChunk ??= import(new URL("./lazy/tab-origin.js", import.meta.url).href).catch((e) => {
+    tabOriginChunk = null;
+    throw e;
+  });
+}
 var SplitView = class {
-  constructor(host, cb, narrow = phoneWidth) {
+  constructor(host, cb, narrow = isPhone) {
     this.host = host;
     this.cb = cb;
     this.narrow = narrow;
+    if (this.host && typeof ResizeObserver === "function") {
+      new ResizeObserver(() => this.scheduleRefit()).observe(this.host);
+    }
   }
   // Retained layout per session id (in-memory; a nice-to-have to persist across
   // reload is out of scope for v1). Keyed by the stable session id.
@@ -13703,10 +15559,37 @@ var SplitView = class {
   // changed layout. setRatio rebuilds every SplitNode it walks, so persisting a
   // divider drag produces a new root for a layout already on screen, and a
   // reference check would rebuild on the next resync — the same rewind, one
-  // gesture later. The stale nodes the live dividers still capture are harmless:
-  // a divider resolves its split by ID when it persists, and the only state it
-  // reads back (ratio) is what it wrote during that same drag.
+  // gesture later. The stale nodes the live dividers still capture are harmless
+  // because buildDivider re-resolves its split from the CURRENT tree on each
+  // pointerdown (findSplitById), so the in-place ratio write lands on the live
+  // node — and onUp aliases builtTree back to the post-setRatio tree, keeping
+  // sameLayout closed across consecutive drags. Without that, a second drag would
+  // mutate only the stale captured node, diverging builtTree from tree mid-gesture
+  // and flipping the very gate this field exists to guard (#6555).
   builtTree = null;
+  // The tree after the pane-minimum fit (#6429): the layout the DOM is asked to
+  // show, equal to `tree` minus whichever leaves the host cannot give
+  // PANE_MIN_WIDTH_PX/PANE_MIN_HEIGHT_PX. `tree` itself is untouched — the
+  // hidden panes keep their terminals and come back the moment the host grows,
+  // the same way the TUI keeps its pane bindings across a "too narrow" span.
+  // null until the first fit, in which case the full tree is the display one.
+  displayTree = null;
+  // The ".af-split-narrow" notice shown while the fit hides panes — the visible,
+  // deliberate half of the degradation. Created lazily on the first hide.
+  narrowEl = null;
+  // The root element the current DOM was built from — the element buildNode
+  // returned for this.tree's root. syncFitHidden walks it in parallel with the
+  // tree to hide/show nodes in place (#6555).
+  builtRootEl = null;
+  // One ResizeObserver-detected host resize is one refit, however many entries
+  // the observer batches.
+  refitQueued = false;
+  // Set when focusPane lands on a leaf the fit hid: the queued reconcile
+  // un-hides it, and the keyboard handoff (refocus) must happen AFTER that,
+  // not at the call site — pane.term.focus() on a display:none container
+  // silently no-ops, leaving the highlight and the keyboard on different
+  // panes (#6562). Consumed by the refit's run().
+  pendingRefocus = false;
   // Counts explicit layout/focus mutations, for the stale-async guard — see
   // layoutGeneration(), which is the documented contract.
   layoutGen = 0;
@@ -13723,6 +15606,19 @@ var SplitView = class {
   // sets stopped before xterm tears the textarea down), so the callback alone would
   // leave it stale-true across a session switch and arm a spurious refocus.
   termHoldsFocus = false;
+  // The session and leaf whose terminal held the keyboard when a deselect tore
+  // the view down — the only memory that the keyboard was interrupted rather
+  // than deliberately detached, since the disposed terminal's suppressed blur
+  // never reaches onPaneFocus. The different-session branch consumes it: when
+  // the SAME session is re-shown right after (its row flapped unopenable
+  // mid-op and came back — a fenced row can still deselect for an op's
+  // duration: the live-session restore #8053 kept bound is out, but an
+  // unreachable or swap-owned row's restore, a respawn, or a teardown gap
+  // still is), the rebuilt pane gets the keyboard back instead of leaving
+  // it silently on document.body while store.focus still reads "terminal"
+  // (#8053). Null when the deselected view had no terminal attached — a
+  // detached (rail-mode) operator is never re-attached.
+  interruptedTermFocus = null;
   // Last values reported via onLayout, so a no-op reconcile never re-fires it (which
   // would re-enter the store→rerender→setSession loop).
   lastFocusedTab = -1;
@@ -13769,7 +15665,9 @@ var SplitView = class {
     const archivedChanged = archived !== this.archived;
     this.archived = archived;
     const tabCount = tabIds.length > 0 ? tabIds.length : 1;
+    const nextSynth = synthIdentities(tabKinds, tabNames);
     if (sessionId === null || token2 === null) {
+      this.captureInterruptedTermFocus();
       this.teardown();
       this.sessionId = null;
       this.tree = null;
@@ -13780,7 +15678,7 @@ var SplitView = class {
     if (sessionId === this.sessionId) {
       this.tabCount = tabCount;
       const before = this.tree;
-      const settled = remapByIdentity(this.tree ?? singleLeaf(initialTab), prevIds, tabIds);
+      const settled = remapByIdentity(this.tree ?? singleLeaf(initialTab), prevIds, tabIds, nextSynth);
       this.tree = this.placeDocs(sessionId, validate(settled, tabCount), tabIds, tabKinds);
       this.retain(sessionId, this.tree, tabIds);
       const rebound = tabsRebound(prevIds, prevKinds, prevTargets, tabIds, tabKinds, tabTargets);
@@ -13798,13 +15696,17 @@ var SplitView = class {
     this.tabCount = tabCount;
     this.tree = this.placeDocs(
       sessionId,
-      validate(this.retainedTree(sessionId, tabIds) ?? singleLeaf(initialTab), tabCount),
+      validate(this.retainedTree(sessionId, tabIds, nextSynth) ?? singleLeaf(initialTab), tabCount),
       tabIds,
       tabKinds
     );
     this.retain(sessionId, this.tree, tabIds);
-    this.focusedId = leaves(this.tree)[0]?.id ?? null;
+    const interrupted = this.takeInterruptedTermFocus(sessionId);
+    this.focusedId = this.reselectFocusedLeaf(interrupted);
     this.reconcile();
+    if (interrupted && this.focusParkedOnBody()) {
+      this.reEngageFocusedPane();
+    }
     this.report();
   }
   /** The tab `sessionId` will actually be shown on once selected: the focused pane's
@@ -13819,25 +15721,25 @@ var SplitView = class {
    *  bar then highlights Agent over a pane showing tab N, and the next close computes
    *  its shift from the stale 0 and yanks the pane to Agent (#1855). Reading the
    *  settled tab keeps the store's claim and the pane's binding the same statement. */
-  settledTab(sessionId, tabIds) {
+  settledTab(sessionId, tabIds, nextSynth) {
     if (sessionId === this.sessionId) {
       if (!this.tree || !this.focusedId) {
         return 0;
       }
-      const remapped = remapByIdentity(this.tree, this.tabIds, tabIds);
+      const remapped = remapByIdentity(this.tree, this.tabIds, tabIds, nextSynth);
       return findLeaf(remapped, this.focusedId)?.tab ?? 0;
     }
-    const retained = this.retainedTree(sessionId, tabIds);
+    const retained = this.retainedTree(sessionId, tabIds, nextSynth);
     return retained ? leaves(retained)[0]?.tab ?? 0 : 0;
   }
   /** The retained tree for `sessionId`, remapped onto `tabIds` — the only supported
    *  way to read one. Returns null for a session never shown. */
-  retainedTree(sessionId, tabIds) {
+  retainedTree(sessionId, tabIds, nextSynth) {
     const rec = this.trees.get(sessionId);
     if (!rec) {
       return null;
     }
-    return remapByIdentity(rec.tree, rec.ids, tabIds);
+    return remapByIdentity(rec.tree, rec.ids, tabIds, nextSynth);
   }
   placeDocs(sessionId, tree, tabIds, tabKinds) {
     const key = (identity) => `${sessionId}\0${identity}`;
@@ -13865,20 +15767,25 @@ var SplitView = class {
    *  overlapping awaited gestures by issue order, so a stale apply still refuses
    *  to clobber a NEWER one that already landed (rebindTargetAfterAwait). */
   setFocusedTabAwaited(tab) {
-    if (this.showTab(tab)) {
+    if (this.showTab(tab, true)) {
       this.land();
     }
   }
   /** Applies docs_autosplit's showTab rule to the tree and focus; false without a
    *  focused pane. */
-  showTab(tab) {
+  showTab(tab, awaited = false) {
     if (!this.tree || !this.focusedId) {
       return false;
     }
     const ratio = this.sessionId && this.proposalRatios.get(this.sessionId) || 0.5;
-    const next = showTab(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
+    const apply = awaited ? rebindTab : showTab;
+    const prev = this.focusedId;
+    const next = apply(this.tree, this.focusedId, tab, this.tabKinds, this.narrow(), ratio);
     this.tree = next.tree;
     this.focusedId = next.focus;
+    if (this.focusedId !== prev) {
+      this.publishFocusedStatus();
+    }
     return true;
   }
   /** Gives the keyboard to the focused pane's terminal (attach), returning whether
@@ -13912,8 +15819,15 @@ var SplitView = class {
       this.blur();
     }
   }
+  /** The focused pane's terminal as a voice-input target; null for a web or VS
+   *  Code pane, which has no terminal to type into. */
+  focusedVoiceTarget() {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
+  }
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
+    this.pendingRefocus = false;
+    this.interruptedTermFocus = null;
     for (const pane of this.panes.values()) {
       pane.term?.blur();
     }
@@ -13972,6 +15886,7 @@ var SplitView = class {
     this.trees.clear();
     this.sessionId = null;
     this.tree = null;
+    this.interruptedTermFocus = null;
     this.lastFocusedTab = -1;
     this.lastShown = "";
     this.lastPaneCount = 0;
@@ -14037,6 +15952,7 @@ var SplitView = class {
     if (heldFocus) {
       const fallback = leaves(this.tree)[0]?.id ?? null;
       this.focusedId = (siblingSubtree ? leaves(siblingSubtree)[0]?.id : null) ?? fallback;
+      this.publishFocusedStatus();
     }
     this.commit();
     this.refocus();
@@ -14060,6 +15976,111 @@ var SplitView = class {
     this.focusedId = null;
     this.termHoldsFocus = false;
     this.builtTree = null;
+    this.displayTree = null;
+    this.builtRootEl = null;
+    this.pendingRefocus = false;
+  }
+  /** Coalesces ResizeObserver entries into at most one refit per frame: the
+   *  report follows so a resize that hid or restored panes updates the strip's
+   *  shown-tabs mirror the same pass. */
+  scheduleRefit() {
+    if (this.refitQueued) {
+      return;
+    }
+    this.refitQueued = true;
+    const run = () => {
+      this.refitQueued = false;
+      this.reconcile();
+      this.report();
+      if (this.pendingRefocus) {
+        this.pendingRefocus = false;
+        this.refocus();
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 0);
+    }
+  }
+  /** Applies the fit's hide/show state to the BUILT DOM in place (#6555). The
+   *  wrappers always mirror the full retained tree, so a leaf the fit dropped is
+   *  still mounted — it just gets display:none, and a split whose every leaf is
+   *  hidden collapses whole, divider included. Nothing is detached or reparented:
+   *  re-inserting an <iframe> would destroy its browsing context, so Web/VS Code
+   *  panes keep their document across any number of refits. The DOM children of a
+   *  split wrap are exactly [a, divider, b] — the shape buildNode appends — so the
+   *  walk mirrors the tree node-for-node. */
+  syncFitHidden(fit) {
+    if (!this.tree || !this.builtRootEl) {
+      return;
+    }
+    const hiddenIds = new Set(fit.hidden);
+    const walk = (node, el2) => {
+      if (node.kind === "leaf") {
+        const hidden2 = hiddenIds.has(node.id);
+        el2.classList.toggle("af-pane-hidden", hidden2);
+        return hidden2;
+      }
+      const aEl = el2.children[0];
+      const divider = el2.children[1];
+      const bEl = el2.children[2];
+      if (!aEl || !divider || !bEl) {
+        return false;
+      }
+      const hiddenA = walk(node.a, aEl);
+      const hiddenB = walk(node.b, bEl);
+      const hidden = hiddenA && hiddenB;
+      const wantA = hiddenB ? "1 1 0" : `${node.ratio} 1 0`;
+      const wantB = hiddenA ? "1 1 0" : `${1 - node.ratio} 1 0`;
+      if (aEl.style.flex !== wantA) {
+        aEl.style.flex = wantA;
+      }
+      if (bEl.style.flex !== wantB) {
+        bEl.style.flex = wantB;
+      }
+      el2.classList.toggle("af-split-hidden", hidden);
+      divider.classList.toggle("af-divider-hidden", hiddenA || hiddenB);
+      return hidden;
+    };
+    walk(this.tree, this.builtRootEl);
+  }
+  /** Keeps the ".af-split-narrow" notice in step with the fit on EVERY pass
+   *  (#6556): the hidden count can change while the visible tree does not (a
+   *  split opened into an already-narrow host, a hidden leaf closed), and a
+   *  refit never rebuilds — so the notice mounts, unmounts, and rewrites its
+   *  count here rather than inside the rebuild gate. The text write is guarded:
+   *  assigning textContent records a DOM mutation even when nothing changed. */
+  syncNarrowNotice(fit) {
+    if (!this.host) {
+      return;
+    }
+    const hidden = this.invisiblePanes(fit);
+    if (hidden === 0) {
+      this.narrowEl?.remove();
+      return;
+    }
+    if (!this.narrowEl) {
+      this.narrowEl = el("div", "af-split-narrow");
+    }
+    const text = `${hidden} pane${hidden === 1 ? "" : "s"} hidden \u2014 too narrow; resize or close a pane`;
+    if (this.narrowEl.textContent !== text) {
+      this.narrowEl.textContent = text;
+    }
+    if (this.narrowEl.parentElement !== this.host) {
+      this.host.prepend(this.narrowEl);
+    }
+  }
+  /** Panes invisible under the narrow-layout rules (#6589): the fit's dropped
+   *  leaves in every band, plus every non-focused leaf in the session-first
+   *  band, where the ≤768px CSS hides them outright. */
+  invisiblePanes(fit) {
+    return this.tree ? invisiblePaneCount(
+      fit.hidden,
+      leaves(this.tree).map((l) => l.id),
+      this.focusedId,
+      this.narrow()
+    ) : fit.hidden.length;
   }
   /** Brings the live panes + DOM in line with the current tree: disposes gone panes,
    *  (re)creates terminals whose tab changed, rebuilds the split wrappers (reusing
@@ -14071,6 +16092,9 @@ var SplitView = class {
     }
     const desired = leaves(this.tree);
     const wanted = new Set(desired.map((l) => l.id));
+    const focusedDropped = this.focusedId !== null && !wanted.has(this.focusedId);
+    const heldPane = this.focusedId !== null && wanted.has(this.focusedId) ? this.panes.get(this.focusedId) : void 0;
+    const heldKeyboard = this.termHoldsFocus && !!heldPane?.term && heldPane.container.contains(document.activeElement);
     for (const [id, pane] of this.panes) {
       if (!wanted.has(id)) {
         pane.term?.dispose();
@@ -14084,14 +16108,30 @@ var SplitView = class {
       }
     }
     if (!this.focusedId || !wanted.has(this.focusedId)) {
-      this.focusedId = desired[0]?.id ?? null;
+      const successor = this.focusedId && this.builtTree ? focusSuccessorAfterDrop(this.builtTree, this.focusedId, wanted) : null;
+      this.focusedId = successor ?? desired[0]?.id ?? null;
+      this.publishFocusedStatus();
     }
+    const hostW = this.host ? this.host.clientWidth : 0;
+    const hostH = this.host ? this.host.clientHeight : 0;
+    let fit = hostW > 0 && hostH > 0 ? fitToSize(this.tree, hostW, hostH, this.focusedId) : { tree: this.tree, hidden: [] };
+    if (this.invisiblePanes(fit) > 0) {
+      this.syncNarrowNotice(fit);
+      const noticeH = this.narrowEl?.offsetHeight ?? 0;
+      if (noticeH > 0 && noticeH < hostH) {
+        fit = fitToSize(this.tree, hostW, hostH - noticeH, this.focusedId);
+      }
+    }
+    this.displayTree = fit.tree;
     if (!sameLayout(this.tree, this.builtTree)) {
       const rootEl = this.buildNode(this.tree);
       rootEl.style.flex = "1 1 0";
       this.host.replaceChildren(rootEl);
       this.builtTree = this.tree;
+      this.builtRootEl = rootEl;
     }
+    this.syncFitHidden(fit);
+    this.syncNarrowNotice(fit);
     const multi = desired.length > 1;
     this.host.classList.toggle("af-split-multi", multi);
     let focusedRebuilt = false;
@@ -14159,7 +16199,7 @@ var SplitView = class {
           this.token,
           sessionStreamEndpoint(this.sessionId, realId, leaf.tab),
           {
-            onStatus: (s) => this.onPaneStatus(leaf.id, s),
+            onStatus: (s, retryAt) => this.onPaneStatus(leaf.id, s, retryAt),
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
@@ -14179,38 +16219,65 @@ var SplitView = class {
       pane.label.textContent = tabLabel(named);
     }
     this.applyFocusClass();
-    this.reEngageFocusAfterRebuild(focusedRebuilt);
+    this.reEngageFocusAfterRebuild(focusedRebuilt, focusedDropped);
+    if (heldKeyboard && !focusedRebuilt && !focusedDropped && heldPane && !heldPane.container.contains(document.activeElement)) {
+      this.refocus();
+    }
   }
-  /** Re-attaches the keyboard after reconcile rebuilt the FOCUSED pane, correcting
-   *  the desync where `store.focus` stays "terminal" while DOM focus fell back to
-   *  `document.body` (the disposed terminal's blur is suppressed, so nothing else
-   *  reports the loss).
+  /** Re-attaches the keyboard after reconcile rebuilt the FOCUSED pane, or closed it
+   *  and re-pointed focus at a survivor, correcting the desync where `store.focus`
+   *  stays "terminal" while DOM focus fell back to `document.body` (a disposed
+   *  terminal's blur is suppressed, so nothing else reports the loss).
    *
-   *  Gated on BOTH a focused-pane rebuild AND `termHoldsFocus` so it only fires when
-   *  the operator was keyboard-attached at the moment of the rebuild: a passive
-   *  repaint (rename, archive flip on a sibling, proxy change) that reaches a user
-   *  who DELIBERATELY detached to rail via Ctrl+] does not rebuild the focused pane
-   *  (so `focusedRebuilt` is false anyway), and a same-session rebuild that happens
-   *  to reach a rail-mode user is skipped by `termHoldsFocus` — neither yanks a
-   *  detached operator back into "terminal" without intent.
+   *  Gated on a focused-pane change AND `termHoldsFocus` so it only fires when the
+   *  operator was keyboard-attached at the moment of the change: a passive repaint
+   *  (rename, archive flip on a sibling, proxy change) that reaches a user who
+   *  DELIBERATELY detached to rail via Ctrl+] does not rebuild or close the focused
+   *  pane (so `focusedRebuilt`/`focusedDropped` are both false), and a same-session
+   *  change that happens to reach a rail-mode user is skipped by `termHoldsFocus` —
+   *  neither yanks a detached operator back into "terminal" without intent.
    *
-   *  Two rebuild outcomes land differently, and both are the correct one:
+   *  `focusedRebuilt`: the focused pane's terminal/iframe was torn down and rebuilt
+   *  this pass (an out-of-band close slid a different tab into its ordinal). The new
+   *  terminal never auto-focuses, so refocus() hands it the keyboard.
    *
-   *    - Rebuilt as a TERMINAL: refocus() → focus() focuses the new textarea, whose
-   *      focus listener echoes onPaneFocus(_, true), re-confirming store.focus=
-   *      "terminal" against the new DOM-focal textarea. The desync is undone.
-   *    - Rebuilt as a WEB/VS Code pane (no terminal to hand the keyboard to): DOM
-   *      focus is on document.body and no textarea blur can arm onPaneFocus's
-   *      corrector, so report the loss ourselves — store.focus lands on "rail",
-   *      which is the right mode when the focused pane ceases to be a terminal.
+   *  `focusedDropped`: the focused pane was CLOSED this pass (a pure-shrink
+   *  remapByIdentity evicted a dead pane that happened to hold focus, or validate's
+   *  dedup dropped it) and focus was re-pointed at the first survivor. The closed
+   *  terminal's blur was suppressed, so without an explicit re-engage the keyboard
+   *  would stay on `document.body` while `store.focus` still reads "terminal" — the
+   *  same desync as the rebuild case. Mirrors closePane's explicit refocus on a
+   *  user-initiated close.
+   *
+   *  Both outcomes land the same way, and each is the correct one:
+   *
+   *    - The new focused pane has a TERMINAL: refocus() → focus() focuses its
+   *      textarea, whose focus listener echoes onPaneFocus(_, true), re-confirming
+   *      store.focus="terminal" against the now-DOM-focal textarea. The desync is
+   *      undone.
+   *    - The new focused pane is a WEB/VS Code pane (no terminal to hand the
+   *      keyboard to): DOM focus is on document.body and no textarea blur can arm
+   *      onPaneFocus's corrector, so report the loss ourselves — store.focus lands
+   *      on "rail", which is the right mode when the focused pane ceases to be a
+   *      terminal.
    *
    *  Split out from reconcile() so the boolean contract is unit-testable without a
    *  DOM/xterm/WS (split_focus.test.ts stages the pane map directly); the end-to-end
    *  behavior is pinned by the Playwright selftest. */
-  reEngageFocusAfterRebuild(focusedRebuilt) {
-    if (!focusedRebuilt || !this.termHoldsFocus) {
+  reEngageFocusAfterRebuild(focusedRebuilt, focusedDropped = false) {
+    if (!focusedRebuilt && !focusedDropped || !this.termHoldsFocus) {
       return;
     }
+    this.reEngageFocusedPane();
+  }
+  /** The outcome half of reEngageFocusAfterRebuild: the focused pane gets the
+   *  keyboard back when it has a terminal, else the suppressed blur is reported
+   *  so store.focus lands on "rail" (the right mode when the focused pane ceases
+   *  to be a terminal) instead of staying pinned on a dead "terminal". setSession
+   *  also calls it directly for the deselect→reselect flap (#8053): there the
+   *  same desync stands, but the reEngageFocusAfterRebuild gate does not reach
+   *  it — teardown cleared termHoldsFocus during the gap. */
+  reEngageFocusedPane() {
     const focused = this.focusedId ? this.panes.get(this.focusedId) : null;
     if (focused?.term) {
       this.refocus();
@@ -14219,6 +16286,42 @@ var SplitView = class {
       this.termHoldsFocus = false;
     }
   }
+  /** Records that the session about to be torn down held the keyboard, and in
+   *  which pane. Called by setSession's deselect branch BEFORE teardown clears
+   *  termHoldsFocus; the disposed terminal's blur is suppressed, so without
+   *  this record the interruption is invisible to the re-show (#8053).
+   *  Deliberately does NOT clear an existing record on a no-op deselect: a
+   *  second setSession(null) during the same unbound gap (syncSplit runs on
+   *  every store change) has nothing attached, and overwriting with null would
+   *  forget the interruption before the session comes back. */
+  captureInterruptedTermFocus() {
+    if (this.termHoldsFocus && this.sessionId) {
+      this.interruptedTermFocus = { sessionId: this.sessionId, leafId: this.focusedId };
+    }
+  }
+  /** Answers whether `sessionId` is the session the last deselect interrupted
+   *  mid-keystroke, and clears the record either way — consumption is
+   *  unconditional so a stale record cannot arm a later, unrelated show. */
+  takeInterruptedTermFocus(sessionId) {
+    const record = this.interruptedTermFocus?.sessionId === sessionId ? { leafId: this.interruptedTermFocus.leafId } : null;
+    this.interruptedTermFocus = null;
+    return record;
+  }
+  /** The leaf the newly shown session's focus should start on: the leaf the
+   *  keyboard was interrupted in when this show re-selects that same session
+   *  and the leaf survived the gap, else the tree's first leaf (#8053). */
+  reselectFocusedLeaf(interrupted) {
+    if (interrupted?.leafId && this.tree && findLeaf(this.tree, interrupted.leafId)) {
+      return interrupted.leafId;
+    }
+    return this.tree ? leaves(this.tree)[0]?.id ?? null : null;
+  }
+  /** Whether DOM focus still sits where a teardown leaves it — parked on
+   *  document.body (or nowhere) — rather than on a control the operator chose
+   *  during the deselect gap (#8053). */
+  focusParkedOnBody() {
+    return document.activeElement === null || document.activeElement === document.body;
+  }
   createPane(leaf) {
     const container = el("div", "af-pane");
     container.setAttribute("data-leaf", leaf.id);
@@ -14226,7 +16329,12 @@ var SplitView = class {
     const paneHost = el("div", "af-pane-host");
     const overlay = el("div", "af-drop-overlay");
     container.append(head, paneHost, overlay);
-    container.addEventListener("mousedown", () => this.focusPane(leaf.id));
+    container.addEventListener("mousedown", (e) => {
+      this.onPaneMouseDown(leaf.id);
+      if (!paneHost.contains(e.target)) {
+        e.preventDefault();
+      }
+    });
     const pane = {
       leafId: leaf.id,
       container,
@@ -14343,7 +16451,11 @@ var SplitView = class {
     fbRetry.textContent = "Retry";
     fbRetry.hidden = true;
     fallback.append(fbMsg, fbLink, fbRetry);
-    wrap.append(bar, frame, fallback);
+    const notice = el("div", "af-webpane-notices");
+    notice.hidden = true;
+    pane.webNotice = notice;
+    pane.webMirror = false;
+    wrap.append(bar, notice, frame, fallback);
     pane.host.replaceChildren(wrap);
     if (this.archived) {
       fallback.classList.add("af-webpane-archived");
@@ -14401,17 +16513,30 @@ var SplitView = class {
     };
     const external = !proxied;
     let previewSrcOnce = null;
+    let portBootstrap = false;
+    let portOpenHref = "";
     const resolvePreviewSrc = (fresh) => {
-      if (fresh) {
+      if (fresh || portBootstrap) {
         previewSrcOnce = null;
+        portBootstrap = false;
+        portOpenHref = "";
       }
       if (previewSrcOnce === null) {
-        previewSrcOnce = mayUsePreviewOrigin && !this.archived && canUsePreviewOrigin(window.location) ? fetchPreviewOrigin(sessionId, realId, this.token ?? "").then(async (origin) => {
-          if (origin === "") {
-            return "";
-          }
-          return await previewOriginReachable(origin, fresh) ? previewOriginSrc(origin, target) : "";
-        }) : Promise.resolve("");
+        previewSrcOnce = mayUsePreviewOrigin && !this.archived ? loadTabOrigin().then(async (m) => {
+          const r = await m.ownOrigin({
+            isEditor: isVSCode,
+            sameMachine: canUsePreviewOrigin(window.location),
+            sessionId,
+            tabId: realId,
+            target,
+            token: this.token ?? "",
+            fresh
+          });
+          if (!disposed) m.showNotice(notice, r.notice, realId);
+          portBootstrap = r.bootstrap;
+          portOpenHref = r.open;
+          return r.src;
+        }, () => "") : Promise.resolve("");
       }
       return previewSrcOnce;
     };
@@ -14436,10 +16561,12 @@ var SplitView = class {
         return;
       }
       const base = previewSrc !== "" ? previewSrc : src;
+      pane.webMirror = webProxied && previewSrc === "";
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
       if (previewSrc !== "") {
-        open.href = previewSrc;
-        fbLink.href = previewSrc;
+        const openTo = portOpenHref !== "" ? portOpenHref : previewSrc;
+        open.href = openTo;
+        fbLink.href = openTo;
       } else {
         open.href = openHref;
         fbLink.href = openHref;
@@ -14467,6 +16594,20 @@ var SplitView = class {
     };
     void load();
   }
+  /** A webtab.blocked event (#8816): the page of the tab `tabId` made a request
+   *  of its own that its server answered without the grant its opaque origin
+   *  needs. A pane showing that tab on the shared mirror says why, once, unless
+   *  it already has a notice up or the user dismissed this one for the tab. */
+  webTabBlocked(sessionId, tabId, pool) {
+    if (sessionId !== this.sessionId || tabId === "") return;
+    for (const pane of this.panes.values()) {
+      const slot = pane.webNotice;
+      if (slot?.hidden && pane.webMirror && this.tabRealIds[pane.tab] === tabId) {
+        void loadTabOrigin().then((m) => m.showNotice(slot, m.blockedNotice(pool), tabId), () => {
+        });
+      }
+    }
+  }
   buildNode(node) {
     if (node.kind === "leaf") {
       return this.panes.get(node.id)?.container ?? el("div", "af-pane");
@@ -14489,13 +16630,24 @@ var SplitView = class {
       if (!parent) {
         return;
       }
+      const live = this.tree ? findSplitById(this.tree, node.id) : null;
+      const split = live ?? node;
       divider.setPointerCapture(e.pointerId);
-      document.body.classList.add(node.dir === "row" ? "af-resizing-col" : "af-resizing-row");
+      document.body.classList.add(split.dir === "row" ? "af-resizing-col" : "af-resizing-row");
       const rect = parent.getBoundingClientRect();
+      const leafMin = split.dir === "row" ? PANE_MIN_WIDTH_PX : PANE_MIN_HEIGHT_PX;
+      const visibleRoot = this.displayTree ?? this.tree;
+      const visible = visibleRoot ? new Set(leaves(visibleRoot).map((l) => l.id)) : void 0;
+      const minA = minSubtreeSize(split.a, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const minB = minSubtreeSize(split.b, split.dir, leafMin, PANE_DIVIDER_PX, visible);
+      const span = Math.max(1, (split.dir === "row" ? rect.width : rect.height) - PANE_DIVIDER_PX);
+      const lo = minA / span;
+      const hi = 1 - minB / span;
       const onMove = (ev) => {
-        const ratio = node.dir === "row" ? (ev.clientX - rect.left) / rect.width : (ev.clientY - rect.top) / rect.height;
-        const clamped = Math.min(0.9, Math.max(0.1, ratio));
-        node.ratio = clamped;
+        const pos = split.dir === "row" ? ev.clientX - rect.left : ev.clientY - rect.top;
+        const want = pos / span;
+        const clamped = lo <= hi ? Math.min(Math.min(hi, 0.9), Math.max(Math.max(lo, 0.1), want)) : split.ratio;
+        split.ratio = clamped;
         aEl.style.flex = `${clamped} 1 0`;
         bEl.style.flex = `${1 - clamped} 1 0`;
       };
@@ -14503,9 +16655,11 @@ var SplitView = class {
         divider.releasePointerCapture(ev.pointerId);
         divider.removeEventListener("pointermove", onMove);
         divider.removeEventListener("pointerup", onUp);
+        divider.removeEventListener("pointercancel", onUp);
         document.body.classList.remove("af-resizing-col", "af-resizing-row");
         if (this.tree) {
-          this.tree = setRatio(this.tree, node.id, node.ratio);
+          this.tree = setRatio(this.tree, split.id, split.ratio);
+          this.builtTree = this.tree;
           if (this.sessionId && this.tree.kind === "split" && isProposalView(this.tree, this.tabKinds)) {
             this.proposalRatios.set(this.sessionId, this.tree.ratio);
           }
@@ -14516,6 +16670,7 @@ var SplitView = class {
       };
       divider.addEventListener("pointermove", onMove);
       divider.addEventListener("pointerup", onUp);
+      divider.addEventListener("pointercancel", onUp);
     });
     return divider;
   }
@@ -14600,6 +16755,7 @@ var SplitView = class {
     if (landed) {
       this.focusedId = landed.id;
     }
+    this.publishFocusedStatus();
     this.commit();
     this.refocus();
     return true;
@@ -14681,6 +16837,42 @@ var SplitView = class {
     pane.overlay.className = "af-drop-overlay";
   }
   // --- internal: focus + status ---------------------------------------------
+  /** Click-to-focus (#1694, #4341). focusPane only moves the bookkeeping; the DOM
+   *  focus handoff lives in refocus(), so a click that does not reach xterm's own
+   *  textarea (the pane header) must go through both or the highlight and the
+   *  keyboard disagree. A click on the pane that already holds focus is left to
+   *  xterm: re-focusing here would steal the keyboard from rail mode on every
+   *  click of an already-selected pane. */
+  onPaneMouseDown(leafId) {
+    if (this.focusedId === leafId) {
+      return;
+    }
+    this.focusPane(leafId);
+    this.refocus();
+  }
+  /** Publishes the FOCUSED pane's connection status as the header status — the
+   *  invariant "The focused pane's status becomes the header status." `focusPane`
+   *  calls this on an explicit focus move, and every OUT-OF-BAND `focusedId`
+   *  re-point that bypasses `focusPane` (a tab drop, a pane close, a reconcile
+   *  successor pick) must call it too. Those paths' trailing `refocus()` cannot
+   *  rely on a focus echo to re-publish: `focusPane` early-returns once
+   *  `focusedId` has been re-pointed to the leaf, and `onPaneFocus` only diverts
+   *  to `focusPane` when focus DIFFERS — so the compensating publish never fires,
+   *  and store.termStatus/termRetryAt would keep describing the PREVIOUS pane
+   *  (e.g. a stuck "reconnecting" + stale retryAt) until some unrelated event
+   *  churned it. The edge-split path self-corrects (a brand-new pane's
+   *  AttachTerminal emits "connecting"→"open" with focus already re-pointed), so
+   *  this is a no-op when the pane does not yet exist there. */
+  publishFocusedStatus() {
+    const leafId = this.focusedId;
+    if (!leafId) {
+      return;
+    }
+    const pane = this.panes.get(leafId);
+    if (pane) {
+      this.cb.onStatus(pane.status, pane.status === "reconnecting" ? pane.retryAt : void 0);
+    }
+  }
   focusPane(leafId) {
     if (this.focusedId === leafId) {
       return;
@@ -14688,10 +16880,11 @@ var SplitView = class {
     this.focusedId = leafId;
     this.layoutGen++;
     this.applyFocusClass();
-    const pane = this.panes.get(leafId);
-    if (pane) {
-      this.cb.onStatus(pane.status);
+    if (this.displayTree && !findLeaf(this.displayTree, leafId)) {
+      this.pendingRefocus = true;
+      this.scheduleRefit();
     }
+    this.publishFocusedStatus();
     this.report();
   }
   applyFocusClass() {
@@ -14731,13 +16924,15 @@ var SplitView = class {
     void pauseStatusPoll(sessionID, token2).catch(() => {
     });
   }
-  onPaneStatus(leafId, status) {
+  onPaneStatus(leafId, status, retryAt) {
     const pane = this.panes.get(leafId);
     if (pane) {
       pane.status = status;
+      pane.retryAt = status === "reconnecting" ? retryAt : void 0;
     }
+    this.report();
     if (leafId === this.focusedId) {
-      this.cb.onStatus(status);
+      this.cb.onStatus(status, retryAt);
     }
   }
   onPaneFocus(leafId, focused) {
@@ -14770,17 +16965,20 @@ var SplitView = class {
    *  changed — never on a no-op, so writing the store from it can't loop. */
   report() {
     this.syncFocusedTabId();
-    const shownTabs = this.tree ? leaves(this.tree).map((l) => l.tab) : [];
+    voiceInput().shown(this.focusedVoiceTarget());
+    const display = this.displayTree ?? this.tree;
+    const shownTabs = display ? leaves(display).map((l) => l.tab) : [];
+    const openTabs = display ? leaves(display).filter((l) => this.panes.get(l.id)?.status === "open").map((l) => l.tab) : [];
     const focusedTab = this.focusedId ? findLeaf(this.tree ?? { kind: "leaf", id: "", tab: 0 }, this.focusedId)?.tab ?? 0 : 0;
-    const paneCount = shownTabs.length;
-    const shownKey = shownTabs.join(",");
+    const paneCount = this.tree ? leaves(this.tree).length : 0;
+    const shownKey = `${shownTabs.join(",")}|${openTabs.join(",")}`;
     if (focusedTab === this.lastFocusedTab && shownKey === this.lastShown && paneCount === this.lastPaneCount) {
       return;
     }
     this.lastFocusedTab = focusedTab;
     this.lastShown = shownKey;
     this.lastPaneCount = paneCount;
-    this.cb.onLayout({ focusedTab, shownTabs, paneCount });
+    this.cb.onLayout({ focusedTab, shownTabs, openTabs, paneCount });
   }
   /** Recomputes the focused pane's CURRENT tab id (by stable daemon id) and records the
    *  tab focus is LEAVING onto the MRU. THE funnel for keeping the focused-tab-id
@@ -14827,6 +17025,117 @@ var SplitView = class {
     this.lastFocusedTabId = "";
   }
 };
+
+// src/archive.ts
+function emptyArchive() {
+  return { lazy: false, total: 0, byProject: {}, cursors: {}, loading: false };
+}
+function archiveFromSnapshot(previous, summary) {
+  if (!summary) return emptyArchive();
+  return { ...previous, lazy: true, total: summary.total, byProject: summary.byProject };
+}
+function archiveKey(project) {
+  return project ?? "";
+}
+function archivedCount(archive, project, scoped) {
+  const loaded = scoped.reduce((n, s) => n + (isArchived(s) ? 1 : 0), 0);
+  if (!archive.lazy) return loaded;
+  const known = project ? archive.byProject[project] ?? 0 : archive.total;
+  return Math.max(known, loaded);
+}
+function railKindCounts(archive, project, scoped) {
+  const counts = kindCounts(scoped);
+  counts.archived = archivedCount(archive, project, scoped);
+  return counts;
+}
+function archiveHasMore(archive, project) {
+  return archive.lazy && archive.cursors[archiveKey(project)] != null;
+}
+function archiveNeedsFirstPage(archive, project) {
+  if (!archive.lazy || archive.loading || archive.error) return false;
+  const key = archiveKey(project);
+  if (archive.cursors[key] !== void 0) return false;
+  return (project ? archive.byProject[project] ?? 0 : archive.total) > 0;
+}
+
+// src/route_lookup.ts
+function settleLookup(intent, ticket, id, rows, effects) {
+  if (!intent.isCurrent(ticket)) return "stale";
+  const row = rows.find((r) => r.id === id);
+  if (!row) {
+    effects.missing();
+    return "missing";
+  }
+  effects.found(row);
+  return "found";
+}
+
+// src/archive_window.ts
+var REREAD_BATCH = 500;
+var DISCOVERY_PAGE = 200;
+async function rereadHeld(ids, fetchById) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += REREAD_BATCH) {
+    out.push(...await fetchById(ids.slice(i, i + REREAD_BATCH)));
+  }
+  return out;
+}
+function aheadOfCursor(row, cursor) {
+  const order = compareTimestamps(row.created_at ?? "", cursor.created_at);
+  if (order === null) return true;
+  if (order !== 0) return order > 0;
+  return (row.id ?? "") > cursor.id;
+}
+function compareTimestamps(a, b) {
+  const split = (s) => ({
+    sec: Date.parse(s.replace(/\.\d+/, "")),
+    frac: (/\.(\d+)/.exec(s)?.[1] ?? "").padEnd(9, "0")
+  });
+  const x = split(a);
+  const y = split(b);
+  if (Number.isNaN(x.sec) || Number.isNaN(y.sec)) return null;
+  if (x.sec !== y.sec) return x.sec > y.sec ? 1 : -1;
+  if (x.frac === y.frac) return 0;
+  return x.frac > y.frac ? 1 : -1;
+}
+async function discoverHead(cursor, fetchPage, maxPages) {
+  const rows = [];
+  let before = null;
+  for (let page = 0; page < maxPages; page++) {
+    const got = await fetchPage(before, DISCOVERY_PAGE);
+    rows.push(...got.sessions);
+    if (got.next === null || got.sessions.length === 0) return { rows, complete: true };
+    const last = got.sessions[got.sessions.length - 1];
+    if (cursor !== null && !aheadOfCursor(last, cursor)) return { rows, complete: true };
+    before = got.next;
+  }
+  return { rows, complete: false };
+}
+function discoveryNeeded(dirty, previous, next) {
+  if (dirty || previous.total !== next.total) return true;
+  const keys = /* @__PURE__ */ new Set([...Object.keys(previous.byProject), ...Object.keys(next.byProject)]);
+  for (const k of keys) if ((previous.byProject[k] ?? 0) !== (next.byProject[k] ?? 0)) return true;
+  return false;
+}
+async function reconcileWindow(i) {
+  const byId = new Map(i.held.map((s) => [s.id ?? "", s]));
+  if (!discoveryNeeded(i.dirty, i.archive, i.summary)) return { rows: [...byId.values()], complete: true };
+  byId.clear();
+  const keep = (row) => {
+    if (i.isArchived(row) && !i.live.has(row.id)) byId.set(row.id ?? "", row);
+  };
+  let complete = true;
+  for (const row of await rereadHeld(i.held.flatMap((s) => s.id ? [s.id] : []), i.fetchById)) keep(row);
+  for (const [key, cursor] of Object.entries(i.archive.cursors)) {
+    if (cursor === void 0) continue;
+    const project = key === "" ? null : key;
+    const maxPages = Math.ceil(i.summary.total / DISCOVERY_PAGE) + 2;
+    const found = await discoverHead(cursor, (before, limit) => i.fetchPage(project, before, limit), maxPages);
+    for (const row of found.rows) keep(row);
+    if (!found.complete) complete = false;
+  }
+  return { rows: [...byId.values()], complete };
+}
 
 // src/pending_restores.ts
 var RESTORE_ADMISSION_MARGIN_MS = 1e3;
@@ -15081,14 +17390,35 @@ var OptimisticSessions = class {
   snapshotFence() {
     return this.revision;
   }
-  snapshot(sessions, fence) {
+  /** The one door for archive rows read outside a snapshot (an archived page, a
+   *  deep-linked session, #6206-#6209). `fence` is `snapshotFence()` captured BEFORE
+   *  the read. A row is adopted only if no session event for it is newer than the
+   *  fence: a deletion or kill that arrived while the read was in flight beats the
+   *  stale row, in either arrival order. Adopting anything advances the revision, so
+   *  a snapshot fetched before the adopt fails its own fence and is re-requested
+   *  rather than overwriting the rows. A row already known is replaced in place.
+   *  Returns the rows actually adopted. */
+  adopt(rows, fence) {
+    const taken = rows.filter((row) => {
+      const seen = this.sessionEvents.get(sessionKey(row));
+      return !seen || seen.revision <= fence;
+    });
+    if (taken.length === 0) return taken;
+    for (const row of taken) this.authoritative = upsertSession(this.authoritative, row);
+    this.revision++;
+    return taken;
+  }
+  /** `leftLiveSet`: the snapshot was live-only, so a row ABSENT from it may have
+   *  been archived rather than killed (#6178); an archive request is then settled by
+   *  its absence, as a full snapshot settled it by the row's archived liveness. */
+  snapshot(sessions, fence, leftLiveSet = false) {
     if (fence !== this.revision) return false;
     this.authoritative = sessions;
     this.revision++;
     for (const [key, op] of this.pending) {
       if (op.kind !== "create" && op.row.id) {
         const target = sessions.find((row) => row.id === op.row.id);
-        if (op.kind === "kill" && !target || op.kind === "archive" && target?.liveness === Liveness.Archived) op.confirmed = true;
+        if (op.kind === "kill" && !target || op.kind === "archive" && (target?.liveness === Liveness.Archived || leftLiveSet && !target)) op.confirmed = true;
       }
       if (op.acknowledged) this.pending.delete(key);
     }
@@ -15097,7 +17427,7 @@ var OptimisticSessions = class {
   /** A tab mutation requires a snapshot accepted after its RPC. Never return
    * the old projection when events cross that request; retry a bounded number
    * of times and cancel silently when this connection no longer owns the work. */
-  async refresh(fetch2) {
+  async refresh(fetch2, leftLiveSet = () => false) {
     const epoch = this.epoch;
     for (let attempt = 0; attempt < 3; attempt++) {
       const fence = this.snapshotFence();
@@ -15109,7 +17439,7 @@ var OptimisticSessions = class {
         throw error;
       }
       if (epoch !== this.epoch) return null;
-      if (this.snapshot(sessions, fence)) return this.project();
+      if (this.snapshot(sessions, fence, leftLiveSet())) return this.project();
     }
     throw new Error("Could not refresh sessions after the operation because they kept changing. Check the session before trying again.");
   }
@@ -15232,6 +17562,11 @@ var CreateSelectionIntent = class {
   submit() {
     return ++this.generation;
   }
+  /** The generation now: a by-id route lookup (#6204) takes it and applies its answer
+   *  only while isCurrent, so ANY navigation or selection since supersedes it. */
+  snapshot() {
+    return this.generation;
+  }
   isCurrent(intent) {
     return intent === this.generation;
   }
@@ -15288,23 +17623,50 @@ function createLatestRequestGate() {
     }
   };
 }
+async function retryWithBackoff(attempt, alive, delays, sleep) {
+  for (const delay2 of delays) {
+    await sleep(delay2);
+    if (!alive()) {
+      return false;
+    }
+    if (await attempt()) {
+      return true;
+    }
+  }
+  return false;
+}
 function createFencedRefetcher(spec) {
   const gate = createLatestRequestGate();
   return {
-    refresh() {
+    refresh(options) {
       const tok = spec.readToken();
       if (tok === null) {
-        return;
+        return Promise.resolve();
       }
       const request = gate.begin();
-      const isNewest = () => request.isCurrent() && spec.readToken() === tok;
-      void spec.fetch(tok).then((value) => {
+      let expired = false;
+      const isNewest = () => !expired && request.isCurrent() && spec.readToken() === tok;
+      let controller;
+      let bound;
+      if (spec.timeoutMs !== void 0) {
+        controller = new AbortController();
+        const own = controller;
+        bound = globalThis.setTimeout(() => {
+          expired = true;
+          own.abort();
+        }, spec.timeoutMs);
+      }
+      return spec.fetch(tok, controller?.signal).then((value) => {
         if (isNewest()) {
           spec.commit(value);
         }
       }).catch((error) => {
-        if (isNewest()) {
+        if (isNewest() && !options?.silent) {
           spec.onError?.(error);
+        }
+      }).finally(() => {
+        if (bound !== void 0) {
+          globalThis.clearTimeout(bound);
         }
       });
     },
@@ -15314,60 +17676,24 @@ function createFencedRefetcher(spec) {
   };
 }
 
+// src/task_rules.ts
+function capUnavailableReason(trigger, targetSession) {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
+  if (trigger !== "watch") {
+    return "Cron fires already coalesce.";
+  }
+  if (targetSession.trim() !== "") {
+    return "Deliveries into one session already serialize.";
+  }
+  return null;
+}
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
 // src/schedule.ts
-var SCHEDULE_TYPE_OPTIONS = [
-  { type: "everyNMinutes", label: "Every N minutes" },
-  { type: "everyNHours", label: "Every N hours" },
-  { type: "hourly", label: "Hourly" },
-  { type: "daily", label: "Daily" },
-  { type: "weekly", label: "Weekly" },
-  { type: "monthly", label: "Monthly" },
-  { type: "custom", label: "Custom (cron)" }
-];
-var WEEKDAY_ABBREV = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function cron(s) {
-  switch (s.type) {
-    case "everyNMinutes":
-      return `*/${s.interval ?? 0} * * * *`;
-    case "everyNHours":
-      return `0 */${s.interval ?? 0} * * *`;
-    case "hourly":
-      return `${s.minute ?? 0} * * * *`;
-    case "daily":
-      return `${s.minute ?? 0} ${s.hour ?? 0} * * *`;
-    case "weekly":
-      return `${s.minute ?? 0} ${s.hour ?? 0} * * ${weekdayField(s.weekdays)}`;
-    case "monthly":
-      return `${s.minute ?? 0} ${s.hour ?? 0} ${s.dayOfMonth ?? 0} * *`;
-    default:
-      return s.raw ?? "";
-  }
-}
-function describe(s) {
-  switch (s.type) {
-    case "everyNMinutes":
-      return (s.interval ?? 0) === 1 ? "Every minute" : `Every ${s.interval ?? 0} minutes`;
-    case "everyNHours":
-      return (s.interval ?? 0) === 1 ? "Every hour" : `Every ${s.interval ?? 0} hours`;
-    case "hourly":
-      return `Every hour at :${pad2(s.minute ?? 0)}`;
-    case "daily":
-      return `Every day at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    case "weekly":
-      return `Every week on ${weekdayNames(s.weekdays)} at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    case "monthly":
-      return `Every month on the ${ordinal(s.dayOfMonth ?? 0)} at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    default:
-      return `Custom: ${s.raw ?? ""}`;
-  }
-}
-function previewIsRedundant(s) {
-  const generated = cron(s).trim();
-  if (generated === "") {
-    return true;
-  }
-  return generated === (s.raw ?? "").trim() && describe(s).trim().endsWith(generated);
-}
 function parseCron(expr) {
   const f = fields(expr);
   if (f.length !== 5) {
@@ -15382,8 +17708,11 @@ function parseCron(expr) {
     return { schedule: { type: "everyNMinutes", interval: everyMin }, ok: true };
   }
   const everyHour = stepOfStar(hour, 23);
-  if (everyHour !== null && minute === "0" && dom === "*" && dow === "*") {
-    return { schedule: { type: "everyNHours", interval: everyHour }, ok: true };
+  if (everyHour !== null && dom === "*" && dow === "*") {
+    const m2 = singleInt(minute, 0, 59);
+    if (m2 === 0) {
+      return { schedule: { type: "everyNHours", interval: everyHour }, ok: true };
+    }
   }
   const hourlyMinute = singleInt(minute, 0, 59);
   if (hourlyMinute !== null && hour === "*" && dom === "*" && dow === "*") {
@@ -15412,80 +17741,79 @@ function parseCron(expr) {
 function custom(expr) {
   return { type: "custom", raw: expr };
 }
+function cronEquivalent(a, b) {
+  if (a === b) {
+    return true;
+  }
+  if (a.trim() === "" || b.trim() === "") {
+    return false;
+  }
+  return schedulesEqual(parseCron(a).schedule, parseCron(b).schedule);
+}
+function schedulesEqual(a, b) {
+  if (a.type !== b.type) {
+    return false;
+  }
+  switch (a.type) {
+    case "everyNMinutes":
+    case "everyNHours":
+      return (a.interval ?? 0) === (b.interval ?? 0);
+    case "hourly":
+      return (a.minute ?? 0) === (b.minute ?? 0);
+    case "daily":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0);
+    case "weekly":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0) && sameNumbers(sortedWeekdays(a.weekdays), sortedWeekdays(b.weekdays));
+    case "monthly":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0) && (a.dayOfMonth ?? 0) === (b.dayOfMonth ?? 0);
+    default:
+      return (a.raw ?? "").trim() === (b.raw ?? "").trim();
+  }
+}
+function sortedWeekdays(days) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const d of days ?? []) {
+    seen.add((Math.trunc(d) % 7 + 7) % 7);
+  }
+  return [...seen].sort((x, y) => x - y);
+}
+function sameNumbers(a, b) {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
 function fields(expr) {
   return expr.split(/\s+/).filter((part) => part !== "");
 }
-function weekdayField(days) {
-  const nums = normalizeWeekdays(days);
-  return nums.length === 0 ? "*" : nums.join(",");
-}
-function weekdayNames(days) {
-  return normalizeWeekdays(days).map((n) => WEEKDAY_ABBREV[n]).join(", ");
-}
-function normalizeWeekdays(days) {
-  const seen = /* @__PURE__ */ new Set();
-  for (const d of days ?? []) {
-    const n = (Math.trunc(d) % 7 + 7) % 7;
-    seen.add(n);
-  }
-  return [...seen].sort((a, b) => a - b);
-}
-function clockTime(hour, minute) {
-  let suffix = "AM";
-  let h2 = hour;
-  if (h2 === 0) {
-    h2 = 12;
-  } else if (h2 === 12) {
-    suffix = "PM";
-  } else if (h2 > 12) {
-    h2 -= 12;
-    suffix = "PM";
-  }
-  return `${h2}:${pad2(minute)} ${suffix}`;
-}
-function pad2(n) {
-  return String(n).padStart(2, "0");
-}
-function ordinal(n) {
-  let suffix = "th";
-  if (n % 100 < 11 || n % 100 > 13) {
-    switch (n % 10) {
-      case 1:
-        suffix = "st";
-        break;
-      case 2:
-        suffix = "nd";
-        break;
-      case 3:
-        suffix = "rd";
-        break;
-    }
-  }
-  return `${n}${suffix}`;
-}
-function stepOfStar(field2, max) {
-  if (!field2.startsWith("*/")) {
+function stepOfStar(field3, max) {
+  if (!field3.startsWith("*/")) {
     return null;
   }
-  const n = atoi(field2.slice(2));
+  const n = atoi(field3.slice(2));
   if (n === null || n < 1 || n > max) {
     return null;
   }
   return n;
 }
-function singleInt(field2, min, max) {
-  const n = atoi(field2);
+function singleInt(field3, min, max) {
+  const n = atoi(field3);
   if (n === null || n < min || n > max) {
     return null;
   }
   return n;
 }
-function weekdayList(field2) {
-  if (field2 === "*") {
+function weekdayList(field3) {
+  if (field3 === "*") {
     return null;
   }
   const seen = /* @__PURE__ */ new Set();
-  for (const part of field2.split(",")) {
+  for (const part of field3.split(",")) {
     const n = atoi(part);
     if (n === null || n < 0 || n > 7) {
       return null;
@@ -15524,17 +17852,45 @@ function buildTask(input) {
     target_session: input.targetSession,
     on_complete: input.targetSession.trim() ? "" : input.onComplete ?? "",
     budget_gated: input.trigger === "cron" && !!input.budgetGated,
+    deliver: input.deliver ?? "",
+    max_concurrent_runs: (
+      // Same shape gate as on_complete above: a cap the task cannot carry is
+      // stored as 0 (unlimited), never a value ValidateTrigger refuses (#4180).
+      capUnavailableReason(input.trigger, input.targetSession) === null ? input.maxConcurrentRuns ?? 0 : 0
+    ),
+    host: (input.host ?? "").trim(),
     project_path: input.projectPath,
     program: input.program,
     enabled: true,
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-function onCompleteUnavailableReason(targetSession) {
-  return targetSession.trim() ? "Target session will be reused." : null;
+function patchedCronExpr(trigger, generated, stored) {
+  if (trigger !== "cron") {
+    return stored.trim() === "" ? void 0 : "";
+  }
+  if (stored.trim() === "") {
+    return generated;
+  }
+  if (cronEquivalent(stored, generated)) {
+    return void 0;
+  }
+  return generated;
 }
-function budgetGateUnavailableReason(trigger) {
-  return trigger === "watch" ? "Applies to scheduled tasks only." : null;
+function patchedWatchCmd(trigger, generated, stored) {
+  if (trigger !== "watch") {
+    return stored.trim() === "" ? void 0 : "";
+  }
+  if (stored.trim() === generated.trim()) {
+    return void 0;
+  }
+  return generated;
+}
+function patchedTargetSession(generated, stored) {
+  if (generated === stored) {
+    return void 0;
+  }
+  return generated.trim();
 }
 function triggerSummary(t) {
   if (t.watch_cmd && t.watch_cmd.trim() !== "") {
@@ -15548,12 +17904,12 @@ function triggerSummary(t) {
 function canTrigger(t) {
   return t.enabled && !!t.cron_expr && t.cron_expr.trim() !== "" && !(t.watch_cmd && t.watch_cmd.trim() !== "");
 }
-function lastRunSummary(t) {
+function lastRunSummary(t, now = /* @__PURE__ */ new Date()) {
   if (!t.last_run_at) {
     return "never run";
   }
   const status = t.last_run_status ? ` (${t.last_run_status})` : "";
-  return `last run ${t.last_run_at}${status}`;
+  return `last run ${formatTime(t.last_run_at, now)}${status}`;
 }
 function taskNeedsAttention(t) {
   return !!t.overdue || !!t.unschedulable || notArmed(t);
@@ -15603,7 +17959,7 @@ function farOutNote(nextRunAt, now = /* @__PURE__ */ new Date()) {
   const nextClock = next.getHours() * 36e5 + next.getMinutes() * 6e4 + next.getSeconds() * 1e3 + next.getMilliseconds();
   const nowClock = now.getHours() * 36e5 + now.getMinutes() * 6e4 + now.getSeconds() * 1e3 + now.getMilliseconds();
   if (next.getDate() < now.getDate() || next.getDate() === now.getDate() && nextClock < nowClock) months--;
-  const date = `${next.getFullYear()}-${pad22(next.getMonth() + 1)}-${pad22(next.getDate())}`;
+  const date = `${next.getFullYear()}-${pad2(next.getMonth() + 1)}-${pad2(next.getDate())}`;
   return `${date} (in ${months} ${months === 1 ? "month" : "months"})`;
 }
 function taskArmingSummary(t, now = /* @__PURE__ */ new Date()) {
@@ -15613,6 +17969,20 @@ function taskArmingSummary(t, now = /* @__PURE__ */ new Date()) {
     return `Next run ${formatTime(t.next_run_at, now)}`;
   }
   return "";
+}
+function controlKey(el2) {
+  return { name: el2.getAttribute("aria-label") || el2.textContent || "", surface: el2.parentElement?.className ?? "" };
+}
+function sameControlKey(a, b) {
+  return a.name === b.name && a.surface === b.surface;
+}
+function taskVerbs(t, actions2) {
+  const triggerBlocked = canTrigger(t) ? void 0 : !t.enabled ? "Enable the task to trigger it" : "Only scheduled tasks can be triggered";
+  return [
+    { label: "Edit", glyph: "pencil", run: () => actions2.edit(t) },
+    { label: "Trigger", glyph: "play", run: () => actions2.trigger(t), blocked: triggerBlocked },
+    { label: "Remove", glyph: "trash", run: () => actions2.remove(t) }
+  ];
 }
 function paintSwitch(el2, on, busy) {
   el2.classList.toggle("af-task-switch-on", on);
@@ -15625,6 +17995,42 @@ function paintSwitch(el2, on, busy) {
     el2.removeAttribute("aria-busy");
     el2.removeAttribute("aria-disabled");
   }
+}
+function flipSwitch(pending, t, toggle, paint, latest, backstop) {
+  if (pending.has(t.id)) return;
+  const next = !t.enabled;
+  const flip = { value: next, settled: false, timer: null };
+  pending.set(t.id, flip);
+  paint(next, true);
+  void toggle().then((applied) => applied, () => false).then((applied) => {
+    if (applied) {
+      flip.settled = true;
+      if (backstop) {
+        flip.timer = backstop.set(() => {
+          flip.timer = null;
+          if (pending.get(t.id) !== flip) return;
+          pending.delete(t.id);
+          backstop.expire(t.id);
+        }, backstop.ms);
+      }
+      return;
+    }
+    pending.delete(t.id);
+    paint(latest(), false);
+  });
+}
+function releaseSettled(pending, tasks, backstop) {
+  const enabled = new Map(tasks.map((t) => [t.id, t.enabled]));
+  for (const [id, flip] of pending) {
+    if (!flip.settled) continue;
+    if (enabled.has(id) && enabled.get(id) !== flip.value) continue;
+    if (flip.timer !== null) backstop?.clear(flip.timer);
+    flip.timer = null;
+    pending.delete(id);
+  }
+}
+function reconcileOnUpdate(pending, previous, tasks, backstop) {
+  if (previous !== tasks) releaseSettled(pending, tasks, backstop);
 }
 var TasksPane = class {
   constructor(actions2) {
@@ -15651,6 +18057,7 @@ var TasksPane = class {
       return;
     }
     this.lastError = error;
+    reconcileOnUpdate(this.pending, this.lastTasks, tasks, { clear: (h2) => window.clearTimeout(h2) });
     const token2 = listToken([selectedProject]);
     const previous = this.lastToken;
     this.lastToken = token2;
@@ -15659,7 +18066,7 @@ var TasksPane = class {
     const openIds = new Set(this.menus.filter((menu) => !menu.panel.hidden).map((menu) => menu.el.closest("[data-task-id]")?.dataset.taskId));
     const active = document.activeElement;
     const focusedId = active?.closest("[data-task-id]")?.dataset.taskId;
-    const focusedName = active?.getAttribute("aria-label") || active?.textContent;
+    const focused = active ? controlKey(active) : null;
     for (const menu of this.menus) menu.dispose();
     this.menus = [];
     const scoped = selectedProject ? tasks.filter((t) => t.project_path === selectedProject) : [];
@@ -15667,28 +18074,37 @@ var TasksPane = class {
     for (const menu of this.menus) {
       if (openIds.has(menu.el.closest("[data-task-id]")?.dataset.taskId)) menu.open();
     }
-    if (focusedId && focusedName) {
+    if (focusedId && focused?.name) {
       const row = this.el.querySelector(`[data-task-id="${CSS.escape(focusedId)}"]`);
-      const control = [...row?.querySelectorAll("button") ?? []].find((button) => (button.getAttribute("aria-label") || button.textContent) === focusedName);
+      const control = [...row?.querySelectorAll("button") ?? []].find((button) => sameControlKey(controlKey(button), focused));
       control?.focus({ preventScroll: true });
     }
   }
-  flip(t) {
-    if (this.pending.has(t.id)) return;
-    const next = !t.enabled;
-    this.pending.set(t.id, next);
-    this.paintRowSwitch(t.id, next, true);
-    void this.actions.toggle(t).then(
-      (applied) => applied ? next : t.enabled,
-      () => t.enabled
-    ).then((on) => {
-      this.pending.delete(t.id);
-      this.paintRowSwitch(t.id, on, false);
-    });
+  /** If no list ever arrives to reconcile an applied flip, fall back to the last one. */
+  backstop(paint) {
+    return {
+      ms: 5e3,
+      set: (fn, ms) => window.setTimeout(fn, ms),
+      clear: (handle) => window.clearTimeout(handle),
+      expire: (id) => {
+        const known = this.lastTasks?.find((x) => x.id === id);
+        if (known) paint(id, known.enabled, false);
+      }
+    };
   }
-  paintRowSwitch(id, on, busy) {
-    const el2 = this.el.querySelector(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
-    if (el2) paintSwitch(el2, on, busy);
+  flip(t) {
+    const paint = (id, on, busy) => {
+      const el2 = this.el.querySelector(`[data-task-id="${CSS.escape(id)}"] .af-task-switch`);
+      if (el2) paintSwitch(el2, on, busy);
+    };
+    flipSwitch(
+      this.pending,
+      t,
+      () => this.actions.toggle(t),
+      (on, busy) => paint(t.id, on, busy),
+      () => this.lastTasks?.find((x) => x.id === t.id)?.enabled ?? t.enabled,
+      this.backstop(paint)
+    );
   }
   render(tasks) {
     if (this.lastError) {
@@ -15752,6 +18168,9 @@ var TasksPane = class {
         h("span", { class: "af-task-target" }, icon("arrow-right"), t.target_session),
         " \xB7 "
       );
+      if (t.deliver === "mail") {
+        metaParts.push(h("span", { class: "af-task-deliver" }, "by mail"), " \xB7 ");
+      }
     }
     metaParts.push(lastRunSummary(t));
     const meta = h("div", { class: "af-task-meta" }, ...metaParts);
@@ -15769,36 +18188,32 @@ var TasksPane = class {
     toggle.setAttribute("aria-checked", t.enabled ? "true" : "false");
     toggle.setAttribute("aria-label", `Enabled: ${t.name}`);
     toggle.title = t.enabled ? "Enabled \xB7 click to disable" : "Disabled \xB7 click to enable";
-    const pending = this.pending.get(t.id);
-    if (pending !== void 0) {
-      paintSwitch(toggle, pending, true);
+    const inFlight = this.pending.get(t.id);
+    if (inFlight !== void 0) {
+      paintSwitch(toggle, inFlight.value, true);
     }
     toggle.addEventListener("click", () => this.flip(t));
-    const verbs = [
-      { label: "Edit", glyph: "pencil", run: () => this.actions.edit(t) }
-    ];
-    if (canTrigger(t)) {
-      verbs.push({ label: "Trigger", glyph: "play", run: () => this.actions.trigger(t) });
-    }
-    verbs.push({ label: "Remove", glyph: "trash", run: () => this.actions.remove(t) });
-    const iconBtns = verbs.map(({ label, glyph, run }) => {
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: label }, icon(glyph));
+    const verbs = taskVerbs(t, this.actions);
+    const iconBtns = verbs.map(({ label, glyph, run, blocked }) => {
+      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: blocked ?? label }, icon(glyph));
       btn.setAttribute("aria-label", label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     });
-    if (!canTrigger(t)) {
-      const why = !t.enabled ? "Enable the task to trigger it" : "Only scheduled tasks can be triggered";
-      const btn = h("button", { type: "button", class: "af-task-icon-btn", title: why }, icon("play"));
-      btn.setAttribute("aria-label", "Trigger");
-      btn.disabled = true;
-      iconBtns.splice(1, 0, btn);
-    }
     const menu = actionsDisclosure(`Actions for ${t.name}`);
     this.menus.push(menu);
-    menu.panel.append(...verbs.map(({ label, glyph, run }) => {
+    menu.panel.append(...verbs.map(({ label, glyph, run, blocked }) => {
       const btn = h("button", { type: "button", class: "af-ghost af-task-action" }, icon(glyph), label);
-      btn.addEventListener("click", run);
+      if (blocked) {
+        btn.disabled = true;
+        btn.title = blocked;
+      } else {
+        btn.addEventListener("click", run);
+      }
       return btn;
     }));
     menu.panel.addEventListener("click", () => menu.close(true), { capture: true });
@@ -15814,548 +18229,66 @@ var TasksPane = class {
     return row;
   }
 };
-var WEEKDAY_DISPLAY = [
-  { weekday: 1, letter: "M", name: "Monday" },
-  { weekday: 2, letter: "T", name: "Tuesday" },
-  { weekday: 3, letter: "W", name: "Wednesday" },
-  { weekday: 4, letter: "T", name: "Thursday" },
-  { weekday: 5, letter: "F", name: "Friday" },
-  { weekday: 6, letter: "S", name: "Saturday" },
-  { weekday: 0, letter: "S", name: "Sunday" }
-];
-function fieldGroup(label, control) {
-  return h("div", { class: "af-modal-field" }, h("span", { class: "af-modal-label" }, label), control);
+
+// src/task_form_slot.ts
+var TASK_FORM_FAILED = "Couldn't load the task form \u2014 check the connection and click again to retry.";
+function taskFormLoader(load = () => importLazyChunk("./lazy/task-form.js")) {
+  return chunkLoader(load);
 }
-function clampField(raw, min, max, def) {
-  const n = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(n)) {
-    return def;
-  }
-  return Math.min(Math.max(n, min), max);
+
+// src/connection.ts
+var RECONNECT_GRACE_MS = 2e3;
+function connectionInput(state) {
+  return {
+    live: state.live,
+    liveRetryAt: state.liveRetryAt,
+    termStatus: state.selectedId === null ? "open" : state.termStatus,
+    termRetryAt: state.selectedId === null ? null : state.termRetryAt
+  };
 }
-var SchedulePicker = class {
-  /** The rows to append into the modal body, in visual order. */
-  rows;
-  typeSelect;
-  intervalInput;
-  intervalUnit;
-  hourInput;
-  minuteInput;
-  meridiemSelect;
-  domInput;
-  rawInput;
-  humanLine;
-  cronOut;
-  intervalRow;
-  timeRow;
-  timeLabel;
-  hourGroup;
-  weekdayRow;
-  domRow;
-  rawRow;
-  previewRow;
-  weekdayButtons = [];
-  weekdaysOn = /* @__PURE__ */ new Set();
-  constructor() {
-    this.typeSelect = h("select", { class: "af-input" });
-    this.typeSelect.setAttribute("aria-label", "Schedule type");
-    for (const opt of SCHEDULE_TYPE_OPTIONS) {
-      this.typeSelect.append(h("option", { value: opt.type }, opt.label));
-    }
-    this.typeSelect.addEventListener("change", () => this.onTypeChange());
-    this.intervalInput = this.numberInput("Interval", "1", "59");
-    this.intervalUnit = h("span", { class: "af-schedule-unit" }, "minutes");
-    this.intervalRow = fieldGroup(
-      "Run every",
-      h("div", { class: "af-schedule-row" }, this.intervalInput, this.intervalUnit)
-    );
-    this.hourInput = this.numberInput("Hour", "1", "12");
-    this.minuteInput = this.numberInput("Minute", "0", "59");
-    this.meridiemSelect = h("select", { class: "af-input af-schedule-meridiem" });
-    this.meridiemSelect.setAttribute("aria-label", "AM/PM");
-    this.meridiemSelect.append(h("option", { value: "AM" }, "AM"), h("option", { value: "PM" }, "PM"));
-    this.meridiemSelect.addEventListener("change", () => this.sync());
-    this.hourGroup = h(
-      "span",
-      { class: "af-schedule-clock" },
-      this.hourInput,
-      h("span", { class: "af-schedule-sep" }, ":")
-    );
-    this.timeRow = fieldGroup("Time", h("div", { class: "af-schedule-row" }, this.hourGroup, this.minuteInput, this.meridiemSelect));
-    this.timeLabel = this.timeRow.firstElementChild;
-    const weekdayGroup = h("div", { class: "af-weekdays" });
-    weekdayGroup.setAttribute("role", "group");
-    weekdayGroup.setAttribute("aria-label", "Days of the week");
-    for (const day of WEEKDAY_DISPLAY) {
-      const btn = h("button", { type: "button", class: "af-weekday" }, day.letter);
-      btn.setAttribute("aria-label", day.name);
-      btn.setAttribute("aria-pressed", "false");
-      btn.addEventListener("click", () => this.toggleWeekday(day.weekday));
-      this.weekdayButtons.push(btn);
-      weekdayGroup.append(btn);
-    }
-    this.weekdayRow = fieldGroup("Days", weekdayGroup);
-    this.domInput = this.numberInput("Day of month", "1", "31");
-    this.domRow = field("Day of month", this.domInput);
-    this.rawInput = h("input", { type: "text", class: "af-input", placeholder: "0 9 * * 1-5", autocomplete: "off" });
-    this.rawInput.setAttribute("aria-label", "Cron expression");
-    this.rawInput.addEventListener("input", () => this.sync());
-    this.rawRow = field("Cron expression", this.rawInput);
-    this.humanLine = h("p", { class: "af-schedule-human" });
-    this.humanLine.setAttribute("aria-live", "polite");
-    this.cronOut = h("input", { type: "text", class: "af-input af-schedule-cron", readOnly: true, tabIndex: -1 });
-    this.cronOut.setAttribute("aria-label", "Generated cron");
-    this.previewRow = h("div", { class: "af-schedule-preview" }, this.humanLine, this.cronOut);
-    this.rows = [
-      field("Schedule", this.typeSelect),
-      this.intervalRow,
-      this.timeRow,
-      this.weekdayRow,
-      this.domRow,
-      this.rawRow,
-      this.previewRow
-    ];
-    this.reset();
-  }
-  numberInput(label, min, max) {
-    const el2 = h("input", { type: "number", class: "af-input af-schedule-num", min, max, autocomplete: "off" });
-    el2.setAttribute("aria-label", label);
-    el2.addEventListener("input", () => this.sync());
-    return el2;
-  }
-  /** Seeds a brand-new task: daily at 9:00 AM, with every other type's fields
-   *  carrying valid defaults so switching type never lands on an empty input. The
-   *  same defaults the TUI picker resets to. */
-  reset() {
-    this.typeSelect.value = "daily";
-    this.intervalInput.value = "15";
-    this.hourInput.value = "9";
-    this.minuteInput.value = "00";
-    this.meridiemSelect.value = "AM";
-    this.domInput.value = "1";
-    this.rawInput.value = "";
-    this.weekdaysOn.clear();
-    this.weekdaysOn.add(1);
-    this.sync();
-  }
-  /**
-   * Seeds the picker from an existing task's cron: the matching preset if the
-   * expression is one of the shapes the model emits, otherwise Custom holding the
-   * original text verbatim. An empty expression (e.g. a watch task being switched to
-   * a cron trigger) keeps the new-task defaults rather than dropping into an empty
-   * Custom field.
-   */
-  seed(cronExpr) {
-    this.reset();
-    if (cronExpr.trim() === "") {
-      return;
-    }
-    const { schedule: s } = parseCron(cronExpr);
-    this.typeSelect.value = s.type;
-    switch (s.type) {
-      case "everyNMinutes":
-      case "everyNHours":
-        if (s.interval !== void 0 && s.interval > 0) {
-          this.intervalInput.value = String(s.interval);
-        }
-        break;
-      case "hourly":
-        this.minuteInput.value = pad22(s.minute ?? 0);
-        break;
-      case "daily":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        break;
-      case "weekly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        this.weekdaysOn.clear();
-        for (const d of s.weekdays ?? []) {
-          this.weekdaysOn.add(d);
-        }
-        break;
-      case "monthly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        if (s.dayOfMonth !== void 0 && s.dayOfMonth > 0) {
-          this.domInput.value = String(s.dayOfMonth);
-        }
-        break;
-      default:
-        this.rawInput.value = s.raw ?? cronExpr;
-        break;
-    }
-    this.sync();
-  }
-  /** Splits a 24-hour time into the 12-hour hour + AM/PM cells (to12Hour). */
-  setClock(hour24, minute) {
-    let h12 = hour24;
-    let pm = false;
-    if (hour24 === 0) {
-      h12 = 12;
-    } else if (hour24 === 12) {
-      pm = true;
-    } else if (hour24 > 12) {
-      h12 = hour24 - 12;
-      pm = true;
-    }
-    this.hourInput.value = String(h12);
-    this.minuteInput.value = pad22(minute);
-    this.meridiemSelect.value = pm ? "PM" : "AM";
-  }
-  toggleWeekday(weekday) {
-    if (this.weekdaysOn.has(weekday)) {
-      this.weekdaysOn.delete(weekday);
-    } else {
-      this.weekdaysOn.add(weekday);
-    }
-    this.sync();
-  }
-  get type() {
-    return this.typeSelect.value;
-  }
-  /** Switching INTO Custom prefills the raw field with the cron the previous preset
-   *  generated (when it is empty), so the escape hatch starts from a working
-   *  expression rather than blank — the TUI does the same. */
-  onTypeChange() {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      this.rawInput.value = this.cronOut.value;
-    }
-    this.sync();
-  }
-  /** Materializes the current cell state into a canonical Schedule, clamping the
-   *  numeric cells so the generated cron is always well-formed (Custom's raw text
-   *  excepted — the daemon validates that). */
-  schedule() {
-    switch (this.type) {
-      case "everyNMinutes":
-        return { type: "everyNMinutes", interval: clampField(this.intervalInput.value, 1, 59, 15) };
-      case "everyNHours":
-        return { type: "everyNHours", interval: clampField(this.intervalInput.value, 1, 23, 1) };
-      case "hourly":
-        return { type: "hourly", minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "daily":
-        return { type: "daily", hour: this.hour24(), minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "weekly":
-        return {
-          type: "weekly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          weekdays: [...this.weekdaysOn]
-        };
-      case "monthly":
-        return {
-          type: "monthly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          dayOfMonth: clampField(this.domInput.value, 1, 31, 1)
-        };
-      default:
-        return { type: "custom", raw: this.rawInput.value.trim() };
-    }
-  }
-  hour24() {
-    const h2 = clampField(this.hourInput.value, 1, 12, 12);
-    const pm = this.meridiemSelect.value === "PM";
-    if (pm) {
-      return h2 === 12 ? 12 : h2 + 12;
-    }
-    return h2 === 12 ? 0 : h2;
-  }
-  /** The cron expression the form submits — always live off the current state. */
-  cron() {
-    return cron(this.schedule());
-  }
-  /** Re-applies the per-type row visibility and preview. The task form calls this
-   *  after showing the picker again (switching the trigger back to cron), which
-   *  unhides every row wholesale. */
-  refresh() {
-    this.sync();
-  }
-  /** A user-facing message for an unsavable schedule, or null when it is good to
-   *  save. The daemon re-validates the expression itself (it always has); these are
-   *  the picker-level constraints that would otherwise generate a nonsense cron. */
-  validate() {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      return "Enter a cron expression.";
-    }
-    if (this.type === "weekly" && this.weekdaysOn.size === 0) {
-      return "Select at least one day.";
-    }
-    return null;
-  }
-  /** Shows only the cells the selected type needs, and refreshes the preview + the
-   *  read-only generated cron. Runs on every edit, so what the user reads is always
-   *  what a submit would store. */
-  sync() {
-    const type = this.type;
-    const isClock = type === "daily" || type === "weekly" || type === "monthly";
-    this.intervalRow.hidden = type !== "everyNMinutes" && type !== "everyNHours";
-    this.intervalUnit.textContent = type === "everyNHours" ? "hours" : "minutes";
-    this.intervalInput.max = type === "everyNHours" ? "23" : "59";
-    this.timeRow.hidden = !isClock && type !== "hourly";
-    this.hourGroup.hidden = !isClock;
-    this.meridiemSelect.hidden = !isClock;
-    this.timeLabel.textContent = isClock ? "Time" : "Minute past the hour";
-    this.weekdayRow.hidden = type !== "weekly";
-    this.domRow.hidden = type !== "monthly";
-    this.rawRow.hidden = type !== "custom";
-    for (let i = 0; i < this.weekdayButtons.length; i++) {
-      const on = this.weekdaysOn.has(WEEKDAY_DISPLAY[i].weekday);
-      this.weekdayButtons[i].setAttribute("aria-pressed", on ? "true" : "false");
-      this.weekdayButtons[i].classList.toggle("af-weekday-on", on);
-    }
-    const s = this.schedule();
-    this.humanLine.textContent = describe(s);
-    this.cronOut.value = cron(s);
-    this.previewRow.hidden = previewIsRedundant(s);
-  }
-};
-function pad22(n) {
-  return String(n).padStart(2, "0");
+function isDown(input) {
+  return input.live === "reconnecting" || input.termStatus === "reconnecting";
 }
-function taskFormModal(opts) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: opts.title,
-    confirmLabel: opts.confirmLabel,
-    confirmClass: "af-primary",
-    onCancel: opts.onCancel
-  });
-  const nameInput = h("input", { type: "text", class: "af-input", placeholder: "Task name", autocomplete: "off" });
-  nameInput.setAttribute("aria-label", "Task name");
-  const projectSelect = h("select", { class: "af-input" });
-  projectSelect.setAttribute("aria-label", "Project");
-  if (opts.projects.length === 0) {
-    const opt = h("option", { value: "" }, "Add a project first.");
-    opt.disabled = true;
-    opt.selected = true;
-    projectSelect.append(opt);
-    confirmBtn.disabled = true;
-  } else {
-    for (const p of opts.projects) {
-      projectSelect.append(h("option", { value: p }, projectLabel(p)));
-    }
-    if (opts.defaultProject && opts.projects.includes(opts.defaultProject)) {
-      projectSelect.value = opts.defaultProject;
-    }
-  }
-  const triggerSelect = h("select", { class: "af-input" });
-  triggerSelect.setAttribute("aria-label", "Trigger type");
-  triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
-  triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
-  const picker = new SchedulePicker();
-  const watchInput = h("input", { type: "text", class: "af-input", placeholder: "tail -F events.log", autocomplete: "off" });
-  watchInput.setAttribute("aria-label", "Watch command");
-  const watchField = field("Watch command", watchInput);
-  watchField.hidden = true;
-  const syncTriggerFields = () => {
-    const isWatch = triggerSelect.value === "watch";
-    for (const row of picker.rows) {
-      row.hidden = isWatch;
-    }
-    watchField.hidden = !isWatch;
-    if (!isWatch) {
-      picker.refresh();
-    }
-  };
-  triggerSelect.addEventListener("change", syncTriggerFields);
-  const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Prompt to deliver ({{line}} for the watch line)", rows: 3 });
-  promptArea.setAttribute("aria-label", "Prompt");
-  const targetInput = h("input", { type: "text", class: "af-input", placeholder: "Target session (optional)", autocomplete: "off" });
-  targetInput.setAttribute("aria-label", "Target session");
-  const onCompleteSelect = h("select", { class: "af-input", disabled: true });
-  onCompleteSelect.setAttribute("aria-label", "On done");
-  const seedOnComplete = opts.seed?.on_complete ?? "";
-  onCompleteSelect.append(h("option", { value: seedOnComplete }, seedOnComplete ? seedOnComplete[0].toUpperCase() + seedOnComplete.slice(1) : "Default"));
-  const onCompleteHint = h("span", { class: "af-modal-hint af-on-complete-hint", id: "af-task-on-complete-hint" });
-  onCompleteSelect.setAttribute("aria-describedby", onCompleteHint.id);
-  const onCompleteField = field("On done", onCompleteSelect);
-  onCompleteField.append(onCompleteHint);
-  const onCompleteReason = h("p", { class: "af-muted" });
-  const onCompleteReasonField = fieldGroup("On done", onCompleteReason);
-  const syncOnComplete = () => {
-    const reason = onCompleteUnavailableReason(targetInput.value);
-    onCompleteField.hidden = reason !== null;
-    onCompleteReasonField.hidden = reason === null;
-    onCompleteReason.textContent = reason ?? "";
-  };
-  targetInput.addEventListener("input", syncOnComplete);
-  let onCompleteOptions = [];
-  const renderOnCompleteHint = () => {
-    onCompleteHint.textContent = onCompleteOptions.find((option) => option.value === onCompleteSelect.value)?.hint ?? "";
-  };
-  onCompleteSelect.addEventListener("change", renderOnCompleteHint);
-  void opts.loadOnComplete().then((options) => {
-    onCompleteOptions = options;
-    const choices = [...options];
-    if (seedOnComplete && !choices.some((option) => option.value === seedOnComplete)) {
-      choices.push({ value: seedOnComplete, hint: "" });
-    }
-    onCompleteSelect.replaceChildren();
-    for (const { value } of choices) {
-      onCompleteSelect.append(h("option", { value }, value[0].toUpperCase() + value.slice(1)));
-    }
-    onCompleteSelect.value = seedOnComplete || choices[0]?.value || "";
-    onCompleteSelect.disabled = false;
-    renderOnCompleteHint();
-  }).catch(() => {
-    onCompleteHint.textContent = "Choices unavailable \xB7 current value kept.";
-  });
-  const budgetSwitch = h("input", { type: "checkbox", checked: opts.seed?.budget_gated === true });
-  budgetSwitch.setAttribute("role", "switch");
-  const budgetHint = h(
-    "span",
-    { class: "af-modal-hint af-budget-hint", id: "af-task-budget-hint" },
-    "Skips a scheduled run while Claude plan use is at or over budget_limit \xB7 other agents skip every run."
-  );
-  budgetSwitch.setAttribute("aria-describedby", budgetHint.id);
-  const budgetField = fieldGroup("Budget", h("label", { class: "af-check-row" }, budgetSwitch, "Run only within the budget"));
-  budgetField.append(budgetHint);
-  const budgetReason = h("p", { class: "af-muted" });
-  const budgetReasonField = fieldGroup("Budget", budgetReason);
-  const syncBudget = () => {
-    const reason = budgetGateUnavailableReason(triggerSelect.value);
-    budgetField.hidden = reason !== null;
-    budgetReasonField.hidden = reason === null;
-    budgetReason.textContent = reason ?? "";
-  };
-  triggerSelect.addEventListener("change", syncBudget);
-  const programSelect = h("select", { class: "af-input" });
-  programSelect.setAttribute("aria-label", "Program");
-  const keepProgram = opts.seed?.program ?? "";
-  let programs = programChoices(null, keepProgram);
-  const renderPrograms = () => {
-    const previous = programSelect.value;
-    programSelect.replaceChildren();
-    for (const choice of programs) {
-      programSelect.append(h("option", { value: choice.value }, choice.label));
-    }
-    programSelect.value = programs.some((c) => c.value === previous) ? previous : PROGRAM_REPO_DEFAULT;
-  };
-  renderPrograms();
-  let programSeq = 0;
-  const loadProgramsFor = (repoPath) => {
-    const seq = ++programSeq;
-    void opts.loadPrograms(repoPath).then((catalog) => {
-      if (seq !== programSeq) {
-        return;
-      }
-      programs = programChoices(catalog, keepProgram);
-      renderPrograms();
-    }).catch(() => {
-      if (seq !== programSeq) {
-        return;
-      }
-      programs = programChoices(null, keepProgram);
-      renderPrograms();
-    });
-  };
-  projectSelect.addEventListener("change", () => loadProgramsFor(projectSelect.value));
-  if (opts.seed) {
-    const s = opts.seed;
-    nameInput.value = s.name ?? "";
-    const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : "cron";
-    picker.seed(s.cron_expr ?? "");
-    watchInput.value = s.watch_cmd ?? "";
-    syncTriggerFields();
-    promptArea.value = s.prompt ?? "";
-    targetInput.value = s.target_session ?? "";
-    programSelect.value = s.program ?? "";
-  }
-  loadProgramsFor(projectSelect.value);
-  syncOnComplete();
-  syncBudget();
-  body.append(
-    field("Name", nameInput),
-    field("Project", projectSelect),
-    field("Trigger", triggerSelect),
-    ...picker.rows,
-    watchField,
-    field("Prompt", promptArea),
-    field("Target session", targetInput),
-    onCompleteField,
-    onCompleteReasonField,
-    field("Program", programSelect),
-    budgetField,
-    budgetReasonField
-  );
-  const card = handle.el.firstElementChild;
-  asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : "cron";
-    const name = nameInput.value.trim();
-    const watchCmd = watchInput.value.trim();
-    const prompt = promptArea.value.trim();
-    if (name === "" || projectSelect.value === "") {
-      handle.setError("Enter a name and choose a project.");
-      return;
-    }
-    const scheduleErr = trigger === "cron" ? picker.validate() : null;
-    if (scheduleErr !== null) {
-      handle.setError(scheduleErr);
-      return;
-    }
-    const cron2 = trigger === "cron" ? picker.cron() : "";
-    if (trigger === "cron" && prompt === "") {
-      handle.setError("Enter a prompt.");
-      return;
-    }
-    if (trigger === "watch" && watchCmd === "") {
-      handle.setError("Enter a watch command.");
-      return;
-    }
-    handle.setError(null);
-    opts.onSubmit({
-      name,
-      projectPath: projectSelect.value,
-      trigger,
-      cron: cron2,
-      watchCmd,
-      prompt: promptArea.value,
-      targetSession: targetInput.value.trim(),
-      onComplete: onCompleteSelect.value,
-      budgetGated: budgetSwitch.checked,
-      program: programSelect.value
-    });
-  });
-  queueMicrotask(() => nameInput.focus());
-  return handle;
+function nextRetryAt(input) {
+  const at = [];
+  if (input.live === "reconnecting" && typeof input.liveRetryAt === "number") at.push(input.liveRetryAt);
+  if (input.termStatus === "reconnecting" && typeof input.termRetryAt === "number") at.push(input.termRetryAt);
+  return at.length ? Math.min(...at) : null;
 }
-function addTaskModal(projects, defaultProject2, callbacks) {
-  return taskFormModal({
-    title: "Add task",
-    confirmLabel: "Add",
-    projects,
-    defaultProject: defaultProject2,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel
-  });
+function connectionNotice(input, downSince, now) {
+  if (!isDown(input) || downSince === null || now - downSince < RECONNECT_GRACE_MS) return null;
+  const at = nextRetryAt(input);
+  const remaining = at === null ? null : Math.max(0, Math.ceil((at - now) / 1e3));
+  return { down: true, retryInS: remaining === 0 ? null : remaining };
 }
-function editTaskModal(projects, task, callbacks) {
-  return taskFormModal({
-    title: "Edit task",
-    confirmLabel: "Save",
-    projects,
-    defaultProject: task.project_path,
-    seed: task,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel
-  });
+function connectionWords(notice) {
+  const retry = notice.retryInS === null ? "" : `retry in ${notice.retryInS}s`;
+  return {
+    label: "Reconnecting\u2026",
+    retry,
+    full: retry ? `Reconnecting\u2026 ${retry}` : "Reconnecting\u2026"
+  };
 }
 
 // src/project-menu-focus.ts
-function replaceProjectMenuChildren(menu, children, fallback) {
+function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf2, selector) {
   const active = menu.ownerDocument.activeElement;
-  const key = active && menu.contains(active) ? active.dataset.projectFocus : void 0;
+  const wasInMenu = active != null && menu.contains(active);
+  const key = wasInMenu ? keyOf2(active) : void 0;
   menu.replaceChildren(...children);
-  if (key === void 0) return;
-  if (menu.getClientRects().length === 0) {
+  if (!wasInMenu) return;
+  if (key === void 0 || menu.getClientRects().length === 0) {
     fallback.focus({ preventScroll: true });
     return;
   }
-  const replacement = Array.from(menu.querySelectorAll("[data-project-focus]")).find((control) => control.dataset.projectFocus === key && !control.disabled);
+  const replacement = Array.from(menu.querySelectorAll(selector)).find((control) => keyOf2(control) === key && !control.disabled);
   (replacement ?? fallback).focus({ preventScroll: true });
+}
+function replaceProjectMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.projectFocus, "[data-project-focus]");
+}
+function replaceFilterMenuChildren(menu, children, fallback) {
+  replaceMenuChildrenPreservingFocus(menu, children, fallback, (el2) => el2.dataset.kind, ".af-filter-item");
 }
 
 // src/project_color.ts
@@ -16396,16 +18329,19 @@ var INK_DARK = "#1f1f1f";
 var INK_LIGHT = "#ffffff";
 function markInk(color) {
   const c = rgb(color);
-  return contrast(c, rgb(INK_DARK)) >= contrast(c, rgb(INK_LIGHT)) ? INK_DARK : INK_LIGHT;
+  const dark = contrast(c, rgb(INK_DARK));
+  const light = contrast(c, rgb(INK_LIGHT));
+  if (Math.max(dark, light) >= 4.5) return dark >= light ? INK_DARK : INK_LIGHT;
+  return contrast(c, [0, 0, 0]) >= light ? "#000000" : INK_LIGHT;
 }
-function projectAccent(color, surface2) {
+function projectAccent(color, ...surfaces) {
   const c = rgb(color);
-  const s = rgb(surface2);
-  const target = luminance(s) > 0.5 ? [0, 0, 0] : [255, 255, 255];
+  const s = surfaces.map(rgb);
+  const target = luminance(s[0]) > 0.5 ? [0, 0, 0] : [255, 255, 255];
   for (let step = 0; step <= 20; step++) {
     const t = step / 20;
-    const mixed = c.map((v, i) => v + (target[i] - v) * t);
-    if (contrast(mixed, s) >= 4.5) return hex(mixed);
+    const candidate = hex(c.map((v, i) => v + (target[i] - v) * t));
+    if (s.every((surface2) => contrast(rgb(candidate), surface2) >= 4.5)) return candidate;
   }
   return hex(target);
 }
@@ -16430,7 +18366,12 @@ function projectFaviconPng(color, inverted, size) {
   ctx.scale(size / 512, size / 512);
   ctx.fillStyle = tile;
   ctx.beginPath();
-  ctx.roundRect(0, 0, 512, 512, 112);
+  ctx.moveTo(112, 0);
+  ctx.arcTo(512, 0, 512, 512, 112);
+  ctx.arcTo(512, 512, 0, 512, 112);
+  ctx.arcTo(0, 512, 0, 0, 112);
+  ctx.arcTo(0, 0, 512, 0, 112);
+  ctx.closePath();
   ctx.fill();
   ctx.fillStyle = mark;
   ctx.fill(new Path2D(FAVICON_MARK_PATH));
@@ -16442,27 +18383,44 @@ var appliedColor = null;
 var appliedAttention = false;
 var blinkTimer = null;
 var blinkInverted = false;
+var lastBlinkAt = 0;
+var motionQuery = null;
 var faviconHrefs = /* @__PURE__ */ new Map();
 function applyProjectFavicon(color, attention = false) {
   if (appliedColor === color && appliedAttention === attention) return;
   if (appliedColor !== color) faviconHrefs.clear();
   appliedColor = color;
   appliedAttention = attention;
+  restartBlink();
+  paintFavicon();
+}
+function restartBlink() {
   if (blinkTimer !== null) {
     clearInterval(blinkTimer);
     blinkTimer = null;
   }
-  blinkInverted = attention;
-  if (attention && !prefersReducedMotion()) {
-    blinkTimer = setInterval(() => {
-      blinkInverted = !blinkInverted;
-      paintFavicon();
-    }, FAVICON_BLINK_MS);
+  blinkInverted = appliedAttention;
+  if (appliedAttention && !prefersReducedMotion()) {
+    lastBlinkAt = Date.now();
+    blinkTimer = setInterval(blinkTick, FAVICON_BLINK_MS);
   }
+}
+function blinkTick() {
+  const now = Date.now();
+  const late = now - lastBlinkAt > 2 * FAVICON_BLINK_MS;
+  lastBlinkAt = now;
+  blinkInverted = late ? true : !blinkInverted;
   paintFavicon();
 }
 function prefersReducedMotion() {
-  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (motionQuery === null && typeof matchMedia === "function") {
+    motionQuery = matchMedia("(prefers-reduced-motion: reduce)");
+    motionQuery.addEventListener("change", () => {
+      restartBlink();
+      paintFavicon();
+    });
+  }
+  return motionQuery?.matches ?? false;
 }
 function paintFavicon() {
   const tile = appliedColor ?? DEFAULT_FAVICON_COLOR;
@@ -16479,19 +18437,28 @@ function paintFavicon() {
   }
 }
 function applyProjectColor(root2, color, surfaces) {
+  const els = /* @__PURE__ */ new Set([root2, document.body]);
   if (color === null) {
-    if (root2.dataset.projectColor === void 0) return;
-    delete root2.dataset.projectColor;
-    for (const name of PROJECT_VARS) root2.style.removeProperty(name);
+    for (const el2 of els) {
+      if (el2.dataset.projectColor === void 0) continue;
+      delete el2.dataset.projectColor;
+      for (const name of PROJECT_VARS) el2.style.removeProperty(name);
+    }
     return;
   }
-  if (root2.dataset.projectColor === color) return;
   const { light, dark } = surfaces();
-  root2.dataset.projectColor = color;
-  root2.style.setProperty("--af-project-color", color);
-  root2.style.setProperty("--af-project-ink", markInk(color));
-  root2.style.setProperty("--af-project-accent-light", HEX.test(light) ? projectAccent(color, light) : color);
-  root2.style.setProperty("--af-project-accent-dark", HEX.test(dark) ? projectAccent(color, dark) : color);
+  for (const el2 of els) {
+    if (el2.dataset.projectColor === color) continue;
+    el2.dataset.projectColor = color;
+    el2.style.setProperty("--af-project-color", color);
+    el2.style.setProperty("--af-project-ink", markInk(color));
+    el2.style.setProperty("--af-project-accent-light", accentOn(color, light));
+    el2.style.setProperty("--af-project-accent-dark", accentOn(color, dark));
+  }
+}
+function accentOn(color, surfaces) {
+  const [first, ...rest] = surfaces.filter((s) => HEX.test(s));
+  return first === void 0 ? color : projectAccent(color, first, ...rest);
 }
 var PROJECT_VARS = ["--af-project-color", "--af-project-ink", "--af-project-accent-light", "--af-project-accent-dark"];
 function projectColorRow(current, label, onPick) {
@@ -16505,6 +18472,7 @@ function projectColorRow(current, label, onPick) {
     swatch.setAttribute("aria-label", `Color ${label} ${color}`);
     swatch.setAttribute("title", color);
     swatch.setAttribute("aria-pressed", current === color ? "true" : "false");
+    swatch.dataset.projectFocus = `color:${color}`;
     swatch.addEventListener("click", pick(color));
     return swatch;
   });
@@ -16516,6 +18484,7 @@ function projectColorRow(current, label, onPick) {
   const custom2 = h("button", { type: "button", class: "af-project-swatch af-project-swatch-custom" }, "+");
   custom2.setAttribute("aria-label", `Custom color for ${label}`);
   custom2.setAttribute("title", "Custom color");
+  custom2.dataset.projectFocus = "color:custom";
   custom2.addEventListener("click", (e) => {
     e.stopPropagation();
     try {
@@ -16527,6 +18496,7 @@ function projectColorRow(current, label, onPick) {
   const clear = h("button", { type: "button", class: "af-ghost af-project-color-clear" }, "Default");
   clear.setAttribute("aria-label", `Default color for ${label}`);
   clear.disabled = current === null;
+  clear.dataset.projectFocus = "color:clear";
   clear.addEventListener("click", pick(""));
   const row = h(
     "div",
@@ -16541,6 +18511,53 @@ function projectColorRow(current, label, onPick) {
   row.setAttribute("aria-label", `Color for ${label}`);
   return row;
 }
+
+// src/config_slot.ts
+var CONFIG_VIEW_FAILED = "Couldn't load Configuration \u2014 check the connection and try again.";
+function configViewLoader(load = () => importLazyChunk("./lazy/config-view.js")) {
+  return chunkLoader(load);
+}
+var ConfigSlot = class {
+  constructor(actions2, load = configViewLoader()) {
+    this.actions = actions2;
+    this.load = load;
+    this.placeholder = h("section", { class: "af-config" });
+    this.placeholder.setAttribute("aria-label", "Config");
+    this.placeholder.hidden = true;
+  }
+  placeholder;
+  pane = null;
+  args = null;
+  /** The view's element: the placeholder until the chunk has loaded. */
+  get el() {
+    return this.pane?.el ?? this.placeholder;
+  }
+  update(...args) {
+    this.args = args;
+    this.pane?.update(...args);
+  }
+  /** Shows or hides the view; the first show fetches the chunk. */
+  setHidden(hidden) {
+    this.el.hidden = hidden;
+    if (!hidden && !this.pane) this.fetch();
+  }
+  fetch() {
+    this.placeholder.replaceChildren(h("p", { class: "af-config-empty", role: "status" }, "Loading\u2026"));
+    this.load((m) => {
+      if (this.pane) return;
+      const pane = new m.ConfigPane(this.actions);
+      pane.el.hidden = this.placeholder.hidden;
+      if (this.args) pane.update(...this.args);
+      this.placeholder.parentNode?.insertBefore(pane.el, this.placeholder);
+      this.placeholder.remove();
+      this.pane = pane;
+    }, () => true, () => {
+      const retry = h("button", { type: "button", class: "af-ghost" }, "Try again");
+      retry.addEventListener("click", () => this.fetch());
+      this.placeholder.replaceChildren(h("p", { class: "af-config-empty", role: "alert" }, CONFIG_VIEW_FAILED), retry);
+    });
+  }
+};
 
 // src/docs_shortcut.ts
 function docsTabIndexes(tabs) {
@@ -16586,6 +18603,31 @@ function reorderTargetIndex(from, insertion) {
   return target === from ? null : target;
 }
 
+// src/tabscroll.ts
+function scrollDeltaToReveal(barLeft, barRight, tabLeft, tabRight) {
+  const slack = 1;
+  if (tabRight - tabLeft > barRight - barLeft) {
+    if (tabLeft <= barLeft + slack && tabRight >= barRight - slack) return 0;
+    return tabLeft - barLeft;
+  }
+  if (tabLeft < barLeft - slack) return tabLeft - barLeft;
+  if (tabRight > barRight + slack) return tabRight - barRight;
+  return 0;
+}
+function tabOverflowFlags(scrollLeft, clientWidth, scrollWidth) {
+  const slack = 1;
+  return {
+    left: scrollLeft > slack,
+    right: scrollLeft + clientWidth < scrollWidth - slack
+  };
+}
+function shouldRevealActive(previousKey, sessionId, activeIndex) {
+  return previousKey !== `${sessionId}:${activeIndex}`;
+}
+function activeRevealKey(sessionId, activeIndex) {
+  return `${sessionId}:${activeIndex}`;
+}
+
 // src/tabtouch.ts
 function tabPressVerdict(sample, limits) {
   if (sample.movedPx > limits.slopPx) {
@@ -16599,6 +18641,12 @@ function tabPressVerdict(sample, limits) {
 var TAB_PRESS_LIMITS = { holdMs: 500, slopPx: 10 };
 function pressDistance(fromX, fromY, toX, toY) {
   return Math.hypot(toX - fromX, toY - fromY);
+}
+function tabDragFeedbackRegion(overBar, overPane) {
+  if (overBar) {
+    return "bar";
+  }
+  return overPane ? "pane" : "none";
 }
 
 // src/keyed-rows.ts
@@ -16645,11 +18693,216 @@ function orderChildren(parent, children) {
   }
 }
 
+// src/session_tree.ts
+function treeParents(list) {
+  const live = /* @__PURE__ */ new Set();
+  for (const s of list) if (s.id && !isArchived(s)) live.add(s.id);
+  const named = /* @__PURE__ */ new Map();
+  for (const s of list) {
+    if (!s.id) continue;
+    const up = s.shown_under ?? "";
+    named.set(s.id, live.has(s.id) && live.has(up) && up !== s.id ? up : "");
+  }
+  const parents = new Map(named);
+  for (const id of named.keys()) {
+    let at = named.get(id) ?? "";
+    for (let steps = 0; at !== "" && steps <= named.size; steps++) {
+      if (at === id) {
+        parents.set(id, "");
+        break;
+      }
+      at = named.get(at) ?? "";
+    }
+  }
+  return parents;
+}
+function ancestorsOf(parents, id) {
+  const out = [];
+  let at = id ? parents.get(id) ?? "" : "";
+  while (at !== "" && !out.includes(at)) {
+    out.push(at);
+    at = parents.get(at) ?? "";
+  }
+  return out;
+}
+function sessionTree(list, fold) {
+  const parents = treeParents(list);
+  const children = /* @__PURE__ */ new Map();
+  const top = [];
+  for (const s of list) {
+    const up = s.id ? parents.get(s.id) ?? "" : "";
+    if (up === "") top.push(s);
+    else children.set(up, [...children.get(up) ?? [], s]);
+  }
+  const revealed = new Set(ancestorsOf(parents, fold.selectedId));
+  const isOpen = (id) => !fold.folded.has(id) && (fold.revealAll || fold.open.has(id) || revealed.has(id));
+  const rows = [];
+  const walk = (s, depth, drawn) => {
+    const kids = s.id && children.get(s.id) || [];
+    const open = kids.length > 0 && isOpen(s.id ?? "");
+    const row = { session: s, depth, below: 0, open, belowNeedsYou: false };
+    if (drawn) rows.push(row);
+    for (const kid of kids) {
+      const [n, needs] = walk(kid, depth + 1, drawn && open);
+      row.below += 1 + n;
+      row.belowNeedsYou ||= needs || hasAttention(kid);
+    }
+    return [row.below, row.belowNeedsYou];
+  };
+  for (const s of top) walk(s, 0, true);
+  return rows;
+}
+function moveTargets(sessions, id) {
+  const parents = treeParents(sessions);
+  return sessions.filter((s) => s.id && !isArchived(s) && s.id !== id && !ancestorsOf(parents, s.id).includes(id));
+}
+function heldFolds(held, selectedId) {
+  return held && held.selectedId === selectedId ? held.ids : [];
+}
+function foldOutlived(held, selectedId) {
+  return held !== void 0 && held.selectedId !== selectedId;
+}
+var TREE_KEY = "af-tree-open";
+function loadTreeOpen() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(TREE_KEY) ?? "[]");
+    return Array.isArray(stored) ? stored.filter((v) => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function persistTreeOpen(open, sessions) {
+  const known = new Set(sessions.map((s) => s.id));
+  const kept = open.filter((id) => known.has(id));
+  try {
+    localStorage.setItem(TREE_KEY, JSON.stringify(kept));
+  } catch {
+  }
+  return kept;
+}
+
+// src/question_slot.ts
+var QuestionSlot = class {
+  constructor(actions2, load = loadCardModule) {
+    this.actions = actions2;
+    this.load = load;
+    this.el.className = "af-questions";
+    this.el.hidden = true;
+  }
+  el = document.createElement("div");
+  panel = null;
+  module = null;
+  latest = [];
+  anchor = null;
+  mountBefore(anchor) {
+    this.anchor = anchor;
+    this.place();
+  }
+  /** Shows the selected session's open questions; none keeps the panel out of
+   *  the DOM. */
+  update(entries) {
+    this.latest = entries;
+    if (this.panel) {
+      this.panel.update(entries);
+      return this.place();
+    }
+    this.el.hidden = true;
+    this.place();
+    if (entries.length === 0) return;
+    void this.chunk().then((m) => {
+      if (this.panel) return;
+      this.panel = new m.QuestionPanel(this.el, this.actions);
+      this.panel.update(this.latest);
+      this.place();
+    }, () => {
+    });
+  }
+  /** Fills `into` — the open "Answered questions (N)" list — with `history`,
+   *  loading the cards chunk first if this page has not needed it yet. */
+  fillHistory(into, history2) {
+    return this.chunk().then(
+      (m) => into.replaceChildren(...m.answeredList(history2)),
+      () => {
+        const note = document.createElement("p");
+        note.className = "af-answered-error";
+        note.textContent = "Could not load the answers. Close and open this list to try again.";
+        into.replaceChildren(note);
+      }
+    );
+  }
+  /** One load serves every caller meanwhile; a failed load is retried by the
+   *  next caller. */
+  chunk() {
+    if (!this.module) {
+      this.module = this.load();
+      this.module.catch(() => this.module = null);
+    }
+    return this.module;
+  }
+  place() {
+    const parent = this.anchor?.parentNode;
+    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
+      this.el.remove();
+      return;
+    }
+    if (this.el.parentNode !== parent || this.el.nextSibling !== this.anchor) parent.insertBefore(this.el, this.anchor);
+  }
+};
+function loadCardModule() {
+  return import(new URL("./lazy/question-card.js", import.meta.url).href);
+}
+
 // src/ui.ts
+var SKIPPED_REPO_REASON = {
+  corrupted: "corrupted-instances-json",
+  unreadable: "unreadable-instances-json",
+  newerSchema: "newer-schema-instances-json",
+  rowsFailed: "rows-failed-to-load"
+};
+function skippedRepoReasonLabel(reason) {
+  switch (reason) {
+    case SKIPPED_REPO_REASON.unreadable:
+      return "instances.json could not be read";
+    case SKIPPED_REPO_REASON.newerSchema:
+      return "instances.json written by a newer af";
+    case SKIPPED_REPO_REASON.rowsFailed:
+      return "some sessions could not be loaded (worktree or tmux gone)";
+    default:
+      return "instances.json is corrupted";
+  }
+}
+function skippedRepoRepairHint(reason) {
+  switch (reason) {
+    case SKIPPED_REPO_REASON.unreadable:
+      return "Make the file(s) readable by the user the af daemon runs as (check ownership, permissions and the disk), then restart the daemon so it re-reads them; do not delete them, they hold the hidden sessions.";
+    case SKIPPED_REPO_REASON.newerSchema:
+      return "Upgrade af to a version that understands the newer state file, then restart the daemon; do not edit or delete these files, they hold sessions this binary cannot read.";
+    case SKIPPED_REPO_REASON.rowsFailed:
+      return "Restore or delete the sessions the daemon could not load (their worktree or tmux is gone), then the daemon re-reads the complete list on the next poll; e.g. `af sessions restore <title>` or `af sessions kill <title>`; the instances.json itself is not the problem.";
+    default:
+      return "Stop the af daemon, copy the corrupt file(s) aside, fix the JSON or restore it from a backup, then start the daemon; af keeps no backup of these files.";
+  }
+}
 function isActionableSession(s) {
   return typeof s.id === "string" && s.id !== "" && (s.lifecycle_action === "archive" || s.lifecycle_action === "restore");
 }
+function isOpenableSession(s) {
+  if (isActionableSession(s)) {
+    return true;
+  }
+  if (typeof s.id !== "string" || s.id === "" || s.user_killed === true || s.startup_state_unknown === true || s.pending_account_swap !== void 0 || s.unreachable) {
+    return false;
+  }
+  return isRestoringLiveSession(s);
+}
 function retryActionForSession(s) {
+  if (isPendingAgentHandoffDeliveryUnconfirmed(s) && s.startup_state_unknown === true && hasLimitWallLiveness(s)) {
+    return {
+      kind: "handoff",
+      label: "Queue for limit resume",
+      title: "Queue the pending mission \u2014 it sends when the agent resumes"
+    };
+  }
   if (isPendingManualHandoffDeliveryUnconfirmed(s) || isPendingAgentHandoffDeliveryUnconfirmed(s)) {
     return {
       kind: "handoff",
@@ -16670,7 +18923,7 @@ function patchRetryButton(button, action) {
   }
 }
 function markDeliveredActionForSession(s) {
-  if (isPendingAgentHandoffDeliveryConfirmable(s) || isPendingManualSwapDeliveryConfirmable(s)) {
+  if (isPendingAgentHandoffDeliveryConfirmable(s) || isPendingSwapDeliveryConfirmable(s)) {
     return {
       kind: "handoff",
       label: "Mark delivered",
@@ -16682,13 +18935,10 @@ function markDeliveredActionForSession(s) {
 function isKillableSession(s) {
   return typeof s.id === "string" && s.id !== "" && s.can_kill === true;
 }
+var loadMailList = chunkLoader(() => importLazyChunk("./lazy/mail-list.js"));
 var TAB_PINNED_NOTICE = "Agent tab stays first \xB7 drag to a pane to split";
 function restoreRequiresConfirmation(session) {
   return session.backend_type !== void 0 && session.backend_type !== "" && session.backend_type !== "local";
-}
-var OFF_BOX_BACKENDS = /* @__PURE__ */ new Set(["docker", "ssh", "sandbox", "remote"]);
-function isOffBoxWorkspace(s) {
-  return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
 }
 function allowedTabKinds(s) {
   if (s.tab_kinds && s.tab_kinds.length > 0) {
@@ -16724,6 +18974,10 @@ function canMutateTabRoster(s) {
 }
 function canCloseTabs(s) {
   return canMutateTabRoster(s);
+}
+function offeredNewTabKinds(s) {
+  if (tabCreationUnavailableReason(s) !== null) return [];
+  return NEW_TAB_MENU_KINDS.filter((kind) => canCreateTabKind(s, kind));
 }
 function tabCreationUnavailableReason(s) {
   const projected = s.tab_kinds;
@@ -16777,6 +19031,14 @@ function visibleRailSessions(state) {
   const scoped = scopeToProject(state.sessions, state.selectedProject);
   return filterSessions(orderedSessions(scoped), state.statusFilter);
 }
+function railTree(state) {
+  return sessionTree(visibleRailSessions(state), {
+    open: new Set(state.treeOpen ?? []),
+    folded: new Set(heldFolds(state.treeFolded, state.selectedId)),
+    selectedId: state.selectedId,
+    revealAll: FILTER_KINDS.some((k) => k !== "archived" && state.statusFilter?.[k] === false)
+  });
+}
 var loginDrafts = /* @__PURE__ */ new WeakMap();
 function renderLogin(root2, state, actions2) {
   const draft = state.loginError || state.connecting || state.loginCondition ? root2.querySelector("#af-token")?.value ?? loginDrafts.get(root2) ?? "" : "";
@@ -16784,6 +19046,9 @@ function renderLogin(root2, state, actions2) {
   root2.replaceChildren(loginView(state, actions2));
   const input = root2.querySelector("#af-token");
   if (input) input.value = draft;
+}
+function clearLoginDraft(root2) {
+  loginDrafts.set(root2, "");
 }
 function loginView(state, actions2) {
   if (state.loginCondition === "unavailable") {
@@ -16929,12 +19194,25 @@ function expiredTokenlessView(state, actions2) {
   }
   return scopeRecovery(h("main", { class: "af-login af-recovery af-recovery-login" }, ...children));
 }
+function keysOpenButton(phone, onPress) {
+  const el2 = h("button", { type: "button", class: "af-keys-open" }, h("kbd", { class: "af-keys-kbd" }, "?"), "Keys");
+  el2.title = "Keyboard shortcuts (?)";
+  el2.setAttribute("aria-label", "Keyboard shortcuts");
+  el2.addEventListener("click", onPress);
+  const syncHidden = () => {
+    el2.hidden = phone.matches;
+  };
+  phone.addEventListener("change", syncHidden);
+  syncHidden();
+  return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
+}
 var AppShell = class {
-  constructor(actions2, termHost2, modalHost2, installEl) {
+  constructor(actions2, termHost2, modalHost2, installEl, notifications) {
     this.actions = actions2;
     this.termHost = termHost2;
     this.modalHost = modalHost2;
     this.installEl = installEl;
+    this.notifications = notifications;
     const { el: viewNav, tabs } = viewNavigation((view) => this.switchView(view));
     this.viewTabs = tabs;
     this.viewNav = viewNav;
@@ -16961,8 +19239,35 @@ var AppShell = class {
     this.projectMenu.setAttribute("aria-label", "Switch project");
     this.projectMenu.hidden = true;
     this.projectSwitchWrap = h("div", { class: "af-project-switch-wrap" }, this.projectSwitchBtn, this.projectMenu);
+    this.railProjectName = h("span", { class: "af-rail-project-name" }, "\u2014");
+    this.railProjectBtn = h(
+      "button",
+      { type: "button", class: "af-rail-project" },
+      this.railProjectName,
+      icon("chevron-down", "af-project-caret")
+    );
+    this.railProjectBtn.setAttribute("aria-haspopup", "listbox");
+    this.railProjectBtn.setAttribute("aria-expanded", "false");
+    this.railProjectBtn.setAttribute("aria-label", "Switch project");
+    this.railProjectBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (this.projectMenuOpen && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
+      else this.openProjectMenu(true);
+    });
+    this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
+    this.phone.addEventListener("change", () => this.closeRailProjectMenuOffPhone());
+    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]]) {
+      wrap.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || !this.projectMenuOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeProjectMenu();
+        btn.focus();
+      });
+    }
     document.addEventListener("click", (e) => {
-      if (this.projectMenuOpen && !this.projectSwitchWrap.contains(e.target)) {
+      const t = e.target;
+      if (this.projectMenuOpen && !this.projectSwitchWrap.contains(t) && !this.railProjectSlot.contains(t) && !this.railProjectBtn.contains(t)) {
         this.closeProjectMenu();
       }
     });
@@ -16971,13 +19276,22 @@ var AppShell = class {
     this.navToggle.setAttribute("aria-controls", "af-rail");
     this.navToggle.setAttribute("aria-expanded", "false");
     this.navToggle.addEventListener("click", () => this.toggleNav());
+    this.navBadge = h("span", { class: "af-nav-badge" });
+    this.navBadge.setAttribute("aria-hidden", "true");
+    this.navBadge.hidden = true;
+    this.navToggle.append(this.navBadge);
+    this.keysButton = keysOpenButton(this.phone, () => {
+      this.appControls.dismiss();
+      this.actions.openKeys();
+    });
     this.appControls = appbarControls([
-      ...this.installEl ? [this.installEl] : []
+      ...this.installEl ? [this.installEl] : [],
+      this.keysButton.el
     ], this.phone, () => {
     }, () => {
       const panel = this.terminalChrome?.menu.panel;
       if (panel && this.appControls.panel.contains(panel)) this.terminalChrome?.menu.dismiss();
-    });
+    }, () => this.projectSwitchBtn);
     this.appControls.trigger.addEventListener("click", () => this.closeProjectMenu());
     const header = h(
       "header",
@@ -17019,6 +19333,13 @@ var AppShell = class {
     this.filterMenu.setAttribute("aria-label", "Filter sessions");
     this.filterMenu.hidden = true;
     this.filterWrap = h("div", { class: "af-rail-filter-wrap" }, this.filterBtn, this.filterMenu);
+    this.filterWrap.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !this.filterMenuOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeFilterMenu();
+      this.filterBtn.focus();
+    });
     document.addEventListener("click", (e) => {
       if (this.filterMenuOpen && !this.filterWrap.contains(e.target)) {
         this.closeFilterMenu();
@@ -17028,13 +19349,28 @@ var AppShell = class {
       "div",
       { class: "af-rail-head" },
       h("span", { class: "af-rail-title" }, "Sessions"),
+      this.railProjectBtn,
       this.railCount,
       h("div", { class: "af-rail-head-actions" }, this.filterWrap, newBtn)
     );
+    this.connRetry = h("span", { class: "af-term-conn-retry" });
+    this.connNotice = h(
+      "div",
+      { class: "af-term-conn", role: "status" },
+      icon("wifi-off", "af-term-conn-glyph"),
+      h("span", { class: "af-term-conn-label" }, "Reconnecting\u2026"),
+      this.connRetry
+    );
+    this.connNotice.hidden = true;
+    this.railConn = h("div", { class: "af-rail-conn", role: "status" });
+    this.railConn.hidden = true;
+    this.railAttention = h("div", { class: "af-rail-attention" });
+    this.railAttention.setAttribute("role", "status");
+    this.railAttention.hidden = true;
     this.railList = h("ul", { class: "af-rail-list" });
     this.railList.setAttribute("role", "listbox");
     this.railList.setAttribute("aria-label", "Sessions");
-    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railList);
+    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railProjectSlot, this.railConn, this.railAttention, this.railList);
     this.main = h("section", { class: "af-main" });
     this.navScrim = h("div", { class: "af-nav-scrim" });
     this.navScrim.setAttribute("aria-hidden", "true");
@@ -17049,15 +19385,22 @@ var AppShell = class {
       trigger: (task) => this.actions.triggerTask(task),
       remove: (task) => this.actions.removeTask(task)
     });
-    this.configPane = new ConfigPane({
+    this.configPane = new ConfigSlot({
       save: (key, value) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
+      explain: (key) => this.actions.explainConfig(key),
       accounts: {
         register: (agent, name) => this.actions.registerAccount(agent, name),
         login: (agent, name) => this.actions.openAccountLogin(agent, name)
       },
+      hosts: {
+        check: (name) => this.actions.hostCheck(name),
+        add: (draft) => this.actions.hostAdd(draft),
+        remove: (name, clearDefault) => this.actions.hostRemove(name, clearDefault)
+      },
       setTheme: (choice) => this.actions.setTheme(choice),
-      disconnect: () => this.actions.disconnect()
+      disconnect: () => this.actions.disconnect(),
+      notifications: this.notifications
     });
     const viewport = h("div", { class: "af-viewport" }, this.sessionsBody, this.tasksPane.el, this.configPane.el);
     this.toast = h("div", { class: "af-toast" });
@@ -17079,7 +19422,7 @@ var AppShell = class {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   viewTabs;
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   header;
   viewNav;
   sessionFirst = null;
@@ -17115,8 +19458,10 @@ var AppShell = class {
     this.actions.layoutChanged();
   }
   appControls;
+  keysButton;
   sessionsBody;
   tasksPane;
+  /** The Configuration view, a lazy chunk loaded on first show (#8901). */
   configPane;
   lastView = null;
   lastTasks = null;
@@ -17131,6 +19476,12 @@ var AppShell = class {
   projectSwitchName;
   projectMenu;
   projectMenuOpen = false;
+  // The phone drawer's project name (#8900): a second button onto the SAME menu.
+  // Opened from there, the menu moves under the drawer's heading; closing it
+  // puts it back in the switcher, so there is only ever one list.
+  railProjectBtn;
+  railProjectName;
+  railProjectSlot;
   // Change-detection for the switcher label + menu: rebuilt only when the session set,
   // the task set, or the selected project changes (the counts + the current-item
   // highlight; the task set can add/drop a task-only project).
@@ -17148,6 +19499,10 @@ var AppShell = class {
   filterDot;
   filterMenuOpen = false;
   lastStatusFilter = null;
+  // The tree's fold state (#8899): a fold gesture changes only these, so the
+  // rail must repaint on them too (#8906).
+  lastTreeOpen = null;
+  lastTreeFolded = null;
   // Which list the rail last rendered, so a rebuild driven by status churn keeps the
   // reader's place while a project/filter change still starts at the top (#2933).
   lastRailToken = null;
@@ -17176,6 +19531,20 @@ var AppShell = class {
   // limit wall — or is resumed off it — WITHOUT a selection change, which is the
   // only thing that rebuilds the header, so patchMainHead toggles it in place.
   attentionChip = null;
+  // The selected session's `af ask` cards (#8448), between the header and the
+  // terminal; the cards load lazily the first time a question is on screen.
+  questionPanel = new QuestionSlot({
+    answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions.")
+  });
+  // The selected session's answered history behind the top bar's button
+  // (#8793), and the signature of what its open list last showed.
+  answeredHistory = null;
+  // The selected session's project root, which the mail list reads (#8235).
+  mailRepo = "";
+  answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  openQuestionIds = null;
   retryBtn = null;
   retryKind = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -17189,10 +19558,16 @@ var AppShell = class {
   // change, so patchMainHead toggles it rather than deciding once at build time.
   handoffBtn = null;
   handoffVisible = false;
+  proposalBtn = null;
+  proposalVisible = false;
   // The tab bar for the selected session, (re)created per selection and patched in
   // place when the tab list or active tab changes (#1592 Phase 5 PR7). null when
   // nothing is selected (the empty state has no tabs).
   tabBar = null;
+  // Watches the strip's box so the overflow cue (#6408) resyncs on a resize that
+  // changes clientWidth without touching scrollLeft — a viewport change, a pane
+  // split, or the phone composition reparenting the bar into the controls panel.
+  tabOverflowRO = null;
   // The tab identities (kind:name) drawn in the bar at its last render, stamped into a
   // dragged tab's payload by the delegated dragstart so a drop can detect a mid-drag
   // tab-set change and cancel (see split.ts). Kept live by renderTabBar.
@@ -17204,6 +19579,8 @@ var AppShell = class {
   // A signature of everything the bar DRAWS (see tabBarSig): the bar is rebuilt only
   // when this changes, so an unrelated status snapshot never churns its DOM (#1737).
   lastTabBarSig = "";
+  /** The (session, active tab) whose strip position was last revealed (#6420). */
+  lastRevealedActive = null;
   // The insertion indicator for a reorder drag over the bar (#1813): a thin accent
   // rule drawn in the gap a drop would land in. It lives INSIDE the bar (which CSS
   // makes its containing block) and is re-appended after every rebuild, since
@@ -17221,6 +19598,13 @@ var AppShell = class {
   lastSessions = null;
   lastSelectedId = null;
   lastLive = null;
+  /** The "Reconnecting…" chip in the session header and its rail twin (#6430). */
+  connNotice;
+  connRetry;
+  railConn;
+  connState = null;
+  connDownSince = null;
+  connTimer = null;
   lastKb = null;
   lastError = null;
   // The last value written to document.title, so an unrelated update doesn't
@@ -17236,18 +19620,27 @@ var AppShell = class {
   idleAgeTimer;
   // Drawer state is local UI ephemera; closing it restores session-first chrome.
   navToggle;
+  /** Count pill on the drawer toggle, and the words line in the drawer (#6405). */
+  navBadge;
+  railAttention;
   navScrim;
   navOpen = false;
   /** Stop wall-clock-only rail work when logout replaces this shell. */
   dispose() {
     window.clearInterval(this.idleAgeTimer);
+    if (this.connTimer !== null) window.clearInterval(this.connTimer);
+    this.connTimer = null;
+    this.connState = null;
     if (this.initialRailFrame !== null) window.cancelAnimationFrame(this.initialRailFrame);
     this.pendingInitialRail = null;
     this.terminalChrome?.dispose();
     this.phone.removeEventListener("change", this.schedulePhoneSync);
     this.sessionFirst?.setActive(false);
+    this.keysButton.dispose();
     this.appControls.dispose();
     for (const menu of this.railMenus.values()) menu.dispose();
+    applyProjectColor(this.el, null, themeSurfaces);
+    applyProjectFavicon(null);
   }
   /** Points the browser tab at what is on screen, so a pinned/backgrounded tab and the
    *  history entry name the session and project rather than a static "Agent Factory".
@@ -17268,6 +19661,7 @@ var AppShell = class {
       return;
     }
     this.navOpen = open;
+    if (open) voiceInput().covered();
     this.el.classList.toggle("af-nav-open", open);
     this.navToggle.setAttribute("aria-expanded", open ? "true" : "false");
     this.actions.layoutChanged();
@@ -17288,10 +19682,13 @@ var AppShell = class {
   update(state, prioritizeTerminal = false) {
     const restoresChanged = this.pendingRestores !== state.pendingRestores;
     this.pendingRestores = state.pendingRestores;
+    const archiveChanged = archiveRepaintNeeded(this.lastArchive, state);
+    this.lastArchive = state.archive;
     this.syncDocumentTitle(state);
     const color = projectColor(state.registeredProjects, state.selectedProject);
-    applyProjectColor(this.el, color, () => themeColorMetaContents("system"));
+    applyProjectColor(this.el, color, themeSurfaces);
     applyProjectFavicon(color, scopeToProject(state.sessions, state.selectedProject).some(hasAttention));
+    this.patchNavAttention(state);
     const selectedForPhone = selectedSession(state);
     const tabsForPhone = selectedForPhone ? sessionTabs(selectedForPhone) : null;
     const focusedForPhone = tabsForPhone ? tabsForPhone[state.activeTab] ?? tabsForPhone[0] : null;
@@ -17329,11 +19726,12 @@ var AppShell = class {
       this.lastLive = state.live;
       this.el.dataset.live = state.live;
     }
+    this.patchConnection(state);
     if (this.lastView !== state.view) {
       this.lastView = state.view;
       this.sessionsBody.hidden = state.view !== "sessions";
       this.tasksPane.el.hidden = state.view !== "tasks";
-      this.configPane.el.hidden = state.view !== "config";
+      this.configPane.setHidden(state.view !== "config");
       for (const [v, tab] of this.viewTabs) {
         tab.classList.toggle("af-viewtab-active", v === state.view);
         tab.setAttribute("aria-selected", v === state.view ? "true" : "false");
@@ -17347,10 +19745,11 @@ var AppShell = class {
       this.lastTasksProject = state.selectedProject;
       this.tasksPane.update(state.tasks, state.selectedProject, state.tasksError);
     }
-    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.themeChoice);
+    this.configPane.update(state.config, state.configPath, state.configStatus, state.accounts, state.quota, state.themeChoice, state.hosts, state.configScope);
     const sessionsChanged = this.lastSessions !== state.sessions;
     const selectionChanged = this.lastSelectedId !== state.selectedId;
     const projectChanged = this.lastSelectedProject !== state.selectedProject;
+    const registryChanged = this.lastRegisteredProjects !== state.registeredProjects;
     if (selectionChanged && state.selectedId) {
       this.setNav(false);
     }
@@ -17365,7 +19764,10 @@ var AppShell = class {
     this.lastSelectedId = state.selectedId;
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged) {
+    const treeChanged = this.lastTreeOpen !== state.treeOpen || this.lastTreeFolded !== state.treeFolded;
+    this.lastTreeOpen = state.treeOpen;
+    this.lastTreeFolded = state.treeFolded;
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || treeChanged || restoresChanged || registryChanged || archiveChanged) {
       if (!this.railPainted && prioritizeTerminal) {
         this.pendingInitialRail = state;
         if (this.initialRailFrame === null) {
@@ -17454,23 +19856,26 @@ var AppShell = class {
     const visible = visibleRailSessions(state);
     const count = String(visible.length);
     if (this.railCount.textContent !== count) this.railCount.textContent = count;
-    const filterSignature = JSON.stringify([kindCounts(scoped), state.statusFilter]);
+    const filterSignature = JSON.stringify([railKindCounts(state.archive, state.selectedProject, scoped), state.statusFilter]);
     if (filterSignature !== this.lastFilterSignature) {
       this.lastFilterSignature = filterSignature;
       this.renderFilterMenu(state, scoped);
     }
     const activeBefore = document.activeElement;
+    const activeRowBefore = activeBefore && this.railList.contains(activeBefore) ? activeBefore.closest(".af-row") : null;
     let restoreChangedFocus;
+    const reopened = [];
     const rows = this.railRows.reconcile(
-      state.selectedProject ? visible : [],
-      sessionKey,
-      (s) => JSON.stringify([s, s.id === state.selectedId, this.pendingRestores?.has(s.id ?? "") === true]),
-      (s, previous) => {
+      state.selectedProject ? railTree(state) : [],
+      (t) => sessionKey(t.session),
+      (t) => JSON.stringify([t, t.session.id === state.selectedId, this.pendingRestores?.has(t.session.id ?? "") === true]),
+      (t, previous) => {
+        const s = t.session;
         const key = sessionKey(s);
         const oldMenu = this.railMenus.get(key);
         const wasOpen = oldMenu && !oldMenu.panel.hidden;
         const active = document.activeElement;
-        const focusedName = previous?.contains(active) ? active?.getAttribute("aria-label") : null;
+        const focusedControl = previous?.contains(active) ? focusRestoreSelector(active) : null;
         oldMenu?.dispose();
         this.railMenus.delete(key);
         const row = sessionRow(
@@ -17478,10 +19883,15 @@ var AppShell = class {
           s.id === state.selectedId,
           (id) => this.runRailExit(() => this.actions.open(id)),
           (target) => this.rowActions(target, s.id === state.selectedId),
-          previous
+          previous,
+          { row: t, toggle: (open) => this.actions.setFold?.(s.id ?? "", open) }
         );
-        if (wasOpen) this.railMenus.get(key)?.open();
-        if (focusedName) restoreChangedFocus = () => row.querySelector(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
+        const menu = wasOpen ? this.railMenus.get(key) : void 0;
+        if (menu) {
+          menu.open();
+          reopened.push(menu);
+        }
+        if (focusedControl) restoreChangedFocus = () => row.querySelector(focusedControl)?.focus({ preventScroll: true });
         return row;
       },
       (key) => {
@@ -17493,18 +19903,65 @@ var AppShell = class {
       state.selectedProject,
       scoped.length,
       scoped.some((s) => !isArchived(s)),
-      scoped.filter(isArchived).length,
+      archivedCount(state.archive, state.selectedProject, scoped),
       visible.length,
-      state.statusFilter
+      state.statusFilter,
+      archiveFooterSignature(state)
     ]);
     if (noticeSignature !== this.lastRailNoticeSignature) {
       this.lastRailNoticeSignature = noticeSignature;
       this.cachedRailNotice = state.selectedProject ? this.railNotice(state, scoped, visible) : null;
+      this.cachedArchiveFooter = state.selectedProject ? this.archiveFooter(state) : null;
     }
-    orderChildren(this.railList, this.cachedRailNotice ? [this.cachedRailNotice, ...rows] : rows);
+    const skipped = state.skippedRepos ?? [];
+    const skippedRoots = state.registeredProjects.filter((p) => p.repo_id && skipped.some((s) => s.repo_id === p.repo_id)).map((p) => [p.repo_id, p.root]);
+    const skippedSig = JSON.stringify([skipped, skippedRoots]);
+    if (skippedSig !== this.lastSkippedNoticeSignature) {
+      this.lastSkippedNoticeSignature = skippedSig;
+      this.cachedSkippedNotice = this.skippedReposNotice(state);
+    }
+    const head = [];
+    if (this.cachedRailNotice) head.push(this.cachedRailNotice);
+    const foot = this.cachedArchiveFooter ? [this.cachedArchiveFooter] : [];
+    orderChildren(this.railList, [...head, ...rows, ...foot]);
+    const railNav = this.railList.parentElement;
+    if (this.cachedSkippedNotice !== this.mountedSkippedNotice) {
+      this.mountedSkippedNotice?.remove();
+      if (this.cachedSkippedNotice && railNav) {
+        railNav.insertBefore(this.cachedSkippedNotice, this.railList);
+      }
+      this.mountedSkippedNotice = this.cachedSkippedNotice;
+    }
+    for (const menu of reopened) if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
     restoreChangedFocus?.();
     if (!restoreChangedFocus && activeBefore && this.railList.contains(activeBefore) && document.activeElement !== activeBefore) {
       activeBefore.focus({ preventScroll: true });
+    }
+    const railRows = this.railList.querySelectorAll(".af-row");
+    let hasStop = false;
+    for (const railRow of railRows) {
+      const isSelected = railRow.classList.contains("af-row-selected");
+      if (isSelected) {
+        if (railRow.getAttribute("tabindex") !== "0") railRow.setAttribute("tabindex", "0");
+      } else if (railRow.hasAttribute("tabindex")) {
+        railRow.removeAttribute("tabindex");
+      }
+      hasStop ||= isSelected;
+      rowControlStops(railRow, isSelected || railRow.getAttribute("aria-disabled") === "true");
+    }
+    if (!hasStop) {
+      const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
+      if (fallback && fallback.getAttribute("tabindex") !== "0") {
+        fallback.setAttribute("tabindex", "0");
+      }
+    }
+    if (activeRowBefore) {
+      const after = document.activeElement;
+      const afterRow = after && this.railList.contains(after) ? after.closest(".af-row") : null;
+      const deadSpot = !afterRow || after === afterRow && !afterRow.classList.contains("af-row-selected");
+      if (deadSpot) {
+        (this.railList.querySelector(".af-row-selected") ?? this.railList.querySelector('.af-row[tabindex="0"]'))?.focus();
+      }
     }
     const selectedMenu = state.selectedId ? this.railMenus.get(`id ${state.selectedId}`) : void 0;
     this.lifecycleBtn = selectedMenu?.panel.querySelector(".af-rail-lifecycle") ?? null;
@@ -17514,6 +19971,13 @@ var AppShell = class {
   lastFilterSignature = "";
   lastRailNoticeSignature = "";
   cachedRailNotice = null;
+  cachedArchiveFooter = null;
+  lastSkippedNoticeSignature = "";
+  cachedSkippedNotice = null;
+  // The element currently mounted as a sibling of the rail listbox; null when the
+  // skip set is empty. Distinct from cachedSkippedNotice (the latest value) so a
+  // transition to empty removes the previously mounted alert.
+  mountedSkippedNotice = null;
   /** Quiet controls reserved beside every row carrying at least one daemon-owned
    *  capability (#2186, #2223, #2234). Archive/Restore and Kill narrow separately;
    *  the browser never reconstructs either policy from status pixels. */
@@ -17525,6 +19989,7 @@ var AppShell = class {
     const menu = actionsDisclosure(`Actions for ${session.title}`);
     menu.el.dataset.sessionId = session.id;
     this.railMenus.set(sessionKey(session), menu);
+    menu.trigger.tabIndex = selected || !isOpenableSession(session) ? 0 : -1;
     menu.trigger.replaceChildren("\u2026");
     menu.trigger.addEventListener("click", () => {
       if (!menu.panel.hidden) placeMenu(menu.trigger, menu.panel);
@@ -17561,6 +20026,24 @@ var AppShell = class {
         this.lifecycleAction = lifecycleSession.lifecycle_action;
       }
       buttons.push(lifecycleBtn);
+    }
+    if (this.actions.reparent && session.id && !isArchived(session)) {
+      const reparent = this.actions.reparent;
+      const moveClass = surface2 === "rail" ? "af-rail-action af-rail-reparent" : "af-ghost af-term-action af-term-reparent";
+      const moveBtn = h("button", { type: "button", class: moveClass }, "Move under\u2026");
+      const moveLabel = `Move \u201C${session.title}\u201D under another session`;
+      moveBtn.setAttribute("aria-label", moveLabel);
+      moveBtn.setAttribute("title", moveLabel);
+      moveBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (surface2 === "rail") {
+          this.runRailExit(() => reparent(session));
+        } else {
+          this.appControls.dismiss();
+          reparent(session);
+        }
+      });
+      buttons.push(moveBtn);
     }
     if (isKillableSession(session)) {
       const killSession2 = session;
@@ -17613,8 +20096,34 @@ var AppShell = class {
    *    with the way back, rather than a rail that looks broken.
    *  - otherwise nothing: rows are showing.
    */
+  /** The control under the archived rows (#6178): the archive is read a page at a
+   *  time, so the rail says how many older sessions are still on the daemon and
+   *  offers the next page, reports a read in flight, or names a failed one and
+   *  offers the retry. Null while the archived group is hidden or fully loaded. */
+  lastArchive;
+  archiveFooter(state) {
+    const a = state.archive;
+    if (!a.lazy || !state.statusFilter.archived) return null;
+    if (a.error) {
+      const retry = h("button", { type: "button", class: "af-rail-empty-new af-rail-archive-retry" }, "Retry");
+      retry.addEventListener("click", () => this.actions.loadMoreArchived());
+      return h("li", { class: "af-rail-archive-status" }, `Could not load archived sessions: ${a.error} `, retry);
+    }
+    if (a.loading) return h("li", { class: "af-rail-archive-status" }, "Loading archived sessions\u2026");
+    if (!archiveHasMore(a, state.selectedProject)) return null;
+    const scoped = scopeToProject(state.sessions, state.selectedProject);
+    const remaining = Math.max(0, archivedCount(a, state.selectedProject, scoped) - scoped.filter(isArchived).length);
+    const more = h(
+      "button",
+      { type: "button", class: "af-rail-empty-new af-rail-archive-more" },
+      remaining > 0 ? `Show older archived \xB7 ${remaining} more` : "Show older archived"
+    );
+    more.addEventListener("click", () => this.actions.loadMoreArchived());
+    return h("li", { class: "af-rail-archive-status" }, more);
+  }
   railNotice(state, scoped, visible) {
-    if (scoped.length === 0) return null;
+    const archived = archivedCount(state.archive, state.selectedProject, scoped);
+    if (scoped.length === 0 && archived === 0) return null;
     const name = projectName(state.selectedProject ?? "");
     const hasActive = scoped.some((s) => !isArchived(s));
     if (!hasActive) {
@@ -17626,7 +20135,6 @@ var AppShell = class {
       );
       newBtn.addEventListener("click", () => this.runRailExit(() => this.actions.newSession()));
       const empty = h("li", { class: "af-rail-empty-project" }, `No active sessions in ${name} \u2014 `, newBtn);
-      const archived = scoped.filter(isArchived).length;
       if (archived > 0 && !state.statusFilter.archived) {
         const show = h("button", { type: "button", class: "af-rail-empty-new af-rail-show-archived" }, "Show archived");
         show.addEventListener("click", () => this.actions.setStatusFilter("archived", true));
@@ -17646,13 +20154,62 @@ var AppShell = class {
     }
     return null;
   }
+  /** A persistent incompleteness notice for the rail, naming the repos the daemon
+   *  dropped at startup and the daemon's reason for each (#4742). This is the web's
+   *  half of the contract the CLI's list/get/whoami honor by refusing or caveating:
+   *  rather than presenting the truncated `instances` as a complete roster, the rail
+   *  shows WHAT is missing and WHY so a user can tell "repo has no sessions" from
+   *  "the daemon dropped this repo's sessions at startup". Returns null when no repo
+   *  was skipped — the healthy steady state — so the rail renders nothing extra.
+   *
+   *  Each skipped repo is named by its project root when the registry knows it (the
+   *  repo_id is a short hash, not a path), falling back to the bare id; the reason
+   *  renders the daemon's stable code plus a one-line repair hint mirroring
+   *  api/skipped_repos.go verbatim so the web and the CLI send the operator to the
+   *  same remedy. An unknown/empty reason is treated as corrupted, which is all an
+   *  older daemon ever sent. */
+  skippedReposNotice(state) {
+    const skipped = state.skippedRepos ?? [];
+    if (skipped.length === 0) return null;
+    const knownRoot = /* @__PURE__ */ new Map();
+    for (const p of state.registeredProjects) {
+      if (p.repo_id && !knownRoot.has(p.repo_id)) knownRoot.set(p.repo_id, p.root);
+    }
+    const body = h("div", { class: "af-rail-skipped-body" });
+    for (const s of skipped) {
+      const label = knownRoot.get(s.repo_id) ?? s.repo_id;
+      const reason = skippedRepoReasonLabel(s.reason);
+      const hint = skippedRepoRepairHint(s.reason);
+      const line = h(
+        "p",
+        { class: "af-rail-skipped-row" },
+        h("strong", {}, label),
+        ` \u2014 ${reason}. `,
+        hint
+      );
+      if (s.failed_rows && s.failed_rows > 0) {
+        line.append(` (${s.failed_rows} session(s) hidden)`);
+      }
+      body.append(line);
+    }
+    return h(
+      "div",
+      { class: "af-rail-skipped", role: "alert" },
+      h(
+        "div",
+        { class: "af-rail-skipped-head" },
+        "Some sessions are hidden \u2014 a daemon repo could not be loaded."
+      ),
+      body
+    );
+  }
   /** (Re)builds the filter menu: one checkbox per session state with its scoped
    *  count, plus a reset. Counts come from the PROJECT-scoped list (the filter is a
    *  rail control, and the rail is single-project), so they always describe the rows
    *  the menu governs. Rebuilt in place — the menu's open state is preserved across
    *  rebuilds so a live event never snaps it shut mid-narrowing. */
   renderFilterMenu(state, scoped) {
-    const counts = kindCounts(scoped);
+    const counts = railKindCounts(state.archive, state.selectedProject, scoped);
     const narrowed = !isDefaultFilter(state.statusFilter);
     this.filterDot.classList.toggle("af-rail-filter-dot-on", narrowed);
     this.filterBtn.classList.toggle("af-rail-filter-narrowed", narrowed);
@@ -17661,13 +20218,14 @@ var AppShell = class {
       children.push(this.filterItem(kind, state.statusFilter[kind], counts[kind]));
     }
     const reset = h("button", { type: "button", class: "af-ghost af-filter-reset" }, "Reset to default");
+    reset.dataset.kind = "reset";
     reset.disabled = !narrowed;
     reset.addEventListener("click", (e) => {
       e.stopPropagation();
       this.actions.resetStatusFilter();
     });
     children.push(h("div", { class: "af-filter-menu-foot" }, reset));
-    this.filterMenu.replaceChildren(...children);
+    replaceFilterMenuChildren(this.filterMenu, children, this.filterBtn);
   }
   /** One state's checkbox in the filter menu: a check when shown, the state's label
    *  (the row's own words — status.ts OPERATOR_KIND_LABELS), and how many sessions in this
@@ -17699,6 +20257,7 @@ var AppShell = class {
     const summaries = projectSummaries(state.sessions, state.tasks, state.registeredProjects.map((p) => p.root));
     const current = state.selectedProject;
     this.projectSwitchName.textContent = current ? projectName(current) : "No project";
+    this.railProjectName.textContent = this.projectSwitchName.textContent;
     this.projectSwitchBtn.disabled = false;
     const children = [h("div", { class: "af-project-menu-label" }, "Switch project")];
     if (summaries.length === 0) {
@@ -17711,7 +20270,7 @@ var AppShell = class {
     const footChildren = [];
     const add = h("button", { type: "button", class: "af-ghost af-project-add" }, "+ Add project");
     add.dataset.projectFocus = "add";
-    add.setAttribute("title", "Register a git checkout by path as a project");
+    add.setAttribute("title", "Register a git checkout by path or git URL as a project");
     add.addEventListener("click", (e) => {
       e.stopPropagation();
       this.closeProjectMenu();
@@ -17766,9 +20325,11 @@ var AppShell = class {
       footChildren.push(del);
     }
     children.push(h("div", { class: "af-project-menu-foot" }, ...footChildren));
-    const focusFallback = this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
+    const focusFallback = this.railProjectSlot.contains(this.projectMenu) ? this.railProjectBtn : this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
     replaceProjectMenuChildren(this.projectMenu, children, focusFallback);
   }
+  /** The project whose Space press is armed, awaiting its release (see projectItem). */
+  projectSpaceArmed = null;
   /** One project row in the switcher menu: a check on the current project, the name +
    *  full path, and the cross-project glance (session + working counts). Clicking it
    *  switches the active project and closes the menu. `record` is the registry
@@ -17816,19 +20377,19 @@ var AppShell = class {
       }
       activate(e);
     });
-    let spaceArmed = false;
     item.addEventListener("keydown", (e) => {
       if (e.key !== " " || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       e.preventDefault();
-      if (!e.repeat) spaceArmed = true;
+      if (!e.repeat) this.projectSpaceArmed = p.root;
     });
     item.addEventListener("keyup", (e) => {
-      if (e.key !== " " || !spaceArmed) return;
-      spaceArmed = false;
+      if (e.key !== " " || this.projectSpaceArmed !== p.root) return;
+      this.projectSpaceArmed = null;
       activate(e);
     });
-    item.addEventListener("blur", () => {
-      spaceArmed = false;
+    item.addEventListener("blur", (e) => {
+      const to = e.relatedTarget;
+      if (to instanceof Node && !this.projectMenu.contains(to)) this.projectSpaceArmed = null;
     });
     return item;
   }
@@ -17875,6 +20436,7 @@ var AppShell = class {
     return drop.landed;
   }
   toggleFilterMenu() {
+    if (!this.filterMenuOpen) this.closeProjectMenu();
     this.filterMenuOpen = !this.filterMenuOpen;
     this.filterMenu.hidden = !this.filterMenuOpen;
     this.filterBtn.setAttribute("aria-expanded", this.filterMenuOpen ? "true" : "false");
@@ -17894,13 +20456,21 @@ var AppShell = class {
       this.openProjectMenu();
     }
   }
-  openProjectMenu() {
+  closeRailProjectMenuOffPhone() {
+    if (!this.phone.matches && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
+  }
+  /** Opens the one project menu under the app bar's switcher, or, from the
+   *  phone drawer's heading (#8900), under that heading instead. */
+  openProjectMenu(inRail = false) {
     if (this.projectSwitchBtn.disabled) {
       return;
     }
+    this.closeProjectMenu();
+    this.closeFilterMenu();
+    if (inRail) this.railProjectSlot.append(this.projectMenu);
     this.projectMenuOpen = true;
     this.projectMenu.hidden = false;
-    this.projectSwitchBtn.setAttribute("aria-expanded", "true");
+    (inRail ? this.railProjectBtn : this.projectSwitchBtn).setAttribute("aria-expanded", "true");
   }
   closeProjectMenu() {
     if (!this.projectMenuOpen) {
@@ -17909,6 +20479,8 @@ var AppShell = class {
     this.projectMenuOpen = false;
     this.projectMenu.hidden = true;
     this.projectSwitchBtn.setAttribute("aria-expanded", "false");
+    this.railProjectBtn.setAttribute("aria-expanded", "false");
+    if (this.projectMenu.parentNode !== this.projectSwitchWrap) this.projectSwitchWrap.append(this.projectMenu);
   }
   renderMain(state) {
     this.sessionFirst?.setActive(false);
@@ -17928,6 +20500,8 @@ var AppShell = class {
       this.deliverBtn = null;
       this.deliverVisible = false;
       this.tabBar = null;
+      this.tabOverflowRO?.disconnect();
+      this.tabOverflowRO = null;
       this.main.className = "af-main af-main-empty";
       delete this.main.dataset.afTheme;
       delete this.main.dataset.termStatus;
@@ -17955,14 +20529,22 @@ var AppShell = class {
       return;
     }
     const chrome = terminalChrome({
+      mailFocus: () => this.appControls.trigger,
       title: selected.title,
+      placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
       handoff: () => this.actions.handoff(),
-      newTab: (kind) => this.actions.newTab(kind),
+      proposal: () => this.actions.proposal(),
+      newTab: (kind) => {
+        if (this.appControls.trigger.getAttribute("aria-expanded") === "true") this.appControls.dismiss();
+        this.actions.newTab(kind);
+      },
       retry: () => this.actions.retryLimit(),
       markDelivered: () => this.actions.markDelivered(),
       clearAttention: () => this.actions.clearAttention(),
-      closePane: () => this.actions.closePane?.()
+      closePane: () => this.actions.closePane?.(),
+      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -17975,8 +20557,11 @@ var AppShell = class {
     this.deliverVisible = markDeliveredActionForSession(selected) !== null;
     chrome.deliver.hidden = !this.deliverVisible;
     this.handoffBtn = chrome.handoff;
-    this.handoffVisible = canHandoff(selected);
+    this.handoffVisible = handoffActionVisible(selected);
     chrome.handoff.hidden = !this.handoffVisible;
+    this.proposalBtn = chrome.proposal;
+    this.proposalVisible = canProposal(selected);
+    chrome.proposal.hidden = !this.proposalVisible;
     this.headActions = chrome.actions;
     this.headActionSig = "";
     const tabBar = chrome.tabs;
@@ -17988,8 +20573,13 @@ var AppShell = class {
     this.attachTabReorder(tabBar);
     this.attachTabRename(tabBar);
     this.attachTabTouchDrag(tabBar);
+    this.attachTabOverflow(tabBar);
     const head = chrome.head;
-    const warningText = archiveWarningText(selected);
+    head.insertBefore(this.connNotice, chrome.attention.el);
+    this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.mountAnswered(chrome);
+    this.mountMail(chrome);
+    const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
     this.archiveWarning = archiveWarning;
@@ -18000,6 +20590,7 @@ var AppShell = class {
     } else {
       this.main.replaceChildren(head, archiveWarning, this.termHost);
     }
+    this.questionPanel.mountBefore(this.termHost);
     this.sessionFirst = sessionFirstComposition([
       // Restore runs in reverse and inserts each node before its old next sibling,
       // so a node must be listed before the sibling that follows it.
@@ -18009,11 +20600,101 @@ var AppShell = class {
       ...Array.from(this.appControls.panel.children, (node) => [node, this.appControls.panel]),
       [chrome.tabs, this.appControls.panel],
       [chrome.newTabs, this.header],
+      [this.connNotice, this.header],
+      [chrome.attention.el, this.header],
+      [chrome.voice, this.header],
+      [chrome.answered.el, this.header],
+      [chrome.mail.el, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
     this.renderTabBar(state);
     this.patchMainHead(state);
+  }
+  /** Mounts the answered-questions button right after voice input, in both
+   *  compositions (#8793). The disclosure's own click handler has toggled the
+   *  list by the time this one runs; an opened list is filled then, never
+   *  before. */
+  mountAnswered(chrome) {
+    this.header.insertBefore(chrome.answered.el, this.appControls.el);
+    this.answeredSig = "";
+    this.openQuestionIds = null;
+    chrome.answered.trigger.addEventListener("click", () => {
+      if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+  /** "Mail from agents" (#8235): each opening reads afresh from a lazy chunk. */
+  mountMail(chrome, load = loadMailList) {
+    const menu = chrome.mail;
+    this.header.insertBefore(menu.el, this.appControls.el);
+    let list = null;
+    const current = () => !menu.panel.hidden;
+    const fill = () => {
+      const repo = this.mailRepo;
+      const token2 = this.actions.readToken?.() ?? null;
+      if (repo === "" || token2 === null) return;
+      const note = (text) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
+      note("Loading\u2026");
+      load((m) => {
+        list ??= new m.MailList(menu.panel);
+        void list.open(repo, token2, current);
+      }, current, () => {
+        if (current()) note("Could not load mail. Close and open this list to try again.");
+      });
+    };
+    menu.trigger.addEventListener("click", () => {
+      if (!menu.panel.hidden) fill();
+    });
+    chrome.mailEntry.addEventListener("click", () => {
+      this.appControls.close();
+      menu.open();
+      fill();
+    });
+  }
+  /** No project, no mailbox: the mail button and entry show only with one. */
+  patchMail(repo) {
+    this.mailRepo = repo;
+    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.terminalChrome.mailEntry.hidden = repo === "";
+  }
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  noteOpenQuestions(ids) {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
+  }
+  /** Shows the answered-questions button exactly while the selected session
+   *  has history, keeps its label current, and refreshes its list while open
+   *  when the history changed (#8793). It never opens the list itself. */
+  patchAnswered(history2) {
+    this.answeredHistory = history2;
+    const menu = this.terminalChrome?.answered;
+    if (!menu) return;
+    menu.el.hidden = history2 === null;
+    if (history2 === null) {
+      menu.close();
+      menu.panel.replaceChildren();
+      this.answeredSig = "";
+      return;
+    }
+    const label = answeredLabel(history2.total);
+    if (menu.trigger.title !== label) {
+      menu.trigger.title = label;
+      menu.trigger.setAttribute("aria-label", label);
+      menu.panel.setAttribute("aria-label", label);
+    }
+    if (!menu.panel.hidden && answeredSignature(history2) !== this.answeredSig) this.fillAnswered();
+  }
+  fillAnswered() {
+    const menu = this.terminalChrome?.answered;
+    const history2 = this.answeredHistory;
+    if (!menu || !history2) return;
+    this.answeredSig = answeredSignature(history2);
+    void this.questionPanel.fillHistory(menu.panel, history2);
   }
   /**
    * Ends an inline tab rename that is open in the bar, through the edit's OWN blur
@@ -18061,14 +20742,21 @@ var AppShell = class {
         () => this.openTab(i),
         () => this.closeTab(i),
         () => this.liveTabIdentity(i),
+        (id) => {
+          const at = this.currentTabIds.indexOf(id);
+          if (at > 0) {
+            this.closeTab(at);
+          }
+        },
         selected.id ?? ""
       )
     );
     const chrome = this.terminalChrome;
     if (chrome) {
       const unavailable = tabCreationUnavailableReason(selected);
-      chrome.newTerminal.hidden = unavailable !== null || !canCreateTabKind(selected, "shell");
-      chrome.newVSCode.hidden = unavailable !== null || !canCreateTabKind(selected, "vscode");
+      const offered = offeredNewTabKinds(selected);
+      chrome.newTerminal.hidden = !offered.includes("shell");
+      chrome.newVSCode.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";
@@ -18082,9 +20770,20 @@ var AppShell = class {
       bar.append(this.tabInsert);
     }
     bar.scrollLeft = scrollLeft;
+    const sessionKey2 = selected.id ?? "";
+    if (shouldRevealActive(this.lastRevealedActive, sessionKey2, active)) {
+      this.lastRevealedActive = activeRevealKey(sessionKey2, active);
+      const btn = children[active];
+      if (btn) {
+        const b = bar.getBoundingClientRect();
+        const r = btn.getBoundingClientRect();
+        bar.scrollLeft += scrollDeltaToReveal(b.left, b.right, r.left, r.right);
+      }
+    }
     document.body.classList.remove("af-dragging-tab");
     this.dragFromIndex = null;
     this.lastTabBarSig = tabBarSig(state);
+    this.syncTabOverflow();
   }
   /** Wires the tab bar as a DRAG SOURCE via event DELEGATION on the (stable) bar
    *  container. Binding once here — rather than per button in tabButton — means every
@@ -18176,6 +20875,9 @@ var AppShell = class {
         if (press?.held) {
           return;
         }
+        if (e.target instanceof Element && e.target.closest(".af-tab-close")) {
+          return;
+        }
         const btn = e.target instanceof Element ? e.target.closest(".af-tab") : null;
         if (!btn || !bar.contains(btn)) {
           return;
@@ -18212,10 +20914,13 @@ var AppShell = class {
         return;
       }
       e.preventDefault();
-      if (!bar.contains(document.elementFromPoint(e.clientX, e.clientY)) && this.actions.paneDropHintAt(e.clientX, e.clientY)) {
-        this.hideTabInsert();
-      } else {
+      const hit = document.elementFromPoint(e.clientX, e.clientY);
+      const overBar = bar.contains(hit);
+      const overPane = !overBar && this.actions.paneDropHintAt(e.clientX, e.clientY);
+      if (tabDragFeedbackRegion(overBar, overPane) === "bar") {
         this.showTabInsert(bar, e.clientX);
+      } else {
+        this.hideTabInsert();
       }
     });
     bar.addEventListener("pointerup", (e) => {
@@ -18260,6 +20965,37 @@ var AppShell = class {
       { passive: false }
     );
     bar.addEventListener("pointercancel", release, { passive: true });
+  }
+  /** Binds the overflow cue (#6408) once per bar element: a scroll handler for
+   *  position changes and a ResizeObserver for box changes that move no
+   *  scrollbar — a viewport resize, a pane split, or the phone composition
+   *  reparenting the bar. Called from renderMain with the other one-time wiring;
+   *  renderMain rebuilds the chrome per selection, so the previous observer is
+   *  released before the new bar is watched. */
+  attachTabOverflow(bar) {
+    bar.addEventListener("scroll", () => this.syncTabOverflow(), { passive: true });
+    this.tabOverflowRO?.disconnect();
+    this.tabOverflowRO = null;
+    if (typeof ResizeObserver === "function") {
+      this.tabOverflowRO = new ResizeObserver(() => this.syncTabOverflow());
+      this.tabOverflowRO.observe(bar);
+    }
+  }
+  /** Re-derives which strip edges still hide tabs and restates the cue classes.
+   *  Writes are guarded so an unchanged answer emits no DOM write — the same
+   *  steady-state-mutation rule the rail rove obeys (the perf gate counts them). */
+  syncTabOverflow() {
+    const bar = this.tabBar;
+    if (!bar) {
+      return;
+    }
+    const { left, right } = tabOverflowFlags(bar.scrollLeft, bar.clientWidth, bar.scrollWidth);
+    if (bar.classList.contains("af-tabbar-more-left") !== left) {
+      bar.classList.toggle("af-tabbar-more-left", left);
+    }
+    if (bar.classList.contains("af-tabbar-more-right") !== right) {
+      bar.classList.toggle("af-tabbar-more-right", right);
+    }
   }
   /** Owns inline rename on the stable bar rather than on an individual button.
    *  Activating an inactive tab rebuilds the buttons synchronously on the first
@@ -18396,19 +21132,64 @@ var AppShell = class {
       this.tabInsert.hidden = true;
     }
   }
+  /** The "Reconnecting…" state (#6430): drawn once a socket has been down for the
+   *  grace period (a blink of reconnect stays invisible), with the time of the next
+   *  attempt, and cleared on reconnect. Static glyph plus words, so reduced motion
+   *  needs no fallback. The 1s tick runs only while a drop is in progress. */
+  patchConnection(state) {
+    this.connState = state;
+    const down = isDown(connectionInput(state));
+    if (!down) {
+      this.connDownSince = null;
+    } else if (this.connDownSince === null) {
+      this.connDownSince = Date.now();
+    }
+    this.renderConnection();
+    if (down && this.connTimer === null) {
+      this.connTimer = window.setInterval(() => this.renderConnection(), 1e3);
+    } else if (!down && this.connTimer !== null) {
+      window.clearInterval(this.connTimer);
+      this.connTimer = null;
+    }
+  }
+  renderConnection() {
+    const state = this.connState;
+    const notice = state ? connectionNotice(connectionInput(state), this.connDownSince, Date.now()) : null;
+    const words = notice ? connectionWords(notice) : null;
+    this.connNotice.hidden = !words;
+    this.railConn.hidden = !words;
+    if (!words) return;
+    this.connRetry.textContent = words.retry ? ` ${words.retry.replace("retry in ", "")}` : "";
+    this.connNotice.setAttribute("aria-label", words.full);
+    this.connNotice.title = words.full;
+    if (this.railConn.textContent !== words.full) this.railConn.textContent = words.full;
+  }
+  /** Surface other sessions' attention requests without opening the drawer: a count
+   *  on the toggle, the state in words on the toggle's label and at the top of the
+   *  drawer (#6405). Words, not hover: a touch screen has no hover. */
+  patchNavAttention(state) {
+    const scoped = scopeToProject(state.sessions, state.selectedProject);
+    const count = otherAttentionCount(scoped, selectedSession(state)?.id ?? null);
+    const words = attentionWords(count);
+    this.navBadge.hidden = count === 0;
+    if (this.navBadge.textContent !== String(count)) this.navBadge.textContent = count ? String(count) : "";
+    this.navToggle.setAttribute("aria-label", words ? `Toggle sessions, ${words}` : "Toggle sessions");
+    this.navToggle.toggleAttribute("data-attention", count > 0);
+    this.railAttention.hidden = count === 0;
+    if (this.railAttention.textContent !== words) this.railAttention.textContent = words;
+  }
   patchMainHead(state) {
     const selected = selectedSession(state);
     if (!selected || !this.headTitle) {
       return;
     }
-    this.headTitle.textContent = selected.title;
-    this.headTitle.title = selected.title;
-    this.headTitle.setAttribute("aria-label", selected.title);
+    applyTerminalTitle(this.headTitle, selected.title);
+    if (this.terminalChrome) applyTerminalPlacement(this.terminalChrome.placement, placementDetail(selected), selected.placement?.kind === "remote");
     if (this.terminalChrome) {
-      this.terminalChrome.closePane.hidden = state.shownTabs.length < 2;
+      this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
-    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
-    const warningText = archiveWarningText(selected);
+    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected), selected.attention !== void 0);
+    const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
         this.archiveWarning.textContent = warningText;
@@ -18420,6 +21201,12 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
+    const answered = state.answered;
+    this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
+    this.patchMail(selected.worktree?.repo_path ?? "");
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;
@@ -18438,10 +21225,15 @@ var AppShell = class {
       this.deliverVisible = nowDeliver;
       this.deliverBtn.hidden = !nowDeliver;
     }
-    const nowHandoff = canHandoff(selected);
+    const nowHandoff = handoffActionVisible(selected);
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
+    }
+    const nowProposal = canProposal(selected);
+    if (this.proposalBtn && nowProposal !== this.proposalVisible) {
+      this.proposalVisible = nowProposal;
+      this.proposalBtn.hidden = !nowProposal;
     }
   }
   /** Keeps management reachable when the selected session's rail row is filtered
@@ -18454,7 +21246,7 @@ var AppShell = class {
       return;
     }
     const managed = isActionableSession(selected) || isKillableSession(selected) ? selected : null;
-    const rowVisible = visibleRailSessions(state).some((s) => s.id === selected.id);
+    const rowVisible = railTree(state).some((t) => t.session.id === selected.id);
     if (!managed || rowVisible) {
       if (this.headActionSig !== "") {
         host.replaceChildren();
@@ -18468,7 +21260,6 @@ var AppShell = class {
       managed.title,
       managed.lifecycle_action ?? null,
       managed.can_kill === true,
-      managed.is_root === true,
       this.pendingRestores?.has(managed.id) === true
     ]);
     if (sig !== this.headActionSig) {
@@ -18509,7 +21300,7 @@ function tabBarSig(state) {
   const shown = [...new Set(state.shownTabs)].sort((a, b) => a - b);
   return JSON.stringify([
     selected.id ?? "",
-    tabs.map((t) => [t.kind, t.name]),
+    tabs.map((t) => [t.kind, t.name, t.exit != null]),
     active,
     shown,
     canRename,
@@ -18528,8 +21319,9 @@ function tabCenters(bar) {
     return r.left + r.width / 2;
   });
 }
-function tabButton(tab, index, active, shown, canRename, canClose, actions2, openTab2, closeTab2, liveIdentity, selectedSessionId) {
-  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}`;
+function tabButton(tab, index, active, shown, canRename, canClose, actions2, openTab2, closeTab2, liveIdentity, closeTabByIdentity, selectedSessionId) {
+  const deadShell = tab.exit != null && tab.kind === TabKind.Shell;
+  const cls = `af-tab${active ? " af-tab-active" : ""}${shown && !active ? " af-tab-shown" : ""}${deadShell ? " af-tab-dead" : ""}`;
   const btn = h("button", { type: "button", class: cls, draggable: true });
   btn.setAttribute("role", "tab");
   btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -18537,7 +21329,7 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
   btn.append(icon(tabIcon(tab.kind), "af-tab-glyph"), h("span", { class: "af-tab-label" }, tabLabel(tab)));
   btn.addEventListener("click", openTab2);
   const renameable = canRename && isRenameableTab(tab.kind);
-  btn.title = renameable ? `${tabDisplayLabel(tab)} \u2014 double-click to rename` : tabDisplayLabel(tab);
+  btn.title = `${tabDisplayLabel(tab)}${deadShell ? " \u2014 dead" : ""}${renameable ? " \u2014 double-click to rename" : ""}`;
   if (renameable) {
     tabRenameIntents.set(btn, {
       identity: liveIdentity,
@@ -18549,6 +21341,39 @@ function tabButton(tab, index, active, shown, canRename, canClose, actions2, ope
   if (index > 0 && canClose) {
     const close = h("span", { class: "af-tab-close", title: `Delete tab \u201C${tabDisplayLabel(tab)}\u201D` }, icon("x"));
     close.setAttribute("aria-hidden", "true");
+    close.addEventListener("mousedown", (e) => e.preventDefault());
+    close.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0) {
+        return;
+      }
+      const strip = btn.closest(".af-tabbar");
+      if (!strip) {
+        return;
+      }
+      const pressedId = liveIdentity();
+      const disarm = () => {
+        window.removeEventListener("click", onClick, true);
+        window.removeEventListener("pointerdown", disarm, true);
+        window.removeEventListener("pointercancel", disarm, true);
+        window.removeEventListener("blur", disarm);
+      };
+      const onClick = (ev) => {
+        disarm();
+        const target = ev.target;
+        if (ev.detail === 0) {
+          return;
+        }
+        if (target instanceof Element && target !== close && target.closest(".af-tabbar") !== null) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeTabByIdentity(pressedId);
+        }
+      };
+      window.addEventListener("click", onClick, true);
+      window.addEventListener("pointerdown", disarm, true);
+      window.addEventListener("pointercancel", disarm, true);
+      window.addEventListener("blur", disarm);
+    });
     close.addEventListener("click", (e) => {
       e.stopPropagation();
       closeTab2();
@@ -18597,20 +21422,54 @@ function inertRowReason(s) {
   }
   return cause === "" ? "cannot be opened" : `cannot be opened \xB7 ${cause}`;
 }
-function sessionRow(s, selected, openSession, buildActions, previous) {
+function archiveRepaintNeeded(last, state) {
+  return last !== state.archive;
+}
+function archiveFooterSignature(state) {
+  const a = state.archive;
+  return JSON.stringify([a.lazy, a.loading, a.error ?? "", archiveHasMore(a, state.selectedProject), state.statusFilter.archived]);
+}
+function sessionRow(s, selected, openSession, buildActions, previous, tree) {
   const status = rowStatus(s);
   const operator = operatorKind(s);
   const creating = isCreating(s);
-  const actionable = isActionableSession(s);
+  const actionable = isOpenableSession(s);
   const killable = isKillableSession(s);
-  const managed = actionable || killable;
-  const title = h("div", { class: "af-row-title" }, rowTitle(s));
-  const idleDetail = idleReasonDetail(s);
+  const managed = isActionableSession(s) || killable;
+  const parts = rowTitleParts(s);
+  const title = h("div", { class: "af-row-title" });
+  if (parts.prefixes.length > 0) {
+    title.append(
+      h(
+        "span",
+        { class: "af-row-prefixes" },
+        ...parts.prefixes.map((p) => h("span", { class: p.reset ? "af-row-reset" : "af-row-badge" }, p.text))
+      )
+    );
+  }
+  title.append(h("span", { class: "af-row-name" }, parts.name));
+  const killDetailText = killPendingDetail(s);
+  const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
+  const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
-  if (selected && idleDetail) {
+  if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (s.last_pane_churn_at) {
+    if (killDetailText !== "") {
+      idle.dataset.killPending = JSON.stringify(s.kill_pending ?? {});
+    } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+      idle.dataset.pausedSince = s.paused.since;
+      idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
+    } else if (outageDetail !== "" && s.unreachable) {
+      idle.dataset.unreachableSince = s.unreachable.since ?? "";
+      idle.dataset.unreachableError = s.unreachable.error ?? "";
+    } else if (s.last_pane_churn_at) {
       idle.dataset.paneChurnAt = s.last_pane_churn_at;
     }
     branchParts.push(idle);
@@ -18623,8 +21482,16 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
       h("span", { class: "af-row-branch-name" }, icon("git-branch", "af-branch-icon"), s.branch)
     );
   }
-  const branch = h("div", { class: "af-row-branch" }, ...branchParts);
-  const main = h("div", { class: "af-row-main" }, title, branch);
+  const place = placementShort(s);
+  if (place) {
+    const placed = h("span", { class: "af-row-place" }, place);
+    placed.title = placementDetail(s);
+    branchParts.push(" \xB7 ", placed);
+  }
+  const wraps = killDetailText !== "" && !!s.kill_pending?.remedy;
+  const branch = h("div", { class: `af-row-branch${wraps ? " af-row-branch-wrap" : ""}` }, ...branchParts);
+  const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
+  const main = h("div", { class: "af-row-main" }, title, stateLabel, branch);
   const cls = `af-row af-row-operator-${operator}${selected ? " af-row-selected" : ""}${isArchived(s) ? " af-row-archived" : ""}${actionable ? "" : " af-row-inert"}${creating ? " af-row-creating" : ""}`;
   const row = previous ?? h("li", { class: cls });
   row.className = cls;
@@ -18640,6 +21507,10 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   }
   row.append(statusSlot);
   row.append(main);
+  const depth = tree?.row.depth ?? 0;
+  if (depth > 0) row.style?.setProperty("--af-depth", String(depth));
+  else row.style?.removeProperty("--af-depth");
+  if (tree && tree.row.below > 0) row.append(foldButton(s.title, tree.row, tree.toggle));
   if (managed) {
     const actions2 = buildActions(s);
     if (!actionable) {
@@ -18649,18 +21520,27 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   }
   row.setAttribute("role", "option");
   row.setAttribute("aria-selected", selected ? "true" : "false");
+  if (selected) {
+    row.setAttribute("tabindex", "0");
+  } else {
+    row.removeAttribute("tabindex");
+  }
   const modelChange = s.model_change ? `; model changed from ${s.model_change.before} to ${s.model_change.after}` : "";
   const idleReason = idleDetail ? `; ${idleDetail}` : "";
   const archiveWarning = archiveWarningText(s);
+  const callbackWarning = callbackUnavailableText(s);
+  const agentConfigSkipped = agentConfigSkippedText(s);
   const inertReason = managed && !actionable ? `; ${inertRowReason(s)}` : "";
   const reason = attentionReason(s);
   row.dataset.idleTitleBase = `${s.title} \u2014 ${OPERATOR_KIND_LABELS[operator]}${reason ? `: ${reason}` : ""}`;
   row.dataset.idleTitleModel = modelChange;
   row.dataset.idleTitleArchive = archiveWarning === "" ? "" : `; ${archiveWarning}`;
+  row.dataset.idleTitleCallback = callbackWarning === "" ? "" : `; ${callbackWarning}`;
+  row.dataset.idleTitleAgentConfig = agentConfigSkipped === "" ? "" : `; ${agentConfigSkipped}`;
   row.dataset.idleTitleInert = inertReason;
   row.setAttribute(
     "title",
-    `${row.dataset.idleTitleBase}${idleReason}${row.dataset.idleTitleModel}${row.dataset.idleTitleArchive}${inertReason}`
+    `${row.dataset.idleTitleBase}${idleReason}${row.dataset.idleTitleModel}${row.dataset.idleTitleArchive}${row.dataset.idleTitleCallback}${row.dataset.idleTitleAgentConfig}${inertReason}`
   );
   if (actionable) {
     row.onclick = () => openSession(s.id);
@@ -18669,7 +21549,69 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   }
   return row;
 }
+function focusRestoreSelector(el2) {
+  if (!el2) return null;
+  if (el2.classList.contains("af-row-fold")) return ".af-row-fold";
+  const name = el2.getAttribute("aria-label");
+  return name ? `[aria-label="${CSS.escape(name)}"]` : null;
+}
+function rowControlStops(railRow, reachable) {
+  const wanted = reachable ? 0 : -1;
+  for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more, .af-row-fold")) {
+    if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+  }
+}
+function foldButton(title, row, toggle) {
+  const count = row.below === 1 ? "1 session" : `${row.below} sessions`;
+  const needs = !row.open && row.belowNeedsYou ? " \xB7 one needs you" : "";
+  const label = `${row.open ? "Fold" : "Show"} ${count} under ${title}${needs}`;
+  const btn = h("button", { type: "button", class: "af-ghost af-row-fold" }, icon("chevron-down", "af-row-fold-chevron"));
+  if (!row.open) {
+    if (row.belowNeedsYou) {
+      const mark = h("span", { class: "af-dot af-dot-attention" }, icon("circle"));
+      mark.setAttribute("aria-hidden", "true");
+      btn.append(mark);
+    }
+    btn.append(h("span", { class: "af-row-fold-count" }, String(row.below)));
+  }
+  btn.setAttribute("aria-expanded", row.open ? "true" : "false");
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("title", label);
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggle(!row.open);
+  });
+  return btn;
+}
 function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-kill-pending]")) {
+    const pending = JSON.parse(idle.dataset.killPending ?? "{}");
+    repaintIdleDetail(idle, killPendingDetail({ user_killed: true, kill_pending: pending }, now));
+  }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-paused-since]")) {
+    const detail = pausedDetail(
+      {
+        paused: { since: idle.dataset.pausedSince, reason: idle.dataset.pausedReason }
+      },
+      now
+    );
+    if (detail !== "") {
+      idle.textContent = detail;
+    }
+  }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } }, now));
+  }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
+    const detail = unreachableDetail(
+      {
+        unreachable: { since: idle.dataset.unreachableSince, error: idle.dataset.unreachableError }
+      },
+      now
+    );
+    repaintIdleDetail(idle, detail);
+  }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
       {
@@ -18678,16 +21620,59 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       },
       now
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row");
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleInert ?? ""}`
-      );
-    }
+    repaintIdleDetail(idle, detail);
   }
+}
+function repaintIdleDetail(idle, detail) {
+  idle.textContent = detail;
+  const row = idle.closest(".af-row");
+  if (row) {
+    const reason = detail ? `; ${detail}` : "";
+    row.setAttribute(
+      "title",
+      `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
+    );
+  }
+}
+function answeredSignature(history2) {
+  return `${history2.sessionId}:${history2.total}:${history2.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
+}
+
+// src/session_dialogs_slot.ts
+var SESSION_DIALOG_FAILED = "Couldn't load the dialog \u2014 check the connection and click again to retry.";
+function sessionDialogsLoader(load = () => importLazyChunk("./lazy/session-dialogs.js")) {
+  return chunkLoader(load);
+}
+
+// src/project_color_writes.ts
+function createLatestWriter(write, onError) {
+  const waiting = /* @__PURE__ */ new Map();
+  const draining = /* @__PURE__ */ new Map();
+  const drain = async (key) => {
+    for (let next = waiting.get(key); next !== void 0; next = waiting.get(key)) {
+      waiting.delete(key);
+      try {
+        await write(key, next.value);
+      } catch (e) {
+        onError(e, key, next.value);
+      }
+    }
+    draining.delete(key);
+  };
+  return {
+    set(key, value) {
+      waiting.set(key, { value });
+      const running = draining.get(key);
+      if (running) return running;
+      const started = drain(key);
+      draining.set(key, started);
+      return started;
+    },
+    cancel(key) {
+      waiting.delete(key);
+      return draining.get(key) ?? Promise.resolve();
+    }
+  };
 }
 
 // src/tab_delete_target.ts
@@ -18704,28 +21689,6 @@ function isRecord(v) {
 function str(v) {
   return typeof v === "string" ? v : "";
 }
-var PUSH_STATES = ["idle", "countdown", "waiting_agent", "held", "sent"];
-function parsePushStatus(d) {
-  if (!isRecord(d) || typeof d.state !== "string" || !PUSH_STATES.includes(d.state)) {
-    return null;
-  }
-  const due = typeof d.due_in_ms === "number" && Number.isFinite(d.due_in_ms) ? Math.max(0, d.due_in_ms) : null;
-  return {
-    sessionId: str(d.session_id),
-    slug: str(d.slug),
-    mode: d.mode === "manual" ? "manual" : "auto",
-    state: d.state,
-    dueInMs: due,
-    unsent: typeof d.unsent === "number" && d.unsent > 0 ? d.unsent : 0
-  };
-}
-function parseProposalPush(ev) {
-  if (!isRecord(ev) || ev.type !== "proposal.push") {
-    return null;
-  }
-  const status = parsePushStatus(ev.data);
-  return status && status.sessionId !== "" && status.slug !== "" ? status : null;
-}
 function parseProposalChange(ev) {
   if (!isRecord(ev) || ev.type !== "proposal.changed" || !isRecord(ev.data)) {
     return null;
@@ -18738,6 +21701,242 @@ function parseProposalChange(ev) {
   return { repoId: str(d.repo_id), slug, doc: str(d.doc), commit: str(d.commit), author: str(d.author) };
 }
 
+// src/questions.ts
+function answerWords(q) {
+  const a = q.answer;
+  if (!a) return "";
+  const parts = [...a.choices ?? []];
+  if (a.text && a.text.trim() !== "") parts.push(`\u201C${a.text.trim()}\u201D`);
+  return parts.join(" \xB7 ");
+}
+var ANSWERED_LIMIT = 50;
+async function listAnsweredQuestions(repoPath, from, sessionId, since, token2, limit = ANSWERED_LIMIT) {
+  const r = await af("ListQuestions", { repo_path: repoPath, state: "answered", from, from_session_id: sessionId, since: since || void 0, limit, order: "newest" }, token2);
+  const got = (r?.questions ?? []).filter((q) => q.state === "answered" && q.answer);
+  if (typeof r?.total === "number") return { questions: got, total: Math.max(r.total, got.length) };
+  const sinceMs = since ? Date.parse(since) : NaN;
+  const mine = got.filter((q) => q.from === from && (Number.isNaN(sinceMs) || Date.parse(q.created_at) >= sinceMs)).sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return { questions: mine.slice(0, limit), total: mine.length };
+}
+async function listOpenQuestions(repoPath, token2) {
+  return (await af("ListQuestions", { repo_path: repoPath, state: "open" }, token2))?.questions ?? [];
+}
+function getQuestion(q, token2) {
+  return af("GetQuestion", { id: q.id, repo_id: q.repo_id }, token2);
+}
+function answerQuestion(q, a, token2) {
+  return af("AnswerQuestion", { id: q.id, repo_id: q.repo_id, choices: a.choices, text: a.text || void 0 }, token2);
+}
+function isAlreadyAnswered(e) {
+  return e instanceof ApiError && e.status === 409;
+}
+function questionSummary(q) {
+  return q.header?.trim() || q.question.split("\n")[0].trim();
+}
+function matchQuestions(sessions, byRepo) {
+  const out = [];
+  for (const [repo, views] of byRepo) {
+    for (const view of views) {
+      if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
+      const s = sessions.find((s2) => s2.id && (view.from_session_id ? s2.id === view.from_session_id : s2.title === view.from) && s2.worktree?.repo_path === repo && !isArchived(s2));
+      if (s?.id) out.push({ sessionId: s.id, view });
+    }
+  }
+  return out.sort(byCreated);
+}
+function byCreated(a, b) {
+  return a.view.created_at.localeCompare(b.view.created_at);
+}
+function questionRepos(sessions) {
+  return [...new Set(sessions.filter((s) => !isArchived(s)).map((s) => s.worktree?.repo_path ?? "").filter(Boolean))].sort();
+}
+function markOpenQuestions(sessions, open) {
+  const newest = /* @__PURE__ */ new Map();
+  for (const { sessionId, view } of open) newest.set(sessionId, { id: view.id, summary: questionSummary(view), created_at: view.created_at });
+  return sessions.map((s) => {
+    const mark = s.id ? newest.get(s.id) : void 0;
+    const had = s.open_question;
+    if (mark?.id === had?.id && mark?.summary === had?.summary) return s;
+    const next = { ...s, open_question: mark };
+    if (!mark) delete next.open_question;
+    return next;
+  });
+}
+
+// src/questions_sync.ts
+var QUESTIONS_POLL_MS = 15e3;
+var STALE = "Disconnected before the answer was confirmed.";
+var QuestionsSync = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  byRepo = /* @__PURE__ */ new Map();
+  settled = /* @__PURE__ */ new Set();
+  conn = 0;
+  read = 0;
+  sig = "";
+  timer = false;
+  decorate(sessions) {
+    const open = matchQuestions(sessions, this.byRepo);
+    return { sessions: markOpenQuestions(sessions, open), questions: open };
+  }
+  noteSessions(sessions) {
+    const sig = sessions.map((s) => s.attention ? `${s.id}@${s.attention.set_at}` : "").join();
+    if (sig !== this.sig) {
+      this.sig = sig;
+      this.requestRefresh();
+    }
+  }
+  requestRefresh() {
+    if (this.timer) return;
+    this.timer = true;
+    (this.deps.setTimer ?? setTimeout)(() => {
+      this.timer = false;
+      void this.refresh();
+    }, 150);
+  }
+  async refresh() {
+    const tok = this.deps.readToken();
+    if (tok === null) return;
+    const conn = this.conn;
+    const read = ++this.read;
+    const repos = questionRepos(this.deps.sessions());
+    const results = await Promise.allSettled(repos.map((r) => (this.deps.list ?? listOpenQuestions)(r, tok)));
+    if (conn !== this.conn || read !== this.read || this.deps.readToken() !== tok) return;
+    const next = /* @__PURE__ */ new Map();
+    repos.forEach((repo, i) => {
+      const r = results[i];
+      const views = r.status === "fulfilled" ? r.value : this.byRepo.get(repo);
+      if (views) next.set(repo, views.filter((v) => !this.settled.has(v.id)));
+    });
+    this.byRepo = next;
+    this.commit();
+  }
+  async answer(entry, input) {
+    const tok = this.deps.readToken();
+    if (tok === null) return "Not connected to the daemon.";
+    const conn = this.conn;
+    const stale = () => conn !== this.conn || this.deps.readToken() !== tok;
+    let view;
+    let standing = false;
+    try {
+      view = await (this.deps.answer ?? answerQuestion)(entry.view, input, tok);
+    } catch (e) {
+      if (stale()) return STALE;
+      if (!isAlreadyAnswered(e)) return errorText(e);
+      standing = true;
+      try {
+        view = await (this.deps.get ?? getQuestion)(entry.view, tok);
+      } catch (e2) {
+        return `Already answered, but the answer could not be read: ${errorText(e2)}`;
+      }
+    }
+    if (stale()) return STALE;
+    if (view.state !== "answered") return "The daemon did not record an answer. Try again.";
+    this.settle(view.id);
+    this.commit();
+    const asker = view.from || entry.view.from;
+    this.deps.notice(standing ? `'${asker}' was already answered \xB7 ${answerWords(view)}` : `Answered '${asker}' \xB7 ${answerWords(view)}`);
+    this.requestRefresh();
+    this.deps.answered?.();
+    return null;
+  }
+  reset() {
+    this.conn++;
+    this.byRepo = /* @__PURE__ */ new Map();
+    this.settled = /* @__PURE__ */ new Set();
+    this.sig = "";
+  }
+  settle(id) {
+    this.settled.add(id);
+    for (const [repo, views] of this.byRepo) this.byRepo.set(repo, views.filter((v) => v.id !== id));
+  }
+  commit() {
+    const { sessions, questions } = this.decorate(this.deps.sessions());
+    this.deps.commit(questions, sessions);
+  }
+};
+
+// src/answered_sync.ts
+function keyOf(s) {
+  if (!s?.id || !s.worktree?.repo_path) return "";
+  return `${s.id}\0${s.title}\0${s.created_at ?? ""}\0${s.worktree.repo_path}`;
+}
+function sigOf(h2) {
+  return h2 ? `${h2.sessionId}:${h2.total}:${h2.questions.map((q) => q.id).join(",")}` : "";
+}
+var AnsweredSync = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  key = "";
+  shown = "";
+  read = 0;
+  conn = 0;
+  note() {
+    const key = keyOf(this.deps.selected());
+    if (key === this.key) return;
+    this.key = key;
+    queueMicrotask(() => {
+      if (this.key === key) this.put(null);
+    });
+    if (key !== "") void this.refresh();
+  }
+  async refresh() {
+    const tok = this.deps.readToken();
+    const sel = this.deps.selected();
+    const key = keyOf(sel);
+    if (tok === null || key === "" || !sel?.id) return;
+    const read = ++this.read;
+    const conn = this.conn;
+    let got;
+    try {
+      got = await (this.deps.list ?? listAnsweredQuestions)(sel.worktree.repo_path, sel.title, sel.id, sel.created_at, tok);
+    } catch {
+      return;
+    }
+    if (read !== this.read || conn !== this.conn || this.deps.readToken() !== tok || keyOf(this.deps.selected()) !== key) return;
+    this.put(got.total > 0 ? { sessionId: sel.id, total: got.total, questions: got.questions } : null);
+  }
+  reset() {
+    this.conn++;
+    this.key = "";
+    this.put(null);
+  }
+  put(h2) {
+    const sig = sigOf(h2);
+    if (sig === this.shown) return;
+    this.shown = sig;
+    this.deps.commit(h2);
+  }
+};
+
+// src/viewport-insets.ts
+function viewportInsets(innerHeight, vv) {
+  const top = Math.max(0, vv.offsetTop);
+  const bottom = Math.max(0, innerHeight - (top + vv.height));
+  return { top: Math.round(top), bottom: Math.round(bottom) };
+}
+function trackViewportInsets(root2, win = window) {
+  const vv = win.visualViewport;
+  const apply = () => {
+    const { top, bottom } = vv ? viewportInsets(win.innerHeight, vv) : { top: 0, bottom: 0 };
+    root2.style.setProperty("--af-vv-top", `${top}px`);
+    root2.style.setProperty("--af-vv-bottom", `${bottom}px`);
+  };
+  apply();
+  if (!vv) return () => {
+  };
+  vv.addEventListener("resize", apply);
+  vv.addEventListener("scroll", apply);
+  win.addEventListener("resize", apply);
+  return () => {
+    vv.removeEventListener("resize", apply);
+    vv.removeEventListener("scroll", apply);
+    win.removeEventListener("resize", apply);
+  };
+}
+
 // src/index.ts
 var initialThemeChoice = bootStampTheme();
 registerServiceWorker();
@@ -18746,8 +21945,11 @@ var store = new Store({
   view: "sessions",
   config: [],
   configPath: "",
+  configScope: GLOBAL_CONFIG_SCOPE,
   configStatus: null,
   accounts: emptyAccountsState(),
+  hosts: emptyHostsState(),
+  quota: emptyQuotaState(),
   selectedProject: null,
   authRequired: true,
   // Start in the connecting state: mount() immediately probes /v1/auth-info, and
@@ -18758,12 +21960,18 @@ var store = new Store({
   connecting: true,
   loginError: null,
   sessions: [],
+  archive: emptyArchive(),
+  // No skipped repos until a Snapshot carries the incompleteness channel (#4742);
+  // the rail renders no notice in this default state.
+  skippedRepos: [],
   selectedId: null,
   live: "connecting",
   termStatus: "connecting",
   focus: "rail",
   activeTab: 0,
   shownTabs: [0],
+  openTabs: [],
+  paneCount: 1,
   tabError: null,
   tasks: [],
   registeredProjects: [],
@@ -18772,8 +21980,11 @@ var store = new Store({
   // for the same reason the theme is boot-stamped: rendering the default set first
   // would flash rows the user has filtered away. Falls back to the default — every
   // state but archived — when nothing is stored.
-  statusFilter: loadFilter()
+  statusFilter: loadFilter(),
+  // The rail rows opened on this device (#8899), before first paint like the filter.
+  treeOpen: loadTreeOpen()
 });
+var durableFilter = loadFilter();
 var token = null;
 var connectionGeneration = 0;
 var pendingRestoreResync = false;
@@ -18787,10 +21998,41 @@ var pendingRestores = new PendingRestores(
   requestPendingRestoreResync
 );
 var connectionGate = createLatestRequestGate();
+var questionsSync = new QuestionsSync({
+  readToken: () => token,
+  sessions: () => store.get().sessions,
+  commit: (questions, sessions) => store.set({ questions, sessions }),
+  notice: (message) => surfaceNotice(message),
+  answered: () => void answeredSync.refresh()
+});
+var answeredSync = new AnsweredSync({
+  readToken: () => token,
+  selected: () => {
+    const st = store.get();
+    return st.phase === "app" ? st.sessions.find((s) => s.id === st.selectedId) ?? null : null;
+  },
+  commit: (answered) => store.set({ answered: answered ?? void 0 })
+});
+store.subscribe(() => answeredSync.note());
+store.subscribe((state) => {
+  const held = state.treeFolded;
+  if (!foldOutlived(held, state.selectedId)) return;
+  queueMicrotask(() => {
+    if (store.get().treeFolded === held) store.set({ treeFolded: void 0 });
+  });
+});
+window.setInterval(() => {
+  if (store.get().phase === "app") {
+    void questionsSync.refresh();
+    void answeredSync.refresh();
+  }
+}, QUESTIONS_POLL_MS);
+var loadHosts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listBackends(repoPath, token).then((catalog) => catalog.hosts ?? []);
 var loadPrograms = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listPrograms(repoPath, token);
 var loadCreateAccounts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listAccounts(token, repoPath);
 var resyncTimer = null;
 var resyncCompletions = [];
+var sessionsSettled = false;
 var sessionEventGeneration = 0;
 var resyncRequestGeneration = 0;
 var taskResyncTimer = null;
@@ -18806,8 +22048,34 @@ var modal = null;
 var configAssistant = null;
 var accountLogin = null;
 var installAffordance = new InstallAffordance();
+var notificationsControl = new NotificationsControl({
+  token: () => token,
+  ready: () => store.get().phase === "app"
+});
+var notifyPhase = store.get().phase;
+store.subscribe((state) => {
+  if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+  if (state.phase !== notifyPhase) {
+    notifyPhase = state.phase;
+    if (state.phase === "app") void notificationsControl.refresh();
+  }
+});
+document.addEventListener("click", (e) => notificationsControl.onTap(e.target), true);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  resetBadgeMemo();
+  void notificationsControl.refresh();
+});
+navigator.serviceWorker?.addEventListener("message", (event) => {
+  const data = event.data;
+  if (data?.type === "af-open-session" && typeof data.session === "string" && data.session) {
+    const hash = serializeRoute({ session: data.session });
+    if (location.hash !== hash) location.hash = hash;
+  }
+});
+trackViewportInsets(document.documentElement);
 var splitView = new SplitView(termHost, {
-  onStatus: (s) => store.set({ termStatus: s }),
+  onStatus: (s, retryAt) => store.set({ termStatus: s, termRetryAt: retryAt ?? null }),
   // Keep the nav-vs-terminal mode (#1693) in sync with real xterm focus across every
   // pane, so a click straight into a pane enters terminal mode (and clicking/tabbing
   // away from all panes returns to rail mode) without going through Enter/Escape.
@@ -18815,7 +22083,7 @@ var splitView = new SplitView(termHost, {
   // Mirror the layout into the store so the tab bar can highlight the focused pane's
   // tab (activeTab) and flag which tabs are shown across panes (shownTabs). Fired only
   // on a real change, so this write never loops back through rerender → syncSplit.
-  onLayout: ({ focusedTab, shownTabs }) => store.set({ activeTab: focusedTab, shownTabs })
+  onLayout: ({ focusedTab, shownTabs, openTabs, paneCount }) => store.set({ activeTab: focusedTab, shownTabs, openTabs, paneCount })
 });
 var root = null;
 function mount() {
@@ -18828,6 +22096,7 @@ function mount() {
   store.subscribe(rerender);
   rerender();
   document.addEventListener("keydown", onKeydown, true);
+  document.addEventListener("keyup", (e) => tabShortcutRepeat.release(e.code), true);
   watchSystemTheme();
   void bootstrap();
 }
@@ -18870,7 +22139,7 @@ function rerender() {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl);
     root.replaceChildren(shell.el);
   }
   if (!resolvingRoute && state.selectedId !== routeSelection) {
@@ -18879,6 +22148,7 @@ function rerender() {
   routeSelection = state.selectedId;
   shell.update(state, parseRoute(location.hash) !== null);
   syncSplit(state);
+  maybeLoadArchive(state);
 }
 async function connect(candidate) {
   const attempt = connectionGate.begin();
@@ -18889,12 +22159,16 @@ async function connect(candidate) {
   let operationLockTimeoutMs;
   let operationClockMs;
   let daemonBootId;
+  let skippedRepos;
+  let archived;
   try {
     const snapshot = await fetchSessionSnapshot(candidate);
     sessions = snapshot.sessions;
+    archived = snapshot.archived;
     operationLockTimeoutMs = snapshot.operationLockTimeoutMs;
     operationClockMs = snapshot.operationClockMs;
     daemonBootId = snapshot.daemonBootId;
+    skippedRepos = snapshot.skippedRepos;
   } catch (e) {
     if (!attempt.isCurrent()) return;
     if (shouldForgetToken(e)) {
@@ -18908,13 +22182,25 @@ async function connect(candidate) {
   if (!attempt.isCurrent()) return;
   token = candidate;
   storeToken(candidate);
-  const [taskResult, projectResult] = await Promise.all([
+  const [taskResult, projectResult, configResult] = await Promise.all([
     listTasks(candidate).then((tasks2) => ({ tasks: tasks2, error: "" })).catch((error) => ({ tasks: [], error: errorText(error) })),
-    fetchRegisteredProjects(candidate)
+    fetchRegisteredProjects(candidate),
+    // The terminal font sizes MUST be resolved before the first attach — #5500:
+    // an attach that opened at the compiled-in defaults and jumped when the
+    // config landed would size its first OpResize on the wrong pitch. A failed
+    // read degrades to those defaults, same as the tasks fetch degrades to
+    // none; the terminals still come up correctly formed, just unpersisted-
+    // sized until the next config read lands.
+    getConfig(candidate).catch(() => null)
   ]);
   const { tasks, error: tasksError } = taskResult;
   const { projects: registeredProjects, error: projectsError } = projectResult;
   if (!connectionAttemptMayCommit(attempt, token, candidate)) return;
+  if (configResult) {
+    setTerminalFontSizes(terminalFontSizesFromConfig(configResult.entries));
+  } else {
+    void reconcileConfigRead(candidate, attempt);
+  }
   const selectedProject = reconcileProject(sessions, tasks, loadProjectChoice(), null, projectRoots(registeredProjects));
   connectionGeneration++;
   optimisticSessions.reset(sessions);
@@ -18926,11 +22212,15 @@ async function connect(candidate) {
     connecting: false,
     loginError: null,
     sessions,
+    archive: archiveFromSnapshot(emptyArchive(), archived),
+    skippedRepos: skippedRepos ?? [],
     selectedId: pickSelection(sessions, store.get().selectedId),
     live: "connecting",
     focus: "rail",
     activeTab: 0,
     shownTabs: [0],
+    openTabs: [],
+    paneCount: 1,
     tabError: null,
     mutationError: void 0,
     tasks,
@@ -18943,7 +22233,9 @@ async function connect(candidate) {
     generation: restoreSnapshot,
     operationLockTimeoutMs,
     operationClockMs,
-    daemonBootId
+    daemonBootId,
+    skippedRepos,
+    archived
   }, sessions);
   resolvingRoute = false;
   resolveRoute();
@@ -18965,12 +22257,15 @@ async function fetchRegisteredProjects(tok) {
   }
 }
 function disconnect(loginError = null, authRequired = store.get().authRequired) {
+  if (loginError && root) clearLoginDraft(root);
   store.set({ loginCondition: loginError ? "expired" : void 0 });
   connectionGate.invalidate();
   connectionGeneration++;
   rebindInFlight = null;
   pendingRestores.reset();
   optimisticSessions.reset();
+  questionsSync.reset();
+  answeredSync.reset();
   stopStream();
   closeOverlays();
   token = null;
@@ -18988,21 +22283,39 @@ function disconnect(loginError = null, authRequired = store.get().authRequired) 
     focus: "rail",
     activeTab: 0,
     shownTabs: [0],
+    openTabs: [],
+    paneCount: 1,
     tabError: null,
+    questions: [],
     mutationError: void 0,
     tasks: [],
-    registeredProjects: []
+    registeredProjects: [],
+    // The hosts-edit capability bit belongs to the connection just torn down —
+    // the next daemon may not honour hosts_edit at all, and a stale `true`
+    // would arm the send that writes an empty hosts table on it. `busy` goes
+    // with it: an in-flight edit's finally is fenced off by the generation
+    // bump, so it would never lift the row's buttons itself. So do the earned
+    // results: a verdict was probed against THIS connection's host table, and
+    // the rows index checks by name alone — a stale "ready" would sit beside a
+    // different destination the next daemon saved under the same name.
+    hosts: { ...store.get().hosts, editable: null, checks: {}, status: null, busy: [] }
   });
 }
 function tabIdsOf(list, id) {
   const s = id ? list.find((x) => x.id === id) : null;
   return s ? sessionTabs(s).map(tabIdentity) : [];
 }
+function tabSynthOf(list, id) {
+  const s = id ? list.find((x) => x.id === id) : null;
+  return s ? synthIdentities(sessionTabs(s).map((t) => t.kind), sessionTabs(s).map((t) => t.name)) : [];
+}
 var resolvingRoute = false;
 var routeSelection = null;
+var visitId = null;
 var createSelectionIntent = new CreateSelectionIntent();
 function resolveRoute() {
   createSelectionIntent.navigate();
+  visitId = null;
   if (store.get().phase !== "app") {
     stashLoginRoute();
     return;
@@ -19010,15 +22323,20 @@ function resolveRoute() {
   const route = parseRoute(location.hash);
   const projectRoute = route ? null : parseProjectRoute(location.hash);
   resolvingRoute = true;
+  let lookup = false;
   try {
     const session = route && store.get().sessions.find((s) => s.id === route.session);
+    lookup = !session && route !== null && store.get().archive.lazy && store.get().archive.total > 0;
     if (session?.id) {
       if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
-      setStatusFilter(operatorKind(session), true);
+      store.set({ statusFilter: withKind(durableFilter, operatorKind(session), true) });
       openFromRail(session.id);
+      visitId = isArchived(session) ? session.id : null;
+    } else if (lookup && route) {
+      void resolveArchivedRoute(route.session, createSelectionIntent.snapshot());
     } else if (projectRoute) {
       const { sessions, tasks, registeredProjects } = store.get();
-      const known = projectSummaries(sessions, tasks, projectRoots(registeredProjects)).some((p) => p.root === projectRoute.project);
+      const known = pickerProjects(sessions, tasks, projectRoots(registeredProjects)).includes(projectRoute.project);
       if (known) {
         switchProject(projectRoute.project);
         store.set({ selectedId: null, view: "sessions", focus: "rail", activeTab: 0 });
@@ -19032,8 +22350,46 @@ function resolveRoute() {
   } finally {
     resolvingRoute = false;
     const id = store.get().selectedId;
-    replaceRoute(id ? { session: id } : null);
+    if (!lookup) replaceRoute(id ? { session: id } : null);
   }
+}
+async function resolveArchivedRoute(id, ticket) {
+  const tok = token;
+  const generation = connectionGeneration;
+  const fence = optimisticSessions.snapshotFence();
+  let rows = [];
+  try {
+    if (tok !== null) rows = await fetchSessionsById(tok, [id]);
+  } catch (e) {
+    if (tok !== null && token === tok && shouldForgetToken(e)) {
+      disconnect(describeError(e), true);
+      return;
+    }
+    if (tok !== null && token === tok && connectionGeneration === generation && createSelectionIntent.isCurrent(ticket)) {
+      showTransientNotice(
+        `Could not look up that session: ${errorText(e)} The link is preserved \u2014 try again.`
+      );
+    }
+    return;
+  }
+  if (token !== tok || connectionGeneration !== generation) return;
+  const missing = () => {
+    store.set({ selectedId: null, view: "sessions", focus: "rail", activeTab: 0 });
+    showTransientNotice("No session with that id in this daemon");
+    replaceRoute(null);
+  };
+  settleLookup(createSelectionIntent, ticket, id, rows, {
+    found: (row) => {
+      if (optimisticSessions.adopt([row], fence).length === 0) {
+        if (store.get().sessions.some((s) => s.id === id)) resolveRoute();
+        else missing();
+        return;
+      }
+      applySessions(optimisticSessions.project());
+      resolveRoute();
+    },
+    missing
+  });
 }
 function moveSelection(id) {
   createSelectionIntent.navigate();
@@ -19043,7 +22399,7 @@ function moveSelection(id) {
     focus: "rail",
     // Clamped like syncSplit's initialTab, so the store's claim and the pane's binding
     // are the same statement even if the roster shrank since the tree was retained.
-    activeTab: clampActiveTab(store.get().sessions, id, splitView.settledTab(id, tabIdsOf(store.get().sessions, id)))
+    activeTab: clampActiveTab(store.get().sessions, id, splitView.settledTab(id, tabIdsOf(store.get().sessions, id), tabSynthOf(store.get().sessions, id)))
   });
 }
 function openFromRail(id) {
@@ -19055,7 +22411,7 @@ function openFromRail(id) {
 }
 function focusTerminal() {
   const selected = selectedSessionData();
-  if (!selected || !isActionableSession(selected)) {
+  if (!selected || !isOpenableSession(selected)) {
     focusRail();
     return;
   }
@@ -19077,6 +22433,7 @@ function switchView(view) {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {
@@ -19085,17 +22442,31 @@ function switchView(view) {
   if (view === "config") {
     refreshConfig();
     refreshAccounts();
+    refreshQuota();
+    refreshHostsCapability();
   }
 }
 function setStatusFilter(kind, on) {
-  const next = withKind(store.get().statusFilter, kind, on);
+  const next = withKind(durableFilter, kind, on);
+  durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  store.set({ statusFilter: next, treeFolded: void 0 });
+}
+function setFold(id, open) {
+  const state = store.get();
+  const was = state.treeOpen ?? [];
+  const next = open ? [...was.filter((v) => v !== id), id] : was.filter((v) => v !== id);
+  const held = state.treeFolded?.selectedId === state.selectedId ? state.treeFolded.ids : [];
+  store.set({
+    treeOpen: persistTreeOpen(next, state.sessions),
+    treeFolded: { selectedId: state.selectedId, ids: open ? held.filter((v) => v !== id) : [...held, id] }
+  });
 }
 function resetStatusFilter() {
   const next = defaultFilter();
+  durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  store.set({ statusFilter: next, treeFolded: void 0 });
 }
 function switchProject(root2) {
   createSelectionIntent.navigate();
@@ -19111,7 +22482,7 @@ function switchProject(root2) {
     selectedProject: root2,
     selectedId: keep,
     focus: "rail",
-    activeTab: keep ? clampActiveTab(store.get().sessions, keep, splitView.settledTab(keep, tabIdsOf(store.get().sessions, keep))) : 0
+    activeTab: keep ? clampActiveTab(store.get().sessions, keep, splitView.settledTab(keep, tabIdsOf(store.get().sessions, keep), tabSynthOf(store.get().sessions, keep))) : 0
   });
 }
 function selectedSession2() {
@@ -19120,8 +22491,10 @@ function selectedSession2() {
   return s ? { id: s.id ?? "", title: s.title } : null;
 }
 var restoreModalFocus = null;
+var modalGeneration = 0;
 var stopModalProjectionWatch = null;
 function closeModal() {
+  modalGeneration++;
   if (modal) {
     const restoreFocus = restoreModalFocus;
     restoreModalFocus = null;
@@ -19161,6 +22534,7 @@ function captureModalInvoker() {
   };
 }
 function openModal(m, focusCard = false, explicitInvoker) {
+  modalGeneration++;
   mountOverlay((mountHost) => {
     const focused = document.activeElement;
     const invoker = explicitInvoker ?? captureModalInvoker();
@@ -19204,8 +22578,12 @@ function openModal(m, focusCard = false, explicitInvoker) {
     }
     modal = m;
     mountHost.replaceChildren(m.el);
+    m.reactivate?.();
     if (focusCard) m.el.querySelector(".af-modal-card")?.focus({ preventScroll: true });
   });
+}
+function openKeysOverlay() {
+  openModal(keysOverlay(() => closeModal()), true);
 }
 function doOpenConfigAssistant() {
   const tok = token;
@@ -19277,7 +22655,7 @@ function newSession() {
           }
           m.setBusy(false);
           m.setError(errorText(e));
-          if (!modal && token === tok) {
+          if (!modal && !configAssistant && !accountLogin && token === tok) {
             openModal(m, true, invoker);
             m.el.querySelector(".af-modal-card input, .af-modal-card select, .af-modal-card textarea")?.focus({ preventScroll: true });
           } else surfaceMutationError(e);
@@ -19290,22 +22668,10 @@ function newSession() {
 function openConfirm(action, session, invoker = captureModalInvoker()) {
   if (action === "restore" && pendingRestores.has(session.id)) return;
   const target = { id: session.id, title: session.title };
+  const dialogGeneration = ++modalGeneration;
   const immediateRestore = action === "restore" && !restoreRequiresConfirmation(session);
-  const hasRootAcknowledgment = action === "kill" && session.is_root === true;
-  const refreshRootConsent = (latest) => {
-    if (action === "kill" && latest?.is_root === true && !hasRootAcknowledgment) {
-      openConfirm("kill", { ...session, title: latest.title, is_root: true }, invoker);
-      return true;
-    }
-    return false;
-  };
   const mountConfirmation = (m) => {
     openModal(m, true, invoker);
-    const refresh = () => {
-      refreshRootConsent(store.get().sessions.find((s) => s.id === target.id));
-    };
-    stopModalProjectionWatch = store.subscribe(refresh);
-    refresh();
   };
   const onConfirm = () => {
     const tok = token;
@@ -19317,7 +22683,6 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       modal.setError("This session is no longer available to delete.");
       return;
     }
-    if (refreshRootConsent(latest)) return;
     if (action === "restore" && pendingRestores.has(target.id)) return;
     const m = modal;
     const requestGeneration = action === "restore" ? connectionGeneration : 0;
@@ -19371,7 +22736,7 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
         }
         m.setBusy(false);
         m.setError(errorText(e));
-        if (!modal) mountConfirmation(m);
+        if (!modal && !configAssistant && !accountLogin) mountConfirmation(m);
         else surfaceMutationError(e);
         return;
       }
@@ -19390,7 +22755,7 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       const showRefusal = () => {
         m.setBusy(false);
         m.setError(errorText(e));
-        if (immediateRestore && modal !== m) surfaceMutationError(e);
+        if (modal !== m) surfaceMutationError(e);
       };
       if (action === "restore") {
         void pendingRestores.waitForRefusalResync(target.id).then(() => {
@@ -19400,53 +22765,115 @@ function openConfirm(action, session, invoker = captureModalInvoker()) {
       } else showRefusal();
     });
   };
-  mountConfirmation(
-    confirmModal({
-      action,
-      sessionTitle: target.title,
-      immediateRestore,
-      isRoot: hasRootAcknowledgment,
-      archived: isArchived(session),
-      offBox: isOffBoxWorkspace(session),
-      externalWorktree: session.worktree?.external_worktree === true,
-      branchCreatedByUs: session.worktree?.branch_created_by_us === true,
-      onConfirm,
-      onCancel: closeModal
-    })
-  );
-  if (immediateRestore) onConfirm();
+  const mountWith = (keptBranch) => {
+    mountConfirmation(
+      confirmModal({
+        keptBranch,
+        action,
+        sessionTitle: target.title,
+        immediateRestore,
+        archived: isArchived(session),
+        offBox: isOffBoxWorkspace(session),
+        externalWorktree: session.worktree?.external_worktree === true,
+        branchCreatedByUs: session.worktree?.branch_created_by_us === true,
+        onConfirm,
+        onCancel: closeModal
+      })
+    );
+    if (immediateRestore) onConfirm();
+  };
+  if (action === "kill" && !isOffBoxWorkspace(session) && session.worktree?.external_worktree !== true) {
+    const ticket = createSelectionIntent.snapshot();
+    const generation = connectionGeneration;
+    void fetchKeptBranch(target.id, target.title, token ?? "").then((kept) => {
+      if (modalGeneration !== dialogGeneration || !createSelectionIntent.isCurrent(ticket) || connectionGeneration !== generation) return;
+      mountWith(kept);
+    });
+  } else {
+    mountWith();
+  }
 }
-function openDeleteProject(root2, label) {
+function openDeleteProject(root2, label, invoker, refusal) {
+  const statementNow = () => deleteProjectStatement(store.get(), sessionsSettled, root2);
+  const stated = statementNow();
+  if (invoker === void 0) {
+    invoker = captureModalInvoker();
+    if (!stated.checked && store.get().live === "open" && !sessionsSettled) requestResync();
+  }
+  const restate = (carry) => openDeleteProject(root2, label, invoker, carry);
+  const watchStatement = (carry) => {
+    stopModalProjectionWatch?.();
+    const reconcile = () => {
+      if (!sameDeleteProjectStatement(statementNow(), stated)) restate(carry);
+    };
+    stopModalProjectionWatch = store.subscribe(reconcile);
+    reconcile();
+  };
   openModal(
     confirmDeleteProjectModal({
       projectLabel: label,
-      ...projectDeletionBreakdown(store.get().sessions, root2),
+      statement: stated,
       onConfirm: () => {
         const tok = token;
         if (tok === null || !modal) {
           return;
         }
+        if (!sameDeleteProjectStatement(statementNow(), stated)) {
+          restate();
+          return;
+        }
+        if (!stated.checked) return;
+        stopModalProjectionWatch?.();
+        stopModalProjectionWatch = null;
         const m = modal;
         m.setBusy(true);
-        void deleteProject(root2, tok).then(() => {
-          if (modal === m) closeModal();
-        }).catch((e) => {
-          if (isMutationCommittedError(e)) {
-            if (modal === m) closeModal();
-            requestResync();
-            refreshRegisteredProjects();
-            surfaceTabError(e);
-            return;
+        const connection = connectionGeneration;
+        void projectColorWriter.cancel(root2).then(async () => {
+          if (!isCurrentConnection(connection, tok)) return;
+          const learned = projectColorRegistrations.get(root2);
+          if (learned && "uncertain" in learned) {
+            try {
+              await registerProject(root2, tok);
+            } catch (e) {
+              if (!isMutationCommittedError(e) && isMutationOutcomeUncertain(e)) {
+                if (modal === m) closeModal();
+                requestResync();
+                refreshRegisteredProjects();
+                surfaceTabError(new Error(`The project registration outcome could not be confirmed. ${errorText(e)}`));
+                return;
+              }
+            }
+            projectColorRegistrations.delete(root2);
           }
-          m.setBusy(false);
-          m.setError(errorText(e));
+          if (!isCurrentConnection(connection, tok)) return;
+          return deleteProject(root2, tok).then(() => {
+            projectColorRegistrations.delete(root2);
+            if (modal === m) closeModal();
+          }).catch((e) => {
+            if (isMutationCommittedError(e)) {
+              projectColorRegistrations.delete(root2);
+              if (modal === m) closeModal();
+              requestResync();
+              refreshRegisteredProjects();
+              surfaceTabError(e);
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+            if (modal === m) watchStatement(errorText(e));
+          });
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
   );
+  if (refusal !== void 0) modal?.setError(refusal);
+  watchStatement(refusal);
 }
 function openAddProject() {
+  const invoker = captureModalInvoker();
   openModal(
     addProjectModal({
       // #2788: the picker's daemon read. The token is resolved PER CALL, not
@@ -19461,14 +22888,40 @@ function openAddProject() {
       // The daemon's own message ("cannot read /x: permission denied"), never the
       // login-framed describeError — a refused directory is not an auth failure.
       errorText,
-      onSubmit: (path) => {
+      onSubmit: (value) => {
         const tok = token;
         if (tok === null || !modal) {
           return;
         }
         const m = modal;
+        if (looksLikeGitURL(value)) {
+          m.setBusy(true);
+          closeModal();
+          showTransientNotice(`Cloning ${value} on the daemon host \u2014 the project appears in the switcher when it lands.`);
+          void registerProjectURL(value, tok).then(() => {
+            refreshRegisteredProjects();
+          }).catch((e) => {
+            if (isMutationOutcomeUncertain(e)) {
+              refreshRegisteredProjects();
+              surfaceMutationError(
+                new Error(`The registration of ${value} could not be confirmed. ${errorText(e)}`),
+                "uncertain"
+              );
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+            if (!modal && !configAssistant && !accountLogin && token === tok) {
+              openModal(m, true, invoker);
+              m.el.querySelector(".af-modal-card input")?.focus({ preventScroll: true });
+            } else {
+              surfaceMutationError(e);
+            }
+          });
+          return;
+        }
         m.setBusy(true);
-        void registerProject(path, tok).then(() => {
+        void registerProject(value, tok).then(() => {
           if (modal === m) closeModal();
         }).catch((e) => {
           m.setBusy(false);
@@ -19482,6 +22935,7 @@ function openAddProject() {
 var rebindInFlight = null;
 var rebindInFlightGeneration = 0;
 var REBIND_ANSWER_MS = 3e4;
+var REBIND_REFRESH_MS = 1e4;
 function rebindOutcomeUnknown(label) {
   return new Error(`Rebind of ${label} \xB7 outcome unknown \xB7 check the project list`);
 }
@@ -19503,7 +22957,10 @@ function openRebindProject(projectId, label) {
     showTransientNotice(`Rebind of ${rebindInFlight} is still running \u2014 try again when it finishes.`);
     return;
   }
-  const oldRoot = store.get().registeredProjects.find((r) => r.id === projectId)?.root ?? null;
+  const shown = store.get().registeredProjects.find((r) => r.id === projectId);
+  const oldRoot = shown?.root ?? null;
+  let expectedRoot = oldRoot;
+  let expectedCheckoutID = shown?.checkout_id ?? null;
   openModal(
     rebindProjectModal({
       projectLabel: label,
@@ -19540,6 +22997,49 @@ function openRebindProject(projectId, label) {
           return true;
         };
         const stillHere = () => modal === m || oldRoot !== null && store.get().selectedProject === oldRoot;
+        const reArmAfterRebound = (e) => {
+          const missed = () => {
+            if (!current()) return;
+            refreshRegisteredProjects();
+            if (modal !== m) {
+              surfaceTabError(e);
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+          };
+          let readSettled = false;
+          const bound = window.setTimeout(() => {
+            if (readSettled) return;
+            readSettled = true;
+            missed();
+          }, REBIND_REFRESH_MS);
+          void projectsRefetcher.refresh().then(() => {
+            if (readSettled) return;
+            readSettled = true;
+            window.clearTimeout(bound);
+            if (!current()) return;
+            const own = token === tok;
+            if (own && store.get().projectsError) {
+              missed();
+              return;
+            }
+            const now = own ? store.get().registeredProjects.find((p) => p.id === projectId) : void 0;
+            if (own) {
+              if (now !== void 0) {
+                expectedRoot = now.root;
+                expectedCheckoutID = now.checkout_id;
+              }
+              refreshRegisteredProjects();
+            }
+            if (modal !== m) {
+              surfaceTabError(e);
+              return;
+            }
+            m.setBusy(false);
+            m.setError(now !== void 0 ? `Rebound elsewhere, to ${now.root} \xB7 submit again to move it from there` : errorText(e));
+          });
+        };
         const unknownOutcome = () => {
           if (modal === m) closeModal();
           refreshRegisteredProjects();
@@ -19549,7 +23049,7 @@ function openRebindProject(projectId, label) {
           if (!current() || !settle()) return;
           unknownOutcome();
         }, REBIND_ANSWER_MS);
-        void rebindProject(projectId, path, tok).then(() => {
+        void rebindProject(projectId, path, tok, expectedRoot, expectedCheckoutID).then(() => {
           if (!current()) return;
           if (!settle()) {
             refreshRegisteredProjects();
@@ -19581,6 +23081,10 @@ function openRebindProject(projectId, label) {
           }
           if (isMutationOutcomeUncertain(e)) {
             unknownOutcome();
+            return;
+          }
+          if (isProjectReboundError(e)) {
+            reArmAfterRebound(e);
             return;
           }
           if (modal !== m) {
@@ -19624,7 +23128,9 @@ function guardedTabRebind(selId, run, resolve, verb) {
       generation,
       operationLockTimeoutMs,
       operationClockMs,
-      daemonBootId
+      daemonBootId,
+      skippedRepos,
+      archived
     } = snapshot;
     const targetIdx = resolve(sessions);
     const currentGen = splitView.layoutGeneration();
@@ -19633,7 +23139,9 @@ function guardedTabRebind(selId, run, resolve, verb) {
       generation,
       operationLockTimeoutMs,
       operationClockMs,
-      daemonBootId
+      daemonBootId,
+      skippedRepos,
+      archived
     }, authoritative);
     const pinnedSessionAlive = selId === "" || sessions.some((s) => s.id === selId);
     const outcome = rebindTargetAfterAwait({
@@ -19657,22 +23165,31 @@ function guardedTabRebind(selId, run, resolve, verb) {
     surfaceNotice(tabRebindRefusalNotice(outcome.reason, verb));
   }).catch((e) => surfaceTabError(e));
 }
+var pendingTabCreates = /* @__PURE__ */ new Set();
+var tabShortcutRepeat = shortcutRepeatGuard();
 function createSessionTab(kind = "shell") {
   const sel = selectedSessionData();
   const tok = token;
-  if (!sel || tok === null || !canCreateTabKind(sel, kind)) {
+  if (!sel || tok === null || !offeredNewTabKinds(sel).includes(kind)) {
+    return;
+  }
+  const selId = sel.id ?? "";
+  const pendingKey = tabCreateKey(connectionGeneration, selId, kind);
+  if (pendingTabCreates.has(pendingKey)) {
     return;
   }
   clearTabError();
-  const selId = sel.id ?? "";
   const create = kind === "vscode" ? createVSCodeTab : createTab;
   let createdName = "";
   guardedTabRebind(
     selId,
-    () => create(selId, sel.title, tok).then((name) => {
-      createdName = name;
-      return fetchProjectedSnapshot(tok);
-    }),
+    () => {
+      pendingTabCreates.add(pendingKey);
+      return create(selId, sel.title, tok).then((name) => {
+        createdName = name;
+        return fetchProjectedSnapshot(tok);
+      }).finally(() => pendingTabCreates.delete(pendingKey));
+    },
     // Focus the created tab BY its resolved name, never `length - 1`: the last slot is
     // an ordinal, and a concurrent create from another client landing inside this
     // round trip would make it THEIR tab. Resolving the name to its current ordinal in
@@ -19760,7 +23277,9 @@ function renameSessionTab(id, name, editedSessionId) {
       generation: snapshot.generation,
       operationLockTimeoutMs: snapshot.operationLockTimeoutMs,
       operationClockMs: snapshot.operationClockMs,
-      daemonBootId: snapshot.daemonBootId
+      daemonBootId: snapshot.daemonBootId,
+      skippedRepos: snapshot.skippedRepos,
+      archived: snapshot.archived
     }, snapshot.authoritative);
   }).catch((e) => surfaceTabError(e));
 }
@@ -19784,7 +23303,9 @@ function reorderSessionTab(from, to) {
       generation: snapshot.generation,
       operationLockTimeoutMs: snapshot.operationLockTimeoutMs,
       operationClockMs: snapshot.operationClockMs,
-      daemonBootId: snapshot.daemonBootId
+      daemonBootId: snapshot.daemonBootId,
+      skippedRepos: snapshot.skippedRepos,
+      archived: snapshot.archived
     }, snapshot.authoritative);
   }).catch((e) => surfaceTabError(e));
 }
@@ -19819,11 +23340,24 @@ function clearTabError() {
     store.set({ tabError: null });
   }
 }
+var configReadCommits = 0;
 var configRefetcher = createFencedRefetcher({
   readToken: () => token,
-  fetch: getConfig,
+  // The selected project's effective values (#7009). The project is captured
+  // with the request so the committed scope names what THIS read asked for, not
+  // whatever is selected by the time it lands.
+  fetch: (tok) => {
+    const requested = store.get().selectedProject ?? "";
+    return getConfig(tok, requested).then((resp) => ({ ...resp, requested }));
+  },
   commit: (resp) => {
-    store.set({ config: resp.entries, configPath: resp.path });
+    configReadCommits++;
+    setTerminalFontSizes(terminalFontSizesFromConfig(resp.entries));
+    store.set({
+      config: resp.entries,
+      configPath: resp.path,
+      configScope: { requested: resp.requested, root: resp.project_root ?? "", error: resp.project_error ?? "" }
+    });
   },
   // Surfaced, not swallowed: an empty config screen would read as "you have no
   // settings" rather than "the read failed". Under the fence like the commit — an
@@ -19834,11 +23368,40 @@ var configRefetcher = createFencedRefetcher({
   }
 });
 function refreshConfig() {
-  configRefetcher.refresh();
+  return configRefetcher.refresh();
+}
+var configProjectSeen = null;
+store.subscribe((state) => {
+  if (state.selectedProject === configProjectSeen) {
+    return;
+  }
+  configProjectSeen = state.selectedProject;
+  if (state.view === "config") {
+    void refreshConfig();
+  }
+});
+var CONNECT_CONFIG_RETRY_DELAYS_MS = [1e3, 2e3, 4e3, 8e3, 16e3];
+async function reconcileConfigRead(candidate, attempt) {
+  const landed = await retryWithBackoff(
+    async () => {
+      const before = configReadCommits;
+      await configRefetcher.refresh({ silent: true });
+      return configReadCommits > before;
+    },
+    () => connectionAttemptMayCommit(attempt, token, candidate),
+    CONNECT_CONFIG_RETRY_DELAYS_MS,
+    (ms) => new Promise((resolve) => window.setTimeout(resolve, ms))
+  );
+  if (!landed && connectionAttemptMayCommit(attempt, token, candidate)) {
+    await refreshConfig();
+  }
 }
 var accountsRefetcher = createFencedRefetcher({
   readToken: () => token,
-  fetch: listAccounts,
+  // The refetch reads every agent's defaults, never a single repo's — wrap
+  // rather than pass listAccounts directly, whose second parameter is
+  // repoPath, so an AbortSignal the refetcher hands out could never land in it.
+  fetch: (tok) => listAccounts(tok),
   commit: (resp) => {
     store.set({
       accounts: { ...store.get().accounts, entries: resp.entries, agents: resp.agents, error: "", loaded: true }
@@ -19850,6 +23413,226 @@ var accountsRefetcher = createFencedRefetcher({
 });
 function refreshAccounts() {
   accountsRefetcher.refresh();
+}
+var quotaRefetcher = createFencedRefetcher({
+  readToken: () => token,
+  fetch: quotaReport,
+  commit: (resp) => {
+    store.set({
+      quota: { agents: resp.agents, warnings: resp.warnings ?? [], accounts: resp.accounts ?? [], mover: resp.mover ?? "", error: "", loaded: true }
+    });
+  },
+  onError: (err) => {
+    store.set({ quota: { ...store.get().quota, error: errorText(err) } });
+  }
+});
+function refreshQuota() {
+  quotaRefetcher.refresh();
+}
+var hostsCapabilityRefetcher = createFencedRefetcher({
+  readToken: () => token,
+  fetch: daemonHealth,
+  commit: (resp) => {
+    store.set({
+      hosts: {
+        ...store.get().hosts,
+        editable: resp === null ? null : resp.config_hosts_edit === true
+      }
+    });
+  }
+});
+function refreshHostsCapability() {
+  hostsCapabilityRefetcher.refresh();
+}
+function setHostStatus(name, message, error, check = false) {
+  store.set({ hosts: { ...store.get().hosts, status: { name, message, error, check } } });
+}
+function setHostBusy(name, on) {
+  const hosts = store.get().hosts;
+  const busy = on ? [.../* @__PURE__ */ new Set([...hosts.busy, name])] : hosts.busy.filter((n) => n !== name);
+  store.set({ hosts: { ...hosts, busy } });
+}
+function doHostCheck(name) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  const config = store.get().config;
+  const probed = {};
+  for (const row of hostRows(config).rows) {
+    probed[row.name] = { entry: row.entry, posture: effectiveHostKeyPosture(row.entry, config) };
+  }
+  setHostBusy(name, true);
+  void checkHost(name, tok).then((resp) => {
+    if (requestGeneration !== connectionGeneration || token !== tok) {
+      return;
+    }
+    const hosts = store.get().hosts;
+    const checks = { ...hosts.checks };
+    for (const r of resp.hosts ?? []) {
+      checks[r.name] = { entry: probed[r.name]?.entry, posture: probed[r.name]?.posture ?? "", result: r };
+    }
+    if ((resp.hosts ?? []).length === 0) {
+      store.set({
+        hosts: {
+          ...hosts,
+          checks,
+          status: { name, message: "no hosts saved; add one below", error: false, check: true }
+        }
+      });
+      return;
+    }
+    store.set({
+      hosts: {
+        ...hosts,
+        checks,
+        // A retry that answered retires the error the failed try left — this
+        // host's, or any check error when every host was just reprobed. An
+        // add or remove refusal is not a check outcome; it stays.
+        status: hosts.status?.check === true && hosts.status.error && (name === "" || hosts.status.name === name) ? null : hosts.status
+      }
+    });
+  }).catch((err) => {
+    if (requestGeneration !== connectionGeneration || token !== tok) {
+      return;
+    }
+    setHostStatus(name, errorText(err), true, true);
+  }).finally(() => {
+    if (requestGeneration === connectionGeneration) {
+      setHostBusy(name, false);
+    }
+  });
+}
+async function hostsHealthNow(tok) {
+  const requestGeneration = connectionGeneration;
+  const resp = await daemonHealth(tok);
+  if (requestGeneration === connectionGeneration && token === tok && resp?.config_hosts_edit !== true) {
+    store.set({ hosts: { ...store.get().hosts, editable: false } });
+  }
+  return resp;
+}
+function doHostAdd(draft) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  let port;
+  if (draft.port !== "") {
+    const n = Number(draft.port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      setHostStatus("", "the port must be a number from 1 to 65535", true);
+      return;
+    }
+    port = n;
+  }
+  const requestGeneration = connectionGeneration;
+  const live = () => requestGeneration === connectionGeneration && token === tok;
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (!live()) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus("", hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts(
+        {
+          op: "add",
+          name: draft.name,
+          host: {
+            host: draft.host,
+            user: draft.user === "" ? void 0 : draft.user,
+            port,
+            identity_file: draft.identityFile === "" ? void 0 : draft.identityFile,
+            workspace_root: draft.workspaceRoot === "" ? void 0 : draft.workspaceRoot,
+            host_key_verification: draft.hostKeyVerification === "" ? void 0 : draft.hostKeyVerification,
+            use_ssh_config: draft.useSSHConfig ? true : void 0
+          }
+        },
+        tok
+      );
+      if (!live()) {
+        await refreshConfig();
+        return;
+      }
+      let madeDefault = false;
+      let defaultErr = "";
+      if (draft.makeDefault) {
+        try {
+          await setConfigValue("default_host", draft.name, tok);
+          madeDefault = true;
+        } catch (err) {
+          defaultErr = errorText(err);
+        }
+        if (!live()) {
+          await refreshConfig();
+          return;
+        }
+      }
+      const desc = [draft.user === "" ? "" : `${draft.user}@`, draft.host, port ? `:${port}` : ""].join("");
+      if (defaultErr !== "") {
+        setHostStatus("", `saved host ${draft.name} (${desc}), but could not make it the default: ${defaultErr}`, true);
+      } else {
+        setHostStatus("", `saved host ${draft.name} (${desc})${madeDefault ? " as the default" : ""}`, false);
+      }
+      await refreshConfig();
+      if (!live()) {
+        return;
+      }
+      doHostCheck(draft.name);
+    } catch (err) {
+      if (live()) {
+        setHostStatus("", errorText(err), true);
+      }
+    }
+  })();
+}
+function doHostRemove(name, clearDefault) {
+  const tok = token;
+  if (tok === null) {
+    return;
+  }
+  const requestGeneration = connectionGeneration;
+  setHostBusy(name, true);
+  void (async () => {
+    try {
+      const health = await hostsHealthNow(tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      if (health?.config_hosts_edit !== true) {
+        setHostStatus(name, hostsEditRefusal(health?.version), true);
+        return;
+      }
+      await editHosts({ op: "remove", name, clear_default: clearDefault }, tok);
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        await refreshConfig();
+        return;
+      }
+      const checks = { ...store.get().hosts.checks };
+      delete checks[name];
+      store.set({
+        hosts: {
+          ...store.get().hosts,
+          checks,
+          status: { name, message: `removed host ${name}${clearDefault ? " (the default was cleared)" : ""}`, error: false }
+        }
+      });
+      await refreshConfig();
+    } catch (err) {
+      if (requestGeneration !== connectionGeneration || token !== tok) {
+        return;
+      }
+      setHostStatus(name, errorText(err), true);
+    } finally {
+      if (requestGeneration === connectionGeneration) {
+        setHostBusy(name, false);
+      }
+    }
+  })();
 }
 function setAccountStatus(agent, name, message, error) {
   store.set({ accounts: { ...store.get().accounts, status: { agent, name, message, error } } });
@@ -19908,16 +23691,25 @@ var queueConfigSave = createKeyedQueue();
 function applyConfigValue(key, value) {
   const tok = token;
   if (tok === null) {
-    return;
+    return Promise.resolve();
   }
-  queueConfigSave(key, () => applyConfigValueNow(key, value, tok));
+  return queueConfigSave(key, () => applyConfigValueNow(key, value, tok));
+}
+function explainConfigValue(key) {
+  const tok = token;
+  if (tok === null) {
+    return Promise.resolve({ ok: false, error: "not connected to the daemon" });
+  }
+  return explainConfig(key, tok, store.get().configScope.root || void 0).then(
+    (resp) => ({ ok: true, resp }),
+    (err) => ({ ok: false, error: errorText(err) })
+  );
 }
 function applyConfigValueNow(key, value, tok) {
   const requestGeneration = connectionGeneration;
   return setConfigValue(key, value, tok).then((resp) => {
     if (requestGeneration !== connectionGeneration || token !== tok) {
-      refreshConfig();
-      return;
+      return refreshConfig();
     }
     store.set({
       configStatus: {
@@ -19928,12 +23720,16 @@ function applyConfigValueNow(key, value, tok) {
         error: ""
       }
     });
-    refreshConfig();
+    return refreshConfig();
   }).catch((err) => {
     if (requestGeneration !== connectionGeneration || token !== tok) return;
     store.set({ configStatus: { key, value: "", notice: "", error: errorText(err) } });
+    if (terminalFontClassForKey(key) !== null) {
+      surfaceTabError(new Error(`the terminal text size was not saved: ${errorText(err)}`));
+    }
   });
 }
+bindTerminalFontPersist(applyConfigValue);
 var TASK_HEALTH_POLL_MS = 6e4;
 window.setInterval(() => {
   const state = store.get();
@@ -19945,12 +23741,15 @@ var tasksRefetcher = createFencedRefetcher({
   readToken: () => token,
   fetch: listTasks,
   commit: (tasks) => {
+    const sessions = store.get().sessions;
+    const visited = visitId && store.get().selectedId === visitId ? sessions.find((s) => s.id === visitId && isArchived(s)) : null;
     const selectedProject = reconcileProject(
-      store.get().sessions,
+      sessions,
       tasks,
       loadProjectChoice(),
       store.get().selectedProject,
-      projectRoots(store.get().registeredProjects)
+      projectRoots(store.get().registeredProjects),
+      visited?.worktree?.repo_path ?? null
     );
     store.set({ tasks, selectedProject, tasksError: "" });
   },
@@ -19968,31 +23767,71 @@ function requestTaskResync() {
     refreshTasks();
   }, 150);
 }
+var REGISTRY_READ_MS = 3e4;
 var projectsRefetcher = createFencedRefetcher({
   readToken: () => token,
   fetch: listProjects,
+  timeoutMs: REGISTRY_READ_MS,
   commit: commitRegisteredProjects,
   onError: (e) => store.set({ projectsError: errorText(e) })
 });
 function commitRegisteredProjects(projects) {
+  const byRoot = new Map(projects.map((p) => [p.root, p.id]));
+  for (const [root2, learned] of projectColorRegistrations) {
+    if ("uncertain" in learned) {
+      const id = byRoot.get(root2);
+      if (id !== void 0) projectColorRegistrations.set(root2, { id });
+    } else if (byRoot.get(root2) !== learned.id) {
+      projectColorRegistrations.delete(root2);
+    }
+  }
+  const sessions = store.get().sessions;
+  const visited = visitId && store.get().selectedId === visitId ? sessions.find((s) => s.id === visitId && isArchived(s)) : null;
   const selectedProject = reconcileProject(
-    store.get().sessions,
+    sessions,
     store.get().tasks,
     loadProjectChoice(),
     store.get().selectedProject,
-    projectRoots(projects)
+    projectRoots(projects),
+    visited?.worktree?.repo_path ?? null
   );
   store.set({ registeredProjects: projects, selectedProject, projectsError: "" });
 }
 function refreshRegisteredProjects() {
   projectsRefetcher.refresh();
 }
+var projectColorRegistrations = /* @__PURE__ */ new Map();
+var projectColorWriter = createLatestWriter(
+  async (root2, { color, tok, connection, projectId: known }) => {
+    const current = () => isCurrentConnection(connection, tok);
+    if (!current()) return;
+    const learned = projectColorRegistrations.get(root2);
+    const projectId = known ?? (learned && "id" in learned ? learned.id : null) ?? await (async () => {
+      try {
+        const project = await registerProject(root2, tok);
+        projectColorRegistrations.set(root2, { id: project.id });
+        return project.id;
+      } catch (e) {
+        if (isMutationOutcomeUncertain(e)) projectColorRegistrations.set(root2, { uncertain: true });
+        throw e;
+      }
+    })();
+    if (!current()) return;
+    await setProjectColor(projectId, color, tok);
+    if (current()) refreshRegisteredProjects();
+  },
+  (e, _root, { tok, connection }) => {
+    if (isCurrentConnection(connection, tok)) surfaceMutationError(e);
+  }
+);
+function isCurrentConnection(connection, tok) {
+  return connection === connectionGeneration && token === tok;
+}
 function doSetProjectColor(root2, color) {
   const tok = token;
   if (tok === null) return;
-  const record = store.get().registeredProjects.find((r) => r.root === root2);
-  const id = record ? Promise.resolve(record.id) : registerProject(root2, tok).then((p) => p.id);
-  void id.then((projectId) => setProjectColor(projectId, color, tok)).then(() => refreshRegisteredProjects()).catch((e) => surfaceMutationError(e));
+  const projectId = store.get().registeredProjects.find((r) => r.root === root2)?.id ?? null;
+  void projectColorWriter.set(root2, { color, tok, connection: connectionGeneration, projectId });
 }
 function requestProjectsResync() {
   if (projectsResyncTimer !== null) {
@@ -20003,12 +23842,18 @@ function requestProjectsResync() {
     refreshRegisteredProjects();
   }, 150);
 }
+var loadTaskForm = taskFormLoader();
+function withTaskForm(open) {
+  const tok = token;
+  const generation = modalGeneration;
+  loadTaskForm(open, () => token === tok && modalGeneration === generation && !modal, () => showTransientNotice(TASK_FORM_FAILED, false));
+}
 function openAddTask() {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    addTaskModal(projects, store.get().selectedProject, {
+  withTaskForm((form) => openModal(
+    form.addTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
+      loadHosts,
       onSubmit: (input) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -20032,14 +23877,14 @@ function openAddTask() {
       },
       onCancel: closeModal
     })
-  );
+  ));
 }
 function openEditTask(task) {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    editTaskModal(projects, task, {
+  withTaskForm((form) => openModal(
+    form.editTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
+      loadHosts,
       onSubmit: (input) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -20053,11 +23898,14 @@ function openEditTask(task) {
           {
             name: input.name,
             prompt: input.prompt,
-            cron_expr: input.trigger === "cron" ? input.cron : "",
-            watch_cmd: input.trigger === "watch" ? input.watchCmd : "",
-            target_session: input.targetSession,
+            cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
+            watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
+            target_session: patchedTargetSession(input.targetSessionRaw ?? input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
             budget_gated: input.budgetGated === (task.budget_gated === true) ? void 0 : value.budget_gated,
+            deliver: (value.deliver ?? "") !== (task.deliver ?? "") ? value.deliver ?? "" : void 0,
+            max_concurrent_runs: value.max_concurrent_runs ?? 0,
+            host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,
             project_path: input.projectPath,
             program: input.program
           },
@@ -20078,7 +23926,7 @@ function openEditTask(task) {
       },
       onCancel: closeModal
     })
-  );
+  ));
 }
 async function toggleTask(task) {
   const tok = token;
@@ -20103,15 +23951,21 @@ function doTriggerTask(task) {
   if (tok === null) {
     return;
   }
-  void triggerTask(task, tok).then(refreshTasks).catch((e) => surfaceTabError(e));
+  void triggerTask(task, tok).then(refreshTasks).catch((e) => {
+    if (isMutationCommittedError(e)) {
+      refreshTasks();
+    }
+    surfaceTabError(e);
+  });
 }
 function doClearAttention() {
-  const sel = selectedSession2();
+  const sel = selectedSessionData();
   const tok = token;
-  if (!sel || tok === null) {
+  const setAt = sel?.attention?.set_at;
+  if (!sel || tok === null || !setAt) {
     return;
   }
-  void clearAttention(sel.id, tok).catch(surfaceTabError);
+  void clearAttention(sel.id ?? "", setAt, tok).catch(surfaceTabError);
 }
 function doRetryLimit() {
   const sel = selectedSession2();
@@ -20119,7 +23973,11 @@ function doRetryLimit() {
   if (!sel || tok === null) {
     return;
   }
-  void resumeFromLimit(sel.id, sel.title, tok).catch((e) => {
+  void resumeFromLimit(sel.id, sel.title, tok).then((note) => {
+    if (note) {
+      surfaceNotice(note);
+    }
+  }).catch((e) => {
     if (isMutationCommittedError(e)) {
       surfaceMutationError(e, "confirmed");
       return;
@@ -20158,27 +24016,126 @@ function doMarkDelivered() {
     )
   );
 }
+var loadSessionDialogs = sessionDialogsLoader();
 function doHandoff() {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  const invoker = captureModalInvoker();
+  if (!canHandoff(sel)) {
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
+  const tok0 = token;
+  const generation = modalGeneration;
+  loadSessionDialogs(
+    ({ handoffModal }) => openModal(
+      handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
+        // The agent enum is global (#1970), so the picker asks with no repo scope.
+        loadPrograms: () => loadPrograms(""),
+        loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
+        currentAccount: sel.account,
+        // A local session may move to a hook sandbox: the catalog the new-session
+        // form loads says so (#8656).
+        loadMoveTarget: () => token === null || repoPath === "" ? Promise.resolve(null) : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? [])),
+        onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
+        onSubmit: (to, account) => {
+          const tok = token;
+          if (tok === null || !modal) {
+            return;
+          }
+          const m = modal;
+          m.setBusy(true);
+          void handoffSession(target.id, target.title, to, tok, account).then(() => {
+            if (modal === m) closeModal();
+          }).catch((e) => {
+            if (isMutationCommittedError(e)) {
+              if (modal === m) closeModal();
+              requestResync();
+              surfaceMutationError(e, "confirmed");
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+          });
+        },
+        onCancel: closeModal
+      }),
+      false,
+      invoker
+    ),
+    () => token === tok0 && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false)
+  );
+}
+var loadMoveModal = moveModalLoader();
+function openMoveModal(target, backend, destination, invoker) {
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false)
+  );
+}
+function openMoveModalNow({ moveModal, checkSessionMove, moveSession, runMove }, target, backend, destination, invoker) {
   openModal(
-    handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
-      // The agent enum is global (#1970), so the picker asks with no repo scope.
-      loadPrograms: () => loadPrograms(""),
-      loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
-      currentAccount: sel.account,
-      onSubmit: (to, account) => {
+    moveModal(target.title, backend, destination, {
+      check: () => token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token),
+      onSubmit: (discard) => {
         const tok = token;
         if (tok === null || !modal) {
           return;
         }
         const m = modal;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` \xB7 its conversation did not resume: ${why}` : ""}`);
+          }
+        });
+      },
+      onCancel: closeModal
+    }),
+    false,
+    invoker
+  );
+}
+function openReparentModal(target) {
+  const tok = token;
+  const generation = modalGeneration;
+  const invoker = captureModalInvoker();
+  loadSessionDialogs(
+    (m) => openReparentModalNow(m, target, invoker),
+    () => token === tok && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false)
+  );
+}
+function openReparentModalNow({ reparentModal, reparentSession }, target, invoker) {
+  const { sessions, selectedProject } = store.get();
+  const live = sessions.find((s) => s.id === target.id) ?? target;
+  const targets = moveTargets(orderedSessions(scopeToProject(sessions, selectedProject)), target.id);
+  openModal(
+    reparentModal(live, targets, {
+      onSubmit: (parentId) => {
+        const tok = token;
+        if (tok === null || !modal) return;
+        const m = modal;
         m.setBusy(true);
-        void handoffSession(target.id, target.title, to, tok, account).then(() => {
+        void reparentSession(target, parentId, tok).then(() => {
           if (modal === m) closeModal();
+          requestResync();
         }).catch((e) => {
           if (isMutationCommittedError(e)) {
             if (modal === m) closeModal();
@@ -20191,7 +24148,36 @@ function doHandoff() {
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
+  );
+}
+function doProposal() {
+  const sel = selectedSessionData();
+  if (!sel || !sel.id || !canProposal(sel)) {
+    return;
+  }
+  const sessionId = sel.id;
+  const attached = sessionTabs(sel).filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "").map((t) => t.proposal);
+  const tok = token;
+  const generation = modalGeneration;
+  loadSessionDialogs(
+    ({ openProposal }) => openProposal({
+      sessionTitle: sel.title,
+      sessionId,
+      attached,
+      token: () => token,
+      modal: () => modal,
+      openModal: (m) => openModal(m),
+      closeModal,
+      requestResync,
+      surfaceNotice,
+      committed: isMutationCommittedError,
+      surfaceCommitted: (e) => surfaceMutationError(e, "confirmed")
+    }),
+    () => token === tok && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false)
   );
 }
 function doRemoveTask(task) {
@@ -20218,6 +24204,20 @@ function doRemoveTask(task) {
     });
   }, closeModal));
 }
+setVoicePrivacyPrompt((message, signal) => new Promise((resolve) => {
+  const notice = voicePrivacyModal(message, () => {
+    closeModal();
+    resolve(true);
+  }, () => {
+    closeModal();
+    resolve(false);
+  });
+  openModal(notice);
+  signal.addEventListener("abort", () => {
+    if (modal === notice) closeModal();
+    resolve(false);
+  }, { once: true });
+}));
 function setTheme(choice) {
   if (store.get().themeChoice === choice) {
     return;
@@ -20263,8 +24263,11 @@ var actions = {
   restore: (session) => openConfirm("restore", session),
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
+  answerQuestion: (entry, input) => questionsSync.answer(entry, input),
+  readToken: () => token,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
+  proposal: doProposal,
   switchTab,
   layoutChanged: () => splitView.refit(),
   closePane: () => splitView.closeFocusedPane(),
@@ -20287,12 +24290,22 @@ var actions = {
   dropTabOnPaneAt: (x, y, drag) => splitView.dropTabAt(x, y, drag),
   switchView,
   setConfigValue: applyConfigValue,
+  stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
+  openKeys: openKeysOverlay,
+  explainConfig: explainConfigValue,
   registerAccount: doRegisterAccount,
   openAccountLogin: doOpenAccountLogin,
+  hostCheck: doHostCheck,
+  hostAdd: doHostAdd,
+  hostRemove: doHostRemove,
   switchProject,
   setStatusFilter,
   resetStatusFilter,
+  setFold,
+  reparent: openReparentModal,
+  loadMoreArchived,
   addTask: openAddTask,
   editTask: openEditTask,
   toggleTask,
@@ -20309,7 +24322,7 @@ function syncSplit(state) {
   const tok = token;
   const initialTab = clampActiveTab(state.sessions, selId, state.activeTab);
   const selected = selId ? state.sessions.find((s) => s.id === selId) : null;
-  const runtimeSelected = selected && isActionableSession(selected) ? selected : null;
+  const runtimeSelected = selected && isOpenableSession(selected) ? selected : null;
   const runtimeSessionId = runtimeSelected ? selId : null;
   const tabIds = runtimeSelected ? sessionTabs(runtimeSelected).map(tabIdentity) : ["0:"];
   const tabRealIds = runtimeSelected ? sessionTabs(runtimeSelected).map(tabRealId) : [""];
@@ -20339,9 +24352,16 @@ function startStream(tok) {
   stream = new EventStream(tok, {
     onEvent,
     onResync: () => {
+      sessionsSettled = false;
+      markArchiveDirty();
       requestResync();
+      publishProposalResync();
     },
-    onStatus: (s) => store.set({ live: s }),
+    onStatus: (s, retryAt) => {
+      if (s !== "open") markArchiveDirty();
+      sessionsSettled = false;
+      store.set({ live: s, liveRetryAt: retryAt ?? null });
+    },
     // The WS upgrade keeps closing before open (see events.ts). Probe with an
     // authenticated resync: its 401 trips shouldForgetToken → disconnect().
     // Not /v1/auth-info, which says whether a token is required, not whether
@@ -20361,7 +24381,10 @@ function stopStream() {
   projectsRefetcher.invalidate();
   configRefetcher.invalidate();
   accountsRefetcher.invalidate();
+  quotaRefetcher.invalidate();
+  hostsCapabilityRefetcher.invalidate();
   root?.removeAttribute("data-af-resync-settled");
+  sessionsSettled = false;
   if (resyncTimer !== null) {
     window.clearTimeout(resyncTimer);
     resyncTimer = null;
@@ -20381,14 +24404,14 @@ function stopStream() {
   }
 }
 function onEvent(ev) {
+  if (ev.type === "webtab.blocked") {
+    const d = ev.data;
+    splitView.webTabBlocked(d?.session_id ?? "", d?.tab_id ?? "", d?.pool ?? "");
+    return;
+  }
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);
-    return;
-  }
-  if (ev.type === "proposal.push") {
-    const status = parseProposalPush(ev);
-    if (status) publishProposalPush(status);
     return;
   }
   if (ev.type === "task.created" || ev.type === "task.updated" || ev.type === "task.removed") {
@@ -20406,30 +24429,106 @@ function onEvent(ev) {
     requestResync();
   }
 }
-function applySessions(sessions, evidence, authoritative = optimisticSessions.authoritativeRows()) {
+function applySessions(rows, evidence, authoritative = optimisticSessions.authoritativeRows()) {
+  const { sessions, questions } = questionsSync.decorate(rows);
   const prevSel = store.get().selectedId;
+  let selectedId = pickSelection(sessions, prevSel);
+  const visited = visitId && selectedId === visitId ? sessions.find((s) => s.id === visitId && isArchived(s)) : null;
+  const visitedRoot = visited?.worktree?.repo_path ?? null;
   const selectedProject = reconcileProject(
     sessions,
     store.get().tasks,
     loadProjectChoice(),
     store.get().selectedProject,
-    projectRoots(store.get().registeredProjects)
+    projectRoots(store.get().registeredProjects),
+    visitedRoot
   );
-  let selectedId = pickSelection(sessions, prevSel);
   if (selectedId) {
     const sel = sessions.find((s) => s.id === selectedId);
     if (sel && sel.worktree?.repo_path !== selectedProject) {
       selectedId = null;
     }
   }
-  const settled = selectedId ? splitView.settledTab(selectedId, tabIdsOf(sessions, selectedId)) : 0;
+  if (!visitedRoot) visitId = null;
+  const settled = selectedId ? splitView.settledTab(selectedId, tabIdsOf(sessions, selectedId), tabSynthOf(sessions, selectedId)) : 0;
   const activeTab = clampActiveTab(sessions, selectedId, settled);
-  store.set({ sessions, selectedProject, selectedId, activeTab });
+  store.set({
+    sessions,
+    questions,
+    selectedProject,
+    selectedId,
+    activeTab,
+    ...evidence?.kind === "snapshot" ? {
+      skippedRepos: evidence.skippedRepos ?? [],
+      archive: archiveFromSnapshot(store.get().archive, evidence.archived)
+    } : {}
+  });
+  questionsSync.noteSessions(sessions);
   if (evidence) pendingRestores.observe(authoritative.map((s) => ({
     id: s.id,
     restoreEligible: isActionableSession(s) && s.lifecycle_action === "restore",
     restoreSettled: isActionableSession(s) && s.lifecycle_action === "archive"
   })), evidence);
+}
+var archiveDirtyEpoch = 1;
+var archiveCleanEpoch = 0;
+function markArchiveDirty() {
+  archiveDirtyEpoch++;
+}
+function clearArchiveDirty(epoch) {
+  if (epoch > archiveCleanEpoch) archiveCleanEpoch = epoch;
+}
+async function fetchSnapshotWithArchiveWindow(tok) {
+  const epoch = archiveDirtyEpoch;
+  const snapshot = await fetchSessionSnapshot(tok);
+  if (!snapshot.archived) return { ...snapshot, archiveEpoch: epoch };
+  const live = new Set(snapshot.sessions.map((s) => s.id));
+  const archive = store.get().archive;
+  const { rows: kept, complete } = await reconcileWindow({
+    held: optimisticSessions.authoritativeRows().filter((s) => isArchived(s) && !live.has(s.id)),
+    live,
+    archive,
+    summary: snapshot.archived,
+    dirty: epoch > archiveCleanEpoch,
+    isArchived,
+    fetchById: (ids) => fetchSessionsById(tok, ids),
+    fetchPage: (project, before, limit) => fetchArchivedPage(tok, { project, before, limit })
+  });
+  return { ...snapshot, sessions: [...snapshot.sessions, ...kept], archiveEpoch: complete ? epoch : archiveCleanEpoch };
+}
+async function loadArchivedPage() {
+  const tok = token;
+  if (tok === null) return;
+  const project = store.get().selectedProject;
+  const key = archiveKey(project);
+  const start = store.get().archive;
+  if (!start.lazy || start.loading || start.cursors[key] === null) return;
+  const generation = connectionGeneration;
+  const before = start.cursors[key] ?? null;
+  store.set({ archive: { ...start, loading: true, error: void 0 } });
+  try {
+    const fence = optimisticSessions.snapshotFence();
+    const page = await fetchArchivedPage(tok, { project, before });
+    if (token !== tok || connectionGeneration !== generation) return;
+    optimisticSessions.adopt(page.sessions, fence);
+    applySessions(optimisticSessions.project());
+    const archive = store.get().archive;
+    store.set({ archive: { ...archive, loading: false, cursors: { ...archive.cursors, [key]: page.next } } });
+  } catch (e) {
+    if (token !== tok || connectionGeneration !== generation) return;
+    if (shouldForgetToken(e)) {
+      disconnect(describeError(e), true);
+      return;
+    }
+    store.set({ archive: { ...store.get().archive, loading: false, error: errorText(e) } });
+  }
+}
+function loadMoreArchived() {
+  void loadArchivedPage();
+}
+function maybeLoadArchive(state) {
+  if (state.phase !== "app" || !state.statusFilter.archived) return;
+  if (archiveNeedsFirstPage(state.archive, state.selectedProject)) queueMicrotask(() => void loadArchivedPage());
 }
 async function fetchProjectedSnapshot(tok) {
   if (token !== tok) return null;
@@ -20439,22 +24538,31 @@ async function fetchProjectedSnapshot(tok) {
     let operationLockTimeoutMs;
     let operationClockMs;
     let daemonBootId;
+    let skippedRepos;
+    let archived;
+    let archiveEpoch = 0;
     const sessions = await optimisticSessions.refresh(async () => {
       generation = pendingRestores.beginSnapshot();
-      const snapshot = await fetchSessionSnapshot(tok);
+      const snapshot = await fetchSnapshotWithArchiveWindow(tok);
       authoritative = snapshot.sessions;
       operationLockTimeoutMs = snapshot.operationLockTimeoutMs;
       operationClockMs = snapshot.operationClockMs;
       daemonBootId = snapshot.daemonBootId;
+      skippedRepos = snapshot.skippedRepos;
+      archived = snapshot.archived;
+      archiveEpoch = snapshot.archiveEpoch;
       return authoritative;
-    });
+    }, () => archived !== void 0);
+    if (sessions !== null) clearArchiveDirty(archiveEpoch);
     return sessions === null ? null : {
       sessions,
       authoritative,
       generation,
       operationLockTimeoutMs,
       operationClockMs,
-      daemonBootId
+      daemonBootId,
+      skippedRepos,
+      archived
     };
   } catch (error) {
     requestResync();
@@ -20476,7 +24584,7 @@ function requestResync() {
     const eventGeneration = sessionEventGeneration;
     const mutationFence = optimisticSessions.snapshotFence();
     const restoreSnapshot = pendingRestores.beginSnapshot();
-    void fetchSessionSnapshot(tok).then((snapshot) => {
+    void fetchSnapshotWithArchiveWindow(tok).then((snapshot) => {
       const sessions = snapshot.sessions;
       if (requestGeneration !== resyncRequestGeneration || token !== tok) {
         return;
@@ -20485,17 +24593,21 @@ function requestResync() {
         requestResync();
         return;
       }
-      if (!optimisticSessions.snapshot(sessions, mutationFence)) {
+      if (!optimisticSessions.snapshot(sessions, mutationFence, snapshot.archived !== void 0)) {
         requestResync();
         return;
       }
+      sessionsSettled = store.get().live === "open";
       applySessions(optimisticSessions.project(), {
         kind: "snapshot",
         generation: restoreSnapshot,
         operationLockTimeoutMs: snapshot.operationLockTimeoutMs,
         operationClockMs: snapshot.operationClockMs,
-        daemonBootId: snapshot.daemonBootId
+        daemonBootId: snapshot.daemonBootId,
+        skippedRepos: snapshot.skippedRepos,
+        archived: snapshot.archived
       }, sessions);
+      clearArchiveDirty(snapshot.archiveEpoch);
       root?.setAttribute("data-af-resync-settled", "");
       resolveResyncCompletions();
     }).catch((error) => {
@@ -20533,17 +24645,23 @@ function isNativeControl(el2) {
   return el2.isContentEditable || el2.tagName === "BUTTON" || el2.tagName === "INPUT" || el2.tagName === "TEXTAREA" || el2.tagName === "SELECT" || el2.tagName === "A";
 }
 function onKeydown(e) {
+  if (tabShortcutRepeat.swallow(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   const state = store.get();
   if (state.phase !== "app") {
     return;
   }
   const target = e.target;
   const inTerminal = target ? termHost.contains(target) && !target.isContentEditable : false;
-  if (!inTerminal && e.key !== "Escape" && isNativeControl(target)) {
+  const isTerminalTextarea = inTerminal && target?.tagName === "TEXTAREA";
+  if (!isTerminalTextarea && e.key !== "Escape" && isNativeControl(target)) {
     return;
   }
   const selected = selectedSessionData();
-  const actionableSelected = selected && isActionableSession(selected) ? selected : null;
+  const actionableSelected = selected && isOpenableSession(selected) ? selected : null;
   const focus = state.selectedId && actionableSelected && state.view === "sessions" ? state.focus : "rail";
   const action = decideKey(
     e.key,
@@ -20557,20 +24675,18 @@ function onKeydown(e) {
       // on screen, or the selection lands on a row the user cannot see (the archive is
       // the whole point: hundreds of hidden rows would otherwise still be in the j/k
       // path, and holding j would appear to hang on nothing).
-      orderedIds: filterSessions(
-        orderedSessions(scopeToProject(state.sessions, state.selectedProject)),
-        state.statusFilter
-      ).filter(isActionableSession).map((s) => s.id),
+      // The tree's drawn rows (#8899): a row folded away is skipped too.
+      orderedIds: railTree(state).map((t) => t.session).filter(isOpenableSession).map((s) => s.id),
       selectedId: actionableSelected ? state.selectedId : null,
       tabCount: actionableSelected ? sessionTabs(actionableSelected).length : 1,
       activeTab: state.activeTab,
-      newTabKinds: actionableSelected ? ["shell", "vscode"].filter((kind) => canCreateTabKind(actionableSelected, kind)) : [],
+      newTabKinds: actionableSelected ? offeredNewTabKinds(actionableSelected) : [],
       // Closing is gated on the session being live, NOT on it being able to create
       // tabs: the daemon's CloseTab refuses only the agent tab. An archived session
       // is still excluded — the daemon does refuse that one (#1809).
       tabClosable: actionableSelected ? canCloseTabs(actionableSelected) : false
     },
-    { alt: e.altKey, ctrl: e.ctrlKey, altGraph: e.getModifierState("AltGraph") }
+    { alt: e.altKey, ctrl: e.ctrlKey, altGraph: e.getModifierState("AltGraph"), shift: e.shiftKey, meta: e.metaKey }
   );
   if (action.kind === "none") {
     return;
@@ -20580,6 +24696,9 @@ function onKeydown(e) {
   switch (action.kind) {
     case "closeModal":
       closeModal();
+      break;
+    case "openKeys":
+      openKeysOverlay();
       break;
     case "select":
       moveSelection(action.id);
@@ -20595,7 +24714,10 @@ function onKeydown(e) {
       else switchTab(action.index);
       break;
     case "newTab":
-      createSessionTab(action.tabKind);
+      if (!e.repeat) {
+        tabShortcutRepeat.arm(e.code);
+        createSessionTab(action.tabKind);
+      }
       break;
     case "closeTab":
       if (shell) shell.closeTab(store.get().activeTab);
@@ -20611,6 +24733,11 @@ function onKeydown(e) {
     case "closePane":
       splitView.closeFocusedPane();
       break;
+    case "fold": {
+      const row = railTree(state).find((t) => t.session.id === state.selectedId);
+      if (row && row.below > 0 && row.open !== action.open) setFold(row.session.id ?? "", action.open);
+      break;
+    }
   }
 }
 function describeError(e) {
@@ -20652,7 +24779,10 @@ lucide/dist/esm/icons/funnel.mjs:
 lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
+lucide/dist/esm/icons/mail.mjs:
 lucide/dist/esm/icons/menu.mjs:
+lucide/dist/esm/icons/message-square-check.mjs:
+lucide/dist/esm/icons/mic.mjs:
 lucide/dist/esm/icons/octagon-x.mjs:
 lucide/dist/esm/icons/panels-top-left.mjs:
 lucide/dist/esm/icons/pencil.mjs:
@@ -20664,6 +24794,7 @@ lucide/dist/esm/icons/square.mjs:
 lucide/dist/esm/icons/terminal.mjs:
 lucide/dist/esm/icons/trash-2.mjs:
 lucide/dist/esm/icons/triangle-alert.mjs:
+lucide/dist/esm/icons/wifi-off.mjs:
 lucide/dist/esm/icons/x.mjs:
 lucide/dist/esm/lucide.mjs:
   (**

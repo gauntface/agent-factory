@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/tree"
 
@@ -48,10 +49,9 @@ func (s *Sidebar) String() string {
 	if !s.focused {
 		titleChip = blurredTitle
 	}
-	titleText := s.titleText()
 	b.WriteString(lipgloss.Place(
 		titleWidth, 1, lipgloss.Left, lipgloss.Bottom,
-		titleChip.Render(fitTitleText(titleText, titleWidth))))
+		s.renderTitleChip(titleChip, titleWidth)))
 
 	if hiddenAbove > 0 {
 		b.WriteString("\n")
@@ -114,16 +114,12 @@ func (s *Sidebar) measureVisibleRows() (rows []string, heights []int, totalLines
 		switch {
 		case item.IsHeader:
 			rows[i] = s.renderHeader(item.Kind, isSelected)
-		case item.IsRootSep:
-			// The display-only demarcation rule under the pinned root agent (#2513),
-			// its own item so heights/zones account for it (registerZones skips it).
-			rows[i] = s.renderRootSeparator()
 		case item.Kind == SectionInstances && item.IsTab:
 			rows[i] = s.renderTabRow(item, isSelected)
 		default:
 			// An instance row — live (SectionInstances) or archived (SectionArchived,
 			// flat #1028). Both index GetInstances() by ItemIndex.
-			rows[i] = s.renderInstance(item.ItemIndex, isSelected)
+			rows[i] = s.renderInstance(item.ItemIndex, isSelected, item.Tree)
 		}
 		heights[i] = lipgloss.Height(rows[i])
 		totalLines += heights[i]
@@ -144,14 +140,6 @@ func (s *Sidebar) fitRenderedWindow(heights []int, totalLines int) (start, end, 
 	if s.height > 0 && totalLines > avail {
 		s.scrollToSelection(heights, avail)
 		start = s.scrollOffset
-		// The root demarcation rule has no row above it to set off once root scrolls
-		// out of the window, so skip it when it would be the first rendered row —
-		// otherwise a scrolled window opens with a dangling hairline directly under
-		// the "▲ N more" indicator (#2513, P3-1). The selection sits below the rule,
-		// so advancing past it never scrolls the selection out of view.
-		if start < len(s.visibleItems) && s.visibleItems[start].IsRootSep {
-			start++
-		}
 		end, _, _ = fitWindow(heights, start, avail)
 		hiddenAbove = start
 		hiddenBelow = len(s.visibleItems) - end
@@ -275,7 +263,19 @@ func fitWindow(heights []int, offset, avail int) (end int, topInd, botInd bool) 
 // renderWindowIndicator renders the one-line "▲ N more" / "▼ N more" marker
 // shown in place of rows scrolled out of the window.
 func (s *Sidebar) renderWindowIndicator(arrow string, hidden int) string {
-	w := s.contentWidth()
+	return railWindowIndicator(arrow, hidden, s.contentWidth())
+}
+
+// railWindowIndicator renders the rail's shared overflow marker — the
+// "▲ N more" / "▼ N more" row the sessions rail draws where its window hides
+// items — at the given content width. The bottom rail sections speak the same
+// vocabulary so a hidden row announces itself identically in every section
+// (#6883).
+func railWindowIndicator(arrow string, hidden, width int) string {
+	w := width
+	if w < 0 {
+		w = 0
+	}
 	text := fmt.Sprintf("%s %d more", arrow, hidden)
 	if w > 0 && runewidth.StringWidth(text) > w {
 		// Same narrow-width handling as renderHeader: drop the "…" tail when
@@ -314,6 +314,26 @@ func (s *Sidebar) titleText() string {
 	return " Agent Factory "
 }
 
+// renderTitleChip renders the title chip inside w cells. With a project colour
+// set (#8449 TP-11) the chip reads " ■ name ", the swatch painted in the
+// project's colour on the chip's own background so the chip has no hole in it.
+// The swatch is the first thing to go when the chip cannot also fit a cell of
+// the name: a lone coloured square names nothing.
+func (s *Sidebar) renderTitleChip(chip lipgloss.Style, w int) string {
+	text := s.titleText()
+	if s.projectName != "" && ProjectSwatchShown(s.projectColor) {
+		// " " + "■ " + at least one cell of the name.
+		if lead := 1 + ProjectSwatchWidth(s.projectColor); w <= 0 || w > lead {
+			rest := s.projectName + " "
+			if w > 0 {
+				rest = fitTitleText(rest, w-lead)
+			}
+			return chip.Render(" ") + ProjectSwatch(s.projectColor, chip) + chip.Render(rest)
+		}
+	}
+	return chip.Render(fitTitleText(text, w))
+}
+
 // fitTitleText truncates a title-bar chip's text to w cells so lipgloss.Place
 // (which pads but never clips) can't push the row past the sidebar allocation
 // at ultra-narrow widths.
@@ -339,15 +359,50 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 	}
 
 	var label string
-	live, archived := partitionByArchived(s.proj.GetInstances())
+	instances := s.proj.GetInstances()
+	allLive, _ := partitionByArchived(instances)
+	// The rows each section renders, with the status filter applied (#8449
+	// TP-2): the counts name what the rail shows, and hidden says how many it
+	// does not.
+	live, archived, hidden := s.shownPartition()
+	var filterSuffixes []string
 	switch kind {
 	case SectionInstances:
 		// "Sessions" is the one user-facing noun (#1993) — the empty state, help,
 		// search, and actions all say session. Count live ones only; archived
-		// sessions live under their own folder.
-		label = fmt.Sprintf("Sessions (%d)", len(live))
+		// sessions live under their own folder. The create flow's naming draft
+		// (#6711) is the input its row renders, not yet a session, so it stays
+		// out of the count until submit ends the naming. Ask the projection
+		// which row that is rather than read an empty title as "the draft": the
+		// title is empty only until the user types, and counting from the first
+		// keystroke announced a session the user could still cancel (#7230).
+		draft := s.proj.Naming()
+		created := 0
+		for _, idx := range live {
+			if instances[idx] != draft {
+				created++
+			}
+		}
+		label = fmt.Sprintf("Sessions (%d)", created)
+		filterSuffixes = railFilterSuffixes(s.filter.active(), hidden)
 	case SectionArchived:
-		label = fmt.Sprintf("Archived (%d)", len(archived))
+		label = archivedHeaderLabel(s.proj.GetInstances(), archived, s.contentWidth()-runewidth.StringWidth(arrow))
+	}
+
+	// The fleet attention count (#8449 TP-4) — the TUI's answer to the web's
+	// "N sessions need attention" on the rail (patchNavAttention). It counts
+	// with AttentionShown, the predicate the row's "!" mark paints from, so
+	// the header's claim and the rail's marks never disagree on which sessions
+	// stand; live rows only — an archived row's request cannot paint the mark.
+	// It counts every live row, filtered or not: a request is exactly what a
+	// narrowed rail must not swallow.
+	attentionCount := 0
+	if kind == SectionInstances {
+		for _, idx := range allLive {
+			if tree.AttentionShown(instances[idx]) {
+				attentionCount++
+			}
+		}
 	}
 
 	style := sectionHeaderStyle
@@ -357,6 +412,26 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 
 	w := s.contentWidth()
 	text := arrow + label
+	if len(filterSuffixes) > 0 {
+		// The filter indicator outranks the label's count: a rail that hides
+		// rows must say so at every width. Each indicator form is tried with
+		// the full label, then with the label's count dropped (the rows it
+		// counts sit right below), widest form first; the last resort is the
+		// hidden count alone.
+		short := filterSuffixes[len(filterSuffixes)-1]
+		candidates := make([]string, 0, 2*len(filterSuffixes)+1)
+		for _, suf := range filterSuffixes {
+			candidates = append(candidates, text+suf, arrow+"Sessions"+suf)
+		}
+		candidates = append(candidates, arrow+strings.TrimPrefix(short, separator))
+		text = candidates[len(candidates)-1]
+		for _, c := range candidates {
+			if w <= 0 || runewidth.StringWidth(c) <= w {
+				text = c
+				break
+			}
+		}
+	}
 	if w > 0 && runewidth.StringWidth(text) > w {
 		// Drop the "…" tail when the container is too narrow to fit it,
 		// otherwise runewidth.Truncate returns content wider than w and
@@ -367,35 +442,43 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 		}
 		text = runewidth.Truncate(text, w, tail)
 	}
+	if attentionCount > 0 {
+		// The count yields to the label: it draws only in the cells the
+		// truncated header left, painted in the attention role the mark uses.
+		// The selected header paints its whole span, so the suffix repeats the
+		// header's background — the same contract the tree's inline colored
+		// detail keeps on selected rows.
+		suffixStyle := attentionHeaderStyle
+		if selected {
+			suffixStyle = attentionHeaderSelectedStyle
+		}
+		if avail := w - runewidth.StringWidth(text); avail > 0 {
+			// A cut that leaves only the separator says nothing; draw it
+			// only when some of the count itself fits.
+			if cut := runewidth.Truncate(attentionCountSuffix(attentionCount), avail, ""); strings.Trim(cut, " ·") != "" {
+				text += suffixStyle.Render(cut)
+			}
+		}
+	}
 	return style.Padding(0, narrowAwarePad(w)).Render(
 		lipgloss.Place(w, 1, lipgloss.Left, lipgloss.Center, text))
 }
 
-// renderRootSeparator is the subtle hairline demarcating the pinned root agent
-// from the rest of the sessions (#2513). It reuses the menu's dim sepStyle and the
-// box-drawing rule glyph so it reads as a hairline consistent with the rest of the
-// chrome — never a heavy divider — and carries no text. String() draws it only as
-// a leading line on the first non-root instance row, so it never dangles.
-func (s *Sidebar) renderRootSeparator() string {
-	w := s.contentWidth()
-	if w < 1 {
-		return ""
-	}
-	return sepStyle.Render(strings.Repeat("─", w))
-}
-
-func (s *Sidebar) renderInstance(idx int, selected bool) string {
+func (s *Sidebar) renderInstance(idx int, selected bool, mark tree.TreeMark) string {
 	instances := s.proj.GetInstances()
 	if idx < 0 || idx >= len(instances) {
 		return ""
 	}
 	inst := instances[idx]
+	s.renderer.SetTreeMark(mark)
+	defer s.renderer.SetTreeMark(tree.TreeMark{})
 	return s.renderer.Render(inst, idx+1, selected, s.proj.NumRepos() > 1, s.instanceExpanded(inst))
 }
 
 // renderTabRow renders one tab child row of an expanded instance. The label
 // set comes from tree.TabLabels — the same slots the tab bar shows — and the
-// row whose instance and slot match an open pane carries the " · open" marker.
+// row whose instance and slot match an open pane carries the " · open" marker;
+// a tab with a recorded exit carries " · dead" instead (#7944).
 func (s *Sidebar) renderTabRow(item SidebarItem, selected bool) string {
 	instances := s.proj.GetInstances()
 	if item.ItemIndex < 0 || item.ItemIndex >= len(instances) {
@@ -406,6 +489,20 @@ func (s *Sidebar) renderTabRow(item SidebarItem, selected bool) string {
 	if item.TabIndex < 0 || item.TabIndex >= len(labels) {
 		return ""
 	}
+	dead := false
+	if tabs := inst.GetTabs(); item.TabIndex < len(tabs) {
+		// Shell kind only: a stamped process tab keeps master's unmarked row —
+		// its pane already says "Pane is dead" (#7944 review R5).
+		dead = tabs[item.TabIndex].Kind == session.TabKindShell && tabs[item.TabIndex].Exit != nil
+	}
+	s.renderer.SetTreeMark(item.Tree)
+	defer s.renderer.SetTreeMark(tree.TreeMark{})
 	return s.renderer.RenderTab(labels[item.TabIndex], item.TabIndex+1,
-		item.TabIndex == len(labels)-1, selected, s.proj.FindOpenPane(inst, item.TabIndex) != nil)
+		item.TabIndex == len(labels)-1, selected, s.proj.FindOpenPane(inst, item.TabIndex) != nil, dead)
+}
+
+// archivedHeaderLabel counts the archived sessions for the collapsed folder's
+// section header.
+func archivedHeaderLabel(instances []*session.Instance, archived []int, width int) string {
+	return fmt.Sprintf("Archived (%d)", len(archived))
 }

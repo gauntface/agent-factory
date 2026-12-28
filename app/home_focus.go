@@ -31,7 +31,21 @@ func (m *home) syncFocus() {
 		m.store.TouchOpenPane(p)
 		m.lastFocusedPaneID = p.ID()
 	}
-	m.menu.SetFocusRegion(active)
+	// A fallback relayout (terminal too small) clears m.visiblePanes WITHOUT
+	// rebuilding the ring, so the ring can stay Active on a pane region whose
+	// pane no longer exists. Reporting that region to the menu would advertise
+	// the pane verb set — `s`/Enter/`o`/`x` — for a pane that is not there, and
+	// Enter falls through to sidebar selection semantics instead of acting on
+	// the focused pane (handlePaneFocusKey bails on a nil focusedOpenPane).
+	// That is the same footer-lie class as #2935. Re-home the MENU's focus
+	// region to the tree so the footer degrades honestly (the ring itself is
+	// untouched — key routing is unaffected, only the hints change), matching
+	// the tree footer the user effectively has while no pane can draw.
+	menuRegion := active
+	if layout.IsPaneRegion(active) && m.focusedOpenPane() == nil {
+		menuRegion = layout.RegionTree
+	}
+	m.menu.SetFocusRegion(menuRegion)
 	m.syncSplitPaneHint()
 	m.syncScrollHint()
 	// ←/→ move focus between VISIBLE panes, and focusAdjacentPane returns early
@@ -51,6 +65,25 @@ func (m *home) syncFocus() {
 // gate here would re-advertise a verb that had just gone inert.
 func (m *home) syncProjectsHint() {
 	m.menu.SetProjectRowsAvailable(m.projects.HasProjects())
+	m.syncProjectChipColor()
+}
+
+// syncProjectChipColor paints the rail title chip's swatch (#8449 TP-11) from
+// the active project's row: the Projects section's rows are the one place the
+// registry colour is already joined to the project the rail is scoped to, and
+// every install of those rows runs through syncProjectsHint. It matches on
+// m.repoRoot rather than the row's Active flag so a project switch can call it
+// the moment the scope moves, before the rows are rebuilt. No matching row — a
+// registry-mode launch — or a project with no colour clears it.
+func (m *home) syncProjectChipColor() {
+	color := ""
+	for _, row := range m.projects.Projects() {
+		if m.repoRoot != "" && row.Root == m.repoRoot {
+			color = row.Color
+			break
+		}
+	}
+	m.sidebar.SetProjectColor(color)
 }
 
 // focusRegion moves focus directly to the given region and re-solves the
@@ -76,10 +109,11 @@ func (m *home) cycleFocus(back bool) tea.Cmd {
 	// background preview happens to be owned by some pane still steps from the
 	// tree, not from that pane.
 	var refresh tea.Cmd
-	if m.panePreviewTxn != nil {
+	dismissedPreview := m.panePreviewTxn != nil
+	if dismissedPreview {
 		m.suppressActivePanePreview()
 		m.cancelPanePreview(false)
-		refresh = m.panesRefresh(m.attached.Load())
+		refresh, _ = m.panesRefresh(m.attached.Load())
 	}
 	if back {
 		m.ring.Prev()
@@ -87,6 +121,15 @@ func (m *home) cycleFocus(back bool) tea.Cmd {
 		m.ring.Next()
 	}
 	m.relayout()
+	if dismissedPreview {
+		// suppressActivePanePreview above keyed a durable suppression on the
+		// outgoing owner, which the idle tick on the destination pane would not
+		// match; replace it with a tickOnly one for the same target (see
+		// panePreviewSuppression.tickOnly). A Tab that lands on no pane (the
+		// tree, a section) leaves this a no-op and the outgoing-owner suppression
+		// in force.
+		m.suppressPanePreviewForSelection(m.focusedOpenPane(), true)
+	}
 	return refresh
 }
 
@@ -107,7 +150,7 @@ func (m *home) focusAdjacentSection(back bool) tea.Cmd {
 	if m.panePreviewTxn != nil {
 		m.suppressActivePanePreview()
 		m.cancelPanePreview(false)
-		refresh = m.panesRefresh(m.attached.Load())
+		refresh, _ = m.panesRefresh(m.attached.Load())
 	}
 	// Step the ring, skipping workspace panes, until it rests on a section
 	// region. The tree is always a visible non-pane stop, so this always

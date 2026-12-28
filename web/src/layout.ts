@@ -83,12 +83,50 @@ export function leafCount(node: LayoutNode): number {
   return leaves(node).length;
 }
 
+/** Panes invisible because the layout is narrow: leaves the fit dropped, plus —
+ *  in the session-first band — every non-focused leaf, which the ≤768px CSS
+ *  hides outright. The union (not the sum), since a leaf can hide both ways
+ *  (#6589). Outside the band only the fit hides panes. */
+export function invisiblePaneCount(
+  fitHidden: readonly string[],
+  leafIds: readonly string[],
+  focusedId: string | null,
+  sessionFirstBand: boolean,
+): number {
+  if (!sessionFirstBand) {
+    return fitHidden.length;
+  }
+  const invisible = new Set(fitHidden);
+  for (const id of leafIds) {
+    if (id !== focusedId) {
+      invisible.add(id);
+    }
+  }
+  return invisible.size;
+}
+
 /** The leaf with the given id, or null. */
 export function findLeaf(node: LayoutNode, id: string): LeafNode | null {
   if (node.kind === "leaf") {
     return node.id === id ? node : null;
   }
   return findLeaf(node.a, id) ?? findLeaf(node.b, id);
+}
+
+/** The split node with the given id, or null. A divider drag re-resolves its node
+ *  from the CURRENT tree through this so the in-place `ratio` write lands on the live
+ *  tree object (which `builtTree` aliases after a reconcile) rather than on a stale
+ *  node captured before a prior drag's `setRatio` rebuilt the split nodes — which
+ *  would diverge `builtTree` from `tree` and flip the `sameLayout` gate mid-gesture,
+ *  rebuilding the split DOM during a drag (#6555). */
+export function findSplitById(node: LayoutNode, id: string): SplitNode | null {
+  if (node.kind === "leaf") {
+    return null;
+  }
+  if (node.id === id) {
+    return node;
+  }
+  return findSplitById(node.a, id) ?? findSplitById(node.b, id);
 }
 
 /** Returns a new tree with the leaf `id` replaced by `fn(leaf)` (which may be a
@@ -180,6 +218,39 @@ export function siblingSubtreeOf(root: LayoutNode, leafId: string): LayoutNode |
     return siblingSubtreeOf(root.a, leafId);
   }
   return siblingSubtreeOf(root.b, leafId);
+}
+
+/** The leaf that should take the keyboard when `droppedId` disappears from `prev`
+ *  WITHOUT going through closePane (an out-of-band shrink — reconcile only sees the
+ *  new tree). The same successor rule closePane applies: the first surviving leaf of
+ *  the dropped leaf's sibling subtree, the pane that grew into its region (#5983).
+ *  When that whole subtree is gone too, the next-nearest ancestor's sibling is tried
+ *  before giving up, so the successor is always the closest survivor and never an
+ *  unrelated root-first pane. null when `prev` has no surviving relative of the
+ *  dropped leaf; the caller then falls back to the first leaf of the new tree. */
+export function focusSuccessorAfterDrop(
+  prev: LayoutNode | null,
+  droppedId: string,
+  survivors: ReadonlySet<string>,
+): string | null {
+  // Sibling subtrees from the nearest ancestor outward.
+  const siblings: LayoutNode[] = [];
+  let node = prev;
+  while (node && node.kind === "split") {
+    const inA = findLeaf(node.a, droppedId);
+    if (!inA && !findLeaf(node.b, droppedId)) {
+      return null;
+    }
+    siblings.unshift(inA ? node.b : node.a);
+    node = inA ? node.a : node.b;
+  }
+  for (const sib of siblings) {
+    const hit = leaves(sib).find((l) => survivors.has(l.id));
+    if (hit) {
+      return hit.id;
+    }
+  }
+  return null;
 }
 
 /** Drops every leaf bound to `tab` except the one with id `keepId`, collapsing each
@@ -325,6 +396,135 @@ export function setRatio(root: LayoutNode, splitId: string, ratio: number): Layo
   return rec(root);
 }
 
+// --- Pane minimums (#6429) ----------------------------------------------------
+//
+// The web port of the TUI's pane floor: ui/layout/grid.go gives every workspace
+// pane at least PaneMinWidth = 40 terminal columns and, when the terminal cannot
+// give that to every open pane, hides the least-recently-focused ones with a
+// "too narrow" status rather than drawing slivers. The web tree is richer — it
+// nests row AND column splits, so "does it fit" is per-leaf, not per-pane-count —
+// but the contract is the same: no rendered pane under the floor, and overflow
+// degrades visibly (split.ts names the hidden count) instead of clipping.
+
+/** The TUI's 40-column pane floor in px. One column is ~8px at the client's
+ *  default terminal pitch, so a pane narrower than this cannot even show the
+ *  TUI's smallest usable terminal. */
+export const PANE_MIN_WIDTH_PX = 320;
+
+/** The floor on the axis a column split squeezes. The TUI splits horizontally
+ *  only, so there is no number to port; ~4 terminal rows keeps a stacked pane's
+ *  scrollback readable and its header usable. */
+export const PANE_MIN_HEIGHT_PX = 80;
+
+/** Divider thickness along its split's axis (styles.css --af-space-1). */
+export const PANE_DIVIDER_PX = 4;
+
+/** The smallest size `node` may take along `dir` while every leaf inside it still
+ *  meets its floor at the CURRENT ratios. Across the split's axis the children
+ *  overlap, so the larger floor governs. Along it the children coexist in
+ *  ratio shares of the content span: side a renders at ratio of the span, so
+ *  keeping it at its floor needs minA / ratio — a skewed split needs far more
+ *  room than the floors' naive sum, which is exactly the gap an ancestor
+ *  divider drag must respect (#6560).
+ *
+ * `visible`, when passed, is the set of leaf ids the fit left rendered: a leaf
+ *  outside it contributes 0, and a split side with nothing rendered takes no
+ *  flex share at all — its divider is hidden too — so the other side alone
+ *  governs. Without it every leaf counts, which is what made a drag clamp
+ *  deadlock on a fit-hidden layout (#6573). */
+export function minSubtreeSize(
+  node: LayoutNode,
+  dir: SplitDir,
+  leafMinPx: number,
+  dividerPx: number,
+  visible?: ReadonlySet<string>,
+): number {
+  if (node.kind === "leaf") {
+    return visible !== undefined && !visible.has(node.id) ? 0 : leafMinPx;
+  }
+  const a = minSubtreeSize(node.a, dir, leafMinPx, dividerPx, visible);
+  const b = minSubtreeSize(node.b, dir, leafMinPx, dividerPx, visible);
+  if (node.dir !== dir) {
+    return Math.max(a, b);
+  }
+  if (a === 0 || b === 0) {
+    return Math.max(a, b);
+  }
+  // A degenerate ratio (0 or 1, reachable only by corrupt retained state)
+  // would make a side's demand infinite; clamping holds the drag legal rather
+  // than freezing it outright.
+  const r = Math.min(Math.max(node.ratio, 0.01), 0.99);
+  return Math.max(a / r, b / (1 - r)) + dividerPx;
+}
+
+/** The rendered size of every leaf if `root` were tiled into `w`×`h` px: splits
+ *  divide along their axis by ratio, each reserving `dividerPx` for its handle. */
+export function leafSizes(root: LayoutNode, w: number, h: number, dividerPx: number): Map<string, { w: number; h: number }> {
+  const out = new Map<string, { w: number; h: number }>();
+  const walk = (node: LayoutNode, nw: number, nh: number): void => {
+    if (node.kind === "leaf") {
+      out.set(node.id, { w: nw, h: nh });
+      return;
+    }
+    if (node.dir === "row") {
+      const content = Math.max(0, nw - dividerPx);
+      walk(node.a, content * node.ratio, nh);
+      walk(node.b, content * (1 - node.ratio), nh);
+    } else {
+      const content = Math.max(0, nh - dividerPx);
+      walk(node.a, nw, content * node.ratio);
+      walk(node.b, nw, content * (1 - node.ratio));
+    }
+  };
+  walk(root, w, h);
+  return out;
+}
+
+/** The layout as it may actually be drawn inside `w`×`h` px: hides leaves until
+ *  every remaining one clears the floors on both axes — or only one is left,
+ *  which always shows (a single pane is exempt, like the TUI's pre-split pane A).
+ *
+ *  `protectedId` is the focused leaf: it is the last to hide, so the user's
+ *  attention is never the thing that disappears. Other leaves hide in reverse
+ *  visual order (rightmost/bottommost first), preferring violators — a sliver
+ *  was unreadable anyway — and falling back to healthy leaves only when hiding
+ *  one is the only way to give the protected leaf its floor.
+ *
+ *  The returned tree shares structure with `root` where leaves survive; the
+ *  dropped ids come back as `hidden` so the caller can say how many panes the
+ *  layout wanted but could not fit. */
+export function fitToSize(
+  root: LayoutNode,
+  w: number,
+  h: number,
+  protectedId: string | null,
+): { tree: LayoutNode; hidden: string[] } {
+  let tree = root;
+  const hidden: string[] = [];
+  for (;;) {
+    const sizes = leafSizes(tree, w, h, PANE_DIVIDER_PX);
+    const ids = leaves(tree).map((l) => l.id);
+    const violators = new Set(
+      [...sizes].filter(([, s]) => s.w < PANE_MIN_WIDTH_PX || s.h < PANE_MIN_HEIGHT_PX).map(([id]) => id),
+    );
+    if (violators.size === 0 || ids.length <= 1) {
+      break;
+    }
+    const droppable = [...ids].reverse().filter((id) => id !== protectedId);
+    const drop = droppable.find((id) => violators.has(id)) ?? droppable[0];
+    if (drop === undefined) {
+      break; // only the protected leaf remains
+    }
+    const next = closeLeaf(tree, drop);
+    if (next === null) {
+      break; // defensive: a leaf that closeLeaf refuses was the last one
+    }
+    tree = next;
+    hidden.push(drop);
+  }
+  return { tree, hidden };
+}
+
 /**
  * Reconciles a layout against the session's current tab list: clamps every leaf's
  * tab into [0, tabCount-1] (a tab closed elsewhere would otherwise stream a
@@ -391,6 +591,70 @@ export function tabsRebound(
   );
 }
 
+const isSynth = (id: string): boolean => /^\d+:/.test(id);
+
+/** The legacy `kind:name` form of every tab, parallel to the roster. A tab that
+ *  has a real id still HAS a kind and a name, so this is what its id-less
+ *  predecessor was tracked as — the exact key that pairs a backfill (#6001). */
+export function synthIdentities(kinds: readonly number[], names: readonly string[]): string[] {
+  return kinds.map((k, i) => `${k}:${names[i] ?? ""}`);
+}
+
+/** The synthesized identities in `prevIds` that a real id in `ids` replaced (#1779:
+ *  the daemon resolves an id-less tab's real id after a snapshot tracked it as
+ *  `kind:name`). A vanished synthesized id is ADOPTED when
+ *   1. a new real id's own `kind:name` (`nextSynth`, parallel to `ids`) is exactly
+ *      that id — the precise pairing, and the only one that can tell a closed
+ *      legacy tab from its live neighbour (#6001); else
+ *   2. a new real id remains unpaired in the same gap between identities both lists
+ *      share. Here the ids carry no name, so WHICH vanished tab received it cannot
+ *      be told; every candidate in that gap is kept alive rather than guessing a
+ *      positional pairing that can bind the id to the CLOSED tab and drop the live
+ *      pane's. A gap with no new real id adopts nothing: those tabs really closed. */
+function adoptedSynthIdentities(
+  prevIds: string[],
+  ids: string[],
+  nextSynth?: readonly string[],
+): { exact: Set<string>; fallback: Set<string> } {
+  const shared = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
+  const isNewReal = (id: string): boolean => id !== "" && !isSynth(id) && !prevIds.includes(id);
+  const adopted = new Set<string>();
+  const fallback = new Set<string>();
+  // 1. exact pairing by the new tab's kind:name.
+  const vanished = new Set(prevIds.filter((id) => id !== "" && isSynth(id) && !ids.includes(id)));
+  const unpaired = new Set<number>();
+  ids.forEach((id, i) => {
+    if (!isNewReal(id)) {
+      return;
+    }
+    const synth = nextSynth?.[i];
+    if (synth !== undefined && vanished.has(synth) && !adopted.has(synth)) {
+      adopted.add(synth);
+    } else {
+      unpaired.add(i);
+    }
+  });
+  // 2. per gap between shared anchors, any unpaired new real id adopts the gap.
+  const gapOfNew = new Set<string>();
+  let key = "";
+  ids.forEach((id, i) => {
+    if (shared.has(id)) {
+      key = id;
+    } else if (unpaired.has(i)) {
+      gapOfNew.add(key);
+    }
+  });
+  key = "";
+  for (const id of prevIds) {
+    if (shared.has(id)) {
+      key = id;
+    } else if (vanished.has(id) && !adopted.has(id) && gapOfNew.has(key)) {
+      fallback.add(id);
+    }
+  }
+  return { exact: adopted, fallback };
+}
+
 /** Re-points every leaf at wherever ITS OWN tab now sits, given the tab identity
  *  list before and after a resync (#1779).
  *
@@ -404,16 +668,31 @@ export function tabsRebound(
  *
  *  Surviving tabs follow their identity. A leaf whose identity is gone (its tab was
  *  really closed) keeps its ordinal and lets reconcile rebuild it against whatever
- *  now occupies that slot — the same degradation as a plain tab-count shrink. The one
- *  conflict is a dead leaf sitting on an ordinal a survivor has just claimed: the
- *  survivor wins (it is the pane that actually holds that tab) and the dead leaf is
- *  closed, since the tab it was showing no longer exists. That priority matters —
+ *  now occupies that slot — the same degradation as a plain tab-count shrink — UNLESS
+ *  a pure shrink left that ordinal with no slot at all (the closed tab was the
+ *  highest-ordinal one and nothing was created to take its place) AND the slot it
+ *  would clamp down onto is already claimed by a survivor. Only then is the dead
+ *  leaf closed here: validate() would otherwise clamp it down onto the survivor's
+ *  ordinal and, keeping the FIRST leaf in visual order, evict that survivor —
+ *  handing the pane's live terminal to the tab that just died. When the clamp
+ *  target is NOT claimed — a backfilled survivor whose identity string changed
+ *  (#1779) so `moved` doesn't track it, or an unshown tab whose pane a multi-pane
+ *  layout legitimately keeps — validate() rebinds the leaf to that unclaimed slot
+ *  harmlessly, so this loop leaves it alone. The one other conflict is a dead leaf
+ *  sitting on an ordinal a survivor has just claimed: the survivor wins (it is the
+ *  pane that actually holds that tab) and the dead leaf is closed, since the tab it
+ *  was showing no longer exists. Both priorities matter for the same reason —
  *  validate() also drops duplicates, but it keeps the FIRST leaf in visual order,
  *  which would just as easily evict the survivor and keep the pane whose tab died.
  *
  *  Node references are preserved when nothing moves, so the common no-op resync does
  *  not churn a rebuild. */
-export function remapByIdentity(root: LayoutNode, prevIds: string[], ids: string[]): LayoutNode {
+export function remapByIdentity(
+  root: LayoutNode,
+  prevIds: string[],
+  ids: string[],
+  nextSynth?: readonly string[],
+): LayoutNode {
   if (prevIds.length === 0) {
     return root; // nothing was bound yet — no leaf can be stale
   }
@@ -443,6 +722,92 @@ export function remapByIdentity(root: LayoutNode, prevIds: string[], ids: string
   for (const leaf of leaves(cur)) {
     if (!moved.has(leaf.id) && claimed.has(leaf.tab)) {
       cur = closeLeaf(cur, leaf.id) ?? cur;
+    }
+  }
+  // Drop a dead-identity leaf whose ordinal no longer has a slot after a pure
+  // shrink (the closed tab was the highest-ordinal one, nothing replaced it) — but
+  // ONLY the DEAD one, so validate()'s clamp does not evict a SURVIVOR. validate()
+  // clamps every out-of-range leaf to the last ordinal (`ids.length - 1`) and then
+  // drops duplicates keeping the FIRST in visual order; that evicts a survivor at
+  // that ordinal only when a dead leaf is also clamped onto it (and happens to come
+  // first). Closing the dead leaf here pre-empts that eviction.
+  //
+  // A clamp collision has TWO shapes, and the dead leaf is in a different position
+  // in each:
+  //  1. The dead leaf is OUT OF RANGE and a survivor holds `max`. This is the common
+  //     shrink (the closed tab was the highest-ordinal one). Close the dead leaf so
+  //     validate() does not clamp it onto the survivor.
+  //  2. A backfilled survivor is out of range and the DEAD leaf holds `max` (a
+  //     different, lower tab closed while the snapshot also adopted a real id onto
+  //     the survivor — #1779). Closing the out-of-range survivor here would discard
+  //     its live terminal; the dead holder at `max` is the leaf to drop, so the
+  //     survivor rebinds to `max` via validate() instead.
+  // The holder at `max` may itself be a backfilled survivor whose identity string
+  // changed (#1779): a synthesized `kind:name` that a later snapshot replaces with a
+  // real id is the SAME tab to ui.ts, but `moved` matches by identity string, so the
+  // backfill reads as "identity gone" and the leaf falls out of `moved`/`claimed`
+  // while staying at its (in-range) ordinal. `claimed` (or any leaf at `max`) alone
+  // cannot tell a survivor holder from a dead one, so the dead leaf is identified by
+  // its identity: a real id gone from `ids` is a genuinely closed tab, while a
+  // synthesized `kind:name` gone from `ids` is an ADOPTED survivor (not closed) as
+  // long as a backfill happened (a real id appeared in `ids` that was not in
+  // `prevIds`). A synthesized id gone with NO backfill is a closed legacy tab (pre
+  // #1738, no id) and degrades like any other dead leaf. A real daemon id is hex or
+  // `t-` (session/tab.go newTabID); a synthesized id is `${kind}:${name}`
+  // (ui.ts tabIdentity), so a leading `digits:` distinguishes them.
+  //
+  // When `max` is empty (no leaf there), validate() rebinds an out-of-range leaf to
+  // the unclaimed slot with no duplicate to drop — closing it would collapse a
+  // multi-pane layout the new tab count still admits, so this loop leaves it alone
+  // (the [A,_,C]→[A,B] case keeps C's pane, clamped to the unshown B).
+  // `closeLeaf` returns null for the last pane, so `?? cur` leaves a sole dead leaf
+  // in place to degrade as before (validate clamps it to max).
+  const max = ids.length - 1;
+  const maxLeaf = leaves(cur).find((l) => l.tab === max) ?? null;
+  if (maxLeaf) {
+    // Which synthesized identities were ADOPTED by a real id (backfilled), not merely
+    // "some backfill happened somewhere": a session-wide flag let one id-less tab's
+    // backfill mark every other missing synthesized tab alive, so a closed legacy tab
+    // survived and the clamp evicted the real survivor's pane (#5982).
+    const { exact, fallback } = adoptedSynthIdentities(prevIds, ids, nextSynth);
+    const adopted = new Set([...exact, ...fallback]);
+    // A !moved leaf is DEAD (its tab was genuinely closed) when its prev identity is a
+    // real id that's gone from `ids`, or a synthesized `kind:name` that no real id
+    // adopted (a closed pre-#1738 legacy tab). An adopted survivor (synthesized id
+    // gone, a real id took its place) is NOT dead — its pane must be preserved.
+    const deadIdentity = (tab: number): boolean => {
+      const prev = prevIds[tab];
+      if (prev === undefined || prev === "") {
+        return true;
+      }
+      return !isSynth(prev) || !adopted.has(prev);
+    };
+    // A pane whose tab was matched EXACTLY (its real id kept, or its backfill paired
+    // by kind:name) outranks a pane kept alive only by the ambiguous gap fallback:
+    // when such a tentative pane is out of range and the slot it would clamp onto is
+    // held by an exact survivor, validate() would keep whichever is visually first —
+    // possibly the closed tab's pane (#6025). The exact one wins; close the other.
+    const exactHolderAtMax = moved.has(maxLeaf.id) || exact.has(prevIds[maxLeaf.tab] ?? "");
+    const tentative = (tab: number): boolean => fallback.has(prevIds[tab] ?? "");
+    // (1) Close a dead leaf clamped out of range onto a survivor's slot at `max`.
+    for (const leaf of leaves(cur)) {
+      if (
+        !moved.has(leaf.id) &&
+        leaf.tab >= ids.length &&
+        (deadIdentity(leaf.tab) || (exactHolderAtMax && tentative(leaf.tab)))
+      ) {
+        cur = closeLeaf(cur, leaf.id) ?? cur;
+      }
+    }
+    // (2) A dead leaf HOLDING `max`, with a backfilled survivor still out of range
+    //     that would clamp onto it: close the dead holder so the survivor rebinds to
+    //     `max`, instead of closing the survivor and handing its pane to the dead tab.
+    if (
+      !moved.has(maxLeaf.id) &&
+      deadIdentity(maxLeaf.tab) &&
+      leaves(cur).some((l) => !moved.has(l.id) && l.tab >= ids.length && !deadIdentity(l.tab))
+    ) {
+      cur = closeLeaf(cur, maxLeaf.id) ?? cur;
     }
   }
   return cur;

@@ -15,6 +15,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/cmd"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/log"
 )
 
 // Ancestry env markers (#1104). Every process spawned inside an af tmux pane
@@ -35,6 +36,12 @@ const (
 	// the same sanitized name and Agent Factory home. AF_SESSION proves the
 	// reusable name, not which process generation carried it (#3309).
 	EnvMarkerGeneration = "AF_SESSION_GEN"
+	// EnvMarkerInstance holds the stable instance id of the create attempt whose
+	// launch options started this session (InstanceOptions.ID). The id is minted
+	// and, for a cron fire, recorded durably before the spawn, so a match proves
+	// THIS attempt's spawn created the session — which no name, home or clock can
+	// (#6258). Only the agent session carries it.
+	EnvMarkerInstance = "AF_INSTANCE_ID"
 	// envMarkerTestguardRun carries a test process's stable ownership identity
 	// across per-test AGENT_FACTORY_HOME overrides. It is deliberately private:
 	// production consumers authorize ownership with AF_HOME, while testguard uses
@@ -118,7 +125,7 @@ func SetNewSessionEnvSupportForTest(supported bool) func() {
 // new-session`, or nil when the running tmux predates `-e` (added in 3.2) —
 // passing it there would fail session creation outright, which is far worse
 // than a missing diagnostic marker.
-func sessionEnvFlags(sanitizedName, generation string) []string {
+func sessionEnvFlags(sanitizedName, generation, instanceID string) []string {
 	if !SessionEnvSupported() {
 		return nil
 	}
@@ -128,6 +135,9 @@ func sessionEnvFlags(sanitizedName, generation string) []string {
 	}
 	if home, err := afHomeDir(); err == nil {
 		flags = append(flags, "-e", EnvMarkerHome+"="+home)
+	}
+	if instanceID != "" {
+		flags = append(flags, "-e", EnvMarkerInstance+"="+instanceID)
 	}
 	if testRun := os.Getenv(envMarkerTestguardRun); testRun != "" {
 		flags = append(flags, "-e", envMarkerTestguardRun+"="+testRun)
@@ -146,8 +156,21 @@ func sessionEnvFlags(sanitizedName, generation string) []string {
 // between "this session claims no home" and "I could not ask", and doctor spends
 // the answer on whether a temp home may be rm -rf'd. Two implementations of a
 // distinction this sharp is how the first one drifts; there is now one.
+//
+// This ambient form resolves the tmux server from the caller's environment,
+// correct for a caller driving its own daemon's sessions. Doctor — which may
+// resolve a different server than the daemon — uses SessionHomeMarkerOnSocket
+// to pin the read to the recorded socket.
 func SessionHomeMarker(cmdExec cmd.Executor, sanitizedName string) (home string, present bool, err error) {
-	return sessionHomeMarker(cmdExec, sanitizedName)
+	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerHome, "")
+}
+
+// SessionHomeMarkerOnSocket is SessionHomeMarker pinned to a specific tmux server
+// socket via `tmux -S <socket> show-environment`, exported for `af doctor` so the
+// home attribution it reads comes from the server the daemon recorded, not the
+// one doctor's ambient environment reaches. An empty socket is the ambient form.
+func SessionHomeMarkerOnSocket(cmdExec cmd.Executor, sanitizedName, socket string) (home string, present bool, err error) {
+	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerHome, socket)
 }
 
 // SessionGenerationMarker reads a tmux session's AF_SESSION_GEN generation
@@ -160,7 +183,13 @@ func SessionHomeMarker(cmdExec cmd.Executor, sanitizedName string) (home string,
 // verification-to-track window: if the session is replaced between the marker
 // read and the track call, the generation will differ and adoption fails closed.
 func SessionGenerationMarker(cmdExec cmd.Executor, sanitizedName string) (generation string, present bool, err error) {
-	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerGeneration)
+	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerGeneration, "")
+}
+
+// GenerationMarker is SessionGenerationMarker for this session: the
+// AF_SESSION_GEN its tmux session was launched with.
+func (t *TmuxSession) GenerationMarker() (generation string, present bool, err error) {
+	return sessionEnvMarker(t.cmdExec, t.sanitizedName, EnvMarkerGeneration, "")
 }
 
 // SessionEnvVar reads a named variable from a tmux session's environment with
@@ -172,15 +201,85 @@ func SessionGenerationMarker(cmdExec cmd.Executor, sanitizedName string) (genera
 // Used by the legacy-pane migration check to read the agent's credential-root
 // variable (e.g. CODEX_HOME) and verify account identity before refusing.
 func SessionEnvVar(cmdExec cmd.Executor, sanitizedName, varName string) (value string, present bool, err error) {
-	return sessionEnvMarker(cmdExec, sanitizedName, varName)
+	return sessionEnvMarker(cmdExec, sanitizedName, varName, "")
 }
 
-// sessionHomeMarker reads the AF_HOME ancestry marker from a tmux session's
-// environment (stamped via `new-session -e` at creation). A false present value
-// means tmux answered and the session carries no marker — created by a pre-marker
-// build or by a tmux older than 3.2, which cannot set session environment at
-// creation. A non-nil error means tmux did not answer authoritatively, so the
-// caller must keep ownership UNKNOWN rather than treating the marker as absent.
+// errSessionNotThisHomes marks a tmux session af refuses to treat as its own
+// (#8109): session names carry no af home, so two homes under one uid can hold
+// the same name, and only the AF_HOME marker tells them apart.
+var errSessionNotThisHomes = errors.New("tmux session is not proven to belong to this af home")
+
+// errOwnershipUnanswered marks the refusals that are a read that did not answer
+// rather than a verdict, so they are asked again rather than remembered.
+var errOwnershipUnanswered = errors.New("ownership could not be decided")
+
+// sessionOwnershipRefusal is the home check every probe that answers "exists"
+// and every close() makes before acting on a session by name. target is the
+// exact-name target or one incarnation's $id; sanitizedName labels messages.
+// It returns nil when the session's AF_HOME marker names this home, or when
+// the session carries no marker at all: a pre-marker build or tmux < 3.2
+// stamps none, and refusing those would strand every pre-upgrade session;
+// unmarked reports that case so close() can log the guess it acts on.
+// Everything else wraps errSessionNotThisHomes: a marker naming another home
+// is a refusal, and a marker that cannot be read or proven is unknown — never
+// ours, never dead. A read that timed out keeps ErrTmuxTimeout reachable.
+func sessionOwnershipRefusal(cmdExec cmd.Executor, target, sanitizedName string) (unmarked bool, err error) {
+	home, present, err := sessionEnvMarkerAt(cmdExec, target, sanitizedName, EnvMarkerHome, "")
+	if err != nil {
+		return false, fmt.Errorf("%w: %w: cannot read tmux session %s's %s marker: %w",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, EnvMarkerHome, err)
+	}
+	if !present {
+		return true, nil
+	}
+	ownHome, err := afHomeDir()
+	if err != nil {
+		return false, fmt.Errorf("%w: %w: cannot resolve this af home to compare with tmux session %s's marker %q: %w",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, home, err)
+	}
+	switch match := classifyHomeDir(home, ownHome); {
+	case match == homeSame:
+		return false, nil
+	case match == homeForeign:
+		return false, fmt.Errorf("%w: tmux session %s belongs to af home %s, not this one (%s); af leaves it alone",
+			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	case !filepath.IsAbs(home) || !filepath.IsAbs(ownHome):
+		// classifyHomeDir explains why a relative path proves nothing (#7433);
+		// that never changes, so it is a verdict.
+		return false, fmt.Errorf("%w: tmux session %s's home marker %q cannot be proven to name this af home (%s), so af leaves it alone; "+
+			"if AGENT_FACTORY_HOME is a relative path, set it to an absolute one",
+			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	default:
+		// Two absolute paths that would not stat: a filesystem that may
+		// recover, so the comparison is asked again rather than remembered.
+		return false, fmt.Errorf("%w: %w: tmux session %s's home marker %q and this af home (%s) cannot both be examined, so af leaves it alone",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, home, ownHome)
+	}
+}
+
+// homeOwnershipRefusal is the seam callers use; see SetUnmarkedExecutorsForTest.
+var homeOwnershipRefusal = sessionOwnershipRefusal
+
+// SetUnmarkedExecutorsForTest makes the #8109 home check treat every session
+// reached through an executor isScripted accepts as unmarked (kept as ours),
+// without asking it. Test packages pass their mock-executor type: a mock scripts
+// no session environment, so it models an unmarked session, while a real
+// executor keeps the real check. The returned restore function must be called.
+func SetUnmarkedExecutorsForTest(isScripted func(cmd.Executor) bool) func() {
+	previous := homeOwnershipRefusal
+	homeOwnershipRefusal = func(cmdExec cmd.Executor, target, sanitizedName string) (bool, error) {
+		if isScripted(cmdExec) {
+			return true, nil
+		}
+		return sessionOwnershipRefusal(cmdExec, target, sanitizedName)
+	}
+	return func() { homeOwnershipRefusal = previous }
+}
+
+// sessionEnvMarker binds the query, response parser, and absence classifier to
+// one marker name so readers cannot accidentally classify a different variable.
+// socket pins the show-environment reads to a specific tmux server (empty =
+// ambient); see SessionHomeMarkerOnSocket for why doctor passes a recorded one.
 //
 // Bounded by tmuxCommandTimeout (#2099): CleanupSessions calls this once per
 // discovered session, so an unbounded stall on any one of them wedges the whole
@@ -191,15 +290,19 @@ func SessionEnvVar(cmdExec cmd.Executor, sanitizedName, varName string) (value s
 // fails, an unfiltered query is used only to prove that the session answered and
 // the named variable was absent. If neither query answers, ownership remains
 // unknown and cleanup decides whether the exact session has since vanished.
-func sessionHomeMarker(cmdExec cmd.Executor, sanitizedName string) (home string, present bool, err error) {
-	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerHome)
+func sessionEnvMarker(cmdExec cmd.Executor, sanitizedName, marker, socket string) (string, bool, error) {
+	return sessionEnvMarkerAt(cmdExec, ExactTarget(sanitizedName), sanitizedName, marker, socket)
 }
 
-// sessionEnvMarker binds the query, response parser, and absence classifier to
-// one marker name so readers cannot accidentally classify a different variable.
-func sessionEnvMarker(cmdExec cmd.Executor, sanitizedName, marker string) (string, bool, error) {
+// sessionEnvMarkerAt is sessionEnvMarker against an explicit tmux target: the
+// exact-name form for a name lookup, or a "$N" session id to read the
+// environment of one probed incarnation rather than whatever the name resolves
+// to by the time the command runs (#6258). sanitizedName only labels errors.
+// socket pins the show-environment reads to a specific tmux server (empty =
+// ambient); see SessionHomeMarkerOnSocket for why doctor passes a recorded one.
+func sessionEnvMarkerAt(cmdExec cmd.Executor, target, sanitizedName, marker, socket string) (string, bool, error) {
 	ctx, cancel := tmuxTimeoutContext()
-	out, markerErr := outputTmuxBoundedWith(ctx, cmdExec, "show-environment", "-t", exactTarget(sanitizedName), marker)
+	out, markerErr := outputTmuxBoundedWith(ctx, cmdExec, socketTmuxArgs(socket, "show-environment", "-t", target, marker)...)
 	markerTimedOut := ctx.Err() != nil
 	cancel()
 	if markerErr == nil {
@@ -228,7 +331,7 @@ func sessionEnvMarker(cmdExec cmd.Executor, sanitizedName, marker string) (strin
 	// session answered and the marker alone was absent. A generic targeted error
 	// never reaches this fallback, even if this second command would succeed.
 	allCtx, allCancel := tmuxTimeoutContext()
-	_, allErr := outputTmuxBoundedWith(allCtx, cmdExec, "show-environment", "-t", exactTarget(sanitizedName))
+	_, allErr := outputTmuxBoundedWith(allCtx, cmdExec, socketTmuxArgs(socket, "show-environment", "-t", target)...)
 	allTimedOut := allCtx.Err() != nil
 	allCancel()
 	if allErr == nil {
@@ -253,32 +356,61 @@ func missingSessionEnvMarker(err error, marker string) bool {
 }
 
 var (
-	newSessionEnvOnce      sync.Once
+	newSessionEnvMu        sync.Mutex
+	newSessionEnvCached    bool
 	newSessionEnvSupported bool
 )
 
-// tmuxSupportsNewSessionEnv probes `tmux -V` once per process. Unparseable
-// versions ("openbsd-7.4", exotic builds) conservatively report false.
+// resetNewSessionEnvProbeCache clears the cached `-e` support probe so the next
+// call re-probes `tmux -V`. Tests that install a tmux shim on PATH use this to
+// start from an unprobed state; production never calls it (the cache is valid
+// for the process lifetime once a probe succeeds).
+func resetNewSessionEnvProbeCache() {
+	newSessionEnvMu.Lock()
+	newSessionEnvCached = false
+	newSessionEnvSupported = false
+	newSessionEnvMu.Unlock()
+}
+
+// tmuxSupportsNewSessionEnv probes `tmux -V` and caches the answer for the
+// process lifetime — but only on SUCCESS. A transient probe failure (a one-shot
+// fork/exec error, a flaky wrapper script exiting nonzero on a single
+// invocation) is NOT cached: the next call re-probes, so a recovered tmux is
+// picked up instead of permanently downgrading the daemon to "tmux < 3.2".
+// Unparseable versions ("openbsd-7.4", exotic builds) are a successful probe
+// that conservatively reports false, and ARE cached — the version is
+// deterministic, not transient.
+//
+// This mirrors the sibling tmuxSupportsNoStart probe in server_scope_linux.go,
+// which deliberately avoids caching on error for the same reason
+// (TestNoStartProbeFailureDoesNotDowngradeAndIsRetried pins that intent there).
+// The earlier sync.Once here latched false on any error, permanently blinding
+// cleanup, adoption, orphan reaping, and doctor to every session created after
+// a single hiccup.
 //
 // Bounded like every other tmux command in this package (#2099), though the
 // hazard here is narrower and worth naming honestly: `tmux -V` is answered by the
 // CLIENT and never contacts the server, so a wedged SERVER — the failure mode
 // #2099/#2105 are about — cannot stall it. What can is a hanging tmux BINARY (a
 // wrapper script, a stalled network filesystem holding the executable). That is
-// defensive rather than reproduced, but the blast radius justifies the three
-// lines: this sits behind a sync.Once on the session-CREATE path, so a single
-// hang would wedge session creation for the entire process lifetime and every
-// later caller would block on the Once rather than retry.
+// defensive rather than reproduced, but the blast radius justifies the bound:
+// without it a single hang would wedge session creation for the entire process
+// lifetime and every later caller would block on the mutex rather than retry.
 func tmuxSupportsNewSessionEnv() bool {
-	newSessionEnvOnce.Do(func() {
-		ctx, cancel := tmuxTimeoutContext()
-		defer cancel()
-		out, err := outputTmuxBoundedWith(ctx, cmd.MakeExecutor(), "-V")
-		if err != nil {
-			return
-		}
-		newSessionEnvSupported = versionSupportsNewSessionEnv(strings.TrimSpace(string(out)))
-	})
+	newSessionEnvMu.Lock()
+	defer newSessionEnvMu.Unlock()
+	if newSessionEnvCached {
+		return newSessionEnvSupported
+	}
+	ctx, cancel := tmuxTimeoutContext()
+	defer cancel()
+	out, err := outputTmuxBoundedWith(ctx, cmd.MakeExecutor(), "-V")
+	if err != nil {
+		log.WarningLog.Printf("tmux -V probe failed; ancestry env markers disabled until a successful probe: %v", err)
+		return false
+	}
+	newSessionEnvSupported = versionSupportsNewSessionEnv(strings.TrimSpace(string(out)))
+	newSessionEnvCached = true
 	return newSessionEnvSupported
 }
 

@@ -15,10 +15,39 @@ import (
 // call. withDaemonHTTP re-sends a request whose reply was lost, which is safe
 // only for a read; a mutation must use withDaemonHTTPMutation (#4820).
 var readWrapperMethods = map[string]bool{
-	"SnapshotWithAlarms": true,
-	"PreviewSnapshot":    true,
-	"ListAccounts":       true,
-	"ListBackends":       true,
+	"SnapshotWithAlarms":    true,
+	"SnapshotWithAlarmsCtx": true,
+	"PreviewSnapshot":       true,
+	"ListAccounts":          true,
+	"ListBackends":          true,
+	// CheckSessionMove (#8656) is a move's admission without the move: it takes
+	// no session lock and writes nothing (daemon/move_check.go). Its sandbox
+	// calls measure only — the workspace facts, and the conversation with
+	// metadataOnly — and the local probe (move.CheckMovable) writes no bundle
+	// and no ref, so a replayed request asks again and changes nothing.
+	"CheckSessionMove": true,
+	"ListPrograms":     true,
+	// WorkspaceFacts runs git status / rev-list / for-each-ref over the session's
+	// workspace and counts: no side effects, so a replayed request measures again
+	// (#5571 W8.2).
+	"WorkspaceFacts": true,
+	// Health is GET /v1/health: the daemon's Ping snapshot, read-only. The web
+	// listener notice polls it (#6386).
+	"Health": true,
+	// The `af ask` reads behind the TUI's answer form (#8448): ListQuestions
+	// changes nothing, and GetQuestion marks an answer handled only for the
+	// question's asker (idempotently) — the TUI reads as the addressee, whose
+	// reads mark nothing, and it never sends a wait.
+	"ListQuestions": true,
+	"GetQuestion":   true,
+	// The proposal picker's catalog (#8449 TP-8): ListProposals reads the
+	// project's proposal store and changes nothing.
+	"ListProposals": true,
+	// The read-only Docs view's reads (#8449 TP-9): GetProposal changes
+	// nothing, and ReadProposalDoc at most commits an on-disk edit it finds
+	// uncommitted — a replay finds it committed and does nothing more.
+	"GetProposal":     true,
+	"ReadProposalDoc": true,
 }
 
 // TestReadWrapperCallsOnlyReads parses the package's production source and

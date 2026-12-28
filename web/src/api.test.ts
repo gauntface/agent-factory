@@ -15,11 +15,15 @@ import {
   type CreateSessionInput,
   createTab,
   errorText,
+  fetchArchivedPage,
   fetchSessionSnapshot,
-  fetchPreviewOrigin,
+  fetchSessionsById,
+  fetchSnapshot,
   handoffSession,
   isMutationCommittedError,
   isMutationOutcomeUncertain,
+  isProjectReboundError,
+  PROJECT_REBOUND_ERROR_CODE,
   killSession,
   listBackends,
   listDirectory,
@@ -28,6 +32,8 @@ import {
   probeWebTab,
   reapConfigAssistant,
   registerProject,
+  registerProjectURL,
+  looksLikeGitURL,
   rebindProject,
   removeTask,
   renameTab,
@@ -39,24 +45,31 @@ import {
   triggerTask,
   updateTask,
 } from "./api.js";
+// Moved to the tab-origin chunk with the pool (#8816); its contract is unchanged.
+import { fetchPreviewOrigin } from "./tab_origin.js";
 import type { TaskData } from "./types.js";
 
 interface Captured {
   url: string;
   body: Record<string, unknown>;
   auth: string | undefined;
+  /** The X-AF-Client-Version header value (undefined if never set), captured so the
+   *  tolerant-decode opt-in can be pinned — see the "marks every request" tests. */
+  clientVersion: string | undefined;
   calls: number;
 }
 
 // Stubs global.fetch, capturing the last request (and a call count) and returning a
 // 200 {data,error} envelope. Returns the capture box the test asserts against.
 function stubFetch(): Captured {
-  const cap: Captured = { url: "", body: {}, auth: undefined, calls: 0 };
+  const cap: Captured = { url: "", body: {}, auth: undefined, clientVersion: undefined, calls: 0 };
   (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit): Promise<Response> => {
     cap.calls += 1;
     cap.url = url;
     cap.body = JSON.parse(String(init.body));
-    cap.auth = (init.headers as Record<string, string>).Authorization;
+    const h = init.headers as Record<string, string>;
+    cap.auth = h.Authorization;
+    cap.clientVersion = h["X-AF-Client-Version"];
     return {
       ok: true,
       status: 200,
@@ -76,6 +89,57 @@ function stubFetch(): Captured {
 
 afterEach(() => {
   delete (globalThis as { fetch?: unknown }).fetch;
+});
+
+// --- X-AF-Client-Version: opts the browser into the daemon's tolerant decode -------
+//
+// The daemon decodes a header-less body with DisallowUnknownFields and rejects an
+// additive field it does not declare (`unknown field "<name>"`, #1273), so without
+// this header a newer SPA against an older daemon fails on every Snapshot that carries
+// `lazy_archive`/`statuses`/`ids` — the additive fallback the rest of this file's
+// comments presuppose. The header's PRESENCE is the discriminator; the value is
+// a constant.
+
+test("af() marks every request as an af client via X-AF-Client-Version", async () => {
+  const cap = stubFetch();
+  await fetchSnapshot("tok");
+  assert.equal(cap.clientVersion, "web",
+    "af() must send X-AF-Client-Version so the daemon uses its tolerant decoder, not DisallowUnknownFields");
+  assert.equal(cap.url, "/v1/Snapshot");
+  assert.equal(cap.auth, "Bearer tok");
+});
+
+test("af() sends X-AF-Client-Version on the additive Snapshot-family calls that rely on tolerant decode", async () => {
+  // `/v1/Snapshot` is the route the bug is on: fetchSessionSnapshot sends
+  // `lazy_archive`, fetchArchivedPage sends `statuses`/`newest_first`/`limit`/`before`/
+  // `project_path`, and fetchSessionsById sends `ids` — all additive, all 400 fodder
+  // under strict decode against a pre-#6199 daemon. Each must carry the header.
+  for (const call of [
+    () => fetchSessionSnapshot("tok"),
+    () => fetchArchivedPage("tok", { project: null, before: null }),
+  ]) {
+    const cap = stubFetch();
+    await call();
+    assert.equal(cap.clientVersion, "web",
+      `${cap.url} must send X-AF-Client-Version so its additive fields degrade, not 400`);
+  }
+  const cap = stubFetch();
+  await fetchSessionsById("tok", ["id-1", "id-2"]);
+  assert.equal(cap.clientVersion, "web",
+    "/v1/Snapshot (by id) must send X-AF-Client-Version so `ids` is tolerated by an older daemon");
+  assert.deepEqual(cap.body.ids, ["id-1", "id-2"]);
+});
+
+test("af() sends X-AF-Client-Version even when no token is set (loopback sentinel)", async () => {
+  // An empty token sends no Authorization (the #1696 sentinel), but the version header
+  // still rides along — a token is orthogonal to which decoder the daemon uses, and a
+  // loopback browser talking to a pre-#6199 daemon needs the tolerant path just as
+  // much as an authed one.
+  const cap = stubFetch();
+  await fetchSnapshot("");
+  assert.equal(cap.clientVersion, "web",
+    "af() must send X-AF-Client-Version on the no-token path too");
+  assert.equal(cap.auth, undefined, "the empty-token sentinel still sends no Authorization");
 });
 
 test("Snapshot carries daemon identity and lifecycle admission timing with its rows", async () => {
@@ -98,6 +162,36 @@ test("Snapshot carries daemon identity and lifecycle admission timing with its r
   assert.equal(snapshot.operationLockTimeoutMs, 30_000);
   assert.equal(snapshot.operationClockMs, 12_345);
   assert.equal(snapshot.daemonBootId, "daemon-a");
+  // A healthy daemon omits skipped_repos (omitempty on the Go side), so the web
+  // decodes nothing here — no incompleteness notice. Guards the happy path against
+  // a regression that would render a spurious "sessions hidden" banner (#4742).
+  assert.deepEqual(snapshot.skippedRepos, undefined);
+});
+
+test("Snapshot carries the daemon's startup-skipped repos so the rail can surface them (#4742)", async () => {
+  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      data: {
+        instances: [{ id: "survivor" }],
+        skipped_repos: [
+          { repo_id: "abc123", reason: "corrupted-instances-json" },
+          { repo_id: "def456", reason: "rows-failed-to-load", failed_rows: 3 },
+        ],
+      },
+      error: null,
+    }),
+  }) as unknown as Response;
+  const snapshot = await fetchSessionSnapshot("tok");
+  // The incompleteness channel must be plumbed through verbatim: the rail renders
+  // its notice from these, and the daemon's reason codes are the contract. Before
+  // the fix the web decoded only `instances` and silently dropped the skip set.
+  assert.equal(snapshot.sessions[0]?.id, "survivor");
+  assert.equal(snapshot.skippedRepos?.length, 2);
+  assert.deepEqual(snapshot.skippedRepos?.[0], { repo_id: "abc123", reason: "corrupted-instances-json" });
+  assert.deepEqual(snapshot.skippedRepos?.[1], { repo_id: "def456", reason: "rows-failed-to-load", failed_rows: 3 });
 });
 
 // The backend-on-create contract (#1933). The daemon already accepted `backend`;
@@ -118,6 +212,16 @@ for (const backend of ["local", "docker", "ssh", "hook"]) {
     assert.equal(cap.body.repo_path, "/repos/af");
   });
 }
+
+test("createSession sends a listed-host row as `host` and no backend", async () => {
+  // A host pick IS the ssh placement (#5571 W6.3): the daemon refuses a host paired
+  // with any other backend, so the web must send the name alone.
+  const cap = stubFetch();
+  await createSession(createInput({ backend: "host:box1" }), "tok");
+
+  assert.equal(cap.body.host, "box1");
+  assert.equal("backend" in cap.body, false, "the host: prefix is a UI encoding and must never reach the daemon as a backend");
+});
 
 test("createSession omits backend entirely when the user chose the repo default", async () => {
   // This is the subtle half. Sending "local" here would look equivalent and is
@@ -177,9 +281,31 @@ test("a scoped create carries a name and nothing else new", async () => {
 
   assert.deepEqual(
     Object.keys(cap.body).sort(),
-    ["account", "program", "prompt", "repo_path", "title_base"],
+    ["account", "program", "prompt", "repo_path", "title_base", "validate_first"],
     "the account field adds a name to the request and nothing that could carry a secret",
   );
+});
+
+// #6404: the web create asks the daemon to refuse a missing agent before it
+// creates anything, the same check `af sessions create` and the TUI run.
+test("createSession asks the daemon to validate before creating", async () => {
+  const cap = stubFetch();
+  await createSession(createInput(), "tok");
+  assert.equal(cap.body.validate_first, true);
+});
+
+// The checkout-on-create contract (#8449): `af sessions create --here`.
+test("createSession sends in_place only when the user asks for the project checkout", async () => {
+  const on = stubFetch();
+  await createSession(createInput({ inPlace: true }), "tok");
+  assert.equal(on.body.in_place, true, "the checkout option must reach the daemon as in_place, as --here does");
+  assert.equal("backend" in on.body, false, "the option picks no backend: the repo's config still decides, as with --here");
+
+  for (const inPlace of [false, undefined]) {
+    const off = stubFetch();
+    await createSession(createInput({ inPlace }), "tok");
+    assert.equal("in_place" in off.body, false, "an untouched option must send no in_place key");
+  }
 });
 
 test("listBackends asks the daemon for the picked repo's catalog", async () => {
@@ -203,6 +329,31 @@ test("resumeFromLimit posts the stable id, so a duplicate title cannot misroute 
   assert.equal(cap.body.id, "id-repoB", "the daemon resolves by id first");
   assert.equal(cap.body.title, "feature", "the title still rides along for the event and the title-only fallback");
   assert.equal(cap.body.repo_id, "", "an all-repos web client scopes by id, not repo");
+});
+
+test("resumeFromLimit resolves the queue note for a committed handoff transfer", async () => {
+  // A startup-unknown handoff at its limit: the daemon transfers the mission
+  // into the stored prompt (the scheduled limit retry owns it), restarts
+  // nothing, and answers ok:true with a queue reason. The click must surface
+  // that note, not read the committed transfer as a failure (#6928 review MED).
+  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> =>
+    ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: async () => ({
+        data: {
+          ok: true,
+          reason: "the pending mission was queued — resume the session (the c key, or 'af sessions retry-limit') to send it; automatic retry is off",
+        },
+        error: null,
+      }),
+    }) as unknown as Response;
+
+  assert.equal(
+    await resumeFromLimit("id-repoB", "feature", "tok"),
+    "the pending mission was queued — resume the session (the c key, or 'af sessions retry-limit') to send it; automatic retry is off",
+  );
 });
 
 test("resumeFromLimit rejects the daemon's no-op outcome", async () => {
@@ -244,6 +395,39 @@ test("resumeFromLimit surfaces a successful response's committed settlement warn
   assert.equal(err.status, 200);
   assert.equal(err.code, "mutation_committed");
   assert.match(err.message, /settlement pending/);
+  assert.equal(isMutationCommittedError(err), true);
+});
+
+test("resumeFromLimit surfaces a not-performed resume's committed rebuild warning, not the generic no-op reason", async () => {
+  // The respawn-rebuilt-then-failed path (daemon/limit.go) returns ok:false with a
+  // committed mutation warning: the rebuild mutated durable state even though the
+  // resume did not complete. The web must surface that committed warning rather
+  // than the ok:false "another operation owns its retry" reason, which would hide
+  // an unsafe-to-repeat committed mutation behind a generic retryable no-op.
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      data: {
+        ok: false,
+        reason: "the session changed or another operation owns its retry",
+        code: "mutation_committed",
+        warning: "re-spawn for \"feature\" failed: the worktree at /repo/feature was rebuilt before the failure; the rebuilt state is recorded — retry the resume",
+      },
+      error: null,
+    }),
+  });
+
+  const err = await resumeFromLimit("id-repoB", "feature", "tok").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError, "a committed mutation must surface as ApiError, not a plain Error");
+  assert.equal(err.status, 200);
+  assert.equal(err.code, "mutation_committed");
+  assert.match(err.message, /was rebuilt before the failure/);
+  assert.doesNotMatch(err.message, /another operation owns/);
   assert.equal(isMutationCommittedError(err), true);
 });
 
@@ -524,6 +708,24 @@ test("triggerTask / removeTask post the stable id", async () => {
   assert.equal(cap.body.id, "t-abc123");
 });
 
+test("triggerTask surfaces a committed run's warning instead of plain success (#5762)", async () => {
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      data: { ok: true, code: "mutation_committed", warning: "session created, but its start could not be confirmed" },
+      error: null,
+    }),
+  });
+  const err = await triggerTask(displayedTask(), "tok").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError, "a committed run must reject, not resolve as success");
+  assert.equal(isMutationCommittedError(err), true);
+  assert.match((err as ApiError).message, /start could not be confirmed/);
+});
+
 test("task mutations pin the displayed record's project binding (#3230)", async () => {
   const cap = stubFetch();
   const pinned = { enforce: true, project_path: "/repo/one" };
@@ -718,6 +920,64 @@ for (const echoed of ["", "work"]) {
     assert.doesNotMatch(err.message, /ambient identity/);
   });
 }
+
+test("handoffSession surfaces an off-box indeterminate swap's warning without the older-daemon mismatch", async () => {
+  // The daemon's committed off-box indeterminate shape (#5945): the swap's
+  // host response was lost, so the daemon asserts NEITHER account, leaves the
+  // row fenced, and reports its own accurate warning. The client must surface
+  // that warning alone — not append the "older daemon did not honor the
+  // requested account" diagnosis, which is false here (the daemon served
+  // HandoffSessionV2 and tried the account; the outcome is unknown, not
+  // refused) and contradicts the daemon's warning in the same message.
+  const warning = 'handing "worker" off to account "personal": the host\'s account could not be established after the swap: the account scope on the host is in an unknown state (the call failed: context deadline exceeded) — the row stays fenced until a daemon restart reconciles the swap or `af sessions kill worker` removes it; no other verb lifts this fence (#7797)';
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      // handoffAccountOffBox returns a zero response: no from, to or to_account.
+      data: { ok: true, code: "mutation_committed", warning },
+      error: null,
+    }),
+  });
+
+  const err = await handoffSession("id", "worker", "claude", "tok", "personal").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.status, 200);
+  assert.equal(err.code, "mutation_committed");
+  assert.equal(isMutationCommittedError(err), true);
+  assert.equal(err.message, warning);
+  assert.doesNotMatch(err.message, /did not honor the requested account/);
+  assert.doesNotMatch(err.message, /older daemon/);
+  assert.doesNotMatch(err.message, /resulting credential identity is unknown/);
+  assert.doesNotMatch(err.message, /runtime was already restarted/);
+});
+
+test("handoffSession keeps the account mismatch on a committed warning that names a swap", async () => {
+  // A response that names a swap but not the requested account is still the
+  // mismatch, warning or not; only a response naming no swap asserts nothing.
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      data: { ok: true, from: "claude", to: "claude", code: "mutation_committed", warning: "pending settlement" },
+      error: null,
+    }),
+  });
+
+  const err = await handoffSession("id", "worker", "claude", "tok", "personal").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.code, "mutation_committed");
+  assert.match(err.message, /pending settlement/);
+  assert.match(err.message, /did not honor the requested account/);
+});
 
 test("restoreSession surfaces a successful response's durable archive warning", async () => {
   stubFetchResponse({
@@ -1026,6 +1286,67 @@ test("registerProject surfaces a non-git path error for inline display", async (
   assert.doesNotMatch(errorText(err), /Login failed/);
 });
 
+// --- registerProjectURL + looksLikeGitURL: add-project by git URL --------------
+//
+// W9.10 / project.add.url: the same RegisterProject RPC's `url` half — the
+// daemon clones on ITS host and registers the checkout. looksLikeGitURL is the
+// ROUTING mirror of internal/projectclone.LooksLikeURL (which picks `url` vs
+// `path` on the CLI and TUI); the verdict stays the daemon's Validate, which is
+// why file:// still routes as a URL — it must reach the refusal that owns it.
+
+test("registerProjectURL sends the url field, not path, to RegisterProject", async () => {
+  const cap = stubFetch();
+  await registerProjectURL("https://github.com/owner/repo", "tok");
+  assert.ok(cap.url.endsWith("/v1/RegisterProject"), `posted to ${cap.url}`);
+  assert.equal(cap.body.url, "https://github.com/owner/repo");
+  assert.equal(cap.body.path, undefined, "exactly one of path/url is given — sending both is refused");
+  assert.equal(cap.auth, "Bearer tok");
+});
+
+test("registerProjectURL returns the daemon's registered project and surfaces its refusal", async () => {
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      data: {
+        ok: true,
+        project: {
+          id: "prj_00000000000000000000000000000000",
+          checkout_id: "chk_00000000000000000000000000000000",
+          root: "/daemon/projects/repo",
+          relative_root: ".",
+          path_exists: true,
+        },
+      },
+      error: null,
+    }),
+  });
+  const project = await registerProjectURL("git@github.com:owner/repo.git", "tok");
+  assert.equal(project.root, "/daemon/projects/repo");
+
+  stubFetchResponse({
+    ok: false,
+    status: 500,
+    statusText: "Internal Server Error",
+    json: async () => ({ data: null, error: { message: "project git URL must not embed a password" } }),
+  });
+  const err = await registerProjectURL("https://u:p@x/o/r", "tok").then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof ApiError);
+  assert.match(err.message, /must not embed a password/);
+});
+
+test("looksLikeGitURL mirrors the projectclone.LooksLikeURL routing table", () => {
+  // The Go table (internal/projectclone TestLooksLikeURLRoutesPathsAndURLs):
+  // every surface routes on the same rule so the same input cannot become a
+  // path on one surface and a clone on another.
+  for (const u of ["https://x/y", "file:///etc", "ssh://h/p", "git@github.com:o/r.git"]) {
+    assert.equal(looksLikeGitURL(u), true, u);
+  }
+  for (const p of [".", "./repo", "/srv/repo", "~/repo", "repo", "C:repo", "a:b"]) {
+    assert.equal(looksLikeGitURL(p), false, p);
+  }
+});
+
 // --- rebindProject: the web rebind affordance (project.rebind parity) ----------
 //
 // Same wire contract as registerProject: the path names a directory on the
@@ -1040,6 +1361,84 @@ test("rebindProject posts id + verbatim path to RebindProject", async () => {
   assert.equal(cap.body.id, "prj_0123456789abcdef0123456789abcdef");
   assert.equal(cap.body.path, "~/repos/moved", "the path is forwarded unchanged for the daemon to resolve");
   assert.equal(cap.auth, "Bearer tok");
+});
+
+test("rebindProject sends the observed pair as expected_root + expected_checkout_id", async () => {
+  const cap = stubFetch();
+  await rebindProject("prj_0123456789abcdef0123456789abcdef", "/new", "tok", "/old", "chk_observed");
+  assert.ok(
+    cap.url.endsWith("/v1/RebindProjectGuarded"),
+    `a guarded send hits the guarded route — the route is the capability check (#4888 review), posted to ${cap.url}`,
+  );
+  assert.equal(cap.body.expected_root, "/old", "the daemon compares the registry against the root the UI showed (#4822)");
+  assert.equal(
+    cap.body.expected_checkout_id,
+    "chk_observed",
+    "the checkout half is what catches a same-path reclone the root spelling cannot (#4822 spec)",
+  );
+});
+
+test("rebindProject omits the precondition when no pair was observed", async () => {
+  const cap = stubFetch();
+  await rebindProject("prj_0123456789abcdef0123456789abcdef", "/new", "tok");
+  assert.ok(!("expected_root" in cap.body), "no observed root sends no precondition, not an empty one");
+  assert.ok(
+    !("expected_checkout_id" in cap.body),
+    "no observed checkout sends no field — an empty one would be a guard that cannot hold",
+  );
+});
+
+test("a project_rebound refusal classifies as a definitive rebind conflict", async () => {
+  stubFetchResponse({
+    ok: false,
+    status: 409,
+    json: async () => ({
+      data: null,
+      error: { message: "project prj_A was rebound elsewhere", code: PROJECT_REBOUND_ERROR_CODE, daemon_rejected: true },
+    }),
+  });
+  const err = await rebindProject("prj_A", "/new", "tok", "/old").catch((e: unknown) => e);
+  assert.ok(isProjectReboundError(err), "the code identifies the conflict");
+  assert.equal(isMutationOutcomeUncertain(err), false, "a conflict is a refusal, not an unknown outcome");
+});
+
+test("rebindProject translates the guarded route's marked 404 into the upgrade remedy", async () => {
+  stubFetchResponse({
+    ok: false,
+    status: 404,
+    statusText: "Not Found",
+    json: async () => ({
+      data: null,
+      error: { message: 'unknown route "/v1/RebindProjectGuarded"', daemon_rejected: true },
+    }),
+  });
+  const err = await rebindProject("prj_A", "/new", "tok", "/old").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.status, 404);
+  assert.equal(err.daemonRejected, true, "the absent route proves no guarded handler ran");
+  assert.match(err.message, /predates guarded rebinds/);
+  assert.match(err.message, /upgrade it, or rebind from the daemon host/);
+});
+
+test("rebindProject keeps an unmarked 404 unconfirmed rather than unsupported", async () => {
+  stubFetchResponse({
+    ok: false,
+    status: 404,
+    statusText: "Not Found",
+    json: async () => ({ data: null, error: { message: "proxy could not read the upstream response" } }),
+  });
+  const err = await rebindProject("prj_A", "/new", "tok", "/old").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.status, 404);
+  assert.equal(err.daemonRejected, false);
+  assert.equal(isMutationOutcomeUncertain(err), true, "an intermediary's 404 never claims route absence");
+  assert.doesNotMatch(err.message, /predates guarded rebinds/);
 });
 
 test("rebindProject returns the rebound project", async () => {
@@ -1173,16 +1572,22 @@ test("reapConfigAssistant issues a DELETE to /v1/config-assistant with the beare
   let method = "";
   let url = "";
   let auth: string | undefined;
+  let contentType: string | undefined;
+  let body: unknown;
   (globalThis as { fetch: unknown }).fetch = async (u: string, init: RequestInit): Promise<Response> => {
     method = String(init.method);
     url = u;
     auth = (init.headers as Record<string, string>).Authorization;
+    contentType = (init.headers as Record<string, string>)["Content-Type"];
+    body = init.body;
     return { ok: true, status: 200, statusText: "OK", json: async () => ({ data: {}, error: null }) } as unknown as Response;
   };
   await reapConfigAssistant("tok-2");
   assert.equal(method, "DELETE");
   assert.equal(url, "/v1/config-assistant");
   assert.equal(auth, "Bearer tok-2");
+  assert.equal(contentType, "application/json", "the daemon's TCP listener refuses an untyped DELETE");
+  assert.equal(body, "{}");
 });
 
 test("reapConfigAssistant throws ApiError on a non-2xx so a caller that cares can see it", async () => {
@@ -1403,4 +1808,21 @@ test("handoffSession sends an operator-selected account with optional agent", as
  await handoffSession("id", "feature", "", "tok", "personal");
  assert.equal(cap.body.account, "personal");
  assert.equal(cap.body.to, "");
+});
+
+
+// #8906: a lazy chunk bundles its own api.ts, so its ApiError is another class.
+// The shell's predicates must classify it by status and code, not instanceof.
+test("an ApiError from a lazy chunk's copy of api.ts classifies like the shell's", async () => {
+  const { isApiError, isMutationCommittedError, isMutationOutcomeUncertain, shouldForgetToken, MUTATION_COMMITTED_ERROR_CODE } = await import("./api.js");
+  class ChunkApiError extends Error {
+    constructor(readonly status: number, message: string, readonly code = "", readonly daemonRejected = false) { super(message); }
+  }
+  const committed = new ChunkApiError(500, "committed", MUTATION_COMMITTED_ERROR_CODE);
+  assert.equal(isApiError(committed), true);
+  assert.equal(isMutationCommittedError(committed), true);
+  assert.equal(isMutationOutcomeUncertain(new ChunkApiError(409, "refused", "", true)), false);
+  assert.equal(shouldForgetToken(new ChunkApiError(401, "no")), true);
+  assert.equal(isApiError(new Error("plain")), false);
+  assert.equal(isApiError({ status: 500, code: "", daemonRejected: false }), false);
 });

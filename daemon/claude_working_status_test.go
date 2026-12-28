@@ -22,6 +22,20 @@ const (
 		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents\n"
 )
 
+// The limit check runs before the working check, so a usage-limit banner wins
+// even if the working chrome is still on screen.
+func TestRefreshStatuses_ClaudeUsageLimitBeatsWorkingChrome(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	pane := "  ⎿  " + claudeLimitBanner + ".\n" + claudePaneWorking
+	backend := &stillPaneBackend{FakeBackend: session.NewFakeBackend(), content: pane}
+	inst := registerStarted(t, manager, repoID, repoPath, "clauding", backend, true, session.Running)
+
+	manager.RefreshStatuses()
+	if got := inst.GetLiveness(); got != session.LiveLimitReached {
+		t.Fatalf("liveness = %v, want LiveLimitReached", got)
+	}
+}
+
 func TestRefreshStatuses_ClaudeWorkingBehindStillPaneStaysRunning(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	backend := &stillPaneBackend{FakeBackend: session.NewFakeBackend(), content: claudePaneWorking}
@@ -39,7 +53,6 @@ func TestRefreshStatuses_ClaudeWorkingBehindStillPaneStaysRunning(t *testing.T) 
 	if got := inst.GetLiveness(); got != session.LiveReady {
 		t.Fatalf("post-turn liveness = %v, want LiveReady", got)
 	}
-	if got := persistedLiveness(t, repoID, "clauding"); got != session.LiveReady {
-		t.Fatalf("persisted liveness = %v, want LiveReady", got)
-	}
+	// A plain running↔ready flip is published but not written (#6976);
+	// readers ask the daemon, and the row's next write carries it.
 }

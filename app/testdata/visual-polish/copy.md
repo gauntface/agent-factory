@@ -12,7 +12,7 @@
 | ui/tab_pane.go | No sessions yet — press n to create one. | 40 | No sessions · n to create one. | 30 |
 | ui/tab_pane.go | VS Code tab — view in the web UI ⏎  ⏎ The editor opens this session's worktree. A terminal can't render it. | 103 | Open this VS Code tab in the web UI. | 36 |
 | ui/tab_pane.go | Press Enter to open a terminal on the remote machine. | 53 | Enter to open a remote terminal. | 32 |
-| ui/tab_pane.go | Terminal tab not available for remote sessions. ⏎ Configure remote_hooks.terminal_cmd to enable it. ⏎ Use the Agent tab to see session output. | 138 | Set remote_hooks.terminal_cmd for a remote terminal. ⏎ Use the Agent tab for output. | 82 |
+| ui/tab_pane.go | Terminal tab not available for remote sessions. ⏎ Configure remote_hooks.terminal_cmd to enable it. ⏎ Use the Agent tab to see session output. | 138 | This tab streams from the sandbox. ⏎ Select the Agent tab for session output. | 80 |
 | ui/tabbed_window.go |  %s · %s · Preview  | 19 |  %s · %s · preview  | 19 |
 | ui/tabbed_window.go |  · Keyboard  | 12 |  · keyboard  | 12 |
 | ui/tabbed_window.go |  No session selected  | 21 |  Select a session  | 18 |
@@ -30,7 +30,7 @@
 | app/help.go | While naming a new session: pick its agent / initial prompt / backend / account | 79 | New session: agent · prompt · backend · account | 47 |
 | app/help.go | Switch to another project (repo) in place | 41 | Switch projects | 15 |
 | app/help.go | Manage tasks (n inside the manager creates one, r runs one) | 59 | Manage tasks · n create · r run | 31 |
-| app/help.go | Kill (delete) the selected session | 34 | Delete session · its af-owned worktree and branch are removed | 61 |
+| app/help.go | Kill (delete) the selected session | 34 | Delete session · af-owned worktree and branch go too | 52 |
 | app/help.go | Archive the selected live session | 33 | Archive locally · sandboxes publish work first | 46 |
 | app/help.go | Restore the selected archived / lost / dead session | 51 | Restore · reconnect or recover; absent sandboxes use last push | 62 |
 | app/help.go | Retry a session blocked at a usage limit (re-spawn + resume) | 60 | Resume after a usage limit | 26 |
@@ -78,7 +78,7 @@
 | api/sessions_lifecycle.go | Archive is the default way to finish with a session: tear down its tmux ⏎ and move its git worktree out to the global archive directory | 133 | Archive keeps a session restorable. Locally, stop its terminals ⏎ and move its owned git worktree to the global archive directory | 127 |
 | app/handle_tabs.go | VS Code | 7 | VS Code (web UI) | 16 |
 | app/account_picker.go | Ambient identity (the agent's own login) | 40 | Use the agent's own login (no default configured) | 49 |
-| app/help.go |  | 0 | Hand off to another agent | 25 |
+| app/help.go |  | 0 | Hand off agent or backend | 25 |
 | app/help.go |  | 0 | Search sessions | 15 |
 | app/handle_actions.go | [!] Archive session '%s'? ⏎  ⏎ Its tmux is torn down and its worktree is moved out to the archive directory (branch + uncommitted changes preserved). Restore later with %s. | 168 | Archive session '%s'? ⏎  ⏎ Local: stop terminals and move the worktree to the archive. ⏎ Sandboxes: publish work, then remove the sandbox. ⏎ Restore with %s. | 149 |
 | app/restore_confirm.go | [!] Restore remote session '%s'? ⏎  ⏎ If its sandbox can't be reached, restore refuses to replace it because unreachability is not proof that it is gone. If the sandbox answers that its agent is gone, restore provisions a fresh one from the last pushed commit and discards any changes on the old sandbox that were never pushed. A reachable live sandbox just reconnects, losing nothing. | 381 | Restore sandbox session '%s'? ⏎  ⏎ Reconnects if live. A dead agent's sandbox is pushed first. ⏎ An absent sandbox is restored from its last pushed state — never-pushed changes are lost. ⏎ Restore refuses when reachability is uncertain. | 228 |

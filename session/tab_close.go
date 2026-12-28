@@ -1,6 +1,9 @@
 package session
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 // Closing one tab: the destructive tab verb. Where tab_arrange.go's rename and
 // reorder never touch tmux, a close ends a real process — and, since #1592 Phase
@@ -14,10 +17,129 @@ import "fmt"
 // same critical section. An ordinal resolved from an earlier snapshot is never
 // applied to the live roster (#2200).
 func (i *Instance) CloseTabByID(tabID string) error {
+	return i.closeTabByID(tabID, "", "")
+}
+
+// CloseTabByIDIfGen is CloseTabByID that closes only the INCARNATION gen names:
+// the generation is compared in the same critical section that removes the row,
+// so a close retried against a reused id can never take down a newer tab
+// between a check and the act (#5996). A mismatch is ErrTabGone — the
+// incarnation asked about no longer exists. An empty gen is an unconditional
+// close.
+func (i *Instance) CloseTabByIDIfGen(tabID, gen string) error {
+	return i.closeTabByID(tabID, gen, "")
+}
+
+// CloseTabByIDWithTmuxName is CloseTabByIDIfGen that also carries the sandbox
+// tmux session name the daemon's durable record holds for an off-box tab. A
+// restarted sandbox has no roster row and no in-memory teardown handle for the
+// id; the name lets the close path kill the surviving session by name the way
+// settleRetainedTeardown/killTabCleanupSession already do, so "no record of the
+// id" no longer false-confirms "gone".
+func (i *Instance) CloseTabByIDWithTmuxName(tabID, gen, tmuxName string) error {
+	return i.closeTabByID(tabID, gen, tmuxName)
+}
+
+func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 	i.mu.Lock()
 	idx, exists := i.tabIndexByIDLocked(tabID)
+	if exists && gen != "" && i.Tabs[idx].gen != gen {
+		exists = false
+	}
 	if !exists {
+		// Fence the name-based kill against tmux name reuse. The daemon-side
+		// durable record's TmuxName is safe to kill only when no live tab owns
+		// it: uniqueTabTmuxNameReserving reserves current tabs, pending local
+		// cleanup, and in-flight spawns, but not a name the sandbox already
+		// retired the handle for (a close whose response was lost). A newer tab
+		// can then reuse the freed name, and a retried close would terminate
+		// that newer tab's session — even on a generation mismatch, which also
+		// reaches this branch. A current roster tab holding the name means the
+		// original session is already gone and the live name belongs to a
+		// different tab we must not touch. An in-flight spawn that already
+		// claimed the name (tabSpawnClaims) has a session started but no roster
+		// row yet — AddShellTabWithID appends only after Start — so the roster
+		// scan alone would miss it. The name is also reserved in
+		// tabSpawnClaims for the span of the kill so a spawn cannot claim and
+		// start it between this scan (under i.mu) and the kill (outside i.mu);
+		// uniqueTabTmuxNameReserving consults tabSpawnClaims, so the reservation
+		// blocks exactly the reuse the scan would otherwise race.
+		//
+		// A concurrent retry whose RPC dropped while the sandbox handler kept
+		// running the first kill would see that reservation in tabSpawnClaims
+		// and mistake it for a spawn claim — answering ErrTabGone and causing
+		// the daemon to retire the durable record while the first kill is still
+		// unconfirmed. tabTeardownReservations distinguishes the teardown's own
+		// reservation from a spawn claim: the retry sees it and returns a
+		// retryable error so the daemon keeps the record until the first kill's
+		// result is known.
+		nameHeldByLiveTab := false
+		reservedName := false
+		if tmuxName != "" {
+			if i.tabTeardownReservations[tmuxName] {
+				i.mu.Unlock()
+				return fmt.Errorf("session %q tab id %q: teardown of the surviving tmux session %q is already in progress", i.Title, tabID, tmuxName)
+			}
+			if i.tabSpawnClaims[tmuxName] {
+				nameHeldByLiveTab = true
+			}
+			for _, t := range i.Tabs {
+				if t != nil && t.tmux != nil && t.tmux.SanitizedName() == tmuxName {
+					nameHeldByLiveTab = true
+					break
+				}
+			}
+			if !nameHeldByLiveTab {
+				if i.tabSpawnClaims == nil {
+					i.tabSpawnClaims = map[string]bool{}
+				}
+				i.tabSpawnClaims[tmuxName] = true
+				if i.tabTeardownReservations == nil {
+					i.tabTeardownReservations = map[string]bool{}
+				}
+				i.tabTeardownReservations[tmuxName] = true
+				reservedName = true
+			}
+		}
 		i.mu.Unlock()
+		defer func() {
+			if reservedName {
+				i.mu.Lock()
+				delete(i.tabSpawnClaims, tmuxName)
+				delete(i.tabTeardownReservations, tmuxName)
+				i.mu.Unlock()
+			}
+		}()
+		if gen != "" {
+			// A conditional close is the daemon's retry of an unconfirmed one.
+			// The row may be gone — or held by a newer incarnation under the
+			// same id — only because an earlier close removed it and then
+			// failed its teardown, leaving a retained handle: "gone" is not the
+			// truth until that handle is spent (#6022). The settle targets
+			// handles by their own tmux session name, which
+			// uniqueTabTmuxNameReserving reserves against reuse, so a newer
+			// incarnation under the same id holds a different session and is
+			// never touched (#6030).
+			if err := i.settleRetainedTeardown(tabID); err != nil {
+				return err
+			}
+		}
+		// A restarted sandbox has no in-memory handle (and no roster row) for a
+		// tab whose close was unconfirmed before the restart. The daemon's
+		// durable record carries the sandbox tmux session name so the fresh
+		// instance can still kill the survivor by name — the same exact-name
+		// binding settleRetainedTeardown/killTabCleanupSession spend for the
+		// in-memory handle. Killing an already-absent session succeeds (tmux
+		// Close is idempotent, #967), so a stale name is safe; a name that
+		// cannot be killed returns an error so the daemon keeps retrying
+		// instead of false-confirming the tab gone. The fence above skips the
+		// kill when a live roster tab owns the name, so a reused session is
+		// never terminated by a retried close.
+		if tmuxName != "" && !nameHeldByLiveTab {
+			if _, err := killTabCleanupSession(TabCleanupData{TmuxName: tmuxName}, false); err != nil {
+				return fmt.Errorf("session %q tab id %q: teardown of the surviving tmux session %q is still unconfirmed: %w", i.Title, tabID, tmuxName, err)
+			}
+		}
 		return fmt.Errorf("session %q tab id %q: %w", i.Title, tabID, ErrTabGone)
 	}
 	if idx == 0 {
@@ -25,33 +147,115 @@ func (i *Instance) CloseTabByID(tabID string) error {
 		return fmt.Errorf("the agent tab of session %q can't be closed: it is the session's own agent, pinned to the first slot — archive or kill the session instead", i.Title)
 	}
 	tab := i.removeTabLocked(idx)
+	handle, rh := i.stageCleanupLocked(tab)
+	i.dropAdoptedIntentsLocked(tabID)
 	i.mu.Unlock()
-	return i.closeRemovedTabRetainingCleanup(tab)
+	return i.settleRemovedTab(tab, handle, rh)
 }
 
-// closeRemovedTabRetainingCleanup is closeRemovedTab for the two variants with
-// no commit boundary of their own: it records a cleanup handle when teardown
-// leaves the tmux session unaccounted for.
-//
-// These variants cannot pre-stage the handle the way CloseTabByIDWithCommit
-// does, because they never persist — CreateTab's rollback reaches CloseTabByID
-// precisely BECAUSE its write just failed, so no handle could reach disk at that
-// moment anyway. Retaining it in memory is still strictly better than dropping
-// it: this daemon stops re-deriving the surviving session's name for a new tab,
-// and the next successful persist of the session carries the handle to disk
-// where the startup sweep can spend it.
-func (i *Instance) closeRemovedTabRetainingCleanup(tab *Tab) error {
-	err := i.closeRemovedTab(tab)
-	if err == nil {
-		return nil
+// teardownGate serializes teardown attempts for one tab id.
+type teardownGate struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockTeardown serializes teardown attempts for one tab: the close that removed
+// it, a conditional close retrying a failed teardown, and the startup sweep.
+// The reserved name and the pending-close record are released only by the
+// attempt that confirms the teardown, and only while it holds this gate, so a
+// slower or superseded attempt is never still running against a name another
+// attempt already freed for a new tab (#6030). Callers must not hold i.mu. The
+// returned func releases the gate; an empty id is not serialized.
+func (i *Instance) lockTeardown(tabID string) (unlock func()) {
+	if tabID == "" {
+		return func() {}
 	}
-	if handle, _ := stageTabCleanup(nil, tab); handle != nil {
+	i.mu.Lock()
+	if i.tabTeardown == nil {
+		i.tabTeardown = map[string]*teardownGate{}
+	}
+	g := i.tabTeardown[tabID]
+	if g == nil {
+		g = &teardownGate{}
+		i.tabTeardown[tabID] = g
+	}
+	g.refs++
+	i.mu.Unlock()
+	g.mu.Lock()
+	return func() {
+		g.mu.Unlock()
 		i.mu.Lock()
-		i.pendingTabCleanup = append(i.pendingTabCleanup, *handle)
+		if g.refs--; g.refs == 0 {
+			delete(i.tabTeardown, tabID)
+		}
+		i.mu.Unlock()
+	}
+}
+
+// settleRetainedTeardown re-attempts the teardown of every cleanup handle a
+// closed tab id still holds and retires the ones now confirmed. A nil return
+// means nothing for tabID remains; a non-nil one means a command may still be
+// running, so the caller must not report the tab as gone.
+func (i *Instance) settleRetainedTeardown(tabID string) error {
+	defer i.lockTeardown(tabID)()
+	var first error
+	for _, h := range i.PendingTabCleanup() {
+		if h.TabID != tabID {
+			continue
+		}
+		if _, err := killTabCleanupSession(h, false); err != nil {
+			if first == nil {
+				first = fmt.Errorf("session %q tab id %q: teardown of the closed tab is still unconfirmed: %w", i.Title, tabID, err)
+			}
+			continue
+		}
+		i.mu.Lock()
+		i.pendingTabCleanup = dropTabCleanup(i.pendingTabCleanup, &h)
 		i.touchLocked()
 		i.mu.Unlock()
 	}
-	return err
+	return first
+}
+
+// stageCleanupLocked records, in the SAME critical section that removes the tab,
+// the handle teardown will spend: the tmux session name for a local tab, the
+// stable id plus incarnation for an off-box one. Staging before teardown rather
+// than after its failure closes #5961: a create overlapping the close would
+// otherwise find the closing tab's still-live tmux name free and collide with it
+// (uniqueTabTmuxNameReserving reserves pending tokens). Caller holds i.mu.
+func (i *Instance) stageCleanupLocked(tab *Tab) (*TabCleanupData, *RemoteTabCleanupData) {
+	handle, staged := stageTabCleanup(i.pendingTabCleanup, tab)
+	i.pendingTabCleanup = staged
+	return handle, i.stageRemoteCloseLocked(tab)
+}
+
+// settleRemovedTab tears the removed tab down and retires its staged handles on
+// CONFIRMED teardown only. These variants cannot pre-persist the handle the way
+// CloseTabByIDWithCommit does (CreateTab's rollback reaches CloseTabByID
+// precisely BECAUSE its write failed), so the handle lives in memory until the
+// next successful persist carries it to disk.
+func (i *Instance) settleRemovedTab(tab *Tab, handle *TabCleanupData, rh *RemoteTabCleanupData) error {
+	defer i.lockTeardown(tab.ID)()
+	err := i.closeRemovedTab(tab)
+	if err != nil {
+		return err
+	}
+	i.mu.Lock()
+	i.retireCleanupLocked(handle, rh)
+	i.mu.Unlock()
+	return nil
+}
+
+// retireCleanupLocked drops confirmed-teardown handles. Caller holds i.mu.
+func (i *Instance) retireCleanupLocked(handle *TabCleanupData, rh *RemoteTabCleanupData) {
+	if handle != nil {
+		before := len(i.pendingTabCleanup)
+		i.pendingTabCleanup = dropTabCleanup(i.pendingTabCleanup, handle)
+		if len(i.pendingTabCleanup) != before {
+			i.touchLocked()
+		}
+	}
+	i.retireRemoteCloseLocked(rh)
 }
 
 // CommittedTabClose separates the durable roster decision from the best-effort
@@ -111,8 +315,7 @@ func (i *Instance) CloseTabByIDWithCommit(
 
 	updatedAt := i.UpdatedAt
 	tab := i.removeTabLocked(idx)
-	handle, staged := stageTabCleanup(i.pendingTabCleanup, tab)
-	i.pendingTabCleanup = staged
+	handle, rh := i.stageCleanupLocked(tab)
 	data := i.toInstanceDataLocked()
 	if err := commit(data); err != nil {
 		// Nothing can change the roster while i.mu is held, so reinserting at idx
@@ -124,26 +327,26 @@ func (i *Instance) CloseTabByIDWithCommit(
 		copy(i.Tabs[idx+1:], i.Tabs[idx:])
 		i.Tabs[idx] = tab
 		i.pendingTabCleanup = dropTabCleanup(i.pendingTabCleanup, handle)
+		i.retireRemoteCloseLocked(rh)
 		i.UpdatedAt = updatedAt
 		i.mu.Unlock()
 		return CommittedTabClose{}, err
 	}
+	i.dropAdoptedIntentsLocked(tabID)
 	i.mu.Unlock()
 
+	defer i.lockTeardown(tab.ID)()
 	teardownErr := i.closeRemovedTab(tab)
-	if teardownErr != nil || handle == nil {
-		// Unconfirmed: the handle stays, and the daemon's startup sweep owns the
-		// retry. Nothing to settle for a tmux-less tab either — it never staged one.
+	if teardownErr != nil || (handle == nil && rh == nil) {
+		// Unconfirmed: the handle stays, and the daemon's startup sweep (tmux) or
+		// status sweep (off-box) owns the retry. Nothing to settle for a tab that
+		// staged no handle either.
 		return CommittedTabClose{TeardownErr: teardownErr}, nil
 	}
 	// Confirmed dead. Retire the handle and hand the caller the projection that
 	// records the retirement.
 	i.mu.Lock()
-	before := len(i.pendingTabCleanup)
-	i.pendingTabCleanup = dropTabCleanup(i.pendingTabCleanup, handle)
-	if len(i.pendingTabCleanup) != before {
-		i.touchLocked()
-	}
+	i.retireCleanupLocked(handle, rh)
 	settled := i.toInstanceDataLocked()
 	i.mu.Unlock()
 	return CommittedTabClose{Settled: &settled}, nil
@@ -169,7 +372,7 @@ func stageTabCleanup(pending []TabCleanupData, tab *Tab) (*TabCleanupData, []Tab
 
 // dropTabCleanup removes handle from pending, matching on the tmux name rather
 // than the TabID. The name is what a retry actually targets, and it is the field
-// guaranteed unique across the list: uniqueTabTmuxName reserves pending tokens,
+// guaranteed unique across the list: uniqueTabTmuxNameReserving reserves pending tokens,
 // so no live tab and no other handle can hold the same session name. TabID is
 // carried for diagnostics and can be empty on a hand-edited or pre-#1738 record,
 // which would leave such an entry unretirable. Returns nil for an emptied list
@@ -229,7 +432,7 @@ func (i *Instance) closeRemovedTab(tab *Tab) error {
 	i.endTabPTYStream(tab.ID)
 
 	if tab.tmux == nil {
-		return nil
+		return i.closeOffBoxTab(tab)
 	}
 	// Pane state deliberately ignored: closing ONE tab touches no worktree, so
 	// nothing destructive follows an unknown here. (A Close that fails after the

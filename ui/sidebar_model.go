@@ -45,12 +45,10 @@ type SidebarItem struct {
 	ItemIndex int // index within the section's children (instances/tasks)
 	IsTab     bool
 	TabIndex  int // 0-based tab slot; meaningful only when IsTab
-	// IsRootSep marks the display-only hairline that demarcates the pinned root
-	// agent from the rest (#2513). It is its OWN item — never welded into a row —
-	// so the window math and mouse hit-zones account for its height; it carries
-	// ItemIndex -1 and is neither a nav stop nor an instance row (isInstanceRow),
-	// so every cursor/zone/selection loop skips it by construction.
-	IsRootSep bool
+	// Tree is the row's place in the session tree (#8899): its depth, and for
+	// a session row with sessions below it, how many and whether they are
+	// drawn. A tab row carries its session's mark.
+	Tree tree.TreeMark
 }
 
 // SidebarSection holds state for one collapsible section.
@@ -64,7 +62,7 @@ type SidebarSection struct {
 // row in either the Instances or Archived section (#1028). Both carry a
 // projection ItemIndex; the difference is only which folder they render under.
 func isInstanceRow(item SidebarItem) bool {
-	return !item.IsHeader && !item.IsRootSep && (item.Kind == SectionInstances || item.Kind == SectionArchived)
+	return !item.IsHeader && (item.Kind == SectionInstances || item.Kind == SectionArchived)
 }
 
 // partitionByArchived splits projection indices into live and archived (#1028).
@@ -135,6 +133,11 @@ type Sidebar struct {
 	sections     []SidebarSection
 	visibleItems []SidebarItem
 	selectedIdx  int
+	// rowInstances is the instance list visibleItems was built from, copied at
+	// that rebuild: every item's ItemIndex indexes it. The projection's own list
+	// can change before the next rebuild, so this is what names the row the
+	// cursor was on when syncFromStore decides where it goes next (#7229).
+	rowInstances []*session.Instance
 
 	// seenSig is the structure signature (structureSig) visibleItems was last
 	// derived from. The store is written directly by event-loop handlers
@@ -150,19 +153,31 @@ type Sidebar struct {
 	seenSig    string
 	seenSelSeq uint64
 
-	// treeCollapsed is the title of the display-selected instance whose tab
-	// children the user explicitly collapsed (h/←). Cleared when the selection
-	// moves to a different instance, so every newly selected instance starts
-	// auto-expanded (collapse-by-default applies to non-selected instances).
-	treeCollapsed string
+	// treeCollapsed is the display-selected instance whose tab children the
+	// user explicitly collapsed (h/←). Matched by SESSION identity (sameSession:
+	// the stable ID, pointer for a legacy id-less row) so a #765 same-title
+	// kill+recreate swap — which mints a new instance and ID carrying the old
+	// title — is detected and the override cleared, while a same-session pointer
+	// replacement (instanceStartedMsg swapping a disk-built copy, #5651) keeps
+	// the user's fold. Every newly selected instance starts auto-expanded
+	// (collapse-by-default applies to non-selected instances).
+	treeCollapsed *session.Instance
+
+	// treeOpen holds the session rows unfolded in the session tree (#8899),
+	// by stable id, for this run of the TUI; every parent starts folded.
+	// treeVer counts its changes for structureSig.
+	treeOpen map[string]bool
+	treeVer  int
 
 	// lastCursor* remember the identity of the last instance-section row the
 	// cursor rested on (tab -1 = the instance row itself). The reconcile's #969
 	// re-pin asserts only the instance; this memo restores the tab sub-selection
-	// too. Stable IDs carry same-session reorders; names cover the same-title
+	// too. lastCursorInst is matched by row identity (store.SameRow), which
+	// follows a same-title replacement but never the naming row's draft title
+	// (#7060). Stable IDs carry same-session reorders; names cover the same-title
 	// replacement domain plus agent/legacy ID-less tabs. Slot is only the final
 	// fallback when the older memo has no usable identity.
-	lastCursorTitle      string
+	lastCursorInst       *session.Instance
 	lastCursorInstanceID string
 	lastCursorTabID      string
 	lastCursorTabName    string
@@ -185,6 +200,25 @@ type Sidebar struct {
 	renderedStart, renderedEnd int
 	hasRendered                bool
 
+	// filter is the rail status filter (#8449 TP-2, sidebar_filter.go): the
+	// states whose rows the rail leaves out. Zero value hides nothing.
+	filter railFilter
+	// railPin is the archived row the cursor rests on, kept exempt from the
+	// filter because pushSelection never records an archived row as the store
+	// binding (it writes only live SectionInstances rows). SetSelectedInstance
+	// pins its target before the rebuilds that run while the store still
+	// selects the old row; afterCursorMove's maintainRailPin then keeps the
+	// pin on the archived row the cursor landed on until the cursor leaves it
+	// (or nil when the cursor is off archived rows), so a hidden archived pick
+	// survives the syncs the pick handler itself fires.
+	railPin *session.Instance
+	// railReleased is a store binding SetRailStatesShown took the exemption
+	// from (#8580): the cursor rested on a pinned archived row while the user
+	// switched off the state of the live row still bound behind it. The row
+	// leaves the rail but stays bound for the workspace; pushSelection clears
+	// the mark once the cursor binds a row again.
+	railReleased *session.Instance
+
 	// Rendering
 	renderer *tree.InstanceRenderer
 	height   int
@@ -195,6 +229,10 @@ type Sidebar struct {
 	// in the title chip so the rail always names which project is in view after
 	// an in-place project switch (#1461). Empty falls back to "Agent Factory".
 	projectName string
+	// projectColor is the active project's registry colour (#rrggbb), drawn
+	// as a swatch before projectName in the title chip (#8449 TP-11). Empty
+	// draws none.
+	projectColor string
 
 	// rect is the pane's screen rect (SetRect); zone registration needs the
 	// absolute origin, not just the size.
@@ -242,6 +280,15 @@ func (s *Sidebar) SetNamingPlaceholder(inst *session.Instance, text string) {
 	s.renderer.SetNamePlaceholder(inst, text)
 }
 
+// SetNamingTitleRejectedCheck threads the create form's armed predicate
+// (#8026) down to the row renderer: each paint asks whether the row is the
+// naming row with its refused title still armed for replace-on-type, and
+// marks it if so. The predicate reads the app's flag under its own guard, so
+// a render off the event loop stays race-free.
+func (s *Sidebar) SetNamingTitleRejectedCheck(f func(*session.Instance) bool) {
+	s.renderer.SetNamingTitleRejectedCheck(f)
+}
+
 // SetNowForTest replaces the session row renderer's wall clock. Production
 // leaves the clock installed by NewSidebar intact.
 func (s *Sidebar) SetNowForTest(now func() time.Time) {
@@ -284,11 +331,21 @@ func (s *Sidebar) Blur() { s.focused = false }
 // (#1461). Empty restores the default "Agent Factory" label.
 func (s *Sidebar) SetProjectName(name string) { s.projectName = name }
 
+// SetProjectColor sets the active project's colour, painted as a ■ swatch
+// beside the name in the title chip (#8449 TP-11). Empty, an invalid value, or
+// a colourless terminal (NO_COLOR) draws no swatch. The swatch only ever rides
+// a project name: the "Agent Factory" fallback chip never shows one.
+func (s *Sidebar) SetProjectColor(color string) { s.projectColor = color }
+
 // ProjectName returns the active project's display name set by SetProjectName
 // (empty in registry mode, where the title chip falls back to "Agent Factory").
 // Read-only accessor for tests that assert the sidebar chip follows a project
 // switch or, symmetrically, a delete-of-active-project re-scope that clears it.
 func (s *Sidebar) ProjectName() string { return s.projectName }
+
+// ProjectColor returns the colour set by SetProjectColor: a read-only accessor
+// for tests that assert the title chip's swatch follows the active project.
+func (s *Sidebar) ProjectColor() string { return s.projectColor }
 
 // HandleKey implements layout.Pane. Tree navigation stays routed through the
 // root model's global bindings in PR 4 (the keys also work when the workspace
@@ -320,19 +377,46 @@ func (s *Sidebar) structureSig() string {
 	// identifies the partition, so it catches both a single archive/restore and
 	// a same-count swap.
 	_, archived := partitionByArchived(s.proj.GetInstances())
-	return fmt.Sprintf("%d|%s|%d|%t|%s|%v",
-		s.proj.Version(), selTitle, slots, expandable, s.treeCollapsed, archived)
+	return fmt.Sprintf("%d|%s|%d|%t|%s|%v|%s|%s",
+		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived, s.railFilterSig(), s.treeSig())
 }
 
 // instanceExpanded reports whether inst's tab children are currently shown:
-// the display-selected instance auto-expands (matched by title so a #765
-// same-title swap keeps the subtree open) unless it is transient or the user
-// explicitly collapsed it. Everything else is collapsed — the keep-row-count-
-// manageable default for non-selected instances.
+// the display-selected instance auto-expands (matched by row identity,
+// store.SameRow, so a #765 same-title swap keeps the subtree open while a
+// session whose title the naming row merely spells does not, #7060) unless it
+// is transient or the user explicitly collapsed it. The collapse override is
+// keyed by session identity so a same-title kill+recreate swap (new ID) drops
+// it — the old session's fold cannot pass through to the replacement — while a
+// pointer swap of the same session keeps it. Everything else is collapsed — the
+// keep-row-count-manageable default for non-selected instances.
 func (s *Sidebar) instanceExpanded(inst *session.Instance) bool {
-	sel := s.proj.GetSelectedInstance()
-	if sel == nil || inst == nil || sel.Title != inst.Title {
+	if !s.proj.SameRow(s.proj.GetSelectedInstance(), inst) {
 		return false
 	}
-	return tree.Expandable(inst) && s.treeCollapsed != inst.Title
+	return tree.Expandable(inst) && !sameSession(s.treeCollapsed, inst)
+}
+
+// sameSession reports whether a and b are the same logical session: the same
+// pointer, or the same non-empty stable ID. A legacy pre-#1195 row carries ID ""
+// and is only ever its own pointer, so two id-less instances never match.
+func sameSession(a, b *session.Instance) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a == b || (a.ID != "" && a.ID == b.ID)
+}
+
+// collapsedKey is the structure-signature form of the collapse override: the
+// session identity, so a same-session pointer replacement does not look like a
+// structural change.
+func collapsedKey(inst *session.Instance) string {
+	switch {
+	case inst == nil:
+		return ""
+	case inst.ID != "":
+		return "id:" + inst.ID
+	default:
+		return fmt.Sprintf("%p", inst)
+	}
 }

@@ -28,6 +28,7 @@ test("a committed account handoff closes the stale modal and surfaces a confirme
       worktree: { repo_path: "/work/repo" },
     }),
     canHandoff: () => true,
+    captureModalInvoker: () => ({ actionLabel: null, header: false }),
     handoffModal: (_title: string, _agent: string, _recorded: string, callbacks: { onSubmit(to: string, account?: string): void }) => {
       submit = callbacks.onSubmit;
       return modalHandle;
@@ -41,7 +42,8 @@ test("a committed account handoff closes the stale modal and surfaces a confirme
     errorText: (error: Error) => error.message,
   };
   const code = ts.transpileModule(`
-    let token = "token", modal = null;
+    let token = "token", modal = null, modalGeneration = 0;
+    function loadSessionDialogs(open) { open({ handoffModal }); }
     function openModal(next) { modal = next; }
     function closeModal() { if (modal) modal.close(); modal = null; }
     ${handler}

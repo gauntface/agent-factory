@@ -95,11 +95,14 @@ func TestDerivationSeesLazyCobraSurface(t *testing.T) {
 // It reads what the web SENDS, which is not the same as what a user can DO. #1968
 // could not prove end-to-end that a working remote session is creatable from the
 // browser — provisioning was observed but the program-start timed out, cause
-// unresolved — so the inventory records session.create.opt.backend's web cell as
-// `partial`, not `yes`. `yes` needs someone to have created a working remote
-// session from a browser and said so. This is the package's oldest blind spot,
-// "reachable != user-settable" under Known blind spots: the derivation reads call
-// sites, not outcomes. #1936 is the same trap mirrored.
+// unresolved — so the inventory held session.create.opt.backend's web cell at
+// `partial`, not `yes`, until TestWebCreateSessionOnHookBackend
+// (integration/web_remote_hook_test.go) drove the browser's exact endpoints
+// through a working hook-backend create and the web-driver selftest submitted
+// the + New modal itself with hook selected (the modal-to-wire seam this
+// static derivation cannot see). This remains the package's oldest
+// blind spot class — "reachable != user-settable" under Known blind spots: the
+// derivation reads call sites, not outcomes. #1936 is the same trap mirrored.
 func TestDerivationSeesWebCreateOptions(t *testing.T) {
 	sent, unanalyzable := webCallBodyChecked(t, "CreateSession")
 	if len(unanalyzable) > 0 {
@@ -117,8 +120,13 @@ func TestDerivationSeesWebCreateOptions(t *testing.T) {
 			"`const body = {…}; body.backend = …` variable — if resolveWebBodyVar regressed the " +
 			"parser is blind again; if the feature was reverted, flip the inventory cell back.")
 	}
-	// Still not sent — the remaining half of the create-option gap.
-	for _, f := range []string{"force_remote", "in_place"} {
+	// #8449 landed: the checkout option sends in_place.
+	if !contains(sent, "in_place") {
+		t.Error("web CreateSession no longer sends `in_place` (#8449) — if the feature was " +
+			"reverted, flip session.create.opt.inplace's web cell back.")
+	}
+	// Still not sent — compatibility-only, reached through backend instead.
+	for _, f := range []string{"force_remote"} {
 		if contains(sent, f) {
 			t.Errorf("web CreateSession now sends %q — update session.create.opt.* and "+
 				"field_coverage.web_rpcs.CreateSession in the same change.", f)
@@ -170,9 +178,10 @@ func TestWebPromptParityNamesTheLiveTerminalTransport(t *testing.T) {
 //   - under-reporting: the TUI sets title/program/prompt/backend, so a
 //     walk that missed real usage would report them unreached and manufacture a
 //     false gap — including reporting #1933 as still open after it was fixed.
-//   - over-reporting: the TUI sets no in_place (session.create.opt.inplace, still
-//     open), so a walk that credited construction it never saw would report nothing
-//     unreached and hide a real gap.
+//   - over-reporting: the TUI sets no force_remote (compatibility-only, #4017)
+//     and no title_base, so a walk that credited construction it never saw would
+//     report nothing unreached and hide a real gap. in_place used to be this
+//     side's fixture until the naming form's checkout toggle closed it (#8449).
 func TestDerivationTracksTUICreateFieldUse(t *testing.T) {
 	use := deriveGoRequestUse(t, "tui")
 	typeUse := deriveTypeFieldUse(t, "tui")
@@ -183,8 +192,12 @@ func TestDerivationTracksTUICreateFieldUse(t *testing.T) {
 			"(expected app/session_control.go, startSessionThroughDaemon)")
 	}
 	unreached := unreachedFields(auditedRequests["CreateSessionRequest"], u, typeUse)
-	// --here has no TUI analogue; force_remote is compatibility-only (#4017).
-	for _, f := range []string{"in_place", "force_remote"} {
+	// force_remote is compatibility-only (#4017);
+	// title_base is deliberately unsent — the naming form refuses a collision
+	// in-form rather than letting the daemon auto-suffix, and the
+	// never-populated sessionStartRequest.TitleBase forward that used to
+	// fake this reach was removed.
+	for _, f := range []string{"force_remote", "title_base"} {
 		if !contains(unreached, f) {
 			t.Errorf("derivation says the TUI reaches CreateSession.%s, but sessionStartRequest "+
 				"has no such field. Either the gap was fixed (retire the fixture) or the AST "+
@@ -192,7 +205,7 @@ func TestDerivationTracksTUICreateFieldUse(t *testing.T) {
 		}
 	}
 	// Not blind: the TUI provably does set these.
-	for _, f := range []string{"program", "prompt", "backend"} {
+	for _, f := range []string{"program", "prompt", "backend", "in_place"} {
 		if contains(unreached, f) {
 			t.Errorf("derivation says the TUI never sets CreateSession.%s, but it does "+
 				"(app/session_control.go startSessionThroughDaemon) — the AST walk is "+
@@ -266,9 +279,9 @@ func TestDerivationTracksPreviewTabUse(t *testing.T) {
 //
 // #1935 landed for the web, and the CLI now sends the same project_path field.
 // The fixture therefore proves both positive paths — inline web values and
-// field-by-field CLI assignments — while retaining a negative control: the web
-// still does not send max_concurrent_runs. A walk that credits the wrapper as
-// every nested field would fail that live task.max-concurrent-runs assertion.
+// field-by-field CLI assignments — and pins the web's max_concurrent_runs reach
+// by value too (#4180 landed), so a walk that drops the inline literal cannot
+// silently under-credit a field the web really does send.
 func TestDerivationSeesNestedTaskUpdateFields(t *testing.T) {
 	paths := jsonFieldPaths(auditedRequests["UpdateTaskRequest"])
 	var nested []string
@@ -318,9 +331,14 @@ func TestDerivationSeesNestedTaskUpdateFields(t *testing.T) {
 				f, reach.Sites)
 		}
 	}
-	if reach.Fields["max_concurrent_runs"] {
-		t.Error("derivation says the web reaches TaskUpdate.max_concurrent_runs, but its " +
-			"task form never sends that field — the nested value walk is over-crediting.")
+	// #4180 landed the cap on the web: openEditTask sends max_concurrent_runs in
+	// the same inline literal the audit derives reach from. If it disappears the
+	// fix was reverted — flip task.max-concurrent-runs's web cell back to `no`
+	// and its verdict off parity.
+	if !reach.Fields["max_concurrent_runs"] {
+		t.Errorf("the web does not reach TaskUpdate.max_concurrent_runs by value (sites: %v) — "+
+			"#4180's edit call site must send it as an inline literal, or the coverage credit is fiction.",
+			reach.Sites)
 	}
 
 	// The CLI reaches the payload field-by-field (`patch.Name = …`), not as a

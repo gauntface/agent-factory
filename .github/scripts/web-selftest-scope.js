@@ -73,6 +73,29 @@ const SELFTEST_PATHS = [
   ".github/scripts/web-selftest-scope.js",
 ];
 
+// The pull_request scope of the web selftest (#8523). On a PR the suite runs
+// only when the diff touches the web client or its own harness — not on every
+// Go change the way SELFTEST_PATHS does on master, which is what the
+// throughput decision (2026-10-27) took off PRs. Until #8523 a PR never ran it
+// at all, so #8522 (web/** only) merged an empty panel between the terminal
+// header and host that broke the #2224/#3981 layout check, and master went red.
+// web/** is the SPA, its committed bundle and the specs; the rest is the
+// container chain the suite runs in and the wiring that schedules it.
+const WEB_PR_PATHS = [
+  "web/**",
+  "scripts/container/Dockerfile.web-selftest",
+  "scripts/container/web-selftest-entry.sh",
+  ".github/workflows/web-selftest.yml",
+  ".github/scripts/web-selftest-scope.js",
+];
+
+function scopeWebPr(changedPaths) {
+  const matched = changedPaths.filter((path) =>
+    WEB_PR_PATHS.some((pattern) => matchesPattern(pattern, path)),
+  );
+  return { run: matched.length > 0, matched };
+}
+
 // The narrower client-performance scope requested in #3908 review. web/**
 // includes the Playwright configs, committed bundle, and per-theme goldens.
 // Docs-only and CI-gate-only edits do not pay for a second container job.
@@ -88,6 +111,30 @@ const PERF_PATHS = ["web/**", "app/**", "ui/**", "config/**", "scripts/perf/**",
 function scopePerf(changedPaths) {
   const matched = changedPaths.filter((path) =>
     PERF_PATHS.some((pattern) => matchesPattern(pattern, path)),
+  );
+  return { run: matched.length > 0, matched };
+}
+
+// The surface the TUI driver selftest measures (#4000): the Bubble Tea app, its
+// widgets and key bindings, the tmux integration it drives, and the driver and
+// container harness itself. A footer copy change in ui/** broke it on master
+// once (#5549 -> #5643); on a PR touching these paths it runs before merge.
+// Exact paths and `dir/**` only — scripts/tui-driver*.sh is the two files it names.
+const TUI_PATHS = [
+  "ui/**",
+  "app/**",
+  "keys/**",
+  "session/tmux/**",
+  "scripts/tui-driver.sh",
+  "scripts/tui-driver-selftest.sh",
+  "scripts/testbox.sh",
+  "scripts/container/**",
+  ".github/workflows/tui-driver-selftest.yml",
+];
+
+function scopeTui(changedPaths) {
+  const matched = changedPaths.filter((path) =>
+    TUI_PATHS.some((pattern) => matchesPattern(pattern, path)),
   );
   return { run: matched.length > 0, matched };
 }
@@ -132,13 +179,17 @@ function scopeWebSelftest(changedPaths) {
 // `run=false` on stdout for `>> "$GITHUB_OUTPUT"`, and the reasoning on stderr so
 // the job log says why it did what it did. A missing/unreadable file is not an
 // empty diff — it is a broken diff, so it prints run=true. A third argument
-// `perf` uses PERF_PATHS and prints perf_run=… into the same scope job.
+// `perf` uses PERF_PATHS and prints perf_run=… into the same scope job; `web`
+// uses WEB_PR_PATHS and prints web_run=…, `tui` uses TUI_PATHS and tui_run=….
 if (require.main === module) {
   const fs = require("node:fs");
   const file = process.argv[2];
-  const perf = process.argv[3] === "perf";
-  const output = perf ? "perf_run" : "run";
-  const label = perf ? "perf-scope" : "web-selftest-scope";
+  const mode = process.argv[3];
+  const perf = mode === "perf";
+  const tui = mode === "tui";
+  const web = mode === "web";
+  const output = perf ? "perf_run" : tui ? "tui_run" : web ? "web_run" : "run";
+  const label = perf ? "perf-scope" : tui ? "tui-scope" : web ? "web-pr-scope" : "web-selftest-scope";
   let changed;
   try {
     changed = fs.readFileSync(file, "utf8").split("\n");
@@ -148,7 +199,7 @@ if (require.main === module) {
     process.exit(0);
   }
   const paths = changed.map((line) => line.trim()).filter((line) => line.length > 0);
-  const { run, matched } = (perf ? scopePerf : scopeWebSelftest)(paths);
+  const { run, matched } = (perf ? scopePerf : tui ? scopeTui : web ? scopeWebPr : scopeWebSelftest)(paths);
   if (run) {
     process.stderr.write(
       `${label}: ${matched.length} of ${paths.length} changed path(s) are in scope, e.g.\n` +
@@ -165,4 +216,14 @@ if (require.main === module) {
   process.stdout.write(`${output}=${run}\n`);
 }
 
-module.exports = { SELFTEST_PATHS, PERF_PATHS, scopeWebSelftest, scopePerf, matchesPattern };
+module.exports = {
+  SELFTEST_PATHS,
+  WEB_PR_PATHS,
+  PERF_PATHS,
+  TUI_PATHS,
+  scopeWebSelftest,
+  scopeWebPr,
+  scopePerf,
+  scopeTui,
+  matchesPattern,
+};

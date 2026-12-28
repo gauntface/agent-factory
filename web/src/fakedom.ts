@@ -1,6 +1,6 @@
-// A small DOM for the web unit tests; the web tests run in node with
-// no DOM library. It models what the view's focus handling depends on: removing
-// a node that holds focus blurs it, as a browser does.
+// A small DOM for unit tests; the web tests run in node with no DOM library.
+// It models what focus handling depends on: removing a node that holds focus
+// blurs it, as a browser does.
 
 type Listener = (e: FakeEvent) => void;
 
@@ -55,6 +55,9 @@ class FakeNode {
     const sibs = this.parentNode?.childNodes ?? [];
     return sibs[sibs.indexOf(this) + 1] ?? null;
   }
+  cloneNode(_deep?: boolean): FakeNode {
+    throw new Error("cloneNode is not implemented for this node kind");
+  }
   remove(): void {
     this.parentNode?.removeChild(this);
   }
@@ -66,6 +69,9 @@ class FakeText extends FakeNode {
   }
   override get textContent(): string {
     return this.data;
+  }
+  override cloneNode(): FakeText {
+    return new FakeText(this.doc, this.data);
   }
 }
 
@@ -133,6 +139,7 @@ export class FakeElement extends FakeNode {
   readonly style: Record<string, string> = {};
   value = "";
   checked = false;
+  selected = false;
   disabled = false;
   hidden = false;
   type = "";
@@ -207,6 +214,12 @@ export class FakeElement extends FakeNode {
   get children(): FakeElement[] {
     return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
   }
+  override cloneNode(deep?: boolean): FakeElement {
+    const copy = new FakeElement(this.doc, this.tagName);
+    for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+    if (deep) copy.append(...this.childNodes.map((n) => n.cloneNode(true)));
+    return copy;
+  }
   get firstChild(): FakeNode | null {
     return this.childNodes[0] ?? null;
   }
@@ -229,6 +242,12 @@ export class FakeElement extends FakeNode {
   override set textContent(v: string) {
     this.replaceChildren(v);
   }
+  // A real <select> reflects its value into option.selected; the modal's
+  // summary line reads select.selectedOptions[0], so tests need the same
+  // projection: the option matching the current value, or one marked selected.
+  get selectedOptions(): FakeElement[] {
+    return this.children.filter((c) => c.tagName === "OPTION" && (c.selected || c.value === this.value));
+  }
 
   append(...nodes: (FakeNode | string)[]): void {
     for (const n of nodes) {
@@ -243,6 +262,12 @@ export class FakeElement extends FakeNode {
     node.remove();
     node.parentNode = this;
     this.childNodes.splice(this.childNodes.indexOf(ref), 0, node);
+  }
+  prepend(...nodes: (FakeNode | string)[]): void {
+    const ref = this.childNodes[0] ?? null;
+    for (const n of nodes) {
+      this.insertBefore(typeof n === "string" ? new FakeText(this.doc, n) : n, ref);
+    }
   }
   replaceChildren(...nodes: (FakeNode | string)[]): void {
     for (const c of [...this.childNodes]) this.removeChild(c);
@@ -347,6 +372,9 @@ export class FakeDocument {
   createTextNode(text: string): FakeText {
     return new FakeText(this, text);
   }
+  // modalChrome's Tab trap listens on the document; nothing here fires document events.
+  addEventListener(): void {}
+  removeEventListener(): void {}
 }
 
 /** Installs a fresh document and CSS.escape; the returned function restores the old globals. */

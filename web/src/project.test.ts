@@ -9,14 +9,19 @@ import assert from "node:assert/strict";
 
 import {
   defaultProject,
+  deleteProjectStatement,
   pickerProjects,
   projectMeta,
   projectName,
   projectDeletionBreakdown,
   projectSummaries,
   reconcileProject,
+  sameDeleteProjectStatement,
   scopeToProject,
 } from "./project.js";
+import { deleteProjectMessage } from "./modals.js";
+import { pickSelection } from "./sessions.js";
+import { isArchived } from "./status.js";
 import { Liveness, type SessionData, type TaskData } from "./types.js";
 
 function sess(title: string, over: Partial<SessionData> = {}): SessionData {
@@ -171,6 +176,135 @@ test("reconcileProject: a project whose last live session archived AND has no ta
   assert.equal(reconcileProject(afterDelete, [], null, "/x"), "/y", "the archived-only /x is gone; falls back to /y");
 });
 
+// --- the deep-link visit hold (#6178 / #6209 / #7057) ------------------------
+//
+// A deep link (#/session/<id>) to an archived session in a repo with no live
+// session, no task, and no registration adopts that archived row, selects it, and
+// switches the project to its repo (resolveArchivedRoute + resolveRoute). The #1735
+// rule excludes an archived-only repo from the switcher (projectSummaries), so
+// without a hold the next projection commit's reconcileProject demotes the scope and
+// applySessions' scope-drop clears the selection the visit just built — silently
+// losing the deep link (and, via the render's hash sync, erasing #/session/<id>).
+// reconcileProject's visitedRoot holds the visit: the repo stays the scoped project
+// (so the row stays selected and visible) without ever appearing in the switcher.
+
+test("reconcileProject: a visited archived-only root is held for the visit, not demoted", () => {
+  const sessions = [archived("a", "/repo-a")];
+  // Without the visit the repo is invalid and reconciles away (#1735 demotion).
+  assert.equal(reconcileProject(sessions, [], "/repo-a", "/repo-a"), null, "no visit ⇒ archived-only demoted");
+  assert.equal(reconcileProject(sessions, [], null, "/repo-a"), null, "current only is also demoted");
+  // With the visit, both the current and the persisted choice hold.
+  assert.equal(reconcileProject(sessions, [], null, "/repo-a", [], "/repo-a"), "/repo-a", "the visited current holds");
+  assert.equal(reconcileProject(sessions, [], "/repo-a", null, [], "/repo-a"), "/repo-a", "the visited persisted holds");
+  assert.equal(
+    reconcileProject(sessions, [], "/repo-a", "/repo-a", [], "/repo-a"),
+    "/repo-a",
+    "both current and persisted hold",
+  );
+});
+
+test("reconcileProject: visitedRoot holds only the visited repo, not an unrelated archived-only one", () => {
+  // visitedRoot names ONE repo the visit is on; it must not make a DIFFERENT
+  // archived-only repo valid. A current/persisted pointing at /other (also
+  // archived-only, not the visit) still demotes, exactly as the delete flow requires.
+  const sessions = [archived("a", "/repo-a"), archived("b", "/other")];
+  assert.equal(
+    reconcileProject(sessions, [], null, "/other", [], "/repo-a"),
+    null,
+    "an unvisited current /other still demotes",
+  );
+  assert.equal(
+    reconcileProject(sessions, [], "/other", null, [], "/repo-a"),
+    null,
+    "an unvisited persisted /other still demotes",
+  );
+});
+
+test("reconcileProject: visitedRoot holds the reconcile but does NOT list the repo in the switcher", () => {
+  // The hold is reconcile-only. projectSummaries (the switcher's source) takes no
+  // visitedRoot and still excludes the archived-only repo, so the menu never shows a
+  // stale entry whose delete would be a silent no-op (#1735).
+  assert.equal(projectSummaries([archived("a", "/repo-a")], []).length, 0, "the switcher still hides it");
+  assert.equal(
+    reconcileProject([archived("a", "/repo-a")], [], null, "/repo-a", [], "/repo-a"),
+    "/repo-a",
+    "but the reconcile holds it as the scoped project",
+  );
+});
+
+test("applySessions selection contract: a deep-link visit survives the resync; a delete does not", () => {
+  // Replicates applySessions' exact reconcile + scope-drop steps against the REAL
+  // reconcileProject and pickSelection (isArchived), isolating the deep-link visit
+  // hold from the daemon/stream wiring index.ts can't be imported without. A visit
+  // (visitId set to the archived row) holds its repo and selection across a snapshot
+  // commit; the SAME projection WITHOUT a visit (a row that was live and got archived
+  // by a delete, never deep-linked) demotes and clears, exactly as the delete flow
+  // must — so the hold cannot mask the #1735 "actually goes away" behavior.
+  const repoA = [archived("arch-a", "/repo-a", "2026-01-01T00:00:00Z")];
+  const twoRepos = [
+    archived("arch-a", "/repo-a", "2026-01-01T00:00:00Z"),
+    ready("live", "/repo-b", "2026-06-01T00:00:00Z"),
+  ];
+
+  /** applySessions' selection-reconcile steps, with `visitId` simulating the tracker. */
+  function apply(
+    sessions: SessionData[],
+    persisted: string | null,
+    current: string | null,
+    prevSel: string | null,
+    visit: string | null,
+  ): { selectedProject: string | null; selectedId: string | null; visitId: string | null } {
+    const selectedId = pickSelection(sessions, prevSel);
+    const visited = visit && selectedId === visit ? sessions.find((s) => s.id === visit && isArchived(s)) : null;
+    const visitedRoot = visited?.worktree?.repo_path ?? null;
+    const selectedProject = reconcileProject(sessions, [], persisted, current, [], visitedRoot);
+    let sel = selectedId;
+    if (sel) {
+      const s = sessions.find((x) => x.id === sel);
+      if (s && s.worktree?.repo_path !== selectedProject) sel = null;
+    }
+    return { selectedProject, selectedId: sel, visitId: visitedRoot ? visit : null };
+  }
+
+  // 1. Deep-link visit to an archived-only repo. switchProject persisted and set the
+  //    repo as current; the visit target is selected. The resync commits while the
+  //    visit is active: scope + selection HOLD, and the visit persists to the next
+  //    commit. (Before the fix: selectedProject=null, selectedId=null — the bug.)
+  const held = apply(repoA, "/repo-a", "/repo-a", "arch-a", "arch-a");
+  assert.equal(held.selectedProject, "/repo-a", "the visited repo stays scoped");
+  assert.equal(held.selectedId, "arch-a", "the visited row stays selected");
+  assert.equal(held.visitId, "arch-a", "the visit persists to the next commit");
+  // A second projection commit (a later event/resync) still holds.
+  const heldAgain = apply(repoA, "/repo-a", "/repo-a", held.selectedId, held.visitId);
+  assert.equal(heldAgain.selectedId, "arch-a", "the visit holds across a second projection commit");
+
+  // 2. The SAME archived-only projection but with no visit (the row was live and got
+  //    archived by a delete, never deep-linked): demote and clear, as #1735 expects.
+  const demoted = apply(repoA, "/repo-a", "/repo-a", "arch-a", null);
+  assert.equal(demoted.selectedProject, null, "no visit ⇒ the archived-only repo demotes");
+  assert.equal(demoted.selectedId, null, "no visit ⇒ the selection is cleared");
+  assert.equal(demoted.visitId, null, "no visit is tracked");
+
+  // 3. With a second valid project, the no-visit demotion lands on it (the delete
+  //    flow's "actually goes away"), while the visit never exposes /repo-a to the
+  //    switcher.
+  const demotedWithOther = apply(twoRepos, "/repo-a", "/repo-a", "arch-a", null);
+  assert.notEqual(demotedWithOther.selectedProject, "/repo-a", "no visit ⇒ reconciles OFF the archived-only repo");
+  assert.equal(demotedWithOther.selectedId, null, "the stale selection clears");
+
+  // 4. The visit ends when the selection moves off the visited row (a rail click to
+  //    another session): the next commit no longer holds /repo-a, and visitId clears.
+  const movedOn = apply(twoRepos, "/repo-b", "/repo-b", "live", "arch-a");
+  assert.notEqual(movedOn.selectedProject, "/repo-a", "moving off the visit drops the hold");
+  assert.equal(movedOn.selectedId, "live", "the new selection is kept on its own (valid) repo");
+  assert.equal(movedOn.visitId, null, "the visit ends with the selection");
+
+  // 5. The visit ends when the visited row is killed (removed from the projection).
+  const killed = apply([], "/repo-a", "/repo-a", "arch-a", "arch-a");
+  assert.equal(killed.selectedId, null, "killed row's selection is cleared");
+  assert.equal(killed.visitId, null, "the visit ends when its row is gone");
+});
+
 // --- the #2456 registry union -----------------------------------------------
 //
 // projectSummaries / pickerProjects take a third input: the roots the daemon's project
@@ -262,4 +396,56 @@ test("project deletion counts only this root's non-archived regular and external
   ];
   assert.deepEqual(projectDeletionBreakdown(sessions, "/a"), { sessionCount: 1, inPlaceCount: 2 });
   assert.deepEqual(projectDeletionBreakdown(sessions, "/empty"), { sessionCount: 0, inPlaceCount: 0 });
+});
+
+// #7201: the delete-project confirmation states its counts as the terms of a
+// destructive action, so it states only counts an open, re-read, complete
+// projection observed — otherwise a reason, and never "No live sessions".
+test("delete-project statement states counts only from an observed, complete projection", () => {
+  const sessions = [
+    sess("regular", { worktree: { repo_path: "/a" } }),
+    sess("here", { worktree: { repo_path: "/a", external_worktree: true } }),
+  ];
+  const view = { sessions, live: "open", skippedRepos: [] };
+  assert.deepEqual(deleteProjectStatement(view, true, "/a"), { checked: true, sessionCount: 1, inPlaceCount: 1 });
+  assert.deepEqual(deleteProjectStatement(view, true, "/empty"), { checked: true, sessionCount: 0, inPlaceCount: 0 });
+
+  for (const live of ["connecting", "reconnecting"]) {
+    assert.deepEqual(deleteProjectStatement({ ...view, live }, true, "/a"),
+      { checked: false, reason: "the live connection is down" }, `stream ${live}`);
+    // An empty-looking project is exactly the case a stale list would call idle.
+    assert.equal(deleteProjectStatement({ ...view, live }, true, "/empty").checked, false, `stream ${live}, empty`);
+  }
+  assert.deepEqual(deleteProjectStatement(view, false, "/a"),
+    { checked: false, reason: "the session list is still catching up with the daemon" },
+    "an open stream whose re-read has not landed is not observed yet");
+  assert.deepEqual(deleteProjectStatement({ ...view, skippedRepos: [{ repo_id: "x" }] }, true, "/a"),
+    { checked: false, reason: "the daemon could not load 1 repo, so some sessions are hidden" });
+  assert.deepEqual(deleteProjectStatement({ ...view, skippedRepos: [{ repo_id: "x" }, { repo_id: "y" }] }, true, "/empty"),
+    { checked: false, reason: "the daemon could not load 2 repos, so some sessions are hidden" },
+    "a skip anywhere makes every project's count unreliable, as in the TUI (#6986)");
+});
+
+test("delete-project statements compare by what they say", () => {
+  const counts = (sessionCount: number, inPlaceCount: number) => ({ checked: true as const, sessionCount, inPlaceCount });
+  const unchecked = (reason: string) => ({ checked: false as const, reason });
+  assert.equal(sameDeleteProjectStatement(counts(1, 0), counts(1, 0)), true);
+  assert.equal(sameDeleteProjectStatement(counts(1, 0), counts(2, 0)), false);
+  assert.equal(sameDeleteProjectStatement(counts(1, 0), counts(1, 1)), false);
+  assert.equal(sameDeleteProjectStatement(unchecked("a"), unchecked("a")), true);
+  assert.equal(sameDeleteProjectStatement(unchecked("a"), unchecked("b")), false);
+  assert.equal(sameDeleteProjectStatement(unchecked("a"), counts(0, 0)), false);
+  assert.equal(sameDeleteProjectStatement(counts(0, 0), unchecked("a")), false);
+});
+
+test("the delete-project message states no count for an unchecked statement", () => {
+  const message = deleteProjectMessage({ checked: false, reason: "the live connection is down" });
+  assert.equal(message, "Could not check live sessions — the live connection is down. You can delete once the session counts are current.");
+  assert.doesNotMatch(message, /No live sessions|Archive|ended permanently/);
+
+  assert.match(deleteProjectMessage({ checked: true, sessionCount: 0, inPlaceCount: 0 }), /^No live sessions to archive\./);
+  assert.match(deleteProjectMessage({ checked: true, sessionCount: 1, inPlaceCount: 0 }), /^Archive 1 session and remove the project\./);
+  const mixed = deleteProjectMessage({ checked: true, sessionCount: 2, inPlaceCount: 1 });
+  assert.match(mixed, /^1 in-place session is ended permanently/);
+  assert.match(mixed, /Archive 2 regular sessions/);
 });

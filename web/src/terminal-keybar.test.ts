@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import {
-  ARROW_SUFFIXES, decodeKeyBytes, KEYBAR_ROWS, keyBytes, SPECIAL_BYTES, StickyModifiers, TerminalKeybar,
-  keybarPointerDown,
+  ARROW_SUFFIXES, decodeKeyBytes, KEYBAR_ROWS, keyBytes, keybarClickIsPointerless, keybarPointerDown,
+  keybarSheetClickIsOpeningGesture, SPECIAL_BYTES, StickyModifiers, TerminalKeybar,
 } from "./terminal-keybar.js";
 import { TerminalSoftInput } from "./terminal-soft-input.js";
 
@@ -609,9 +609,57 @@ test("pointerdown prevents focus transfer before acting", () => {
   keybarPointerDown({ preventDefault() { prevented = true; } }, () => assert.equal(prevented, true));
 });
 
+test("pointerdown still cancels the focus steal when the key acts on release (#5426)", () => {
+  // Paste's action moved to pointerup so its clipboard read lands inside the
+  // touch activation the press never carries; the preventDefault that stops
+  // the tap stealing xterm's focus is unconditional.
+  let prevented = false;
+  keybarPointerDown({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+});
+
+test("the assistive click gate ignores a pointer-derived detail:0 click (#5426)", () => {
+  // Assistive activation — a screen reader, keyboard Enter, a programmatic
+  // .click() — arrives as a detail:0 click with no pointerType. But a real
+  // tap's click is ALSO detail:0 once its pointerdown was canceled (Chromium
+  // zeroes the count with the compat mouse events), so detail alone would let
+  // a tap act twice. pointerType separates them.
+  assert.equal(keybarClickIsPointerless({ detail: 0 }), true);
+  assert.equal(keybarClickIsPointerless({ detail: 0, pointerType: "" }), true);
+  assert.equal(keybarClickIsPointerless({ detail: 0, pointerType: "touch" }), false);
+  assert.equal(keybarClickIsPointerless({ detail: 0, pointerType: "mouse" }), false);
+  assert.equal(keybarClickIsPointerless({ detail: 1, pointerType: "mouse" }), false);
+  assert.equal(keybarClickIsPointerless({ detail: 1 }), false);
+});
+
+test("the paste sheet's backdrop dismiss ignores the opening gesture's click whatever its metadata (#5428)", () => {
+  const opening = { pointerId: 2, pointerType: "touch" };
+  // iOS Safari <18.2 dispatches the tap's trailing click as a plain MouseEvent
+  // — no pointer fields at all.
+  assert.equal(keybarSheetClickIsOpeningGesture(
+    { detail: 0 }, opening), true);
+  // Safari 18.2 can label a touch click pointerType "mouse" (WebKit 282988).
+  assert.equal(keybarSheetClickIsOpeningGesture(
+    { detail: 0, pointerId: 1, pointerType: "mouse" }, opening), true);
+  // The Chromium shape — same pointer identity — is of course covered too.
+  assert.equal(keybarSheetClickIsOpeningGesture(
+    { detail: 0, pointerId: 2, pointerType: "touch" }, opening), true);
+  // A pointerless open arms nothing, so no click is ever swallowed; and once
+  // a fresh gesture's pointerdown disarms the marker, its click closes.
+  assert.equal(keybarSheetClickIsOpeningGesture(
+    { detail: 0 }, undefined), false);
+  assert.equal(keybarSheetClickIsOpeningGesture(
+    { detail: 0, pointerId: 2, pointerType: "touch" }, undefined), false);
+  assert.equal(keybarSheetClickIsOpeningGesture(
+    { detail: 1, pointerId: 9, pointerType: "touch" }, undefined), false);
+});
+
 test("one-row keybar uses seven primary targets and a replacement arrows row at 360px, narrowing to 40px keys at 320px", async () => {
   const { KEYBAR_ROWS } = await import("./terminal-keybar.js");
-  assert.deepEqual(KEYBAR_ROWS, [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "←", "↑", "↓", "→"]]);
+  // The A−/A+ zoom pair rides the arrows page's end (#5500) — display controls,
+  // not PTY keys — keeping both pages at the seven-target budget the geometry
+  // model below already closes on.
+  assert.deepEqual(KEYBAR_ROWS, [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "←", "↑", "↓", "→", "A−", "A+"]]);
   // ≥348px of room: 44px targets + 4px gaps + padding. Below that the keybar's
   // narrow rule lets keys shrink to a 40px floor (#5380), so at 320px the same
   // model must still close.
@@ -759,6 +807,64 @@ test("a rejected, empty, throwing, or missing clipboard read opens the paste she
   delete (navigator as { clipboard?: unknown }).clipboard;
 });
 
+test("on a session terminal, a clipboard with no text tries its images before the sheet; text wins (#8902)", async t => {
+  t.after(() => { delete (navigator as { clipboard?: unknown }).clipboard; });
+  for (const clipboard of [{ readText: () => Promise.resolve("") }, { readText: () => Promise.reject(new Error("denied")) }]) {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    const { keybar, pastes, sheetOpens } = pastingKeybar();
+    const asked: (File[] | undefined)[] = [];
+    let fallback: (() => void) | undefined;
+    let owned: (() => boolean) | undefined;
+    keybar.images = (files, sheet, own) => { asked.push(files); fallback = sheet; owned = own; };
+    await keybar.requestPaste();
+    assert.equal(owned?.(), true, "a focused pane owns the read's result");
+    keybar.setFocused(false);
+    assert.equal(owned?.(), false, "a pane that lost focus does not");
+    keybar.setFocused(true);
+    assert.deepEqual(asked, [undefined], "the image half reads the clipboard itself, and opens the sheet if it finds none");
+    assert.equal(sheetOpens.length, 0);
+    fallback?.();
+    assert.equal(sheetOpens.length, 1, "its fallback opens the keybar's own sheet");
+    assert.deepEqual(pastes, []);
+  }
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("ls") } });
+  const { keybar, pastes } = pastingKeybar();
+  let asked = 0;
+  keybar.images = () => { asked += 1; };
+  await keybar.requestPaste();
+  assert.deepEqual(pastes, ["ls"]);
+  assert.equal(asked, 0, "text on the clipboard is pasted as before");
+});
+
+test("the image fallback opens the sheet with the Paste tap's own gesture (#5428, Codex on #8908)", async t => {
+  t.after(() => { delete (navigator as { clipboard?: unknown }).clipboard; });
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("") } });
+  const { keybar } = pastingKeybar();
+  const gestures: unknown[] = [];
+  (keybar as unknown as { openPasteSheet: (g?: unknown) => void }).openPasteSheet = (g) => { gestures.push(g); };
+  let fallback: (() => void) | undefined;
+  keybar.images = (_files, sheet) => { fallback = sheet; };
+  const tap = { pointerId: 7, pointerType: "touch" };
+  await keybar.requestPaste(tap);
+  fallback?.();
+  assert.deepEqual(gestures, [tap], "the sheet must know the tap that opened it, or that tap's click dismisses it");
+});
+
+test("an image path still arrives after the picker or the sheet closed and the terminal lost focus (#8902)", () => {
+  // The upload answers after the photo picker or the sheet has closed, and a
+  // drop or the picker can leave the terminal without focus: the path must
+  // still reach term.paste as one bracketed paste — only a disposed terminal
+  // drops it.
+  const { keybar, writes, pastes } = pastingKeybar();
+  keybar.setFocused(false);
+  keybar.sendPaste("'/home/My AF/af-images/sid/image-1.png'");
+  assert.deepEqual(pastes, ["'/home/My AF/af-images/sid/image-1.png'"]);
+  assert.deepEqual(writes, ["\x1b[200~'/home/My AF/af-images/sid/image-1.png'\x1b[201~"]);
+  (keybar as unknown as { disposed: boolean }).disposed = true;
+  keybar.sendPaste("/p/image-2.png");
+  assert.equal(pastes.length, 1, "a disposed terminal takes no paste");
+});
+
 test("the paste sheet's send path delivers its text through term.paste", () => {
   const { keybar, writes, pastes } = pastingKeybar();
   // The sheet's Send button calls sendPaste with the textarea's value — the
@@ -851,4 +957,48 @@ test("a paste waits behind a pending composition commit like other positional in
   assert.deepEqual(writes, [], "the paste must not overtake xterm's finalizer");
   t.mock.timers.tick(0);
   assert.deepEqual(writes, ["字", "\x1b[200~tail\x1b[201~"]);
+});
+
+test("#8736 the bar's Esc only stops voice input while it listens; nothing reaches the agent", async () => {
+  // A phone has no hardware Esc: this key is its Esc, and it sends bytes, not a keydown.
+  class Listening {
+    lang = ""; continuous = false; interimResults = false;
+    onresult = null; onerror = null; onend = null;
+    start(): void {} stop(): void {} abort(): void {}
+  }
+  const g = globalThis as Record<string, unknown>;
+  g.webkitSpeechRecognition = Listening;
+  try {
+    const { setVoicePrivacyPrompt, voiceInput } = await import("./voice-input.js");
+    setVoicePrivacyPrompt(async () => true);
+    const voice = voiceInput();
+    const { keybar, writes } = pastingKeybar();
+    Object.assign(keybar, { applicationCursor: () => false });
+    const target = { paste() {}, erase() {}, mark: () => 0, lineStart: () => false, notice() {}, focus() {}, sheet() {}, continues: () => false };
+    await voice.start(target);
+    assert.equal(voice.state(), "listening");
+    keybar.sendBarKey("Esc");
+    assert.equal(voice.state(), "idle", "Esc stopped listening");
+    assert.deepEqual(writes, [], "and sent nothing to the agent");
+    keybar.sendBarKey("Esc");
+    assert.deepEqual(writes, ["\x1b"], "when idle, Esc is Esc again");
+  } finally {
+    delete g.webkitSpeechRecognition;
+  }
+});
+
+test("voice input's own text and backspaces are marked as voice, the Paste key's as the user's (#8797)", () => {
+  const { keybar } = pastingKeybar();
+  const sources: (string | undefined)[] = [];
+  Object.assign(keybar, {
+    applicationCursor: () => false,
+    input: (text: string) => { sources.push(keybar.inputSource()); keybar.transform(text); },
+    paste: (text: string) => { sources.push(keybar.inputSource()); keybar.transform(text); },
+  });
+  keybar.sendPaste("dictated", true);
+  keybar.sendErase(2);
+  keybar.sendPaste("clipboard");
+  keybar.sendBarKey("Tab");
+  assert.deepEqual(sources, ["voice", "voice", "keybar", "keybar"]);
+  assert.equal(keybar.inputSource(), undefined, "a terminal reply after them is unmarked");
 });

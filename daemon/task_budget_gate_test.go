@@ -71,7 +71,7 @@ func TestActiveLimit(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			limited, until := activeLimit(c.obs, "claude", c.account, now)
+			limited, until := activeLimit(c.obs, nil, "claude", c.account, now)
 			assert.Equal(t, c.limited, limited)
 			assert.True(t, c.until.Equal(until), "until %v, want %v", until, c.until)
 		})

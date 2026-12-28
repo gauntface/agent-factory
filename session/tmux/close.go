@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/proctree"
+	"github.com/sachiniyer/agent-factory/internal/teardownreq"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -91,6 +92,12 @@ type closeRun struct {
 type closeProcessOutcome struct {
 	captureErr error
 	remaining  []proctree.Process
+	// protected is the never-signal verdict set computed pre-kill from the
+	// capture's own snapshot — the same one the reap exempted by. The
+	// survivors refusal consults it so a survivor excluded as an af-daemon
+	// CLAIM is named with its claimant pid and remedy, not just a bare pid
+	// list (#7496 R2).
+	protected protectedSet
 }
 
 // tmux runs one bounded tmux command and RECORDS a tripped deadline. The only
@@ -106,15 +113,45 @@ func (r *closeRun) tmux(args ...string) error {
 	return err
 }
 
-// probe asks whether the session still exists. A timed-out probe marks the run
-// unknown via the shared probe helper and reports ok=false, so "could not ask" is
-// never read as "not there".
-func (r *closeRun) probe() (exists bool, ok bool) {
-	exists, known := probeSession(r.t.cmdExec, r.t.sanitizedName)
+// output is tmux for a command whose stdout matters (the guarded kill prints
+// which branch ran): the same bounded run, recording a tripped deadline.
+func (r *closeRun) output(args ...string) ([]byte, error) {
+	ctx, cancel := tmuxTimeoutContext()
+	defer cancel()
+	out, err := r.t.outputTmuxBounded(ctx, args...)
+	if err != nil && ctx.Err() != nil {
+		r.unknown = true
+		return nil, fmt.Errorf("%w: %s after %s", ErrTmuxTimeout, args[0], tmuxCommandTimeout)
+	}
+	return out, err
+}
+
+// probe asks whether the session still exists, routed through the STRICT
+// existence semantics every other absence-acting caller already uses
+// (probeSessionStrict, and tmuxProvedSessionAbsent underneath it). A timed-out
+// probe marks the run unknown and reports ok=false — and so does a probe that
+// FAILED FAST with an error that is not positive evidence of absence (fork/exec
+// EAGAIN, socket-unlink, ...). Only a positively CONFIRMED absence — tmux's own
+// "can't find session: <name>" diagnostic, a definitive no-server answer, or an
+// unclassified exit 1 corroborated by an authoritative session listing — reports
+// (false, true, nil) and lets gone stay true.
+//
+// The package invariant (server_presence.go): "absence is still proved by a read
+// that happened, never inferred from one that failed." The lossy probeSession this
+// replaced collapsed every fast non-timeout failure into (false, true), so a probe
+// read that FAILED FAST was read as a confirmed absence — leaving gone at its
+// initialized true and firing revokeLaunchCapabilities on a still-alive session,
+// while swallowing the kill error and returning (PaneStateKnown, nil): a clean
+// false success (#4731). The strict probe returns (false, false, err) for those
+// failures, so they take the !ok -> PaneStateUnknown refusal branch exactly like
+// the timed-out probe does, mirroring the pairing CleanupSessions already pins
+// (TestCleanupSessionsKillFailureReprobeFailureIsUnknown).
+func (r *closeRun) probe() (exists bool, ok bool, probeErr error) {
+	exists, known, probeErr := probeSessionStrict(r.t.cmdExec, r.t.sanitizedName)
 	if !known {
 		r.unknown = true
 	}
-	return exists, known
+	return exists, known, probeErr
 }
 
 func (r *closeRun) state() PaneState {
@@ -129,10 +166,43 @@ func (t *TmuxSession) Close() (PaneState, error) {
 	return state, err
 }
 
+// closeOwnershipRefusal is the home check a teardown makes before it reads,
+// captures or kills anything by this session's name (#8109): the name carries
+// no af home, so a same-named session of another home answers to it. nil lets
+// the close proceed — the marker proves this home, or there is none (logged, as
+// the one guess this check makes), or the read failed because the session is
+// provably gone, which leaves nothing to kill and keeps the idempotent close
+// (#967). Anything else is a refusal the caller reports as PaneStateUnknown.
+func (t *TmuxSession) closeOwnershipRefusal() error {
+	unmarked, err := homeOwnershipRefusal(t.cmdExec, ExactTarget(t.sanitizedName), t.sanitizedName)
+	if err == nil {
+		if unmarked {
+			log.InfoLog.Printf("tmux session %s carries no %s marker (a pre-marker af build or tmux < 3.2); closing it as this home's own",
+				t.sanitizedName, EnvMarkerHome)
+		}
+		return nil
+	}
+	if errors.Is(err, ErrTmuxTimeout) {
+		return err
+	}
+	exists, known, probeErr := probeSessionStrict(t.cmdExec, t.sanitizedName)
+	if known && !exists {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("%w; the session was not killed", err), probeErr)
+}
+
 // close is the single tmux/process teardown implementation. waitForProcesses is
 // false for interactive teardown (the captured-tree reaper remains asynchronous)
 // and true only when a caller will mutate the worktree immediately afterward.
 func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProcessOutcome) {
+	// closeAndWaitForPaneExit, the only waiting caller, has already made this
+	// check before its own pane read.
+	if !waitForProcesses {
+		if err := t.closeOwnershipRefusal(); err != nil {
+			return PaneStateUnknown, err, closeProcessOutcome{}
+		}
+	}
 	// Every af-initiated teardown of a tracked session routes here, so marking
 	// before kill-session runs is what lets the status monitor tell "af asked"
 	// from "vanished on its own" (#4472). A capture already in flight during
@@ -161,16 +231,64 @@ func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProce
 
 	// Capture the panes' process trees before kill-session — afterwards any
 	// survivor is reparented to init and its ancestry is unrecoverable
-	// (#1104).
-	leaked, captureErr := CaptureSessionProcessTrees(t.cmdExec, t.sanitizedName)
+	// (#1104). Protection is computed from the SAME snapshot the capture used,
+	// at the same pre-kill point: a CLI dying on the kill reparents a daemon
+	// the pane spawned out from under the server, and protection decided from
+	// a later table is decided from the wrong one (Codex on #7433, #7435
+	// item 3).
+	captured, captureErr := captureSessionProcessTrees(t.cmdExec, t.sanitizedName, "", false)
+	leaked := captured.Procs
+	protected := reapProtectedSet(captured.Snapshot, leaked, nil)
+
+	// A held dead pane whose live pid cannot be proven to be this session's
+	// own root refuses the whole teardown BEFORE any kill-session (#7988):
+	// the kill would leave the ambiguous pid running with the row and the
+	// session — the only evidence a retry re-decides — gone behind it. This
+	// is the rule CleanupSessions already follows for an incompletely
+	// captured session (cleanup.go): kill nothing while ownership is
+	// undecided. The session, the record and the refusal all outlive this
+	// attempt, and every retry re-reads the same dead-pane row while that
+	// process lives. errs carries the refusal so Close's callers — the
+	// non-waiting ones that gate on the error, never on the state — keep
+	// their cleanup handle instead of dropping the tab over it.
+	if errors.Is(captureErr, errDeadPaneOwnershipAmbiguous) {
+		errs = append(errs, captureErr)
+		return r.state(), errors.Join(errs...), closeProcessOutcome{captureErr: captureErr, protected: protected}
+	}
 
 	// Bounded by tmuxCommandTimeout (#1917), through the run so the deadline counts
 	// itself: an unbounded kill-session against a wedged server blocks
 	// daemon.KillSession forever behind its kills-in-flight guard, leaving the
 	// session undeletable until the daemon restarts.
-	if err := r.tmux("kill-session", "-t", exactTarget(t.sanitizedName)); err != nil {
+	// Sessions grouped with this one share its windows, so they go first: the
+	// source kill below would otherwise leave the window, and the process in it,
+	// alive behind a mate (#6078). Best-effort — a mate that is already gone is
+	// the desired end state.
+	//
+	// Skipped when this close has already seen the server fail to answer (the
+	// process-tree capture or an earlier command tripped the deadline): the listing
+	// would spend another full deadline against the same wedged server, which is
+	// exactly what the rest of this path refuses to do. The loop stops at the first
+	// mate kill that trips it for the same reason.
+	if !r.unknown && !errors.Is(captureErr, ErrTmuxTimeout) {
+		for _, mate := range t.groupMateSessions() {
+			if r.unknown {
+				break
+			}
+			_ = r.tmux("kill-session", "-t", ExactTarget(mate))
+			// A mate's windows are gone or going with the group; whatever
+			// default-command capability it held ends with it.
+			revokeLaunchCapabilities(mate)
+		}
+	}
+	// gone: the session no longer exists on tmux's own answer (killed, or already
+	// absent). Only then does its per-pane launch capability end — a close that
+	// could not tell, or that left the session live, keeps it (#4731).
+	gone := true
+	if err := r.tmux("kill-session", "-t", ExactTarget(t.sanitizedName)); err != nil {
 		switch {
 		case r.unknown:
+			gone = false
 			// r.tmux already wrapped this as ErrTmuxTimeout.
 			errs = append(errs, err)
 			// The deadline tripped, so the session's real state is UNKNOWN. Do NOT
@@ -181,16 +299,35 @@ func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProce
 			leaked = nil
 		default:
 			// kill-session ANSWERED with a failure, fast. Ask what actually happened —
-			// but the probe is bounded too, so it has three answers, not two. A
-			// timed-out probe marks the run unknown inside r.probe, so the caller
-			// learns the fate is unknown instead of receiving an ordinary kill error
-			// and deleting the workspace on it.
-			exists, ok := r.probe()
+			// but the strict probe is bounded and three-valued, so a probe that did not
+			// answer (timed out) AND a probe that failed fast with an error that is not
+			// positive evidence of absence (fork/exec EAGAIN, socket-unlink, ...) both
+			// report ok=false and mark the run unknown inside r.probe. A close that
+			// could not tell, or that left the session live, keeps it (#4731): only a
+			// positively confirmed absence ((false, true)) leaves gone at its
+			// initialized true and reaches the idempotent-success / revocation branch.
+			exists, ok, probeErr := r.probe()
 			switch {
 			case !ok:
-				errs = append(errs, fmt.Errorf("%w: has-session probe after kill-session failed (%v)", ErrTmuxTimeout, err))
+				gone = false
+				// The post-kill probe could not establish the session is gone, so the
+				// session's fate is UNKNOWN: the kill error must stay surfaced and no
+				// post-kill cleanup (revocation, reaping) may run against a session that
+				// may still be live. The strict probe's error already carries
+				// ErrTmuxTimeout when the probe actually timed out, so callers that gate
+				// on the sentinel (start.go, the lost-restore classifier) keep
+				// classifying the timeout (#1917). A fast failure is named for what it
+				// is — rather than laundered into a timeout — with the kill error intact.
+				if errors.Is(probeErr, ErrTmuxTimeout) {
+					errs = append(errs, fmt.Errorf("%w: has-session probe after kill-session failed (%w)",
+						ErrTmuxTimeout, err))
+				} else {
+					errs = append(errs, fmt.Errorf("has-session probe after kill-session failed (%w): %w",
+						err, probeErr))
+				}
 				leaked = nil
 			case exists:
+				gone = false
 				errs = append(errs, errors.Join(fmt.Errorf("error killing tmux session: %w", err), ErrSessionStillAlive))
 				// tmux refused the teardown and answered that the session is live, so
 				// no af request describes it any more — provided the live session is
@@ -216,6 +353,9 @@ func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProce
 			}
 		}
 	}
+	if gone {
+		revokeLaunchCapabilities(t.sanitizedName)
+	}
 
 	// The process that asked for this teardown is still blocked on its reply
 	// (#5182): it cannot exit inside the grace period, and reaping it would
@@ -227,20 +367,20 @@ func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProce
 	// Async so the SIGHUP grace period never adds latency to user-driven
 	// teardown; the daemon and TUI processes are long-lived, so the sweep
 	// always gets to finish. CLI kills run daemon-side (KillSession RPC).
-	processes := closeProcessOutcome{captureErr: captureErr}
+	processes := closeProcessOutcome{captureErr: captureErr, protected: protected}
 	if len(leaked) > 0 {
 		// Close IS the requested teardown (#2765): a caller asked for this session
 		// to die, so every process in its pane tree dying with it is the operation
 		// succeeding, not a leak. The requester is skipped by the reaper itself
 		// while its registration holds — never waited on, never signalled.
 		if waitForProcesses {
-			processes.remaining = reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait)
+			processes.remaining = reapSessionProcesses(reapOnRequest, t.sanitizedName, leaked, reapGraceWait, reapTermWait, protected, nil)
 		} else {
 			// Capture the test seam and waits before launching the goroutine.
 			done, name := t.closeReapDone, t.sanitizedName
 			grace, term := reapGraceWait, reapTermWait
 			go func() {
-				reapSessionProcesses(reapOnRequest, name, leaked, grace, term)
+				reapSessionProcesses(reapOnRequest, name, leaked, grace, term, protected, nil)
 				if done != nil {
 					done()
 				}
@@ -288,13 +428,16 @@ var paneExitWait = 3 * time.Second
 // paneExitWait bounds ONLY the root fallback poll below, NOT the whole call —
 // a distinction #1917 was misread on. The tmux commands are what a wedged server
 // stalls, and each carries its own tmuxCommandTimeout: display-message (panePID),
-// then Close's list-panes, kill-session, and at most one has-session probe. The
-// captured-tree reaper adds at most reapGraceWait + reapTermWait + one final second.
+// then Close's list-panes, kill-session, and at most one strict existence probe.
+// That probe is not one command: probeSessionStrict runs has-session and may
+// corroborate with a session listing, each with a 0.5s socket watch on ENOENT,
+// and repeats the pair once if the socket reappeared — about 42s at worst, the
+// figure daemon's killWatchdogPerTab budgets for (#7321). The captured-tree reaper adds at most reapGraceWait + reapTermWait + one final second.
 // So the real worst case remains finite —
 // which is the property daemon.KillSession needs, since it holds a per-session
 // kills-in-flight guard across this call with no deadline of its own.
 func (t *TmuxSession) CloseAndWaitForPaneExit() (PaneState, error) {
-	state, _, err := t.closeAndWaitForPaneExit(false)
+	state, _, err := t.closeAndWaitForPaneExit(false, "")
 	return state, err
 }
 
@@ -312,14 +455,14 @@ func (t *TmuxSession) CloseAndWaitForPaneExit() (PaneState, error) {
 // tab is closed: tabs of one instance share a worktree, so a scan run while a
 // sibling is still live reports that sibling.
 func (t *TmuxSession) CloseAndWaitForPaneExitReportingBlindness() (PaneState, bool, error) {
-	return t.closeAndWaitForPaneExit(false)
+	return t.closeAndWaitForPaneExit(false, "")
 }
 
 // CloseAndWaitForPaneExitTrustingOwnGeneration is
 // CloseAndWaitForPaneExitReportingBlindness for the one class of caller that can
 // vouch for something the generic path cannot: exclusive ownership of this
-// session's lifecycle for the ENTIRE call (#3413). Archive, kill, and the
-// root-agent reap are those callers — reaching here through
+// session's lifecycle for the ENTIRE call (#3413). Archive and kill are those
+// callers — reaching here through
 // closeTabForDestructiveTeardown while holding this session's op-lock unbroken,
 // with the instance still occupying its (repo, title) map slot — so no other
 // daemon-created instance can mint a same-named replacement mid-call, and a
@@ -332,10 +475,45 @@ func (t *TmuxSession) CloseAndWaitForPaneExitReportingBlindness() (PaneState, bo
 // caller keeps using the two methods above, and #3309's protection for them is
 // unchanged.
 func (t *TmuxSession) CloseAndWaitForPaneExitTrustingOwnGeneration() (PaneState, bool, error) {
-	return t.closeAndWaitForPaneExit(true)
+	return t.closeAndWaitForPaneExit(true, "")
 }
 
-func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneState, bool, error) {
+// CloseAndWaitForPaneExitClearingOwnLeftovers is
+// CloseAndWaitForPaneExitReportingBlindness for the sandbox's in-place relaunch
+// of an agent whose session had already vanished (#8851), and for no other
+// caller. Its caller holds agentOpMu across the stop and the respawn, and
+// every operation that can start a session under this name takes that lock
+// too, so no same-name replacement can appear while it runs.
+//
+// On the vanished-session sweep it admits, besides everything the strict sweep
+// admits, a leftover of this session's own last launch: a process carrying
+// this AF_HOME, this session name and EXACTLY the generation this TmuxSession
+// recorded from the live session (launchGeneration), whose ancestry reads all
+// the way up with no tmux server on it that does not itself carry those
+// markers — the shape Claude leaves when a background command it started
+// detached (setsid) is reparented to init. A marked process with any other
+// generation, or none, is still refused and nothing is signalled. With no
+// recorded generation this is exactly the strict close.
+func (t *TmuxSession) CloseAndWaitForPaneExitClearingOwnLeftovers() (PaneState, bool, error) {
+	return t.closeAndWaitForPaneExit(false, t.LaunchGeneration())
+}
+
+// LaunchGeneration is the generation recorded by noteLaunchGeneration, or ""
+// when no pane resolution has answered with one in this process.
+func (t *TmuxSession) LaunchGeneration() string {
+	if g := t.launchGeneration.Load(); g != nil {
+		return *g
+	}
+	return ""
+}
+
+func (t *TmuxSession) noteLaunchGeneration(generation string) {
+	if generation != "" {
+		t.launchGeneration.Store(&generation)
+	}
+}
+
+func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool, leftoverGeneration string) (PaneState, bool, error) {
 	// Invalidate any prior closed-conclusively proof before starting a fresh close
 	// attempt. A previously latched true persists through a blind refusal or a
 	// PaneStateUnknown return — neither of those re-routes through the flag
@@ -344,6 +522,10 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 	// a live pane (#703b4a70 follow-up). Clear here and re-latch below only on
 	// conclusive non-blind success.
 	t.setClosedConclusively(false)
+	if err := t.closeOwnershipRefusal(); err != nil {
+		log.WarningLog.Printf("tmux session %s: %v; refusing teardown and worktree cleanup", t.sanitizedName, err)
+		return PaneStateUnknown, false, err
+	}
 	row, pidErr := t.panePID()
 	pid := row.pid
 	var (
@@ -361,6 +543,27 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 		// original pane still running (#2103). The process-table identity makes
 		// both distinctions explicit.
 		paneProcess, waitForPane, processErr = capturePaneProcess(pid)
+		switch {
+		case processErr == nil && waitForPane:
+			// Same evidence PaneRootProcess stamps: the resolved root's
+			// (pid, StartID) — whose pid is also the pane SID — is what a
+			// later blind retry's vanished-session sweep may admit on (#7435
+			// R2), including on a TmuxSession that never saw setRuntimeLaunch.
+			t.reconcilePaneRootEvidence(paneRootAnswer{resolved: paneProcess})
+		case processErr != nil:
+			// The capture could not answer — it disproves nothing, so the
+			// standing anchor keeps (R17's keep as a named input, #7484
+			// item 3).
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepUnanswered})
+		default:
+			// The capture answered with no live root: only a CAPTURED live
+			// root may replace the anchor — a root that exited in the
+			// panePID→snapshot gap carries no identity, and treating that as
+			// evidence erases the previous anchor's SID and tier-2 root, so
+			// the surviving cohort would refuse forever on every retry
+			// (Codex 4596311717, kept as a named input, #7484 item 3).
+			t.reconcilePaneRootEvidence(paneRootAnswer{keep: paneRootKeepExited})
+		}
 	}
 	closeState, closeErr, processes := t.close(true)
 
@@ -391,7 +594,7 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 	var vanishedSurvivors error
 	blind := processes.captureErr != nil && sessionGoneWithNoPaneObserved(processes.captureErr, pidErr)
 	if blind {
-		vanishedSurvivors = t.sweepVanishedSessionProcesses(trustLiveGeneration)
+		vanishedSurvivors = t.sweepVanishedSessionProcesses(trustLiveGeneration, leftoverGeneration)
 	}
 
 	refuse := func(why error) (PaneState, bool, error) {
@@ -444,9 +647,14 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 		return refuse(fmt.Errorf("could not establish the pane's complete process tree before kill-session: %w",
 			processes.captureErr))
 	case len(processes.remaining) > 0:
-		return refuse(fmt.Errorf("pane processes %s are still alive after bounded teardown",
-			processPIDList(processes.remaining)))
-	case waitForPane && !waitForPaneExitOrRequester(paneProcess, paneExitWait):
+		// A survivor excluded as an af-daemon CLAIM — unverified, or one this
+		// build's parse cannot decide — is named with its claimant and remedy
+		// (#7496 R2): the generic pid list alone leaves the operator the
+		// daemon-shaped blocker with no way to act on it.
+		return refuse(fmt.Errorf("pane processes %s are still alive after bounded teardown%s",
+			processPIDList(processes.remaining),
+			unverifiedDaemonSurvivorClause(processes.remaining, processes.protected)))
+	case waitForPane && !waitForPaneExitOrRequester(paneProcess, teardownreq.TmuxTarget(t.sanitizedName), paneExitWait):
 		// kill-session returning establishes only that SIGHUP was sent, not that
 		// the process stopped writing.
 		//
@@ -537,7 +745,10 @@ func sessionGoneWithNoPaneObserved(captureErr, pidErr error) bool {
 //
 // trustLiveGeneration is threaded straight from closeAndWaitForPaneExit's own
 // caller (#3413): see CloseAndWaitForPaneExitTrustingOwnGeneration.
-func (t *TmuxSession) sweepVanishedSessionProcesses(trustLiveGeneration bool) error {
+//
+// leftoverGeneration is CloseAndWaitForPaneExitClearingOwnLeftovers' recorded
+// generation, "" for every other caller (#8851).
+func (t *TmuxSession) sweepVanishedSessionProcesses(trustLiveGeneration bool, leftoverGeneration string) error {
 	ownHome, err := afHomeDir()
 	if err != nil {
 		return fmt.Errorf("tmux session %s is gone and its surviving processes cannot be attributed to this "+
@@ -547,7 +758,41 @@ func (t *TmuxSession) sweepVanishedSessionProcesses(trustLiveGeneration bool) er
 	// refresh — the marker scan IS the evidence standing in for the ancestry tmux
 	// lost, so passing the capture failure through would make it a blocker again
 	// and defeat the point.
-	return reapVanishedSessionProcesses(t.sanitizedName, ownHome, nil, nil, trustLiveGeneration)
+	//
+	// What the scan CANNOT do is prove membership on env alone (#7435 item 5,
+	// R2): an af daemon EnsureDaemon'd out of the pane and every tmux server or
+	// helper it later spawns all inherit the markers. The kernel evidence the
+	// sweep may admit on is the pane-root identity the launch recorded — the
+	// root led its own kernel session, so its pid IS the SID its surviving
+	// same-session members carry, and the (pid, StartID) pair names the root
+	// itself. With no recorded root the gate admits nothing: the sweep refuses
+	// on any marked candidate instead of reaping on env markers.
+	var membership cohortMembership
+	if root := t.paneRootEvidence.Load(); root != nil {
+		// The recorded pane SID plus its (pid, StartID) pair is what anchors
+		// tier 2's generation-identity admission (#7435 R6): the cohort
+		// derives Root from this same evidence, so a marker carrier that
+		// fails kernel membership is still reapable when it began no earlier
+		// than the pane root — the #3699 re-hosted shape. AgentExe is the
+		// allowlist's identity: it comes from the session's recorded program,
+		// NEVER the anchor's Comm — the pane root is af's `sh` wrapper, so
+		// Comm answers "sh" for every agent launch (#7435 R16).
+		membership = cohortMembership{
+			PaneSIDs: map[int]bool{root.PID: true},
+			Recorded: map[int]uint64{root.PID: root.StartID},
+			Root:     *root,
+			AgentExe: t.agentProgramExe(),
+		}
+	}
+	// The server identity the last pane resolution recorded rides every
+	// sweep, root evidence or not (#7469): the carrier attribution only needs
+	// the server record — a session that never resolved a root still names
+	// its server from the last answered row or the persisted seed.
+	if server, ok := t.ServerEvidence(); ok {
+		membership.OwnServer = server
+	}
+	membership.LeftoverGeneration = leftoverGeneration
+	return reapVanishedSessionProcesses(t.sanitizedName, ownHome, nil, nil, membership, trustLiveGeneration)
 }
 
 // capturePaneProcess turns tmux's bare pane PID into a process-table identity
@@ -571,22 +816,15 @@ func capturePaneProcess(pid int) (proctree.Process, bool, error) {
 	return proctree.Process{}, false, fmt.Errorf("pane process %d still exists but was absent from the process-table snapshot", pid)
 }
 
-// waitForProcessExit waits on the pre-teardown process identity, not merely its
-// PID. proctree treats zombies as exited and PID reuse as a different identity,
-// so neither can masquerade as a pane that is still writing (#2103).
-func waitForProcessExit(process proctree.Process, timeout time.Duration) bool {
-	return len(proctree.WaitForExits([]proctree.Process{process}, timeout)) == 0
-}
-
-// waitForPaneExitOrRequester is waitForProcessExit with the late-registration
+// waitForPaneExitOrRequester waits on the pre-teardown process identity with the late-registration
 // window closed (#5182): the requester registry is consulted on every poll, so
 // a pane root that becomes a tracked requester mid-wait — now blocked on THIS
 // teardown's reply — stops counting as a survivor at once rather than burning
 // the whole bounded wait into a refusal its own request caused.
-func waitForPaneExitOrRequester(process proctree.Process, timeout time.Duration) bool {
+func waitForPaneExitOrRequester(process proctree.Process, target teardownreq.Target, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
-		if isTeardownRequester(process) {
+		if isTeardownRequester(process, target) {
 			log.InfoLog.Printf("pane process %d (%s) is a teardown requester blocked on this "+
 				"teardown's reply; not counting it as a survivor (#5182)", process.PID, process.Comm)
 			return true

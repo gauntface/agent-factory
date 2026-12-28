@@ -2,9 +2,11 @@ package app
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/daemon"
@@ -53,6 +55,8 @@ func TestRenameTabRoutesThroughDaemon(t *testing.T) {
 	require.NotNil(t, h.promptOverlay)
 	require.Equal(t, "web", h.promptOverlay.Value(), "the prompt seeds the tab's current name for editing")
 
+	// End drops the seed's selection (#8645), so the typing edits it.
+	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnd})
 	typeIntoPrompt(h, "-preview")
 	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnter})
 
@@ -67,6 +71,26 @@ func TestRenameTabRoutesThroughDaemon(t *testing.T) {
 	require.Equal(t, "web-preview", req.NewName)
 	require.Equal(t, "preview", inst.GetTabs()[1].Name,
 		"the local projection adopts the daemon's resolved name before the next snapshot")
+}
+
+// TestRenameTabTypingReplacesTheSeededName is #8645: the seed was left with
+// the cursor at its end, so typing "specs" over a tab named "docs" renamed it
+// "docsspecs". The seed opens selected, as the web's rename input does.
+func TestRenameTabTypingReplacesTheSeededName(t *testing.T) {
+	h := newTestHome(t)
+	inst := freshLocalInstance(t, "rename-replace")
+	inst.AddWebTabForTest("docs", "https://example.com")
+	selectInstance(h, inst)
+	h.store.SetActiveTab(1)
+	calls, _ := recordRenameTab(t, "specs")
+
+	_, _ = h.showRenameTabPrompt()
+	require.Equal(t, "docs", h.promptOverlay.Value())
+	typeIntoPrompt(h, "specs")
+	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnter})
+
+	require.Len(t, *calls, 1)
+	require.Equal(t, "specs", (*calls)[0].NewName, "typing must replace the seeded name, not append to it")
 }
 
 // TestRenameTabAgentAndShellRefused: the daemon refuses kinds that never
@@ -242,7 +266,7 @@ func TestRenameTabDaemonErrorSurfaces(t *testing.T) {
 	}))
 
 	_, _ = h.showRenameTabPrompt()
-	typeIntoPrompt(h, "!!!") // appended to the seeded "web" — fine; the stub refuses regardless
+	typeIntoPrompt(h, "!!!") // replaces the selected seed — the stub refuses regardless
 	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnter})
 
 	require.Equal(t, stateDefault, h.state)
@@ -329,6 +353,48 @@ func TestRenameTabAppliesDaemonNameVerbatim(t *testing.T) {
 	}
 	h.errBox.SetSize(200, 1)
 	require.Contains(t, h.errBox.String(), `renamed tab to "docs"`)
+}
+
+// TestRenameTabPromptSizesToContent is #7701: the rename prompt reuses the
+// naming form's multi-line prompt overlay, which fills the fit frame it is
+// given — at 80x24 that rendered a 24-row box around a one-line field. Compact
+// mode (#5587, the jump prompt's fix) sizes it to its content, and the input
+// and hint must survive at the issue's terminal size and below it.
+func TestRenameTabPromptSizesToContent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		w    int
+		hgt  int
+	}{
+		{"issue repro 80x24", 80, 24},
+		{"shorter 80x12", 80, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHome(t)
+			inst := freshLocalInstance(t, "rename-size")
+			// A non-default name keeps the rail label identical to the name, so
+			// the title and the input row both carry it.
+			inst.AddWebTabForTest("sleeper", "https://example.com")
+			selectInstance(h, inst)
+			resizeHome(h, tc.w, tc.hgt)
+			h.store.SetActiveTab(1)
+
+			_, _ = h.showRenameTabPrompt()
+			require.NotNil(t, h.promptOverlay)
+
+			rendered := h.promptOverlay.Render()
+			rows := strings.Count(strings.TrimRight(rendered, "\n"), "\n") + 1
+			require.Lessf(t, rows, 15,
+				"a one-line rename prompt must hug its content, not fill a %d-row terminal:\n%s",
+				tc.hgt, xansi.Strip(rendered))
+
+			plain := xansi.Strip(rendered)
+			require.GreaterOrEqual(t, strings.Count(plain, "sleeper"), 2,
+				"the seeded input row must stay visible — the title alone carries one")
+			require.Contains(t, plain, "enter rename · esc cancel",
+				"the key hint must stay visible in the compact dialog")
+		})
+	}
 }
 
 // TestRenameTabStaleIndexIsNotTheAgentTab: an active-tab index past the end of

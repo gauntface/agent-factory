@@ -11,6 +11,7 @@ import (
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/overlay"
+	"github.com/sachiniyer/agent-factory/ui/tree"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
@@ -118,7 +119,7 @@ func helpKeyColumnGutter(keyColumnWidth int) int {
 // invariant is literal rather than nearly true, and that a rebind to a glyph key
 // cannot make this column disagree with the pane the overlay is drawn into
 // (#3635).
-func renderHelpSections(header string, sections []helpSection, contentWidth int) string {
+func renderHelpSections(header string, sections []helpSection, contentWidth int, footer ...string) string {
 	keyWidth := 0
 	var keyWidths []int
 	for _, s := range sections {
@@ -163,9 +164,34 @@ func renderHelpSections(header string, sections []helpSection, contentWidth int)
 				Render(keyStyle.Render(r.key))
 			dashBlock := descStyle.Render("- ")
 			descBlock := lipgloss.NewStyle().Width(descWidth).Render(descStyle.Render(r.desc))
+			// A key list that wraps to more lines than its description left
+			// the last key beside a blank cell, reading as undocumented
+			// (#8613). Rewrap the description at the narrowest width that
+			// still fits the key's lines, so each key line carries text and
+			// the row grows no taller — never narrower than its longest word,
+			// which would break that word instead.
+			if keyLines := lipgloss.Height(keyBlock); lipgloss.Height(descBlock) < keyLines {
+				longest := 1
+				for _, word := range strings.Fields(r.desc) {
+					longest = max(longest, layout.Cells(word))
+				}
+				for w := longest; w < descWidth; w++ {
+					if b := lipgloss.NewStyle().Width(w).Render(descStyle.Render(r.desc)); lipgloss.Height(b) <= keyLines {
+						descBlock = b
+						break
+					}
+				}
+			}
 			lines = append(lines, lipgloss.JoinHorizontal(lipgloss.Top, keyBlock, dashBlock, descBlock))
 		}
 		lines = append(lines, "")
+	}
+	// A footer (the general help's version line) sits after the last section's
+	// blank separator, so it reads as apart from the keymap.
+	for _, f := range footer {
+		if f != "" {
+			lines = append(lines, f)
+		}
 	}
 	// Drop the trailing blank so the overlay isn't bottom-padded.
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
@@ -186,7 +212,12 @@ type responsiveHelpText interface {
 	toContentWidth(width int) string
 }
 
-type helpTypeGeneral struct{}
+// helpTypeGeneral is the `?` overlay. daemonVersion is the daemon's reported
+// version, named in the footer only when it differs from this binary's
+// (#8449 TP-13); empty when unknown.
+type helpTypeGeneral struct {
+	daemonVersion string
+}
 
 type helpTypeInstanceStart struct {
 	instance *session.Instance
@@ -335,17 +366,35 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			// general help is at its 5-page budget at that size with nothing to spare
 			// (TestGeneralHelpReadsInFarFewerPagesAt80x24). Two clean lines instead of
 			// three, and one line at any width that fits the row.
+			//
+			// The checkout toggle (#8449) rides the same row as a third pair-free
+			// key, so the legend still names every field of the form.
 			{helpKey(keys.KeyChangeProgram) + "/" + helpKey(keys.KeySetPrompt) + " " +
-				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount),
-				"New session: agent · prompt · backend · account"},
+				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount) + " " +
+				helpKey(keys.KeySetInPlace),
+				"New session: agent · prompt · backend · account · project checkout"},
 			{helpKey(keys.KeySwitchProject), "Switch projects"},
-			{helpKey(keys.KeyTaskList), "Manage tasks · n create · r run"},
-			{helpKey(keys.KeyKill), "Delete session · its af-owned worktree and branch are removed"},
-			{helpKey(keys.KeyHandoff), "Hand off to another agent"},
+			// m opens the selected task's edit form with Name focused (#1249),
+			// so n and r there type into the name. They are live in the list,
+			// which esc reaches, and the row says so (#6400).
+			{helpKey(keys.KeyTaskList), "Edit a task · esc for the list: n new · r run"},
+			// Two lines at 80 columns, not three: the help's 5-page budget at
+			// 80x24 has no spare line once the naming form's checkout key (#8449)
+			// wraps its row to three.
+			{helpKey(keys.KeyKill), "Delete session · af-owned worktree and branch go too"},
+			{helpKey(keys.KeyHandoff), "Hand off agent or backend"},
 			{helpKey(keys.KeySearch), "Search sessions"},
+			{helpKey(keys.KeyFilterRail), "Filter the rail by state · counts per state"},
 			{helpKey(keys.KeyArchive), "Archive locally · sandboxes publish work first"},
 			{helpKey(keys.KeyRestore), "Restore · reconnect or recover; absent sandboxes use last push"},
 			{helpKey(keys.KeyLimitRetry), "Retry a usage limit or inspected handoff"},
+			{helpKey(keys.KeyDismissAttention), "Dismiss attention · questions stay open"},
+			// One row for the pair, not two, and one line at 80 columns: the
+			// general help is at its page budget at 80x24
+			// (TestGeneralHelpReadsInFarFewerPagesAt80x24) with no spare line.
+			// i answers the open question; I reviews the answered ones.
+			{helpKey(keys.KeyAnswerQuestion) + "/" + helpKey(keys.KeyAnsweredQuestions), "Answer or review questions"},
+			{helpKey(keys.KeyProposal), "Start or attach a proposal"},
 			{navKeys, "Select a session"},
 			{helpKey(keys.KeyEnter), "Type in the pane · all keys go to that pane"},
 			{helpKey(keys.KeyExitInteractive), "Return to navigation"},
@@ -360,11 +409,14 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyHidePane), "Hide pane · tab keeps running"},
 			{helpKey(keys.KeyPanePrev) + "/" + helpKey(keys.KeyPaneNext), "Focus another pane"},
 			{navKeys, "Select a session or tab"},
-			{helpKey(keys.KeyLeft), "Collapse tabs"},
-			{helpKey(keys.KeyRight), "Expand tabs"},
+			// One row for the pair, so the session tree's keys (#8899) fit the
+			// 80x24 page budget beside it.
+			{helpKey(keys.KeyLeft) + "/" + helpKey(keys.KeyRight), "Collapse or expand tabs"},
+			{helpKey(keys.KeyFold) + "/" + helpKey(keys.KeyMoveUnder), "Fold tree · move under…"},
+			{helpKey(keys.KeyPrevSection) + "/" + helpKey(keys.KeyNextSection), "Jump to previous or next section"},
 		}},
 		{title: "Configuration:", rows: []helpRow{
-			{helpKey(keys.KeyConfigAgent), "Configure with assistant"},
+			{helpKey(keys.KeyConfigAgent), "Configure with assistant · " + tmux.DetachKeyDisplay + " leaves"},
 			{helpKey(keys.KeyHooks), "Edit worktree hooks"},
 			{helpKey(keys.KeyConfigEditor), "Edit settings"},
 		}},
@@ -372,21 +424,67 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyJumpTab), "Select tab 1–9 · " + helpKey(keys.KeyOpenPane) + " open · enter attach"},
 			// The unbounded jump-to-tab prompt comes from #3021; keep the issue
 			// reference in source rather than exposing it in the help overlay.
-			{helpKey(keys.KeyJumpTabPrompt), "Jump to any tab by number or name"},
+			// The prompt resolves one session's roster — the focused pane's when
+			// a pane is focused, else the selected session's — so "any tab" was
+			// an overclaim; "this session" is true in both cases (#8209).
+			{helpKey(keys.KeyJumpTabPrompt), "Jump to a tab in this session by number or name"},
 			{helpKey(keys.KeyNewTab), "Choose a terminal or VS Code tab"},
 			{helpKey(keys.KeyCloseTab), "Delete tab · asks first; agent stays"},
-			{helpKey(keys.KeyRenameTab), "Rename a web, process or VS Code tab"},
+			{helpKey(keys.KeyRenameTab), "Rename a web, process, VS Code or docs tab"},
 			{helpKey(keys.KeyMoveTabLeft) + "/" + helpKey(keys.KeyMoveTabRight), "Move tab left or right"},
-			{helpKey(keys.KeyShiftUp) + "/" + helpKey(keys.KeyShiftDown), "Scroll preview in navigation mode"},
+			{helpKey(keys.KeyShiftUp) + "/" + helpKey(keys.KeyShiftDown), "Scroll the selected tab's pane in navigation mode"},
 		}},
 		{title: "Full-screen scrolling:", rows: []helpRow{
 			{"Claude", claudeAttachedScrollControls},
 			{"Codex", codexAttachedScrollControls},
 		}},
+		// The sessions rail's status slot was the one piece of on-screen
+		// vocabulary the overlay never named (#8210). It sits ahead of "Other:"
+		// so the keymap still ends on Quit, and past the top viewport so the
+		// help stills are unchanged.
+		{title: "Rail glyphs:", rows: railGlyphRows()},
 		{title: "Other:", rows: []helpRow{
 			{helpKey(keys.KeyQuit), "Quit"},
 		}},
-	}, contentWidth)
+	}, contentWidth, helpVersionFooter(Version, h.daemonVersion))
+}
+
+// helpVersionFooter is the `?` overlay's last line (#8449 TP-13): "af <version>",
+// plus " · daemon <version>" only when the daemon reported a different one — the
+// skew a user would otherwise have to run `af version` and `af doctor` to see.
+// It is rendered dim: a reference, not a keymap row. An unknown af version (an
+// unstamped build) still names a differing daemon; with neither known there is
+// no line.
+func helpVersionFooter(afVersion, daemonVersion string) string {
+	var parts []string
+	if afVersion != "" {
+		parts = append(parts, "af "+afVersion)
+	}
+	if daemonVersion != "" && daemonVersion != afVersion {
+		parts = append(parts, "daemon "+daemonVersion)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return helpFooterStyle.Render(strings.Join(parts, " · "))
+}
+
+// railGlyphRows is the "Rail glyphs:" legend section (#8210): the icons and
+// meanings come from ui/tree so the legend cannot drift from what the rail
+// draws — a status icon the legend misses fails ui/tree's coverage test. The
+// blank cell a working or in-flight row draws has no glyph to print, so its
+// key column says "(blank)".
+func railGlyphRows() []helpRow {
+	glyphs := tree.StatusGlyphs()
+	rows := make([]helpRow, 0, len(glyphs))
+	for _, g := range glyphs {
+		icon := g.Icon
+		if icon == "" {
+			icon = "(blank)"
+		}
+		rows = append(rows, helpRow{icon, g.Meaning})
+	}
+	return rows
 }
 
 func (h helpTypeInstanceStart) toContent() string {
@@ -401,44 +499,69 @@ func (h helpTypeInstanceStart) toContent() string {
 	// only "1-9" describes a limit the product does not have.
 	openPane, newTab, closeTab := helpKey(keys.KeyOpenPane), helpKey(keys.KeyNewTab), helpKey(keys.KeyCloseTab)
 	jumpAny := helpKey(keys.KeyJumpTabPrompt)
-	tabHelp := keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any by number or name (%s opens it; %s new tab, %s close; tabs live in the tree)", jumpAny, openPane, newTab, closeTab))
+	tabHelp := keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any of its tabs by number or name (%s opens it; %s new tab, %s close; tabs live in the tree)", jumpAny, openPane, newTab, closeTab))
 	if !h.instance.Capabilities().TabManagement {
-		tabHelp = keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any by number or name (%s opens it; tabs live in the tree)", jumpAny, openPane))
+		tabHelp = keyStyle.Render("1-9/"+jumpAny) + descStyle.Render(fmt.Sprintf(" - Select a tab: digits reach the first nine, %s reaches any of its tabs by number or name (%s opens it; tabs live in the tree)", jumpAny, openPane))
 	}
-	content := lipgloss.JoinVertical(lipgloss.Left,
+	// An off-box session has no local worktree and no daemon-side tmux session, so
+	// the local wording ("isolated worktree", "background tmux session", in-pane
+	// Enter, full-screen attach) would promise surfaces it does not have.
+	branchLine := "• Git branch: %s (isolated worktree)"
+	runLine := "• Agent process running in background tmux session"
+	managing := []string{
+		keyStyle.Render(helpKey(keys.KeyEnter)) + descStyle.Render(fmt.Sprintf("     - Interact with the session in its pane (%s returns to nav)", helpKey(keys.KeyExitInteractive))),
+		keyStyle.Render(helpKey(keys.KeyAttach)) + descStyle.Render("     - Attach to the session full-screen"),
+		keyStyle.Render(tmux.DetachKeyDisplay) + descStyle.Render("     - Leave full-screen"),
+	}
+	// An in-place session (#8449, `--here`) has no worktree of its own: it works
+	// in the project checkout, and deleting it leaves the tree and branch be.
+	if h.instance.IsExternalWorktree() {
+		branchLine = "• Git branch: %s (the project checkout · no worktree)"
+	}
+	if h.instance.Capabilities().Workspace == session.WorkspaceRemote {
+		branchLine = "• Git branch: %s (in the sandbox's workspace)"
+		runLine = "• Agent process running in the sandbox"
+		managing = nil
+	}
+	// The actions row leads the card, directly under the title: at 80x24 the
+	// card outgrows the overlay frame, and as the tail it sat below the scroll
+	// fold — the only dismiss affordance was the one line the user could not
+	// see (#8231). The general help keeps its "Close:" line in the header for
+	// the same reason.
+	lines := []string{
 		titleStyle.Render("Session created"),
-		"",
-		descStyle.Render("New session created:"),
-		descStyle.Render(fmt.Sprintf("• Git branch: %s (isolated worktree)",
-			lipgloss.NewStyle().Bold(true).Render(h.instance.GetBranch()))),
-		descStyle.Render("• Agent process running in background tmux session"),
-		"",
-		headerStyle.Render("Managing:"),
-		keyStyle.Render(helpKey(keys.KeyEnter))+descStyle.Render(fmt.Sprintf("     - Interact with the session in its pane (%s returns to nav)", helpKey(keys.KeyExitInteractive))),
-		keyStyle.Render(helpKey(keys.KeyAttach))+descStyle.Render("     - Attach to the session full-screen"),
-		keyStyle.Render(tmux.DetachKeyDisplay)+descStyle.Render("     - Leave full-screen"),
-		tabHelp,
-		keyStyle.Render(helpKey(keys.KeyKill))+descStyle.Render("     - Permanently delete the session"),
-		"",
 		headerStyle.Render("Actions:"),
 		firstRunActionLine("enter continue · esc close"),
+		"",
+		descStyle.Render("New session created:"),
+		descStyle.Render(fmt.Sprintf(branchLine,
+			lipgloss.NewStyle().Bold(true).Render(h.instance.GetBranch()))),
+		descStyle.Render(runLine),
+		"",
+		headerStyle.Render("Managing:"),
+	}
+	lines = append(lines, managing...)
+	lines = append(lines, tabHelp,
+		keyStyle.Render(helpKey(keys.KeyKill))+descStyle.Render("     - Permanently delete the session"),
 	)
-	return content
+	return lipgloss.JoinVertical(lipgloss.Left, lines...)
 }
 
 func (h helpTypeInstanceAttach) toContent() string {
 	lines := []string{
 		titleStyle.Render("Attaching to session"),
+		// The actions row leads (#8231): on an overflowing card a trailing
+		// hint is invisible until the user has scrolled to the tail.
+		firstRunActionLine("enter attach full-screen · esc cancel"),
 		"",
 		descStyle.Render("The attached program owns input and scrolling."),
-		descStyle.Render("AF's ") + keyStyle.Render(helpKey(keys.KeyShiftUp)+"/"+helpKey(keys.KeyShiftDown)) + descStyle.Render(" preview scrolling works only in navigation mode."),
+		descStyle.Render("AF's ") + keyStyle.Render(helpKey(keys.KeyShiftUp)+"/"+helpKey(keys.KeyShiftDown)) + descStyle.Render(" pane scrolling works only in navigation mode."),
 	}
 	if agent, controls := attachedScrollControls(h.agent); agent != "" {
 		lines = append(lines, descStyle.Render(fmt.Sprintf("%s owns attached scrolling: %s.", agent, controls)))
 	}
 	lines = append(lines,
 		"",
-		firstRunActionLine("enter attach full-screen · esc cancel"),
 		descStyle.Render("Detach later with ")+keyStyle.Render(tmux.DetachKeyDisplay),
 	)
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
@@ -447,6 +570,12 @@ func (h helpTypeInstanceAttach) toContent() string {
 func (h helpTypeInteractive) toContent() string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		titleStyle.Render("Interactive pane"),
+		// The same actions row as the "Session created" screen (#7408): the
+		// overlay is a modal, so it must name its way out — and it leads so the
+		// named keys stay on the first page when the card overflows (#8231).
+		// Both keys close it and continue into the pane; neither reaches the
+		// pane (#4722).
+		firstRunActionLine("enter continue · esc close"),
 		"",
 		descStyle.Render("All keys, including tab, go to the pane."),
 		descStyle.Render("The pane’s keyboard label shows where you type."),
@@ -494,6 +623,8 @@ var (
 	headerStyle = lipgloss.NewStyle().Bold(true).Foreground(ui.CurrentTheme().Ink)
 	keyStyle    = lipgloss.NewStyle().Bold(true).Foreground(ui.CurrentTheme().Ink)
 	descStyle   = lipgloss.NewStyle().Foreground(ui.CurrentTheme().Ink)
+	// helpFooterStyle is the dim ink of the version footer (#8449 TP-13).
+	helpFooterStyle = lipgloss.NewStyle().Foreground(ui.CurrentTheme().InkMuted)
 )
 
 // showHelpScreen displays the help screen overlay if it hasn't been shown
@@ -561,9 +692,11 @@ func (m *home) showHelpScreen(helpType helpText, onDismiss func() tea.Cmd) (tea.
 			m.textOverlayDismissPolicy = attachHelpDismissPolicy
 		case helpTypeInteractive:
 			// The one screen that stays a press-any-key gate: its dismiss
-			// keystroke is deliberately the user's first pane input and gets
-			// replayed into the pane (#1576/#2413). An overflowing overlay still
-			// narrows that to the dismiss keys — see handleHelpState.
+			// keystroke is the entry's transition key — a printable dismiss key
+			// types itself into the pane (#1576), a non-printable one (Enter
+			// included) is consumed by the mode switch it completes (#4722).
+			// An overflowing overlay still narrows that to the dismiss keys —
+			// see handleHelpState.
 			m.replayHelpDismissKey = true
 		}
 		m.layoutTextOverlay()

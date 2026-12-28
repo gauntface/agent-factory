@@ -1,6 +1,9 @@
 // Package agentaccount owns where an agent account's credentials live and how a
 // session's account is chosen. It never reads, writes, or transports the
-// credential itself (#3051).
+// credential itself (#3051). The parts of af that do are named: the off-box
+// account sync carries an account to a session's own scope on a listed host or
+// hook sandbox, and internal/credbroker refreshes a claude or codex account
+// while such a scope carries it (#8340).
 package agentaccount
 
 import (
@@ -69,6 +72,12 @@ var nameRule = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 //     absent: empty means "run the agent itself", absent means "af knows of no
 //     flow", and the two must not collapse. `af accounts add gemini` has printed
 //     exactly this invocation since #3609.
+//   - devin 3000.17.16: `devin auth login --help` lists --force-manual-token-flow
+//     ("Skip browser-based auth and paste a token manually · Useful for remote
+//     or SSH sessions where the localhost redirect won't work"). Bare `auth
+//     login` opens a login-method menu; with the flag it prints a sign-in URL
+//     and reads the pasted code — codex's device-code shape, the one a remote
+//     operator can finish (#5571).
 //
 // An agent added to accountConfigVars without an entry here gets no printed
 // command rather than a guessed one (#3057 review).
@@ -76,6 +85,7 @@ var loginCommands = map[string][]string{
 	"claude": {"auth", "login"},
 	"codex":  {"login", "--device-auth"},
 	"gemini": {},
+	"devin":  {"auth", "login", "--force-manual-token-flow"},
 }
 
 // ErrUnsupportedAgent reports an agent whose credential relocation was never
@@ -348,6 +358,37 @@ func reserveName(home, agent, name string) (string, error) {
 		path)
 }
 
+// reservedOwner reads the reservation for name's case-folded form and returns
+// the spelling that owns it, or "" when no reservation exists.
+//
+// reserveName writes the canonical owner into the SAME .names/<lower(name)>
+// file on every filesystem, so it is the filesystem-independent record of which
+// spelling was registered. The readers (Selected, LoggedIn) need exactly that
+// record: os.Lstat on a path built from the CALLER's spelling resolves a
+// case-variant onto the registered directory on a case-insensitive filesystem
+// (macOS and Windows default to that), so "Lstat found a directory" reads as
+// "this name was registered" when it was a different spelling that was. The
+// reservation is what Register itself consults to keep the write side uniform,
+// and these readers consult the same record to keep the read side uniform too
+// (#3057 review).
+//
+// An ownerless reservation (an interrupted write left it empty) reports "" and
+// is not treated as a collision: only a DIFFERENT, non-empty owner is. An
+// ownerless reservation is already a poison condition reserveName surfaces at
+// registration time; refusing here for "" would make a half-written account
+// unselectable under a message about case, which it is not.
+func reservedOwner(home, agent, name string) (string, error) {
+	path := filepath.Join(home, DirName, agent, reservationDir, strings.ToLower(name))
+	recorded, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read account reservation %s: %w", path, err)
+	}
+	return strings.TrimSpace(string(recorded)), nil
+}
+
 func refuseSymlinkedAncestor(home, dir string) error {
 	relative, err := filepath.Rel(home, dir)
 	if err != nil {
@@ -414,14 +455,56 @@ func List(home, agent string) ([]string, error) {
 		}
 		return nil, err
 	}
+	present := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		present[entry.Name()] = true
+	}
 	var names []string
 	for _, entry := range entries {
-		if entry.IsDir() && ValidateName(entry.Name()) == nil {
-			names = append(names, entry.Name())
+		if !entry.IsDir() || ValidateName(entry.Name()) != nil {
+			continue
 		}
+		if agent == claudeAgent && isRefreshLockOf(entry.Name(), present) && !reservedBy(root, entry.Name()) {
+			continue
+		}
+		names = append(names, entry.Name())
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// claudeAgent is the one agent whose refresh lock is a sibling directory of
+// its account.
+const claudeAgent = "claude"
+
+// isRefreshLockOf reports whether name could be claude's refresh lock for an
+// account beside it. Claude Code locks its config directory with
+// proper-lockfile, which makes the SIBLING directory `<dir>.lock` while it
+// refreshes — for an account that is accounts/claude/<name>.lock — and af's
+// credential broker takes the same lock (#8340). Without the skip, `work.lock`
+// would flash into the account list, and into the handoff candidates read from
+// it, for the second a refresh takes. Only claude has the convention, and a
+// directory that Register created is never one: see reservedBy.
+func isRefreshLockOf(name string, present map[string]bool) bool {
+	base, ok := strings.CutSuffix(name, ".lock")
+	return ok && base != "" && present[base]
+}
+
+// reservedBy reports whether the account name was registered: Register records
+// every account's spelling under .names before it creates the directory, and a
+// refresh lock is made by a bare mkdir that records nothing. So `work.lock`
+// registered beside `work` is still listed.
+func reservedBy(root, name string) bool {
+	owner, err := os.ReadFile(filepath.Join(root, reservationDir, strings.ToLower(name)))
+	return err == nil && strings.TrimSpace(string(owner)) == name
+}
+
+// Registered reports whether dir is a registered account's directory, by the
+// reservation Register records beside it. The credential broker asks before it
+// reclaims an abandoned claude refresh lock: `work.lock` registered beside
+// `work` is an account, not a lock, and must never be removed (#8340).
+func Registered(dir string) bool {
+	return reservedBy(filepath.Dir(dir), filepath.Base(dir))
 }
 
 // Resolve picks the account for a session: an explicit --account, else the
@@ -464,6 +547,27 @@ func Selected(home, agent, name string) (sessionenv.Account, error) {
 	// run where the decision is made (#3057 review).
 	if err := refuseSymlinkedAncestor(home, dir); err != nil {
 		return sessionenv.Account{}, err
+	}
+	// The reservation is the filesystem-independent record of which spelling was
+	// registered, written by reserveName on every platform. os.Lstat alone would
+	// resolve a case-variant of a registered name onto the SAME directory on a
+	// case-insensitive filesystem (macOS and Windows default to that), so
+	// "Work" would find "work"'s directory and be returned as a distinct
+	// identity that was never registered — the silent-wrong-identity outcome this
+	// whole feature exists to prevent, reached through the read path rather than
+	// the write path. Consulting the reservation makes Selected refuse on EVERY
+	// platform, the way Register already does, rather than probing the
+	// filesystem's case behaviour (#3057 review).
+	owner, err := reservedOwner(home, agent, name)
+	if err != nil {
+		return sessionenv.Account{}, err
+	}
+	if owner != "" && owner != name {
+		return sessionenv.Account{}, fmt.Errorf(
+			"account %q collides with existing account %q for %s: account names must differ by more than case, "+
+				"because macOS and Windows filesystems treat them as one directory and both accounts would share "+
+				"a single identity",
+			name, owner, agent)
 	}
 	// Lstat, matching Register and List. os.Stat follows a symlink, so a launch
 	// would authenticate through a path the registry never created and that `af

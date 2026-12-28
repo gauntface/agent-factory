@@ -9,6 +9,13 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
+// routeServices holds the services behind the proposal and mail routes.
+type routeServices struct {
+	proposals proposalState
+	// mailStores lazily opens one mail.Store per repo id (daemon/mail.go).
+	mailStores mailRegistry
+}
+
 // proposalState holds the manager's proposal service. It is created on first
 // use, so a Manager built as a literal in tests needs no setup.
 type proposalState struct {
@@ -36,7 +43,21 @@ func (h proposalHost) Session(id string) (proposal.Session, error) {
 	if instance == nil && data != nil {
 		title = data.Title
 	}
-	return proposal.Session{ID: resolvedID, Title: title, RepoID: repoID}, nil
+	out := proposal.Session{ID: resolvedID, Title: title, RepoID: repoID}
+	if instance == nil {
+		// On disk but not loaded: there is no pane to brief (#6755).
+		out.NoAgent = true
+		return out, nil
+	}
+	out.OffBox = instance.Capabilities().Workspace != session.WorkspaceLocalWorktree
+	switch instance.GetLiveness() {
+	case session.LiveReady:
+		out.Ready = proposalBriefReady(instance)
+	case session.LiveLost, session.LiveDead, session.LiveArchived:
+		out.NoAgent = true
+	}
+	out.Paused = h.m.isPollPaused(repoID, title, resolvedID)
+	return out, nil
 }
 
 func (h proposalHost) SessionTitles(repoID string) map[string]string {
@@ -164,15 +185,6 @@ func (s *controlServer) GetProposal(req GetProposalRequest, resp *GetProposalRes
 	if err != nil {
 		return err
 	}
-	if req.SessionID != "" {
-		t, err := s.manager.pushTarget(req.SessionID)
-		if err != nil {
-			return err
-		}
-		if out.Push, err = s.manager.proposalService().PushStatusFor(t, req.Slug); err != nil {
-			return err
-		}
-	}
 	*resp = *out
 	return nil
 }
@@ -181,7 +193,7 @@ func (s *controlServer) StartProposal(req StartProposalRequest, resp *StartPropo
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Start(req.SessionID, req.Slug, req.Docs)
+	out, err := s.manager.proposalService().Start(req.SessionID, req.Slug, req.Docs, req.DeliverRules)
 	if err != nil {
 		return err
 	}
@@ -193,7 +205,7 @@ func (s *controlServer) AttachProposal(req AttachProposalRequest, resp *AttachPr
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Attach(req.SessionID, req.Slug)
+	out, err := s.manager.proposalService().Attach(req.SessionID, req.Slug, req.DeliverRules)
 	if err != nil {
 		return err
 	}
@@ -253,7 +265,7 @@ func (s *controlServer) SaveProposalDoc(req SaveProposalDocRequest, resp *SavePr
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Save(target(req.SessionID, req.RepoID, req.RepoPath), req.Slug, req.Doc, req.Text, req.Base)
+	out, err := s.manager.proposalService().SaveFenced(target(req.SessionID, req.RepoID, req.RepoPath), req.Slug, req.Doc, req.Text, req.Base, req.Writer, req.Seq)
 	if err != nil {
 		return err
 	}
@@ -277,7 +289,7 @@ func (s *controlServer) PullProposalChanges(req PullProposalChangesRequest, resp
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Changes(req.SessionID)
+	out, err := s.manager.proposalService().ChangesOf(req.SessionID, req.Slug)
 	if err != nil {
 		return err
 	}
@@ -289,10 +301,80 @@ func (s *controlServer) CheckpointProposal(req CheckpointProposalRequest, resp *
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Checkpoint(req.SessionID)
+	svc := s.manager.proposalService()
+	var out *proposal.Checkpoint
+	var err error
+	if req.WorkingCopy {
+		// A working copy's checkpoint (#8654): the docs it sends, merged.
+		out, err = svc.CheckpointUpload(req.SessionID, req.Slug, req.Docs)
+	} else {
+		out, err = svc.Checkpoint(req.SessionID)
+	}
 	if err != nil {
 		return err
 	}
 	*resp = *out
 	return nil
+}
+
+// SendPrompt delivers a rules-contract prompt to the session's pane through
+// the same path af sessions send-prompt uses.
+func (h proposalHost) SendPrompt(sessionID, prompt string) (proposal.Delivery, error) {
+	status, err := h.m.SendPromptWithStatus(SendPromptRequest{ID: sessionID, Prompt: prompt})
+	switch {
+	case err != nil && isNotAttemptedErr(err):
+		return proposal.DeliveryFailed, err
+	case err != nil:
+		return proposal.DeliveryUnconfirmed, err
+	case status == session.PromptDelivered:
+		return proposal.DeliveryConfirmed, nil
+	case status == session.PromptNotDelivered:
+		return proposal.DeliveryFailed, fmt.Errorf("the agent did not take the prompt; %s", notDeliveredMarker)
+	}
+	return proposal.DeliveryUnconfirmed, nil
+}
+
+// deliverOwedProposalBriefs sends every loaded session the rules contract its
+// attachment still owes. The poll loop calls it after ScanProposals.
+func (m *Manager) deliverOwedProposalBriefs() {
+	type entry struct {
+		repoID   string
+		instance *session.Instance
+	}
+	m.mu.Lock()
+	var instances []entry
+	for key, instance := range m.instances {
+		if instance.ID == "" {
+			continue
+		}
+		rid, _ := splitDaemonInstanceKey(key)
+		instances = append(instances, entry{rid, instance})
+	}
+	m.mu.Unlock()
+	targets := make([]proposal.BriefTarget, 0, len(instances))
+	for _, e := range instances {
+		targets = append(targets, proposal.BriefTarget{
+			RepoID:    e.repoID,
+			SessionID: e.instance.ID,
+			Ready:     proposalBriefReady(e.instance),
+			Attached:  m.isPollPaused(e.repoID, e.instance.Title, e.instance.ID),
+		})
+	}
+	m.proposalService().BriefTick(targets)
+}
+
+// proposalBriefReady reports whether a brief may be pasted now. Liveness alone
+// is not enough: a row mid-operation (creating, restoring, replacing) can carry
+// a stale Ready, and a brief sent into it comes back unconfirmed and is never
+// resent (#8317). Nor is a Ready the row was loaded with: until the poll has
+// captured the pane in this daemon, that is the stored status, which can be a
+// flip old (#6976), so the latest probe must have captured. A sandbox paused
+// for idleness is the exception: the poll never probes a paused row, so it
+// would wait forever, and its Ready is proven by the pause itself, which
+// happens only on a provable awaiting-input frame. The send resumes it
+// (ensureRemoteAwake) before any byte crosses, and the paste checks the
+// composer like any other.
+func proposalBriefReady(instance *session.Instance) bool {
+	return instance.GetLiveness() == session.LiveReady && instance.GetInFlightOp() == session.OpNone &&
+		(instance.PaneCaptured() || instance.IsPaused())
 }

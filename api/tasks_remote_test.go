@@ -228,14 +228,17 @@ func localTaskGuard(t *testing.T) {
 	origRemove, origRestart := daemonRemoveTask, daemonRestartTask
 	origTrigger, origList := daemonTriggerTask, daemonListTasksNoSpawn
 
-	daemonAddTask = func(task.Task, task.Actor) error { trip("daemon.AddTask"); return nil }
+	daemonAddTask = func(task.Task, task.Actor, string) error { trip("daemon.AddTask"); return nil }
 	daemonUpdateTask = func(string, task.TaskUpdate, task.ProjectExpectation, task.Actor) (task.Task, error) {
 		trip("daemon.UpdateTask")
 		return task.Task{}, nil
 	}
 	daemonRemoveTask = func(string, task.ProjectExpectation) error { trip("daemon.RemoveTask"); return nil }
 	daemonRestartTask = func(string, task.ProjectExpectation) error { trip("daemon.RestartTask"); return nil }
-	daemonTriggerTask = func(string, task.ProjectExpectation) error { trip("daemon.TriggerTask"); return nil }
+	daemonTriggerTask = func(string, task.ProjectExpectation, task.Actor) error {
+		trip("daemon.TriggerTask")
+		return nil
+	}
 	daemonListTasksNoSpawn = func() ([]task.Task, error) { trip("daemon.ListTasksNoSpawn"); return nil, nil }
 
 	t.Cleanup(func() {

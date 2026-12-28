@@ -20,17 +20,30 @@ type configKeyAlias struct {
 	legacy    string
 	section   string
 	leaf      string
+	// former names earlier grouped leaves of the same setting in the same
+	// section, still read and written wherever a file already uses them: a
+	// setting renamed after its grouped spelling shipped must not change any
+	// existing setup (#8816). Setting a former leaf beside leaf is refused by
+	// groupedAliasConflict, since there would be two values for one setting.
+	former []string
 }
 
 var configKeyAliases = []configKeyAlias{
 	{canonical: "ssh.host_key_verification", legacy: "ssh_host_key_verification", section: "ssh", leaf: "host_key_verification"},
 	{canonical: "docker.mount_agent_credentials", legacy: "docker_mount_agent_credentials", section: "docker", leaf: "mount_agent_credentials"},
 	{canonical: "sandbox.ssh", legacy: "sandbox_ssh", section: "sandbox", leaf: "ssh"},
+	{canonical: "sandbox.binary", legacy: "sandbox_binary", section: "sandbox", leaf: "binary"},
+	{canonical: "sandbox.push_credentials", legacy: "sandbox_push_credentials", section: "sandbox", leaf: "push_credentials"},
 	{canonical: "network.listen_addr", legacy: "listen_addr", section: "network", leaf: "listen_addr"},
 	{canonical: "network.preview_listen_addr", legacy: "preview_listen_addr", section: "network", leaf: "preview_listen_addr"},
+	// The pool serves web tabs as well as editors since #8816, so its name says
+	// tab; network.editor_origin_ports is its earlier grouped name.
+	{canonical: "network.tab_origin_ports", legacy: "editor_origin_ports", section: "network", leaf: "tab_origin_ports", former: []string{"editor_origin_ports"}},
 	{canonical: "network.require_token", legacy: "require_token", section: "network", leaf: "require_token"},
 	{canonical: "network.require_loopback_token", legacy: "require_loopback_token", section: "network", leaf: "require_loopback_token"},
+	{canonical: "network.allow_unauthenticated_network", legacy: "allow_unauthenticated_network", section: "network", leaf: "allow_unauthenticated_network"},
 	{canonical: "network.cors_allowed_origins", legacy: "cors_allowed_origins", section: "network", leaf: "cors_allowed_origins"},
+	{canonical: "network.allowed_hosts", legacy: "allowed_hosts", section: "network", leaf: "allowed_hosts"},
 }
 
 // globalSettingsTables is decoded in addition to Config on the TOML path. It
@@ -44,14 +57,20 @@ type globalSettingsTables struct {
 		MountAgentCredentials bool `toml:"mount_agent_credentials"`
 	} `toml:"docker"`
 	Sandbox struct {
-		SSH string `toml:"ssh"`
+		SSH             string `toml:"ssh"`
+		Binary          string `toml:"binary"`
+		PushCredentials bool   `toml:"push_credentials"`
 	} `toml:"sandbox"`
 	Network struct {
-		ListenAddr           string   `toml:"listen_addr"`
-		PreviewListenAddr    string   `toml:"preview_listen_addr"`
-		RequireToken         bool     `toml:"require_token"`
-		RequireLoopbackToken bool     `toml:"require_loopback_token"`
-		CORSAllowedOrigins   []string `toml:"cors_allowed_origins"`
+		ListenAddr                  string   `toml:"listen_addr"`
+		PreviewListenAddr           string   `toml:"preview_listen_addr"`
+		TabOriginPorts              string   `toml:"tab_origin_ports"`
+		EditorOriginPorts           string   `toml:"editor_origin_ports"`
+		RequireToken                bool     `toml:"require_token"`
+		RequireLoopbackToken        bool     `toml:"require_loopback_token"`
+		AllowUnauthenticatedNetwork bool     `toml:"allow_unauthenticated_network"`
+		CORSAllowedOrigins          []string `toml:"cors_allowed_origins"`
+		AllowedHosts                []string `toml:"allowed_hosts"`
 	} `toml:"network"`
 }
 
@@ -59,6 +78,11 @@ func canonicalConfigKey(key string) string {
 	for _, alias := range configKeyAliases {
 		if key == alias.legacy {
 			return alias.canonical
+		}
+		for _, former := range alias.former {
+			if key == alias.section+"."+former {
+				return alias.canonical
+			}
 		}
 	}
 	return key
@@ -91,12 +115,61 @@ func configAliasForCanonical(key string) (configKeyAlias, bool) {
 }
 
 func aliasGroupedValue(shape map[string]any, alias configKeyAlias) (any, bool) {
+	_, value, present := aliasGroupedLeaf(shape, alias)
+	return value, present
+}
+
+// aliasGroupedLeaf reports which grouped leaf of alias shape spells, and its
+// value: the current leaf first, else a former one. A file that names both is
+// refused at load (groupedAliasConflict), so the order only matters to callers
+// that run before that check.
+func aliasGroupedLeaf(shape map[string]any, alias configKeyAlias) (string, any, bool) {
 	table, ok := shape[alias.section].(map[string]any)
 	if !ok {
-		return nil, false
+		return "", nil, false
 	}
-	value, present := table[alias.leaf]
-	return value, present
+	if value, present := table[alias.leaf]; present {
+		return alias.leaf, value, true
+	}
+	for _, former := range alias.former {
+		if value, present := table[former]; present {
+			return former, value, true
+		}
+	}
+	return "", nil, false
+}
+
+// aliasWriteLeaf is the grouped leaf a write of alias should land on in a file
+// whose shape is given: the former leaf when the file already spells the
+// setting that way, so `af config set` under either name keeps the file's own
+// spelling (and a rolled-back binary keeps reading it), else the current leaf.
+func aliasWriteLeaf(shape map[string]any, alias configKeyAlias) string {
+	if leaf, _, present := aliasGroupedLeaf(shape, alias); present {
+		return leaf
+	}
+	return alias.leaf
+}
+
+// groupedAliasConflict refuses a file that sets one setting under both its
+// current and a former grouped name. Neither can quietly win: the operator
+// wrote two values, and the one they edit last might not be the one af reads.
+func groupedAliasConflict(shape map[string]any, prettyPath string) error {
+	for _, alias := range configKeyAliases {
+		table, ok := shape[alias.section].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, present := table[alias.leaf]; !present {
+			continue
+		}
+		for _, former := range alias.former {
+			if _, present := table[former]; present {
+				return fmt.Errorf("config file %s sets both %s.%s and %s.%s, which are two names for one setting; remove %s.%s and keep %s",
+					prettyPath, alias.section, alias.leaf, alias.section, former, alias.section, former, alias.canonical)
+			}
+		}
+	}
+	return nil
 }
 
 // applyGroupedConfigAliases copies explicitly present grouped TOML leaves onto
@@ -108,14 +181,15 @@ func applyGroupedConfigAliases(cfg *Config, tables *globalSettingsTables, shape 
 		return
 	}
 	for _, alias := range configKeyAliases {
-		if _, present := aliasGroupedValue(shape, alias); !present {
+		leaf, _, present := aliasGroupedLeaf(shape, alias)
+		if !present {
 			continue
 		}
 		table, ok := taggedFieldByKey(reflect.ValueOf(tables), alias.section)
 		if !ok {
 			continue
 		}
-		grouped, ok := taggedFieldByKey(table, alias.leaf)
+		grouped, ok := taggedFieldByKey(table, leaf)
 		if !ok {
 			continue
 		}
@@ -161,6 +235,7 @@ func marshalGlobalConfigTOML(cfg *Config, legacyShape map[string]any) ([]byte, e
 		_, marshaledFlat := marshaled.shape[alias.legacy]
 		_, sourceFlat := legacyShape[alias.legacy]
 		_, sourceGrouped := aliasGroupedValue(legacyShape, alias)
+		leaf := aliasWriteLeaf(legacyShape, alias)
 		// Deliberately UNGUARDED, unlike the identical-looking calls in
 		// configset.go and migrate.go, which first test tomlRootDottedTable
 		// because a [section] header cannot re-open a table a root dotted key
@@ -175,7 +250,7 @@ func marshalGlobalConfigTOML(cfg *Config, legacyShape map[string]any) ([]byte, e
 		// this loop is repointed at file bytes, add the tomlRootDottedTable
 		// guard the other two call sites use.
 		if marshaledFlat || sourceFlat || sourceGrouped {
-			content = setTOMLScalar(content, alias.section, alias.leaf, encoded)
+			content = setTOMLScalar(content, alias.section, leaf, encoded)
 		}
 		if _, preserve := legacyShape[alias.legacy]; preserve {
 			content = setTOMLScalar(content, "", alias.legacy, encoded)
@@ -196,9 +271,8 @@ func warnLegacyConfigAliases(shape map[string]any, prettyPath string, format Con
 	for _, deprecation := range configDeprecations() {
 		alias := deprecation.alias
 		if alias == nil {
-			// root_agents has its own warning, with its own presence test (an
-			// empty map is not a configured legacy entry). warnLegacyRootAgents
-			// reads the same table for its remedy.
+			// A key with no in-file spelling move carries a manual step instead;
+			// its own warning machinery names it.
 			continue
 		}
 		if _, present := shape[alias.legacy]; !present {
@@ -240,8 +314,16 @@ func configAliasSection(section string) bool {
 
 func configAliasLeaf(section, leaf string) bool {
 	for _, alias := range configKeyAliases {
-		if alias.section == section && alias.leaf == leaf {
+		if alias.section != section {
+			continue
+		}
+		if alias.leaf == leaf {
 			return true
+		}
+		for _, former := range alias.former {
+			if former == leaf {
+				return true
+			}
 		}
 	}
 	return false

@@ -1,7 +1,11 @@
 package app
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -28,7 +32,7 @@ import (
 func armingPollHome(t *testing.T) *home {
 	t.Helper()
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	root := t.TempDir()
@@ -37,7 +41,7 @@ func armingPollHome(t *testing.T) *home {
 		ID: "t1", Name: "nightly", Prompt: "p", CronExpr: "0 3 * * *",
 		ProjectPath: root, Program: "claude", Enabled: true, CreatedAt: time.Now(),
 	}))
-	h.switchProject(repo)
+	switchProjectNow(t, h, repo)
 	return h
 }
 
@@ -148,17 +152,26 @@ func TestFetchSnapshotCmdPairsAScopedRowWithItsOwnRowInTheAnswer(t *testing.T) {
 	// displays, first in its own list and second in the store. Its warning is
 	// exactly the one worth keeping: that task will never fire.
 	h := newTestHome(t)
-	h.snapshotFetcher = func(string) (daemon.SnapshotResponse, error) {
+	h.snapshotFetcher = func(_ context.Context, _ string) (daemon.SnapshotResponse, error) {
 		return daemon.SnapshotResponse{}, nil
 	}
 	rootA, rootB := t.TempDir(), t.TempDir()
-	for _, root := range []string{rootA, rootB} {
+	for i, root := range []string{rootA, rootB} {
 		require.NoError(t, task.AddTask(task.Task{
-			ID: "dup00001", Name: "nightly", Prompt: "p", CronExpr: "0 3 * * *",
+			ID: fmt.Sprintf("dup0000%d", i+1), Name: "nightly", Prompt: "p", CronExpr: "0 3 * * *",
 			ProjectPath: root, Program: "claude", Enabled: true, CreatedAt: time.Now(),
 		}))
 	}
-	h.switchProject(&config.RepoContext{Root: rootB, ID: config.RepoIDFromRoot(rootB)})
+	// The store refuses a duplicate id on add (task.ErrTaskIDExists), so the
+	// legacy shape this test is about — a hand-edited tasks.json carrying one id
+	// twice — is written to the file directly.
+	tasksPath, err := task.MigrateOnLoadPath()
+	require.NoError(t, err)
+	raw, err := os.ReadFile(tasksPath)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "dup00002")
+	require.NoError(t, os.WriteFile(tasksPath, bytes.ReplaceAll(raw, []byte("dup00002"), []byte("dup00001")), 0o600))
+	switchProjectNow(t, h, &config.RepoContext{Root: rootB, ID: config.RepoIDFromRoot(rootB)})
 
 	next := time.Date(2026, time.March, 4, 9, 0, 0, 0, time.UTC)
 	t.Cleanup(SetLiveTaskArmingFetcherForTest(func() ([]task.Task, error) {

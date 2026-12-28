@@ -1,4 +1,4 @@
-import { handoffAccountChoices } from "./handoff_accounts.js";
+import { handoffAccountChoices, handoffLoadError } from "./handoff_accounts.js";
 // The web client's modal overlays (#1592 Phase 5 PR5): the new-session form, the
 // send-prompt box, and the kill/archive confirms — the write surface that
 // completes the v1 loop (list → attach → type → create/kill). They mirror the
@@ -21,6 +21,7 @@ import { AccountSelection } from "./account_selection.js";
 import type { CreateSessionInput, DirectoryListing } from "./api.js";
 import {
   type AccountChoice,
+  AMBIENT_ACCOUNT,
   accountAgentFor,
   accountAgentSupported,
   accountChoices,
@@ -32,6 +33,7 @@ import { type BackendCatalog, type BackendChoice, REPO_DEFAULT, backendChoices, 
 import { type DirectoryPickerHandle, directoryPicker } from "./dirpicker.js";
 import { h } from "./dom.js";
 import { PROGRAM_REPO_DEFAULT, type ProgramCatalog, type ProgramChoice, handoffAgentChoices, programChoices } from "./programs.js";
+import type { DeleteProjectStatement } from "./project.js";
 import type { AccountsResponse } from "./types.js";
 
 import { modalChrome, field, defaultsDisclosure, type ModalHandle } from "./components.js";
@@ -52,6 +54,9 @@ export function asForm(card: HTMLElement, onSubmit: () => void): void {
     onSubmit();
   });
 }
+
+/** What the New session modal's checkout option means (#8449), under the box. */
+export const IN_PLACE_HINT = "No worktree · the session works on the checkout's current branch";
 
 /** The new-session modal: title, project picker, program, backend, account, and
  *  initial prompt. Projects are the distinct repo roots derived from the current
@@ -145,6 +150,13 @@ export function newSessionModal(
 
   let choices: BackendChoice[] = backendChoices(null);
 
+  // The checkout option (#8449): `af sessions create --here`. Off by default, so an
+  // untouched form still creates a new worktree and branch. It lives with the
+  // other placement choices, and its hint says what it means without a click.
+  const inPlaceBox = h("input", { type: "checkbox" }) as HTMLInputElement;
+  inPlaceBox.setAttribute("aria-label", "Work in the project checkout");
+  const inPlaceHint = h("p", { class: "af-modal-hint af-inplace-hint" }, IN_PLACE_HINT);
+
   // The account field (#3844): which of the agent's registered credential accounts
   // the session runs as. Its options come from the daemon's ListAccounts registry,
   // never from a list here, so an account registered a second ago is offered with
@@ -186,6 +198,10 @@ export function newSessionModal(
     accountHint.textContent = accountNotice(accountRows, accountSelect.value);
     if (accountSelection.namedChoicePending && !programsPending && (accountsFailed || programCatalog === null)) {
       accountHint.textContent = "Cannot verify the selected account. Reopen this form to try again.";
+    } else if (accountSelection.namedChoicePending && !programsPending
+      && accounts !== null && !accountsFailed && programCatalog !== null
+      && !accountAgentFor(programSelect.value, programCatalog)) {
+      accountHint.textContent = "The picked account cannot be verified while Repo default is selected: pick a specific Program.";
     }
     const choiceLabel = (select: HTMLSelectElement) => (select.selectedOptions[0]?.textContent ?? "Loading…")
       .replace(/^Repo default \((.*)\)$/, "$1 (default)")
@@ -194,6 +210,7 @@ export function newSessionModal(
     const accountNeedsChoice = !!accountHint.textContent || accountSelection.picked
       || (accountRows.length > 2 && !accountDefaultFor(accounts, accountAgentFor(programSelect.value, programCatalog)));
     defaults.setSummary([`Program: ${choiceLabel(programSelect)}`, `Backend: ${choiceLabel(backendSelect)}`,
+      ...(inPlaceBox.checked ? ["Project checkout"] : []),
       ...(accountNeedsChoice ? [] : [`Account: ${choiceLabel(accountSelect)}`])]);
     const accountParent = accountNeedsChoice ? accountSlot : defaults.body;
     if (accountBlock.parentElement !== accountParent) {
@@ -203,7 +220,8 @@ export function newSessionModal(
       if (ownsFocus) focused.focus();
     }
     accountSlot.hidden = !accountNeedsChoice;
-    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT) defaults.el.open = true;
+    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT
+      || inPlaceBox.checked) defaults.el.open = true;
     confirmBtn.disabled = busy
       || projects.length === 0
       || !backendSelectable(choices, backendSelect.value)
@@ -301,7 +319,7 @@ export function newSessionModal(
         }
         programsPending = false;
         programCatalog = catalog;
-        programs = programChoices(catalog);
+        programs = programChoices(catalog, "", true);
         renderPrograms();
       })
       .catch(() => {
@@ -370,7 +388,10 @@ export function newSessionModal(
   const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Initial prompt (optional)", rows: 3 });
   promptArea.setAttribute("aria-label", "Initial prompt");
 
+  inPlaceBox.addEventListener("change", syncSubmitState);
+
   defaults.body.append(field("Program", programSelect), field("Backend", backendSelect), backendHint,
+    h("label", { class: "af-check-row" }, inPlaceBox, h("span", {}, "Work in the project checkout")), inPlaceHint,
     accountBlock);
   body.append(field("Title", titleInput), field("Project", projectSelect), field("Prompt", promptArea), accountSlot, defaults.el);
 
@@ -421,7 +442,12 @@ export function newSessionModal(
       backend: backendSelect.value,
       // AMBIENT_ACCOUNT ("") when the user did not choose — createSession then omits
       // `account` entirely and the daemon applies its default, if any (#3844).
-      account: accountSelect.value,
+      // The select DISPLAYS that default once the registry lands, but a
+      // preselect is not a choice: only a deliberate pick may travel as an
+      // explicit account, or off-box backends see the default as a user
+      // request and refuse the create outright (#6695).
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT,
+      inPlace: inPlaceBox.checked,
     });
   });
 
@@ -449,6 +475,10 @@ export function handoffModal(
     currentAccount?: string;
     onCancel: () => void;
     loadPrograms: () => Promise<ProgramCatalog>;
+    /** The backend a local session can move to, from the catalog (#8656), or
+     *  null; with onMove, the modal offers the move once it answers. */
+    loadMoveTarget?: () => Promise<{ name: string; label: string } | null>;
+    onMove?: (target: { name: string; label: string }) => void;
   },
 ): ModalHandle {
   const { handle, body, confirmBtn } = modalChrome({
@@ -529,6 +559,10 @@ export function handoffModal(
   confirmBtn.disabled = true;
 
   let catalogChoices: ProgramChoice[] | null = null;
+  let catalogFailed = false;
+  // Offerable targets once both loads have settled (refreshAgentChoices).
+  let targetCount: number | null = null;
+  let loadError: string | null = null;
   const renderChoices = (choices: ProgramChoice[]): void => {
     agentSelect.replaceChildren();
     for (const choice of choices) {
@@ -569,9 +603,18 @@ export function handoffModal(
     renderChoices(choices);
     if (choices.some(choice => choice.value === previous)) agentSelect.value = previous;
     refreshAccounts();
-    if (accountsLoaded) handle.setError(choices.length === 0
-      ? (callbacks.currentAccount ? "No registered target account is available to hand off to." : "No other agent is available to hand off to.")
-      : null);
+    targetCount = choices.length;
+  };
+  // Every load reply ends here. The error line is derived from all the load
+  // facts at once, never written by whichever reply happens to land last: an
+  // agent list arriving after a registry failure used to clear it (#7102).
+  const settle = (): void => {
+    refreshAgentChoices();
+    const next = handoffLoadError({ catalogFailed, accountsFailed, scoped: !!callbacks.currentAccount, targets: targetCount });
+    // An unchanged message is not rewritten, so its role="alert" line is not
+    // announced again for every reply.
+    if (next !== loadError) handle.setError(next);
+    loadError = next;
   };
 
   body.append(
@@ -593,28 +636,38 @@ export function handoffModal(
       // whose name equals currentAgent can still resolve to a different
       // agent and must stay offerable (#4430 review).
       catalogChoices = handoffAgentChoices(catalog, "");
-      refreshAgentChoices();
+      settle();
     })
     .catch(() => {
       // A handoff needs a concrete target and the web cannot read the enum itself —
       // that is the whole reason ListPrograms is served — so an unreachable catalog
       // means the picker can't be offered. Say so rather than submit an empty `to`.
+      catalogFailed = true;
       renderChoices([]);
-      handle.setError("Could not load the agent list. Try again.");
+      settle();
     });
+
+  // The move to a hook sandbox (#8656) is offered once the catalog says so,
+  // appended after everything else, so nothing shifts while the user reads.
+  if (callbacks.loadMoveTarget && callbacks.onMove) {
+    const onMove = callbacks.onMove;
+    void callbacks.loadMoveTarget().then((target) => {
+      if (!target) return;
+      const moveBtn = h("button", { type: "button", class: "af-ghost" }, `Move to ${target.label}…`);
+      moveBtn.addEventListener("click", () => onMove(target));
+      body.append(moveBtn);
+    }).catch(() => { /* a catalog that cannot answer offers no move */ });
+  }
 
   agentSelect.addEventListener("change", refreshAccounts);
   accountSelect.addEventListener("change", syncAccountSelection);
   if (callbacks.loadAccounts) {
     void callbacks.loadAccounts().then((result) => {
-      accounts = result; accountsLoaded = true; refreshAgentChoices();
+      accounts = result; accountsLoaded = true; settle();
     }).catch(() => {
       accountsLoaded = true;
       accountsFailed = true;
-      refreshAgentChoices();
-      handle.setError(callbacks.currentAccount
-        ? "Could not load accounts. Try again to choose a registered target account."
-        : "Could not load accounts. You can still hand off to another agent using its ambient identity.");
+      settle();
     });
   }
   const card = handle.el.firstElementChild as HTMLElement;
@@ -677,7 +730,26 @@ export function handoffSameAgentTarget(
   return resolvedAgents === undefined ? currentAgent : undefined;
 }
 
+/** A branch af does not own that a delete leaves in the repo, read from the
+ *  worktree's HEAD when the confirm opens (#6233). */
+export interface KeptBranch {
+  name?: string;
+  unreadable?: boolean;
+}
+
+/** Sentence for a kept branch; mirrors session.KeptBranch.Note on the Go side. */
+export function keptBranchNote(kept: KeptBranch | undefined): string {
+  if (kept?.name) {
+    return `Branch '${kept.name}' is checked out in the worktree and af does not own it · the branch and its commits are kept in the repo.`;
+  }
+  if (kept?.unreadable) {
+    return "Could not read the worktree's current branch · a branch you created there, and its commits, would be kept in the repo.";
+  }
+  return "";
+}
+
 export interface DeletionWorkspace {
+  keptBranch?: KeptBranch;
   archived: boolean;
   offBox: boolean;
   externalWorktree: boolean;
@@ -686,6 +758,12 @@ export interface DeletionWorkspace {
 
 /** Deletion consequences, selected from the same workspace ownership facts as teardown. */
 export function deletionConfirmationBody(opts: DeletionWorkspace): string {
+  const base = deletionBaseBody(opts);
+  const kept = opts.offBox || opts.externalWorktree ? "" : keptBranchNote(opts.keptBranch);
+  return kept ? `${base} ${kept}` : base;
+}
+
+function deletionBaseBody(opts: DeletionWorkspace): string {
   if (opts.archived && opts.offBox) {
     return "Permanently deletes the session record. Its branch stays published from the archive. Restore instead to use the session again.";
   }
@@ -708,7 +786,7 @@ export function deletionConfirmationBody(opts: DeletionWorkspace): string {
 /** A session-lifecycle confirm modal (kill, archive, or restore). Kill is
  *  destructive; archive/restore are the reversible pair (#1932). */
 export function confirmModal(
-  opts: { action: "kill" | "archive" | "restore"; sessionTitle: string; immediateRestore?: boolean; isRoot?: boolean; archived: boolean; offBox: boolean; externalWorktree: boolean; branchCreatedByUs: boolean; onConfirm: () => void; onCancel: () => void },
+  opts: { action: "kill" | "archive" | "restore"; sessionTitle: string; immediateRestore?: boolean; archived: boolean; offBox: boolean; externalWorktree: boolean; branchCreatedByUs: boolean; keptBranch?: KeptBranch; onConfirm: () => void; onCancel: () => void },
 ): ModalHandle {
   // Restore is the reverse of archive (#1932): non-destructive, so it reads as a
   // primary (not danger) confirm, mirroring archive's own class. The web routes it
@@ -726,7 +804,7 @@ export function confirmModal(
       title: `Archive ${opts.sessionTitle}?`,
       confirmLabel: "Archive",
       confirmClass: "af-primary",
-      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Restore anytime.",
+      body: "Local: move the worktree to the archive. Sandboxes: publish work, then remove the sandbox. Shell and process tabs are not restored. Restore anytime.",
     },
     restore: {
       title: `Restore ${opts.sessionTitle}?`,
@@ -777,66 +855,56 @@ export function confirmModal(
     };
   }
 
-  let acknowledgment: HTMLInputElement | undefined;
-  if (opts.action === "kill" && opts.isRoot) {
-    body.append(h("p", { class: "af-modal-text af-modal-danger" },
-      `“${opts.sessionTitle}” is the daemon-managed root agent. Deleting it stops scheduled and watch-task delivery to it until it self-heals (usually about two minutes) or you restart the daemon.`));
-    acknowledgment = h("input", { type: "checkbox", class: "af-config-check", required: true });
-    body.append(h("label", { class: "af-modal-text" }, acknowledgment, " I understand that deleting this root session interrupts task delivery."));
-  }
   asForm(card, () => {
-    if (acknowledgment && !acknowledgment.checked) {
-      handle.setError("Acknowledge the interruption to root task delivery before deleting this session.");
-      return;
-    }
     handle.setError(null);
     opts.onConfirm();
   });
-
-  if (acknowledgment) {
-    const checkbox = acknowledgment;
-    const focusAcknowledgment = () => {
-      if (card.isConnected) (checkbox.disabled ? card : checkbox).focus({ preventScroll: true });
-    };
-    // The shared mount hook focuses the card, including a retained failed modal.
-    // Root consent starts at its required field; disabled fields fall back to the
-    // card's existing tabindex=-1. Initial construction can precede mounting.
-    card.addEventListener("focus", () => { if (!checkbox.disabled) focusAcknowledgment(); });
-    queueMicrotask(focusAcknowledgment);
-  }
   return handle;
+}
+
+/** The delete-project confirmation's message. Counts appear only in a checked
+ *  statement; an unchecked one says why the live sessions could not be checked
+ *  and states no count at all — least of all "No live sessions" (#7201). */
+export function deleteProjectMessage(statement: DeleteProjectStatement): string {
+  if (!statement.checked) {
+    return `Could not check live sessions — ${statement.reason}. You can delete once the session counts are current.`;
+  }
+  const { sessionCount, inPlaceCount } = statement;
+  const word = sessionCount === 1 ? "session" : "sessions";
+  let message = sessionCount === 0
+    ? "No live sessions to archive. Remove the project; the repo stays and you can add it again."
+    : `Archive ${sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
+  if (inPlaceCount > 0) {
+    const inPlaceWord = inPlaceCount === 1 ? "session is" : "sessions are";
+    message = `${inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
+    if (sessionCount > 0) message += ` Archive ${sessionCount} regular ${word}; restore those sessions anytime.`;
+    message += " Remove the project; the repo stays.";
+  }
+  if (sessionCount === 0 && inPlaceCount === 0) {
+    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
+  }
+  return message;
 }
 
 /** Delete-project confirmation (#1735): archived sessions remain restorable and
  *  the real git repo is untouched, while the durable project registration is
- *  removed. */
+ *  removed. An unchecked statement (#7201) disables Delete project, and the form
+ *  never submits it. */
 export function confirmDeleteProjectModal(
-  opts: { projectLabel: string; sessionCount: number; inPlaceCount: number; onConfirm: () => void; onCancel: () => void },
+  opts: { projectLabel: string; statement: DeleteProjectStatement; onConfirm: () => void; onCancel: () => void },
 ): ModalHandle {
-  const word = opts.sessionCount === 1 ? "session" : "sessions";
-  const { handle, body } = modalChrome({
+  const { handle, body, confirmBtn } = modalChrome({
     title: `Delete project ${opts.projectLabel}?`,
     confirmLabel: "Delete project",
     confirmClass: "af-primary",
     onCancel: opts.onCancel,
   });
-
-  let message = opts.sessionCount === 0
-    ? "No live sessions to archive. Remove the project; the repo stays and you can add it again."
-    : `Archive ${opts.sessionCount} ${word} and remove the project. Keep the repo; restore sessions anytime.`;
-  if (opts.inPlaceCount > 0) {
-    const inPlaceWord = opts.inPlaceCount === 1 ? "session is" : "sessions are";
-    message = `${opts.inPlaceCount} in-place ${inPlaceWord} ended permanently and cannot be restored. Their checkouts and branches are kept.`;
-    if (opts.sessionCount > 0) message += ` Archive ${opts.sessionCount} regular ${word}; restore those sessions anytime.`;
-    message += " Remove the project; the repo stays.";
-  }
-  if (opts.sessionCount === 0 && opts.inPlaceCount === 0) {
-    message += " Archived sessions and tasks stay. Tasks keep the project in the switcher; otherwise, add it again to see archives.";
-  }
-  body.append(h("p", { class: "af-modal-text" }, message));
+  body.append(h("p", { class: "af-modal-text" }, deleteProjectMessage(opts.statement)));
+  confirmBtn.disabled = !opts.statement.checked;
 
   const card = handle.el.firstElementChild as HTMLElement;
   asForm(card, () => {
+    if (!opts.statement.checked) return;
     handle.setError(null);
     opts.onConfirm();
   });
@@ -845,13 +913,21 @@ export function confirmDeleteProjectModal(
 }
 
 /** The add-project modal (#2456): registers a git checkout as a durable,
- *  sessionless project through the RegisterProject RPC. The path names a
- *  directory ON THE DAEMON HOST (absolute, or ~-prefixed which the daemon
- *  expands) — a browser has no shared cwd to resolve a relative path against, so
- *  the daemon owns resolution and validation. A non-git or unreadable path comes
- *  back as the daemon's actionable error, shown inline; on success the modal
- *  closes and the repo appears in the switcher immediately (the #2456 union: the
- *  derived project list ∪ the daemon's registry), no session required.
+ *  sessionless project through the RegisterProject RPC. The field takes EITHER
+ *  half of the request, like `af projects add <path-or-git-url>`:
+ *
+ *  - a PATH names a directory ON THE DAEMON HOST (absolute, or ~-prefixed which
+ *    the daemon expands) — a browser has no shared cwd to resolve a relative
+ *    path against, so the daemon owns resolution and validation. A non-git or
+ *    unreadable path comes back as the daemon's actionable error, shown inline;
+ *  - a git URL (W9.10) is cloned ON THE DAEMON HOST with its credentials under
+ *    its projects_root, then registered. The clone runs inside the request, so
+ *    index.ts closes the modal and reports the outcome the way a session create
+ *    does rather than holding the form open for it; a refusal remounts this
+ *    form with the daemon's message and the typed value intact.
+ *
+ *  On success the repo appears in the switcher immediately (the #2456 union:
+ *  the derived project list ∪ the daemon's registry), no session required.
  *
  *  #2788 adds a minimal directory picker above the field, because on a phone (or
  *  any browser away from the daemon host) a typed absolute path is close to
@@ -875,7 +951,9 @@ export function addProjectModal(callbacks: {
   return checkoutPathModal({
     title: "Add project",
     confirmLabel: "Add project",
-    hint: "Enter an absolute repo path on the daemon host (~ works).",
+    fieldLabel: "Repository path or git URL",
+    placeholder: "/path/to/repo  ·  ~/repo  ·  https://host/owner/repo",
+    hint: "An absolute repo path on the daemon host (~ works), or a git URL for the daemon to clone and register: https://host/owner/repo, ssh://host/owner/repo, or git@host:owner/repo.",
     ...callbacks,
   });
 }
@@ -904,11 +982,14 @@ export function rebindProjectModal(opts: {
 
 /** The shared body of the add/rebind project modals: a daemon-host path field
  *  with the #2788 directory browser above it. Both are one path input + a
- *  submit; what differs is the copy (title, confirm label, hint). */
+ *  submit; what differs is the copy (title, confirm label, field label,
+ *  placeholder, hint). */
 function checkoutPathModal(opts: {
   title: string;
   confirmLabel: string;
   hint: string;
+  fieldLabel?: string;
+  placeholder?: string;
   onSubmit: (path: string) => void;
   onCancel: () => void;
   loadDirectory?: (path: string) => Promise<DirectoryListing>;
@@ -921,13 +1002,14 @@ function checkoutPathModal(opts: {
     onCancel: opts.onCancel,
   });
 
+  const fieldLabel = opts.fieldLabel ?? "Repository path";
   const pathInput = h("input", {
     type: "text",
     class: "af-input",
-    placeholder: "/path/to/repo  or  ~/repo",
+    placeholder: opts.placeholder ?? "/path/to/repo  or  ~/repo",
     autocomplete: "off",
   });
-  pathInput.setAttribute("aria-label", "Repository path");
+  pathInput.setAttribute("aria-label", fieldLabel);
 
   const { loadDirectory, errorText } = opts;
   let picker: DirectoryPickerHandle | null = null;
@@ -958,7 +1040,7 @@ function checkoutPathModal(opts: {
   }
 
   body.append(
-    field("Repository path", pathInput),
+    field(fieldLabel, pathInput),
     h(
       "p",
       { class: "af-modal-hint" },
@@ -1046,5 +1128,14 @@ export function markDeliveredModal(sessionTitle: string, onConfirm: () => void, 
       "If the pane does not show it, cancel and use Retry instead — that submits the mission a second time."),
   );
   asForm(handle.el.firstElementChild as HTMLElement, onConfirm);
+  return handle;
+}
+
+/** Voice input's first-use notice (#8736): shown once per browser, before
+ *  listening starts, when recognition is not on the device. */
+export function voicePrivacyModal(message: string, onContinue: () => void, onCancel: () => void): ModalHandle {
+  const { handle, body } = modalChrome({ title: "Voice input", confirmLabel: "Continue", confirmClass: "af-primary", onCancel });
+  body.append(h("p", { class: "af-modal-text" }, message));
+  asForm(handle.el.firstElementChild as HTMLElement, onContinue);
   return handle;
 }

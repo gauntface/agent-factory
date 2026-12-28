@@ -84,10 +84,18 @@ type AutomationsPane struct {
 	focused bool
 
 	// selected is the focused section's cursor over the projection's task
-	// list (clamped on every read); offset is the scroll window start so the
-	// cursor stays visible in the few in-rail rows.
-	selected int
-	offset   int
+	// list; selectedTaskID is the ID of the task that cursor names. The
+	// projection's task list is replaced wholesale on the 750ms poll
+	// (app/sync.go refreshTasks), so a raw index silently re-points at a
+	// different task after an out-of-band remove/reorder ahead of the cursor.
+	// resolveSelected re-homes the index onto the tracked ID whenever the
+	// cursor is read, falling back to the clamped index only when that task is
+	// gone — the same identity-tracking the TaskPane (selectTaskID) and
+	// ProjectsPane (SetProjects) use (#7116, #7229, #7551). offset is the
+	// scroll window start so the cursor stays visible in the few in-rail rows.
+	selected       int
+	selectedTaskID string
+	offset         int
 
 	// now returns the current time for next-run derivation; a fixed value in
 	// tests so rendered "next" columns are deterministic.
@@ -146,14 +154,48 @@ func (a *AutomationsPane) Blur() {
 	a.focused = false
 }
 
+// resolveSelected re-homes the cursor onto the task it tracks by ID, falling
+// back to the clamped index only when that task is gone — the identity-tracking
+// the TaskPane (selectTaskID) and ProjectsPane (SetProjects) use to keep a cursor
+// from drifting onto a different row after the projection replaces its task list
+// wholesale on the 750ms poll (#7116, #7229, #7551). The ID is what survives a
+// remove/reorder ahead of the cursor; the index is recomputed from it on every
+// read. When the tracked task no longer exists the cursor keeps its position,
+// clamped, so it lands on the neighbour that took its place, and re-binds the
+// tracked ID to that row so a later poll keeps following THAT row instead of
+// the removed task again.
+func (a *AutomationsPane) resolveSelected() {
+	tasks := a.proj.GetTasks()
+	if a.selectedTaskID != "" {
+		for i, tsk := range tasks {
+			if tsk.ID == a.selectedTaskID {
+				a.selected = i
+				return
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		a.selected = 0
+		a.selectedTaskID = ""
+		return
+	}
+	if a.selected < 0 {
+		a.selected = 0
+	} else if a.selected >= len(tasks) {
+		a.selected = len(tasks) - 1
+	}
+	a.selectedTaskID = tasks[a.selected].ID
+}
+
 // SelectedTaskIndex returns the cursor's task index (clamped; -1 when there
 // are no tasks) — the task the manager overlay preselects on open.
 func (a *AutomationsPane) SelectedTaskIndex() int {
-	n := len(a.proj.GetTasks())
-	if n == 0 {
+	a.resolveSelected()
+	tasks := a.proj.GetTasks()
+	if len(tasks) == 0 {
 		return -1
 	}
-	return clampInt(a.selected, 0, n-1)
+	return layout.ClampInt(a.selected, 0, len(tasks)-1)
 }
 
 // HandleKey implements layout.Pane: the focused section owns only its cursor
@@ -180,11 +222,14 @@ func (a *AutomationsPane) SetZoneRegistry(reg *zones.Registry) {
 }
 
 // SelectTaskByID moves the section cursor onto the task with the given id —
-// the click action for a task row. Reports whether the task was found.
+// the click action for a task row. Reports whether the task was found. The id
+// is stored, not just resolved to an index, so resolveSelected keeps the cursor
+// on this task across the wholesale list replacements the 750ms poll feeds.
 func (a *AutomationsPane) SelectTaskByID(id string) bool {
 	for i, tsk := range a.proj.GetTasks() {
 		if tsk.ID == id {
 			a.selected = i
+			a.selectedTaskID = id
 			return true
 		}
 	}
@@ -193,15 +238,21 @@ func (a *AutomationsPane) SelectTaskByID(id string) bool {
 
 // ScrollUp moves the section cursor up (wheel/key routing).
 func (a *AutomationsPane) ScrollUp() {
+	a.resolveSelected()
+	tasks := a.proj.GetTasks()
 	if a.selected > 0 {
 		a.selected--
+		a.selectedTaskID = tasks[a.selected].ID
 	}
 }
 
 // ScrollDown moves the section cursor down.
 func (a *AutomationsPane) ScrollDown() {
-	if a.selected < len(a.proj.GetTasks())-1 {
+	a.resolveSelected()
+	tasks := a.proj.GetTasks()
+	if a.selected < len(tasks)-1 {
 		a.selected++
+		a.selectedTaskID = tasks[a.selected].ID
 	}
 }
 
@@ -226,16 +277,6 @@ type runFragment struct {
 	prio int
 }
 
-// nextRunSummary derives the "next/last" column of a compact row: a cron
-// task's next fire time (from its schedule), a watch task's supervision
-// state, plus the last run when one is recorded.
-//
-// A cron can be syntactically legal and still match no date at all —
-// "0 0 31 2 *" is February 31st. ParseCron succeeds on it, but Next gives up
-// after five years and returns the ZERO time.Time, which formats as a
-// thoroughly plausible "next Jan 01 00:00"; name the absence instead of
-// promising a fire time the task will never reach. The schedule picker's
-// Custom preview guards the same trap (see renderPreviewLine).
 // watchSupervision is the watch branch's status fragment: what the supervisor is
 // LIVE-observed to be doing, falling back to persisted history only where
 // nothing observed it.
@@ -278,15 +319,6 @@ func nextRunLabel(tsk task.Task, now time.Time) string {
 		return note
 	}
 	return tsk.NextRunAt.Format("Jan 02 15:04")
-}
-
-func (a *AutomationsPane) nextRunSummary(tsk task.Task) string {
-	frags := a.runFragments(tsk)
-	parts := make([]string, 0, len(frags))
-	for _, f := range frags {
-		parts = append(parts, f.text)
-	}
-	return strings.Join(parts, " · ")
 }
 
 func (a *AutomationsPane) runFragments(tsk task.Task) []runFragment {
@@ -486,7 +518,7 @@ func attentionFragment(tsk task.Task, now time.Time) string {
 		//
 		// Which shape comes from the SHARED classifier rather than a local
 		// ParseCron, which is what had this row calling an ABSENT expression
-		// invalid. nextRunSummary suppresses its own copy, so the line says it once.
+		// invalid. runFragments suppresses its own copy, so the line says it once.
 		switch task.UnschedulableReason(tsk, now) {
 		case task.ReasonNoTrigger:
 			return "No trigger"
@@ -723,20 +755,24 @@ func (a *AutomationsPane) String() string {
 	}
 
 	tasks := a.proj.GetTasks()
-	if a.selected >= len(tasks) {
-		a.selected = len(tasks) - 1
-	}
-	if a.selected < 0 {
-		a.selected = 0
-	}
+	a.resolveSelected()
 
-	// 1-line degraded summary (RFC §2.6, <80 cols).
+	// 1-line degraded summary (RFC §2.6, <80 cols). The summary has no room
+	// for task rows, so every task it counts is hidden below the header — the
+	// strip says so with the rail's overflow vocabulary rather than leaving
+	// the header as the last visible row while its rows are clipped (#6883).
+	// The marker takes the #1560 margin's slot at the 2-row strip; at any
+	// taller compact rect the margin still pads the bottom.
 	if a.compact || a.rect.H <= 1 {
 		style := automationsTitleDimStyle
 		if a.focused {
 			style = automationsTitleStyle
 		}
-		return layout.ClampToRect(a.titleLine(a.compactRailHeader(), style), a.rect)
+		lines := []string{a.titleLine(a.compactRailHeader(), style)}
+		if n := len(tasks); n > 0 {
+			lines = append(lines, railWindowIndicator("▼", n, a.rect.W-2))
+		}
+		return layout.ClampToRect(strings.Join(lines, "\n"), a.rect)
 	}
 
 	nameStyle := automationsTitleDimStyle
@@ -770,48 +806,95 @@ func (a *AutomationsPane) String() string {
 	}
 
 	// Window the rows around the cursor so a focused selection below the fold
-	// scrolls into view instead of moving invisibly. The focused selection
-	// expands to a 2-line row (title + detail), so reserve a line for the
-	// detail when scrolling the selection to the bottom keeps it fully visible
-	// rather than clipping its detail off the fold. The reservation holds only
-	// when the row actually has detail to reveal — a task whose every field is
-	// omitted still renders one line, and reserving a phantom second would
-	// scroll a visible row away for nothing.
-	visible := contentH - 1
-	if visible < 0 {
-		visible = 0
+	// scrolls into view instead of moving invisibly, and mark the rows the
+	// window hides on either side with the rail's "▲/▼ N more" vocabulary —
+	// the same fit as the sessions rail's, so a clipped header is never the
+	// last visible row while its rows go uncounted (#6883). The focused
+	// selection expands to a 2-line row (title + detail), so its height
+	// carries the detail with it rather than reserving a phantom slot: a task
+	// whose every field is omitted still renders one line.
+	avail := contentH - 1
+	if avail < 0 {
+		avail = 0
 	}
-	effVisible := visible
-	if a.focused && effVisible > 1 && a.selected < len(tasks) && a.detailRow(tasks[a.selected]) != "" {
-		effVisible--
+	detail := ""
+	heights := make([]int, len(tasks))
+	total := 0
+	for i := range heights {
+		heights[i] = 1
+		total++
 	}
-	if a.offset > a.selected {
-		a.offset = a.selected
+	if a.focused && a.selected < len(tasks) {
+		if d := a.detailRow(tasks[a.selected]); d != "" {
+			detail = d
+			heights[a.selected] = 2
+			total++
+		}
 	}
-	if effVisible > 0 && a.selected >= a.offset+effVisible {
-		a.offset = a.selected - effVisible + 1
-	}
-	// The bottom-clamp must use the window that was actually reserved: a larger
-	// bound here undoes the reservation — the selection's row renders at the
-	// fold and its detail falls off below it, which is what the reservation
-	// exists to prevent.
-	if max := len(tasks) - effVisible; a.offset > max {
-		a.offset = max
-	}
-	if a.offset < 0 {
+
+	start, end, hiddenAbove, hiddenBelow := 0, len(tasks), 0, 0
+	if total > avail {
+		// Scroll minimally so the selected row — detail line included —
+		// lands inside the rendered window, then fill from the bottom so a
+		// tail that fits one row earlier scrolls up rather than leaving dead
+		// space below the last task (the sidebar's own scrolling policy).
+		if a.offset > a.selected {
+			a.offset = a.selected
+		}
+		if a.offset < 0 {
+			a.offset = 0
+		}
+		for a.offset < a.selected {
+			if e, _, _ := fitWindow(heights, a.offset, avail); a.selected < e {
+				break
+			}
+			a.offset++
+		}
+		for a.offset > 0 {
+			if e, _, _ := fitWindow(heights, a.offset-1, avail); e < len(tasks) {
+				break
+			}
+			a.offset--
+		}
+		start = a.offset
+		var topInd, botInd bool
+		end, topInd, botInd = fitWindow(heights, start, avail)
+		// A force-included row can push the window's lines past the rect —
+		// at the floor size an expanded selection plus both markers is one
+		// line too many, and the ▼ marker is what the clamp would cut. The
+		// detail line is expendable where a marker is not: drop it and refit
+		// so the count of hidden rows stays on screen.
+		used := 0
+		for i := start; i < end; i++ {
+			used += heights[i]
+		}
+		indLines := 0
+		if topInd {
+			indLines++
+		}
+		if botInd {
+			indLines++
+		}
+		if heights[a.selected] > 1 && 1+indLines+used > a.rect.H {
+			heights[a.selected] = 1
+			detail = ""
+			end, _, _ = fitWindow(heights, start, avail)
+		}
+		hiddenAbove = start
+		hiddenBelow = len(tasks) - end
+	} else {
 		a.offset = 0
 	}
-	for i := a.offset; i < len(tasks); i++ {
-		if len(lines) >= contentH {
-			break
-		}
+
+	if hiddenAbove > 0 {
+		lines = append(lines, railWindowIndicator("▲", hiddenAbove, a.rect.W-2))
+	}
+	for i := start; i < end; i++ {
 		expanded := a.focused && i == a.selected
 		rowStart := len(lines)
 		lines = append(lines, a.titleRow(tasks[i], expanded))
-		if expanded && len(lines) < contentH {
-			if detail := a.detailRow(tasks[i]); detail != "" {
-				lines = append(lines, detail)
-			}
+		if expanded && detail != "" && len(lines) < contentH {
+			lines = append(lines, detail)
 		}
 		if a.zones != nil {
 			a.zones.Register(zones.AutoTask(tasks[i].ID), layout.Rect{
@@ -819,15 +902,8 @@ func (a *AutomationsPane) String() string {
 			})
 		}
 	}
+	if hiddenBelow > 0 {
+		lines = append(lines, railWindowIndicator("▼", hiddenBelow, a.rect.W-2))
+	}
 	return layout.ClampToRect(strings.Join(lines, "\n"), a.rect)
-}
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }
